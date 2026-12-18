@@ -274,10 +274,32 @@ export function AppSettingsDialog({
   const [localHealth, setLocalHealth] = useState<HealthReport | null>(null);
   const [localAccel, setLocalAccel] = useState<AccelerationStatus | null>(null);
   const [localGlass, setLocalGlass] = useState<GlassMaterialMode>(() => loadGlassMaterial());
+  const [inlineNotice, setInlineNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const inlineNoticeTimerRef = useRef<number | null>(null);
+
+  const emitNotice = (text: string, kind: "info" | "error" = "info") => {
+    setInlineNotice({ kind, text });
+    if (inlineNoticeTimerRef.current !== null) window.clearTimeout(inlineNoticeTimerRef.current);
+    inlineNoticeTimerRef.current = window.setTimeout(() => {
+      inlineNoticeTimerRef.current = null;
+      setInlineNotice(null);
+    }, 4500);
+    onNotice?.(text);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (inlineNoticeTimerRef.current !== null) window.clearTimeout(inlineNoticeTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (open) setSection(normalizeSection(initialTab));
   }, [initialTab, open]);
+
+  useEffect(() => {
+    setInlineNotice(null);
+  }, [section, open]);
 
   useEffect(() => {
     const node = dialogRef.current;
@@ -372,7 +394,7 @@ export function AppSettingsDialog({
     try {
       const updated = await updateTelemetrySettings(patch);
       setTelemetry(updated);
-      if (noticeText) onNotice?.(noticeText);
+      if (noticeText) emitNotice(noticeText, "info");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "保存体验改善设置失败";
       setTelError(msg);
@@ -387,21 +409,24 @@ export function AppSettingsDialog({
       const res = await flushTelemetryQueue();
       setTelemetry(res.status);
       if (res.deferred) {
-        onNotice?.(
+        emitNotice(
           res.error ||
             `服务端正在限流或存储保护冷却中，约 ${res.retry_after_seconds ?? 15} 秒后自动继续同步。`,
+          "info",
         );
       } else if (res.throttled) {
-        onNotice?.(
+        emitNotice(
           res.uploaded > 0
             ? `已同步 ${res.uploaded} 组样本，其余队列将在后台按限流节奏自动继续上传。`
             : `已触发客户端限流保护，剩余样本将在后台排队自动同步。`,
+          "info",
         );
       } else {
-        onNotice?.(
+        emitNotice(
           res.error
             ? `已同步 ${res.uploaded} 组，失败 ${res.failed} 组：${res.error}`
             : `已同步 ${res.uploaded} 组脱敏训练样本。`,
+          res.error ? "error" : "info",
         );
       }
     } catch (err) {
@@ -416,7 +441,7 @@ export function AppSettingsDialog({
     try {
       const next = await clearTelemetryQueue();
       setTelemetry(next);
-      onNotice?.("已清空本地待传缓冲队列。");
+      emitNotice("已清空本地待传缓冲队列。", "info");
     } catch (err) {
       setTelError(err instanceof Error ? err.message : "清空缓冲失败");
     }
@@ -460,7 +485,7 @@ export function AppSettingsDialog({
       setUpdateResult(res);
       if (res.checked) markStartupUpdateChecked();
     } catch (err) {
-      onNotice?.(err instanceof Error ? err.message : "检查更新失败");
+      emitNotice(err instanceof Error ? err.message : "检查更新失败", "error");
     } finally {
       setUpdateChecking(false);
     }
@@ -469,7 +494,7 @@ export function AppSettingsDialog({
   async function handleOpenExternalUrl(url: string, label: string) {
     const ok = await openExternalReleaseUrl(url);
     if (!ok) {
-      onNotice?.(`无法自动打开${label}，请手动访问：${url}`);
+      emitNotice(`无法自动打开${label}，请手动访问：${url}`, "error");
     }
   }
 
@@ -584,6 +609,23 @@ export function AppSettingsDialog({
             aria-labelledby={`pc-settings-tab-${section}`}
             className="pc-settings-body"
           >
+            {inlineNotice && (
+              <div
+                className={`pc-settings-inline-notice ${inlineNotice.kind === "error" ? "is-error" : ""}`}
+                role={inlineNotice.kind === "error" ? "alert" : "status"}
+                aria-live="polite"
+              >
+                <span>{inlineNotice.text}</span>
+                <button
+                  type="button"
+                  className="btn btn-glass btn-xs"
+                  aria-label="关闭提示"
+                  onClick={() => setInlineNotice(null)}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </div>
+            )}
             {/* ── 通用 ─────────────────────────────────────────────────── */}
             {section === "general" && (
               <>

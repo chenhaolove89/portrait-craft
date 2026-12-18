@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Printer, ScanFace, Sparkles } from "lucide-react";
@@ -307,6 +307,18 @@ export function IdPhotoPanel({
     );
   }
 
+  const frameAbortRef = useRef<AbortController | null>(null);
+  const latestIdPhotoRef = useRef({ inputPath, recipe, onChange, onNotice });
+  latestIdPhotoRef.current = { inputPath, recipe, onChange, onNotice };
+
+  useEffect(() => {
+    return () => {
+      frameAbortRef.current?.abort();
+      frameAbortRef.current = null;
+      setFramingBusy(false);
+    };
+  }, [inputPath]);
+
   async function handleSmartAutoFrame() {
     if (!inputPath) {
       const msg = "请先在工作台载入一张人像照片后再执行智能瞳孔构图。";
@@ -314,33 +326,46 @@ export function IdPhotoPanel({
       onNotice?.(msg);
       return;
     }
+    const reqPath = inputPath;
+    frameAbortRef.current?.abort();
+    const controller = new AbortController();
+    frameAbortRef.current = controller;
     setFramingBusy(true);
     setPanelError(null);
     try {
-      const res = await autoFrameIdPhoto({
-        input_path: inputPath,
-        spec_id: specId,
-        auto_straighten: autoStraighten,
-        backdrop_color: backdropHex || null,
-      });
-      onChange(
+      const res = await autoFrameIdPhoto(
         {
-          ...recipe,
+          input_path: reqPath,
+          spec_id: specId,
+          auto_straighten: autoStraighten,
+          backdrop_color: backdropHex || null,
+        },
+        controller.signal,
+      );
+      const current = latestIdPhotoRef.current;
+      if (controller.signal.aborted || current.inputPath !== reqPath) return;
+      current.onChange(
+        {
+          ...current.recipe,
           adjustments: {
-            ...recipe.adjustments,
+            ...current.recipe.adjustments,
             framing: normalizeFraming(res.framing),
             ...(res.backdrop ? { backdrop: res.backdrop } : {}),
           },
         },
         `证件照构图：${res.spec.name}`,
       );
-      onNotice?.(res.notes);
+      current.onNotice?.(res.notes);
     } catch (err) {
+      if (controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : "智能瞳孔构图失败";
       setPanelError(msg);
-      onNotice?.(msg);
+      latestIdPhotoRef.current.onNotice?.(msg);
     } finally {
-      setFramingBusy(false);
+      if (frameAbortRef.current === controller) {
+        frameAbortRef.current = null;
+        setFramingBusy(false);
+      }
     }
   }
 

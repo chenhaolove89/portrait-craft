@@ -1366,11 +1366,13 @@ export function precomputeEditMaps(inputPath: string): Promise<PrecomputeRespons
 
 export function fetchAutoLensProfile(
   inputPath: string,
+  signal?: AbortSignal,
 ): Promise<{ exif: PhotoExifSummary; profile: LensProfileMatch }> {
   return requestJson<{ exif: PhotoExifSummary; profile: LensProfileMatch }>(
     "/api/edit/lens-profile",
     {
       method: "POST",
+      signal,
       body: JSON.stringify({ input_path: inputPath }),
     },
   );
@@ -1380,14 +1382,18 @@ export function fetchIdPhotoSpecs(): Promise<IdPhotoSpecsCatalog> {
   return requestJson<IdPhotoSpecsCatalog>("/api/id-photo/specs");
 }
 
-export function autoFrameIdPhoto(payload: {
-  input_path: string;
-  spec_id: string;
-  auto_straighten?: boolean;
-  backdrop_color?: string | null;
-}): Promise<IdPhotoAutoFrameResult> {
+export function autoFrameIdPhoto(
+  payload: {
+    input_path: string;
+    spec_id: string;
+    auto_straighten?: boolean;
+    backdrop_color?: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<IdPhotoAutoFrameResult> {
   return requestJson<IdPhotoAutoFrameResult>("/api/id-photo/auto-frame", {
     method: "POST",
+    signal,
     body: JSON.stringify({
       input_path: payload.input_path,
       spec_id: payload.spec_id,

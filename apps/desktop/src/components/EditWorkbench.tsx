@@ -57,6 +57,18 @@ function getPresetTitle(preset?: PresetConfig | null, fallbackName?: string): st
   return localizePresetName(preset.name, preset.display_name);
 }
 
+/** Ensures sibling AI tool panels never share identical React keys across tab/photo switches. */
+export function buildGenerativePanelKeys(
+  inputPath?: string,
+  cleanupId?: string | null,
+): { quick: string; cleanup: string } {
+  const scope = JSON.stringify([inputPath ?? null, cleanupId ?? null]);
+  return {
+    quick: `ai-quick:${scope}`,
+    cleanup: `cleanup:${scope}`,
+  };
+}
+
 const HUES: { key: Hue; label: string; color: string }[] = [
   { key: "red", label: "红", color: "#d66864" },
   { key: "orange", label: "橙", color: "#da9256" },
@@ -750,25 +762,32 @@ export function EditWorkbench({
           </div>
 
           <div className="inspector-category-pane" hidden={activeCategory !== "generative"}>
-            {activeCategory === "generative" && <AiAdjustmentPanel
-              key={JSON.stringify([inputPath, settings.cleanup_id])}
-              inputPath={inputPath} recipe={recipe} disabled={cleanupDisabled} onChange={onChange}
-            />}
-            {activeCategory === "generative" && <GenerativeStudioPanel
-              key={JSON.stringify([inputPath, settings.cleanup_id])}
-              inputPath={inputPath}
-              cleanupId={settings.cleanup_id}
-              disabled={cleanupDisabled}
-              onOpenModelCenter={onOpenModelCenter}
-              faceEdits={recipe.face_edits}
-              onApply={(id, edits) => {
-                onSelectFace(null);
-                onChange(
-                  { ...recipe, face_edits: edits, adjustments: { ...settings, cleanup_id: id ?? undefined } },
-                  id ? "AI 局部消除" : "移除 AI 消除图层",
-                );
-              }}
-            />}
+            {activeCategory === "generative" && (() => {
+              const keys = buildGenerativePanelKeys(inputPath, settings.cleanup_id);
+              return (
+                <>
+                  <AiAdjustmentPanel
+                    key={keys.quick}
+                    inputPath={inputPath} recipe={recipe} disabled={cleanupDisabled} onChange={onChange}
+                  />
+                  <GenerativeStudioPanel
+                    key={keys.cleanup}
+                    inputPath={inputPath}
+                    cleanupId={settings.cleanup_id}
+                    disabled={cleanupDisabled}
+                    onOpenModelCenter={onOpenModelCenter}
+                    faceEdits={recipe.face_edits}
+                    onApply={(id, edits) => {
+                      onSelectFace(null);
+                      onChange(
+                        { ...recipe, face_edits: edits, adjustments: { ...settings, cleanup_id: id ?? undefined } },
+                        id ? "AI 局部消除" : "移除 AI 消除图层",
+                      );
+                    }}
+                  />
+                </>
+              );
+            })()}
           </div>
         </div>
 

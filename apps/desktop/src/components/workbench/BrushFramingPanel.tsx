@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Crop, Sparkles } from "lucide-react";
 import { analyzeAutoUpright } from "../../services/client";
 import { normalizeFraming } from "../../services/framing";
@@ -108,10 +108,21 @@ export function BrushFramingPanel({
   onNotice,
 }: BrushFramingPanelProps) {
   const [uprightBusy, setUprightBusy] = useState(false);
+  const uprightAbortRef = useRef<AbortController | null>(null);
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
+  const latestRef = useRef({ inputPath, cleanupId: settings.cleanup_id, updateFraming, onNotice });
+  latestRef.current = { inputPath, cleanupId: settings.cleanup_id, updateFraming, onNotice };
   const showLocal = section === "all" || section === "local";
   const showCrop = section === "all" || section === "crop";
+
+  useEffect(() => {
+    return () => {
+      uprightAbortRef.current?.abort();
+      uprightAbortRef.current = null;
+      setUprightBusy(false);
+    };
+  }, [inputPath, settings.cleanup_id]);
 
   return (
     <div className="slider-stack">
@@ -242,23 +253,40 @@ export function BrushFramingPanel({
               disabled={!inputPath || !previewReady || uprightBusy}
               onClick={async () => {
                 if (!inputPath || uprightBusy) return;
+                const reqPath = inputPath;
+                const reqCleanupId = settings.cleanup_id;
+                uprightAbortRef.current?.abort();
+                const controller = new AbortController();
+                uprightAbortRef.current = controller;
                 setUprightBusy(true);
                 try {
-                  const res = await analyzeAutoUpright(inputPath);
-                  updateFraming(
+                  const res = await analyzeAutoUpright(reqPath, controller.signal, reqCleanupId);
+                  const current = latestRef.current;
+                  if (
+                    controller.signal.aborted ||
+                    current.inputPath !== reqPath ||
+                    current.cleanupId !== reqCleanupId
+                  ) {
+                    return;
+                  }
+                  current.updateFraming(
                     {
                       straighten_angle: Math.round(res.straighten_angle * 10) / 10,
                       perspective_vertical: Math.round(res.perspective_vertical),
                     },
                     "AI 自动水平与透视扶正",
                   );
-                  onNotice?.(
+                  current.onNotice?.(
                     `AI 自动扶正：水平 ${res.straighten_angle >= 0 ? "+" : ""}${res.straighten_angle.toFixed(1)}°，垂直透视 ${res.perspective_vertical >= 0 ? "+" : ""}${Math.round(res.perspective_vertical)}`,
                   );
                 } catch (err) {
-                  onNotice?.(`AI 自动扶正失败：${err instanceof Error ? err.message : String(err)}`);
+                  if (controller.signal.aborted) return;
+                  latestRef.current.onNotice?.(`AI 自动扶正失败：${err instanceof Error ? err.message : String(err)}`);
                 } finally {
-                  setUprightBusy(false);
+                  if (uprightAbortRef.current === controller) {
+                    uprightAbortRef.current = null;
+                    setUprightBusy(false);
+                  }
                 }
               }}
             >

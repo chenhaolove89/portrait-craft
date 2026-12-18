@@ -112,9 +112,14 @@ export function LocalGradientOverlay({
   }
 
   function startTargetDrag(target: DragTarget, event: ReactPointerEvent<HTMLElement>) {
+    if (suspended || event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.stopPropagation();
-    stageRef.current?.setPointerCapture(event.pointerId);
+    try {
+      stageRef.current?.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
     setDrag(target);
   }
 
@@ -195,8 +200,12 @@ export function LocalGradientOverlay({
     if ("start" in drag.draft) applyLinearDraft(drag.draft, true);
     else applyRadialDraft(drag.draft, true);
     setDrag(null);
-    if (stageRef.current?.hasPointerCapture(event.pointerId)) {
-      stageRef.current.releasePointerCapture(event.pointerId);
+    try {
+      if (stageRef.current?.hasPointerCapture?.(event.pointerId)) {
+        stageRef.current.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
   }
 
@@ -213,6 +222,7 @@ export function LocalGradientOverlay({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
+      onLostPointerCapture={handlePointerUp}
     >
       <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="local-gradient-svg" aria-hidden="true">
         <defs>

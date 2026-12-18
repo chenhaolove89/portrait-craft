@@ -246,7 +246,11 @@ export function FrequencySeparationCanvas({
       draftPressuresRef.current = pressures;
       setDraft(next);
     }
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLCanvasElement>) {
@@ -288,8 +292,12 @@ export function FrequencySeparationCanvas({
     draftRef.current = null;
     draftPressuresRef.current = [];
     setDraft(null);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
     const dyn = resolvePointerDynamics(event, sensitivity);
     const appended = appendInterpolatedStrokePoint(
@@ -314,6 +322,13 @@ export function FrequencySeparationCanvas({
         ...(compactP ? { pressures: compactP } : {}),
       });
     }
+  }
+
+  function cancelStroke() {
+    if (!draftRef.current) return;
+    draftRef.current = null;
+    draftPressuresRef.current = [];
+    setDraft(null);
   }
 
   const canvasRect = canvasRef.current?.getBoundingClientRect();
@@ -345,7 +360,8 @@ export function FrequencySeparationCanvas({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishStroke}
-        onPointerCancel={finishStroke}
+        onPointerCancel={cancelStroke}
+        onLostPointerCapture={cancelStroke}
         onPointerLeave={() => {
           if (!draftRef.current) setCursor(null);
         }}

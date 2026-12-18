@@ -89,7 +89,10 @@ export function MobileP2pDialog({
 
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<"pcm3" | "pcm2" | "id" | "auth" | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   const checkSupported = loaders?.isSupported ?? isDesktopP2pSupported;
   const doFetchIrohStatus = loaders?.fetchStatus ?? fetchMobileP2pStatus;
@@ -105,6 +108,26 @@ export function MobileP2pDialog({
   const doOpenExternal = loaders?.openExternalUrl ?? openDesktopExternalUrl;
 
   const supported = checkSupported();
+
+  const emitNotice = useCallback(
+    (text: string) => {
+      setInlineNotice(text);
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = window.setTimeout(() => {
+        noticeTimerRef.current = null;
+        setInlineNotice(null);
+      }, 4500);
+      onNotice?.(text);
+    },
+    [onNotice],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const notifyOnline = useCallback(
     (nextTsnet: DesktopTsnetHostStatus | null, nextIroh: DesktopP2pHostStatus | null) => {
@@ -145,14 +168,16 @@ export function MobileP2pDialog({
     if (tsRes.status === "fulfilled") {
       nextTs = tsRes.value;
       setTsnetStatus(nextTs);
-      if (nextTs.controlUrl && !tsControlUrl) setTsControlUrl(nextTs.controlUrl);
-      if (nextTs.hostname && !tsHostname) setTsHostname(nextTs.hostname);
+      if (nextTs.controlUrl) setTsControlUrl((prev) => prev || nextTs?.controlUrl || "");
+      if (nextTs.hostname) setTsHostname((prev) => prev || nextTs?.hostname || "");
     }
     if (irohRes.status === "fulfilled") {
       nextIroh = irohRes.value;
       setIrohStatus(nextIroh);
       onStatusChange?.(nextIroh);
-      setCustomRelayUrl(nextIroh.customRelayUrl ?? "");
+      if (nextIroh.customRelayUrl) {
+        setCustomRelayUrl((prev) => prev || nextIroh?.customRelayUrl || "");
+      }
     }
     if (nextTs || nextIroh) {
       notifyOnline(nextTs, nextIroh);
@@ -165,8 +190,6 @@ export function MobileP2pDialog({
     doFetchIrohStatus,
     onStatusChange,
     notifyOnline,
-    tsControlUrl,
-    tsHostname,
   ]);
 
   useEffect(() => {
@@ -183,6 +206,7 @@ export function MobileP2pDialog({
     if (!open || !supported) return;
     let cancelled = false;
     setErrorText(null);
+    setInlineNotice(null);
     void refreshAll().catch((err) => {
       if (!cancelled) setErrorText(err instanceof Error ? err.message : String(err));
     });
@@ -218,9 +242,9 @@ export function MobileP2pDialog({
       applyTsnetStatus(next);
       setTsAuthKey("");
       if (next.needsLogin && next.authUrl) {
-        onNotice?.("内嵌 Tailscale 已就绪，请点击「前往浏览器授权登录」完成账号绑定。");
+        emitNotice("内嵌 Tailscale 已就绪，请点击「前往浏览器授权登录」完成账号绑定。");
       } else if (next.backendState === "Running") {
-        onNotice?.("内嵌 Tailscale 联机已在线，手机扫码 PCM3 二维码即可全网直连。");
+        emitNotice("内嵌 Tailscale 联机已在线，手机扫码 PCM3 二维码即可全网直连。");
       }
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -235,7 +259,7 @@ export function MobileP2pDialog({
     try {
       const next = await doStopTsnetHost(false);
       applyTsnetStatus(next);
-      onNotice?.("已停止内嵌 Tailscale 联机节点。");
+      emitNotice("已停止内嵌 Tailscale 联机节点。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -249,7 +273,7 @@ export function MobileP2pDialog({
     try {
       const next = await doLogoutTsnetHost();
       applyTsnetStatus(next);
-      onNotice?.("已退出内嵌 Tailscale 账号，可重新绑定 Tailscale 或 Headscale。");
+      emitNotice("已退出内嵌 Tailscale 账号，可重新绑定 Tailscale 或 Headscale。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -265,7 +289,7 @@ export function MobileP2pDialog({
       applyTsnetStatus(nextTs);
       const nextIroh = await doFetchIrohStatus().catch(() => null);
       if (nextIroh) applyIrohStatus(nextIroh);
-      onNotice?.("共享配对密钥已轮换，旧手机配对码已全部吊销失效。");
+      emitNotice("共享配对密钥已轮换，旧手机配对码已全部吊销失效。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -297,7 +321,7 @@ export function MobileP2pDialog({
       applyIrohStatus(next);
       const nextTs = await doFetchTsnetStatus().catch(() => null);
       if (nextTs) applyTsnetStatus(nextTs);
-      onNotice?.("备用 iroh P2P 隧道已开启，已同步附带进 PCM3 统一二维码。");
+      emitNotice("备用 iroh P2P 隧道已开启，已同步附带进 PCM3 统一二维码。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -313,7 +337,7 @@ export function MobileP2pDialog({
       applyIrohStatus(next);
       const nextTs = await doFetchTsnetStatus().catch(() => null);
       if (nextTs) applyTsnetStatus(nextTs);
-      onNotice?.("已停止备用 iroh P2P 隧道。");
+      emitNotice("已停止备用 iroh P2P 隧道。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -327,7 +351,7 @@ export function MobileP2pDialog({
     try {
       const next = await doRotateIrohToken();
       applyIrohStatus(next);
-      onNotice?.("配对密钥已重置，旧设备配对码已立即失效。");
+      emitNotice("配对密钥已重置，旧设备配对码已立即失效。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -351,14 +375,18 @@ export function MobileP2pDialog({
     try {
       await navigator.clipboard?.writeText(text);
       setCopiedKey(which);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === which ? null : cur)), 1800);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedKey((cur) => (cur === which ? null : cur));
+      }, 1800);
       const labels: Record<typeof which, string> = {
         pcm3: "已复制 PCM3 多通道统一配对码",
         pcm2: "已复制 PCM2 备用打洞配对码",
         id: "已复制电脑节点公钥",
         auth: "已复制 Tailscale 登录授权链接",
       };
-      onNotice?.(labels[which]);
+      emitNotice(labels[which]);
     } catch {
       setErrorText("复制失败，请手动选中文本框复制。");
     }
@@ -856,13 +884,19 @@ export function MobileP2pDialog({
         )}
 
         {busyLabel && (
-          <div className="mobile-p2p-feedback is-info">
+          <div className="mobile-p2p-feedback is-info" role="status">
             <Loader2 size={14} className="spin" />
             <span>{busyLabel}</span>
           </div>
         )}
+        {inlineNotice && !busyLabel && (
+          <div className="mobile-p2p-feedback is-ok" role="status" aria-live="polite">
+            <Check size={14} aria-hidden="true" />
+            <span>{inlineNotice}</span>
+          </div>
+        )}
         {(errorText || tsnetStatus?.lastError) && (
-          <div className="mobile-p2p-feedback is-error">
+          <div className="mobile-p2p-feedback is-error" role="alert">
             {errorText || tsnetStatus?.lastError}
           </div>
         )}

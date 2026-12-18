@@ -85,6 +85,7 @@ export function CropStraightenOverlay({
   } | null>(null);
 
   function startDrag(kind: HandleKind, event: ReactPointerEvent<HTMLElement>) {
+    if (event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.stopPropagation();
     dragStateRef.current = {
@@ -94,7 +95,11 @@ export function CropStraightenOverlay({
       origBox: [...cropBox] as [number, number, number, number],
     };
     setDraggingHandle(kind);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic events in tests may not support pointer capture.
+    }
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLElement>) {
@@ -167,8 +172,12 @@ export function CropStraightenOverlay({
     if (!dragStateRef.current) return;
     dragStateRef.current = null;
     setDraggingHandle(null);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
   }
 
@@ -192,6 +201,7 @@ export function CropStraightenOverlay({
         onPointerMove={handlePointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
+        onLostPointerCapture={endDrag}
       >
         <div className="crop-thirds-grid" aria-hidden="true">
           <span className="crop-grid-v crop-grid-v1" />
@@ -209,6 +219,7 @@ export function CropStraightenOverlay({
             onPointerMove={handlePointerMove}
             onPointerUp={endDrag}
             onPointerCancel={endDrag}
+            onLostPointerCapture={endDrag}
           />
         ))}
       </div>
@@ -248,6 +259,7 @@ export function CropFloatingBar({
   }
 
   function handleRulerPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.stopPropagation();
     rulerDragRef.current = {
@@ -255,7 +267,11 @@ export function CropFloatingBar({
       startAngle: normalized.straighten_angle ?? 0,
     };
     setRulerDragging(true);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic events in tests may not support pointer capture.
+    }
   }
 
   function handleRulerPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
@@ -270,8 +286,12 @@ export function CropFloatingBar({
     if (!rulerDragRef.current) return;
     rulerDragRef.current = null;
     setRulerDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
   }
 
@@ -298,6 +318,7 @@ export function CropFloatingBar({
           onPointerMove={handleRulerPointerMove}
           onPointerUp={handleRulerPointerUp}
           onPointerCancel={handleRulerPointerUp}
+          onLostPointerCapture={handleRulerPointerUp}
           onDoubleClick={() => onDraftChange({ ...normalized, straighten_angle: 0 })}
           onKeyDown={(event) => {
             if (event.key === "ArrowLeft" || event.key === "ArrowRight") {

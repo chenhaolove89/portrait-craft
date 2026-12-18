@@ -126,8 +126,11 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
   const [compare, setCompare] = useState(false);
 
   useEffect(() => {
-    const el = dialog.current!;
-    el.showModal();
+    const el = dialog.current;
+    if (!el) return;
+    if (!el.open) {
+      el.showModal?.();
+    }
     const controller = new AbortController();
     request.current = controller;
     void loadCleanupBase({ input_path: inputPath, cleanup_id: cleanupId }, controller.signal)
@@ -136,7 +139,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
       .finally(() => { if (!controller.signal.aborted) setBusy(""); });
     return () => {
       request.current?.abort();
-      el.close();
+      if (el.open) el.close?.();
     };
   }, [inputPath, cleanupId]);
 
@@ -216,10 +219,15 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
   function start(e: PointerEvent<HTMLCanvasElement>) {
     if (busy || result || !e.isPrimary || e.button !== 0 || drawing.current) return;
     if (mode === "people") return;
+    e.preventDefault();
     if (mode === "point") { void detect(point(e)); return; }
     if (strokes.length >= 64) { setError("最多 64 笔，请先撤销或完成本次消除。"); return; }
     setError("");
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
     drawing.current = { mode: mode === "lasso" ? "paint" : mode, size: size / 100, flow: 1, feather: 0, points: [point(e)] };
     if (mode !== "lasso") drawStroke(e.currentTarget, drawing.current, brushMargin);
   }
@@ -243,6 +251,13 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
     if (!stroke || !e.isPrimary) return;
     move(e);
     drawing.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
     if (mode === "lasso") {
       if (stroke.points.length < 3) { setError("请按住并圈出目标。"); redraw(); return; }
       setOutline([stroke.points]);
@@ -281,7 +296,8 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
 
   return (
     <dialog ref={dialog} className="cleanup-dialog" aria-label="AI 局部消除"
-      onKeyDown={(e) => e.stopPropagation()} onCancel={onClose}>
+      onKeyDown={(e) => e.stopPropagation()}
+      onCancel={(e) => { e.preventDefault(); onClose(); }}>
       <header>
         <strong>AI 局部消除</strong>
         {result ? <span>{result.model_id} · {(result.fraction * 100).toFixed(2)}%</span> : <>

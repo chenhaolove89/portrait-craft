@@ -132,11 +132,15 @@ export function RelightGizmoOverlay({
   }
 
   function handleHandlePointerDown(slot: LightSlot, event: ReactPointerEvent<HTMLButtonElement>) {
-    if (suspended || event.button !== 0) return;
+    if (suspended || event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.stopPropagation();
     setSelectedSlot(slot);
-    stageRef.current?.setPointerCapture(event.pointerId);
+    try {
+      stageRef.current?.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
     const [sx, sy] = clientToSourceCoords(event.clientX, event.clientY);
     const next = buildUpdatedSettings(relight, slot, { x: sx, y: sy, enabled: true });
     setDrag({ slot, draft: next });
@@ -155,8 +159,12 @@ export function RelightGizmoOverlay({
   function handleStagePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
     if (!drag) return;
     event.preventDefault();
-    if (stageRef.current?.hasPointerCapture(event.pointerId)) {
-      stageRef.current.releasePointerCapture(event.pointerId);
+    try {
+      if (stageRef.current?.hasPointerCapture?.(event.pointerId)) {
+        stageRef.current.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
     const finalSettings = drag.draft;
     const slot = drag.slot;
@@ -197,6 +205,7 @@ export function RelightGizmoOverlay({
       onPointerMove={handleStagePointerMove}
       onPointerUp={handleStagePointerUp}
       onPointerCancel={handleStagePointerUp}
+      onLostPointerCapture={handleStagePointerUp}
     >
       <svg className="relight-gizmo-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
         <defs>

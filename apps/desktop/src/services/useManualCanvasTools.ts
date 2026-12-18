@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { DodgeBurnEditorState } from "../components/DodgeBurnCanvas";
 import { DEFAULT_FREQ_SEP_STATE } from "../components/FrequencySeparationCanvas";
 import type { FrequencySeparationEditorState } from "../components/FrequencySeparationCanvas";
@@ -391,17 +391,34 @@ export function useManualCanvasTools({
     setDraftFraming(normalizeFraming(null));
   }, []);
 
+  const wbAbortRef = useRef<AbortController | null>(null);
+  const wbLatestRef = useRef({ previewSource, recipe, commit });
+  wbLatestRef.current = { previewSource, recipe, commit };
+
+  useEffect(() => {
+    return () => {
+      wbAbortRef.current?.abort();
+      wbAbortRef.current = null;
+    };
+  }, [previewSource]);
+
   const handleSampleWhiteBalance = useCallback(async (point: SourcePoint) => {
     if (!previewSource) return;
+    const reqSource = previewSource;
+    wbAbortRef.current?.abort();
+    const controller = new AbortController();
+    wbAbortRef.current = controller;
     setWbEyedropperActive(false);
     try {
-      const sample = await sampleWhiteBalance(previewSource, recipe, point, "framed");
-      commit({
-        ...recipe,
+      const sample = await sampleWhiteBalance(reqSource, wbLatestRef.current.recipe, point, "framed", controller.signal);
+      const current = wbLatestRef.current;
+      if (controller.signal.aborted || current.previewSource !== reqSource) return;
+      current.commit({
+        ...current.recipe,
         adjustments: {
-          ...recipe.adjustments,
+          ...current.recipe.adjustments,
           color: {
-            ...recipe.adjustments.color,
+            ...current.recipe.adjustments.color,
             temperature: sample.temperature,
             tint: sample.tint,
           },
@@ -411,9 +428,14 @@ export function useManualCanvasTools({
         `白平衡已校准 · 色温 ${Math.round(sample.temperature * 100)} / 色调 ${Math.round(sample.tint * 100)}`,
       );
     } catch (err) {
+      if (controller.signal.aborted) return;
       setEditorFeedback(err instanceof Error ? err.message : "白平衡采样失败，请重试。");
+    } finally {
+      if (wbAbortRef.current === controller) {
+        wbAbortRef.current = null;
+      }
     }
-  }, [commit, previewSource, recipe, setEditorFeedback]);
+  }, [previewSource, setEditorFeedback]);
 
   const updateRepairEditor = useCallback((patch: Partial<RepairEditorState>) => {
     if (patch.tool) {

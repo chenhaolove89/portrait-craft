@@ -39,8 +39,13 @@ export function RecipeSyncDialog({
 
   useEffect(() => {
     const node = dialog.current;
-    node?.showModal();
-    return () => node?.close();
+    if (!node) return;
+    if (!node.open) {
+      node.showModal?.();
+    }
+    return () => {
+      if (node.open) node.close?.();
+    };
   }, []);
 
   const allSelected = SYNC_CATEGORIES.every(([key]) => fields.includes(key));

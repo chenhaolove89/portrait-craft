@@ -83,10 +83,14 @@ function SingleColorWheel({
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     setDragging(true);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
     applyPointer(event);
   };
 
@@ -98,8 +102,12 @@ function SingleColorWheel({
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!dragging) return;
     setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
   };
 
@@ -125,6 +133,7 @@ function SingleColorWheel({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onLostPointerCapture={() => setDragging(false)}
         onDoubleClick={(event) => {
           event.stopPropagation();
           onReset();
@@ -300,6 +309,7 @@ export function ColorGradingWheels({
             const meta = WHEEL_META.find((item) => item.key === viewMode) ?? WHEEL_META[0];
             return (
               <SingleColorWheel
+                key={meta.key}
                 wheelKey={meta.key}
                 label={meta.label}
                 value={value[meta.key]}

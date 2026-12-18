@@ -179,6 +179,7 @@ export function WorkbenchHeader({
   const [updateChecking, setUpdateChecking] = useState(false);
   const [foundationInstalling, setFoundationInstalling] = useState(false);
   const [foundationError, setFoundationError] = useState<string | null>(null);
+  const [foundationNotice, setFoundationNotice] = useState<string | null>(null);
   const [autoUpdateEnabled, setAutoUpdateState] = useState<boolean>(
     () => loadUpdatePreferences().autoCheckEnabled,
   );
@@ -193,7 +194,11 @@ export function WorkbenchHeader({
   useEffect(() => {
     const node = healthDialogRef.current;
     if (!node) return;
-    if (healthDialogOpen && !node.open) node.showModal();
+    if (healthDialogOpen && !node.open) {
+      setFoundationNotice(null);
+      setFoundationError(null);
+      node.showModal();
+    }
     if (!healthDialogOpen && node.open) node.close();
   }, [healthDialogOpen]);
 
@@ -336,11 +341,14 @@ export function WorkbenchHeader({
   async function handleInstallFoundationModels() {
     setFoundationInstalling(true);
     setFoundationError(null);
+    setFoundationNotice(null);
     try {
       const res = await installFoundationModels(false);
       onRefreshHealth();
       if (res.all_installed) {
-        onNotice("已成功下载安装美体/衣物基础模型（Apache-2.0），全身美体与衣物功能已立即解锁。");
+        const msg = "已成功下载安装美体/衣物基础模型（Apache-2.0），全身美体与衣物功能已立即解锁。";
+        setFoundationNotice(msg);
+        onNotice(msg);
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "基础模型下载失败，请检查网络连接";
@@ -378,6 +386,7 @@ export function WorkbenchHeader({
       : acceleration
         ? `AI 引擎档位：${tierCode} (${acceleration.hardware.gpu.name}) · ${aiAppliedCount}/${aiTotalTarget} 项模型已生效`
         : "打开本地重型 AI 引擎与模型中心";
+  const engineStarting = !offline && !health;
   const settingsBadgeTone =
     showHeaderUpdateBadge || hasAiFailed || offline
       ? "warn"
@@ -409,7 +418,9 @@ export function WorkbenchHeader({
             title={
               offline
                 ? "PortraitCraft · 引擎未连接（点击查看诊断）"
-                : "PortraitCraft · 引擎在线（点击查看诊断与更新）"
+                : engineStarting
+                  ? "PortraitCraft · 本地修图引擎启动中…（点击查看状态）"
+                  : "PortraitCraft · 引擎在线（点击查看诊断与更新）"
             }
             aria-label="PortraitCraft 引擎状态"
           >
@@ -417,7 +428,7 @@ export function WorkbenchHeader({
               <img src="/assets/logo-mark.svg" alt="" width={22} height={22} className="workbench-mark-img" />
             </span>
             <span
-              className={`header-dot ${offline ? "offline" : missingLocalModels.length ? "warn" : "online"}`}
+              className={`header-dot ${offline ? "offline" : engineStarting ? "starting" : missingLocalModels.length ? "warn" : "online"}`}
               aria-hidden="true"
             />
           </button>
@@ -504,6 +515,16 @@ export function WorkbenchHeader({
               aria-label="本地引擎离线"
             >
               <AlertTriangle size={14} aria-hidden="true" />
+            </button>
+          ) : engineStarting ? (
+            <button
+              type="button"
+              className="btn btn-glass btn-xs ai-engine-header-btn"
+              onClick={() => setHealthDialogOpen(true)}
+              title="正在启动本地修图引擎，请稍候"
+            >
+              <Loader2 size={13} className="ai-spin" aria-hidden="true" />
+              <span>引擎启动中…</span>
             </button>
           ) : pendingJobs > 0 && mode !== "delivery" ? (
             <button
@@ -856,10 +877,13 @@ export function WorkbenchHeader({
                       >
                         {foundationInstalling ? "正在下载并校验 SHA-256…" : "一键下载安装基础模型 (25 MB · Apache-2.0)"}
                       </button>
-                      {foundationError && <p className="health-hint-warn">{foundationError}</p>}
+                      {foundationError && <p className="health-hint-warn" role="alert">{foundationError}</p>}
                     </div>
                   ) : (
                     <p className="health-hint-ok">人像皮肤 / 姿态 / 人体衣物分割模型均已就绪。</p>
+                  )}
+                  {foundationNotice && (
+                    <p className="health-hint-ok" role="status" aria-live="polite">{foundationNotice}</p>
                   )}
                 </div>
 

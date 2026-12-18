@@ -126,11 +126,15 @@ export function LocalInteractiveOverlay({
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (suspended || (event.button !== 0 && event.button !== 2)) return;
+    if (suspended || !event.isPrimary || (event.button !== 0 && event.button !== 2)) return;
     event.preventDefault();
     event.stopPropagation();
     const norm = clientToNorm(event.clientX, event.clientY);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
     setDragBox({ start: norm, current: norm });
   }
 
@@ -146,6 +150,13 @@ export function LocalInteractiveOverlay({
     const dx = Math.abs(endNorm[0] - dragBox.start[0]);
     const dy = Math.abs(endNorm[1] - dragBox.start[1]);
     setDragBox(null);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
 
     if (dx >= 0.02 && dy >= 0.02) {
       const s0 = toSourcePoint(dragBox.start, preview.source_size, framing);
@@ -217,6 +228,7 @@ export function LocalInteractiveOverlay({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={() => setDragBox(null)}
+      onLostPointerCapture={() => setDragBox(null)}
     >
       {activeFastMask && (
         <img

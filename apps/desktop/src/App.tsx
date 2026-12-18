@@ -1123,22 +1123,46 @@ export function App({
     }
   }, [modelKey, previewSource, recipe]);
 
+  const autoPilotAbortRef = useRef<AbortController | null>(null);
+  const autoPilotLatestRef = useRef({ previewSource, recipe, commit });
+  autoPilotLatestRef.current = { previewSource, recipe, commit };
+
+  useEffect(() => {
+    return () => {
+      autoPilotAbortRef.current?.abort();
+      autoPilotAbortRef.current = null;
+    };
+  }, [previewSource, recipe.adjustments.cleanup_id]);
+
   const handleRunAutoPilot = useCallback(async () => {
     if (!previewSource || autoPilotBusy) return;
+    const reqSource = previewSource;
+    const reqCleanupId = recipe.adjustments.cleanup_id;
+    autoPilotAbortRef.current?.abort();
+    const controller = new AbortController();
+    autoPilotAbortRef.current = controller;
     setAutoPilotBusy(true);
     try {
-      const res = await analyzeAutoPilot(previewSource, undefined, recipe.adjustments.cleanup_id);
+      const res = await analyzeAutoPilot(reqSource, controller.signal, reqCleanupId);
+      const current = autoPilotLatestRef.current;
+      if (
+        controller.signal.aborted ||
+        current.previewSource !== reqSource ||
+        current.recipe.adjustments.cleanup_id !== reqCleanupId
+      ) {
+        return;
+      }
       const nextRecipe: WorkbenchRecipe = {
-        ...recipe,
+        ...current.recipe,
         strength_overrides: {
-          ...recipe.strength_overrides,
+          ...current.recipe.strength_overrides,
           auto_subject_adaptation: res.auto_subject_adaptation,
         },
         adjustments: {
-          ...recipe.adjustments,
+          ...current.recipe.adjustments,
           ai_color: undefined,
           color: {
-            ...recipe.adjustments.color,
+            ...current.recipe.adjustments.color,
             exposure: res.exposure,
             contrast: res.contrast,
             highlights: res.highlights,
@@ -1150,14 +1174,18 @@ export function App({
           },
         },
       };
-      commit(nextRecipe, "AI 智能初修");
+      current.commit(nextRecipe, "AI 智能初修");
       setEditorFeedback(res.scene_diagnosis);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setEditorFeedback(err instanceof Error ? err.message : "AI 智能初修分析失败，请重试。");
     } finally {
-      setAutoPilotBusy(false);
+      if (autoPilotAbortRef.current === controller) {
+        autoPilotAbortRef.current = null;
+        setAutoPilotBusy(false);
+      }
     }
-  }, [autoPilotBusy, commit, previewSource, recipe]);
+  }, [autoPilotBusy, previewSource, recipe.adjustments.cleanup_id]);
 
   const applyAgentEdit = useCallback((proposal: AgentEditProposal) => {
     if (proposal.sourcePath !== previewSource || stagedPreview?.id !== proposal.id) {
@@ -1556,6 +1584,9 @@ export function App({
               previewBusy={previewBusy}
               previewCurrent={previewCurrent || !!stagedPreview}
               previewReady={previewReady}
+              backendState={healthError ? "offline" : health ? "ready" : "connecting"}
+              previewError={previewError ?? healthError}
+              onRetryBackend={() => void refreshHealth()}
               livePreview={livePreview}
               onLivePreview={(enabled) => {
                 if (enabled && !previewBusy) requestedPreview.current = null;
@@ -2021,7 +2052,7 @@ export function App({
       />
       <DeepLinkInstallDialog preview={presetV2.deepLink.preview} installing={presetV2.deepLink.installing} error={presetV2.deepLink.error} onConfirm={() => void presetV2.deepLink.confirmInstall()} onCancel={presetV2.deepLink.dismiss} />
       <div id="workbench-assistant" className="workbench-assistant pc-glass-l1" hidden={!assistantOpen}>
-        <RightAgentDrawer health={health} healthError={healthError} onRefreshHealth={() => void refreshHealth()}
+        <RightAgentDrawer open={assistantOpen} health={health} healthError={healthError} onRefreshHealth={() => void refreshHealth()}
           inputPath={previewSource} recipe={recipe} onPrepareEdit={prepareAgentEdit} onApplyEdit={applyAgentEdit} />
       </div>
     </div>

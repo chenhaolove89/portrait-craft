@@ -35,6 +35,7 @@ import { renderSoftProofPixels, SOFT_PROOF_LABELS } from "../services/softProof"
 import type { SoftProofMode, SoftProofStats } from "../services/softProof";
 import { parseDroppedUriList } from "../services/fileDrop";
 import { resolveBrushCanvasActive } from "../services/local";
+import { isRecipeUnretouched } from "../services/presetStack";
 import { computeDarkroomGpuDelta } from "../services/webglDarkroom";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState } from "../services/manualRepair";
@@ -84,6 +85,9 @@ interface CenterViewportProps {
   previewBusy: boolean;
   previewCurrent: boolean;
   previewReady: boolean;
+  backendState?: "connecting" | "ready" | "offline";
+  previewError?: string | null;
+  onRetryBackend?: () => void;
   livePreview: boolean;
   onLivePreview: (enabled: boolean) => void;
   onPreview: () => void;
@@ -157,6 +161,9 @@ export function CenterViewport({
   previewBusy,
   previewCurrent,
   previewReady,
+  backendState = "ready",
+  previewError = null,
+  onRetryBackend,
   livePreview,
   onLivePreview,
   onPreview,
@@ -216,6 +223,8 @@ export function CenterViewport({
 }: CenterViewportProps) {
   const [view, setView] = useState<(typeof VIEWS)[number][0] | "before">("after");
   const [wipePercent, setWipePercent] = useState(50);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [splitDiffLevel, setSplitDiffLevel] = useState<"identical" | "subtle" | "visible" | null>(null);
   const [showFaceOverlay, setShowFaceOverlay] = useState(true);
   const [panToolLocked, setPanToolLocked] = useState(false);
   const [customScale, setCustomScale] = useState(1);
@@ -246,6 +255,8 @@ export function CenterViewport({
   }, []);
   const splitWrapRef = useRef<HTMLDivElement>(null);
   const draggingSplit = useRef(false);
+  const splitDragPointerIdRef = useRef<number | null>(null);
+  const splitDragCaptureTargetRef = useRef<HTMLElement | null>(null);
   const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
   const lastRoiRequestKey = useRef("");
   const onRequestRoiRef = useRef(onRequestRoi);
@@ -651,31 +662,173 @@ export function CenterViewport({
     if (waitingForSemanticMask) onRequestSemanticMask?.();
   }, [onRequestSemanticMask, waitingForSemanticMask]);
 
-  function updateWipeFromClientX(clientX: number) {
+  const recipeUnretouched = useMemo(() => isRecipeUnretouched(recipe), [recipe]);
+
+  // Measure whether the rendered before/after pair has a noticeable visual difference when split-curtain is open,
+  // so users never mistake an untouched or ultra-subtle default look for a stalled backend or frozen curtain.
+  useEffect(() => {
+    if (!splitting || !baseBeforeSrc || !baseAfterSrc || typeof document === "undefined") {
+      setSplitDiffLevel(null);
+      return;
+    }
+    if (baseBeforeSrc === baseAfterSrc) {
+      setSplitDiffLevel("identical");
+      return;
+    }
+    let cancelled = false;
+    const loadImg = (src: string) =>
+      new Promise<HTMLImageElement | null>((resolve) => {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = src;
+      });
+    void Promise.all([loadImg(baseBeforeSrc), loadImg(baseAfterSrc)]).then(([beforeImg, afterImg]) => {
+      if (cancelled) return;
+      if (!beforeImg || !afterImg) {
+        setSplitDiffLevel(null);
+        return;
+      }
+      try {
+        const size = 64;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) {
+          setSplitDiffLevel(null);
+          return;
+        }
+        ctx.drawImage(beforeImg, 0, 0, size, size);
+        const beforeData = ctx.getImageData(0, 0, size, size).data;
+        ctx.clearRect(0, 0, size, size);
+        ctx.drawImage(afterImg, 0, 0, size, size);
+        const afterData = ctx.getImageData(0, 0, size, size).data;
+        let totalAbs = 0;
+        let maxDiff = 0;
+        const pixels = size * size;
+        for (let i = 0; i < beforeData.length; i += 4) {
+          const dr = Math.abs(beforeData[i] - afterData[i]);
+          const dg = Math.abs(beforeData[i + 1] - afterData[i + 1]);
+          const db = Math.abs(beforeData[i + 2] - afterData[i + 2]);
+          const d = (dr + dg + db) / 3;
+          totalAbs += d;
+          if (dr > maxDiff) maxDiff = dr;
+          if (dg > maxDiff) maxDiff = dg;
+          if (db > maxDiff) maxDiff = db;
+        }
+        const meanAbs = totalAbs / Math.max(1, pixels);
+        if (meanAbs < 0.35 && maxDiff < 3) {
+          setSplitDiffLevel("identical");
+        } else if (meanAbs < 2.6 && maxDiff < 24) {
+          setSplitDiffLevel("subtle");
+        } else {
+          setSplitDiffLevel("visible");
+        }
+      } catch {
+        setSplitDiffLevel(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [baseAfterSrc, baseBeforeSrc, splitting]);
+
+  const updateWipeFromClientX = useCallback((clientX: number) => {
     const rect = splitWrapRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
     const pct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
     setWipePercent(pct);
+  }, []);
+
+  const endSplitDrag = useCallback((pointerId?: number) => {
+    if (!draggingSplit.current) return;
+    if (
+      pointerId !== undefined &&
+      splitDragPointerIdRef.current !== null &&
+      splitDragPointerIdRef.current !== pointerId
+    ) {
+      return;
+    }
+    draggingSplit.current = false;
+    const activeId = splitDragPointerIdRef.current;
+    const captureTarget = splitDragCaptureTargetRef.current;
+    splitDragPointerIdRef.current = null;
+    splitDragCaptureTargetRef.current = null;
+    setIsDraggingSplit(false);
+    if (captureTarget && activeId !== null) {
+      try {
+        if (captureTarget.hasPointerCapture(activeId)) {
+          captureTarget.releasePointerCapture(activeId);
+        }
+      } catch {
+        // Ignore release errors when pointer was already canceled or node unmounted
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isDraggingSplit || typeof window === "undefined") return;
+    const onWindowPointerMove = (event: PointerEvent) => {
+      if (!draggingSplit.current) return;
+      if (splitDragPointerIdRef.current !== null && event.pointerId !== splitDragPointerIdRef.current) return;
+      updateWipeFromClientX(event.clientX);
+    };
+    const onWindowPointerEnd = (event: PointerEvent) => {
+      endSplitDrag(event.pointerId);
+    };
+    const onWindowBlur = () => {
+      endSplitDrag();
+    };
+    window.addEventListener("pointermove", onWindowPointerMove);
+    window.addEventListener("pointerup", onWindowPointerEnd);
+    window.addEventListener("pointercancel", onWindowPointerEnd);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("pointermove", onWindowPointerMove);
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [endSplitDrag, isDraggingSplit, updateWipeFromClientX]);
+
+  useEffect(() => {
+    if (!splitting && draggingSplit.current) {
+      endSplitDrag();
+    }
+  }, [endSplitDrag, splitting]);
+
+  function startSplitDrag(event: ReactPointerEvent<HTMLElement>, allowWhenPanLocked = false) {
+    if (event.button !== 0) return;
+    if (panKeyActive) return;
+    if (!allowWhenPanLocked && panToolLocked) return;
+    event.preventDefault();
+    event.stopPropagation();
+    draggingSplit.current = true;
+    splitDragPointerIdRef.current = event.pointerId;
+    splitDragCaptureTargetRef.current = event.currentTarget;
+    setIsDraggingSplit(true);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Window-level pointermove/pointerup fallback handles dragging seamlessly
+    }
+    updateWipeFromClientX(event.clientX);
   }
 
   function handleSplitPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (panKeyActive || panToolLocked) return;
-    draggingSplit.current = true;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    updateWipeFromClientX(event.clientX);
+    startSplitDrag(event, false);
   }
 
   function handleSplitPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     if (!draggingSplit.current) return;
+    if (splitDragPointerIdRef.current !== null && event.pointerId !== splitDragPointerIdRef.current) return;
     updateWipeFromClientX(event.clientX);
   }
 
   function handleSplitPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!draggingSplit.current) return;
-    draggingSplit.current = false;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
+    endSplitDrag(event.pointerId);
   }
 
   function handlePaneWheel(event: ReactWheelEvent<HTMLDivElement>) {
@@ -719,7 +872,11 @@ export function CenterViewport({
       origPanY: clampedPan.panY,
     };
     setIsPanning(true);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
   }
 
   function handlePanePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
@@ -735,8 +892,12 @@ export function CenterViewport({
     if (!panDragRef.current) return;
     panDragRef.current = null;
     setIsPanning(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
   }
 
@@ -849,6 +1010,35 @@ export function CenterViewport({
       </>
     );
   }
+
+  const clampedWipe = Math.max(0, Math.min(100, wipePercent));
+  const wipePctCss = `${clampedWipe.toFixed(3)}%`;
+  const clipRightCss = `${(100 - clampedWipe).toFixed(3)}%`;
+  const roundedWipe = Math.round(clampedWipe);
+
+  const splitHintText = splitting && basePreview
+    ? isDraggingSplit
+      ? `原图 ${roundedWipe}% · 精修 ${100 - roundedWipe}%`
+      : previewBusy
+        ? "正在渲染精修对比预览…"
+        : gpuLiveActive && gpuDelta !== null
+          ? "卷帘实时对比 · 左右拖动中线查看前后变化"
+          : recipeUnretouched || splitDiffLevel === "identical"
+            ? "卷帘对比 · 当前尚未调参（左右画面一致），请在右侧选预设或调参后对比"
+            : splitDiffLevel === "subtle"
+              ? "卷帘对比 · 当前为轻度自然修饰（差异较细微），调大参数或切换预设对比更明显"
+              : `左右拖动中线或点击画面对比 · 原图 ${roundedWipe}% | 精修 ${100 - roundedWipe}%`
+    : null;
+
+  const showEngineConnectingMask = !basePreview && backendState === "connecting";
+  const showEngineOfflineMask = !basePreview && backendState === "offline";
+  const showPreviewErrorMask = !basePreview && backendState === "ready" && Boolean(previewError) && !previewBusy;
+  const showPreviewLoadingMask =
+    !showEngineConnectingMask &&
+    !showEngineOfflineMask &&
+    !showPreviewErrorMask &&
+    (previewBusy || (!basePreview && backendState === "ready" && livePreview && !previewError)) &&
+    !(gpuLiveActive && gpuDelta !== null);
 
   return (
     <section
@@ -993,14 +1183,16 @@ export function CenterViewport({
             onPointerMove={handlePanePointerMove}
             onPointerUp={handlePanePointerUp}
             onPointerCancel={handlePanePointerUp}
+            onLostPointerCapture={handlePanePointerUp}
           >
             <div ref={attachPrimaryPane} className="viewer-safe-bounds" aria-hidden="true" />
             {(comparing || referencing) && <span className="viewer-image-label viewer-label-after">当前精修 · {zoomPercent}%</span>}
             {splitting && basePreview ? (
               <div
                 ref={splitWrapRef}
-                className="preview-image-wrap viewport-canvas-stage split-curtain"
-                style={{ ...stageTransformStyle, "--wipe": `${wipePercent}%` } as CSSProperties}
+                className={`preview-image-wrap viewport-canvas-stage split-curtain ${isDraggingSplit ? "is-dragging" : ""} ${effectivePanActive ? "is-pan-override" : ""}`}
+                style={{ ...stageTransformStyle, "--wipe": wipePctCss } as CSSProperties}
+                onDragStart={(event) => event.preventDefault()}
                 onPointerDown={handleSplitPointerDown}
                 onPointerMove={(event) => {
                   handleSplitPointerMove(event);
@@ -1008,6 +1200,7 @@ export function CenterViewport({
                 }}
                 onPointerUp={handleSplitPointerUp}
                 onPointerCancel={handleSplitPointerUp}
+                onLostPointerCapture={(event) => endSplitDrag(event.pointerId)}
                 onPointerLeave={() => setPixelReadout(null)}
               >
                 {renderLayerStack("after")}
@@ -1025,19 +1218,42 @@ export function CenterViewport({
                     aria-label="高光阴影剪裁警示层"
                   />
                 )}
-                <div className="split-before-clip" aria-hidden="true">
+                <div
+                  className="split-before-clip"
+                  style={{ clipPath: `inset(0 ${clipRightCss} 0 0)` }}
+                  aria-hidden="true"
+                >
                   {renderLayerStack("before")}
                 </div>
-                <span className="viewer-image-label">原图</span>
-                <span className="viewer-image-label viewer-label-after viewer-label-right">精修</span>
+                <span
+                  className={`viewer-image-label ${clampedWipe < 10 ? "is-edge-hidden" : ""}`}
+                >
+                  原图
+                </span>
+                <span
+                  className={`viewer-image-label viewer-label-after viewer-label-right ${clampedWipe > 90 ? "is-edge-hidden" : ""}`}
+                >
+                  精修
+                </span>
                 <div
-                  className="split-divider"
+                  className={`split-divider ${isDraggingSplit ? "is-dragging" : ""}`}
+                  style={{ left: wipePctCss }}
                   role="slider"
                   tabIndex={0}
-                  aria-label="前后对比卷帘位置"
+                  aria-label="前后对比卷帘位置，支持左右拖动或方向键微调"
                   aria-valuemin={0}
                   aria-valuemax={100}
-                  aria-valuenow={Math.round(wipePercent)}
+                  aria-valuenow={roundedWipe}
+                  onDragStart={(event) => event.preventDefault()}
+                  onPointerDown={(event) => startSplitDrag(event, true)}
+                  onPointerMove={(event) => {
+                    if (!draggingSplit.current) return;
+                    if (splitDragPointerIdRef.current !== null && event.pointerId !== splitDragPointerIdRef.current) return;
+                    updateWipeFromClientX(event.clientX);
+                  }}
+                  onPointerUp={(event) => endSplitDrag(event.pointerId)}
+                  onPointerCancel={(event) => endSplitDrag(event.pointerId)}
+                  onLostPointerCapture={(event) => endSplitDrag(event.pointerId)}
                   onKeyDown={(event) => {
                     if (event.key === "ArrowLeft") {
                       event.preventDefault();
@@ -1049,9 +1265,26 @@ export function CenterViewport({
                       event.stopPropagation();
                       setWipePercent((v) => Math.min(100, v + 5));
                     }
+                    if (event.key === "Home") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setWipePercent(0);
+                    }
+                    if (event.key === "End") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setWipePercent(100);
+                    }
                   }}
                 >
-                  <span className="split-handle"><MoveHorizontal size={14} aria-hidden="true" /></span>
+                  <span className="split-handle">
+                    <MoveHorizontal size={15} aria-hidden="true" />
+                  </span>
+                  {isDraggingSplit && (
+                    <span className="split-wipe-badge tnum" aria-hidden="true">
+                      原图 {roundedWipe}% · 精修 {100 - roundedWipe}%
+                    </span>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1273,7 +1506,69 @@ export function CenterViewport({
                 )}
               </div>
             )}
-            {previewBusy && !(gpuLiveActive && gpuDelta !== null) && (
+            {showEngineConnectingMask && (
+              <div
+                className="viewer-retouch-loading-mask"
+                role="status"
+                aria-live="polite"
+                data-testid="retouch-loading-mask"
+              >
+                <div className="viewer-retouch-loading-card pc-glass-l2">
+                  <span className="viewer-retouch-spinner" aria-hidden="true" />
+                  <div className="viewer-retouch-loading-copy">
+                    <strong>正在启动本地修图引擎…</strong>
+                    <span>首次启动需加载本地 AI 服务，就绪后将自动生成预览</span>
+                  </div>
+                </div>
+              </div>
+            )}
+            {showEngineOfflineMask && (
+              <div
+                className="viewer-retouch-loading-mask is-interactive"
+                role="alert"
+                data-testid="backend-offline-mask"
+              >
+                <div className="viewer-retouch-loading-card pc-glass-l2">
+                  <AlertTriangle size={20} className="viewer-retouch-warn-icon" aria-hidden="true" />
+                  <div className="viewer-retouch-loading-copy">
+                    <strong>本地修图引擎未连接</strong>
+                    <span>{previewError || "服务尚未就绪或连接已断开，请稍候或手动重连"}</span>
+                  </div>
+                  {onRetryBackend && (
+                    <button
+                      type="button"
+                      className="btn btn-glass-accent btn-xs"
+                      onClick={onRetryBackend}
+                    >
+                      重新连接
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {showPreviewErrorMask && (
+              <div
+                className="viewer-retouch-loading-mask is-interactive"
+                role="alert"
+                data-testid="preview-error-mask"
+              >
+                <div className="viewer-retouch-loading-card pc-glass-l2">
+                  <AlertTriangle size={20} className="viewer-retouch-warn-icon" aria-hidden="true" />
+                  <div className="viewer-retouch-loading-copy">
+                    <strong>预览渲染失败</strong>
+                    <span>{previewError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-glass-accent btn-xs"
+                    onClick={onPreview}
+                  >
+                    重试渲染
+                  </button>
+                </div>
+              </div>
+            )}
+            {showPreviewLoadingMask && (
               <div
                 className="viewer-retouch-loading-mask"
                 role="status"
@@ -1411,6 +1706,22 @@ export function CenterViewport({
             </div>
           )}
 
+          {!activeBrushLabel && splitHintText && (!freqSepState || freqSepState.soloView === "composite") && (
+            <div
+              className={`viewer-split-pill pc-glass-l2 ${isDraggingSplit ? "is-dragging" : ""} ${
+                !previewBusy && (recipeUnretouched || splitDiffLevel === "identical" || splitDiffLevel === "subtle")
+                  ? "is-notice"
+                  : ""
+              }`}
+              role="status"
+              aria-live="polite"
+              data-testid="split-curtain-hint"
+            >
+              <SplitSquareHorizontal size={12} aria-hidden="true" />
+              <span className="tnum">{splitHintText}</span>
+            </div>
+          )}
+
           {cropActive && basePreview && draftFraming && onDraftFramingChange && onConfirmCrop && onCancelCrop && onResetCrop && (
             <CropFloatingBar
               sourceSize={basePreview.source_size}
@@ -1503,8 +1814,16 @@ export function CenterViewport({
                 className={`pill-btn ${view === "split" ? "active" : ""}`}
                 aria-pressed={view === "split"}
                 disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive}
-                title="开启可拖动卷帘分屏对比"
-                onClick={() => setView((v) => (v === "split" ? "after" : "split"))}
+                title={
+                  !basePreview
+                    ? (backendState === "connecting" ? "正在启动本地引擎，就绪后即可开启卷帘对比" : "等待预览加载完成后即可开启卷帘对比")
+                    : "开启可拖动卷帘分屏对比（左右拖动中线或点击画面）"
+                }
+                onClick={() => {
+                  const next = view === "split" ? "after" : "split";
+                  if (next === "split") setPanToolLocked(false);
+                  setView(next);
+                }}
               >
                 <SplitSquareHorizontal size={13} aria-hidden="true" />
                 <span>卷帘</span>

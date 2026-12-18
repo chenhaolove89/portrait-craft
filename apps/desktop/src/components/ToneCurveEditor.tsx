@@ -133,11 +133,16 @@ export function ToneCurveEditor({
   }
 
   function handleKnotPointerDown(index: number, event: ReactPointerEvent<SVGCircleElement>) {
+    if (event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.stopPropagation();
     setActiveKnot(index);
     setDraftCurve([...savedCurve] as ToneCurve);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      svgRef.current?.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic events in tests or detached targets may not support pointer capture.
+    }
   }
 
   function handleSvgPointerMove(event: ReactPointerEvent<SVGSVGElement>) {
@@ -150,6 +155,18 @@ export function ToneCurveEditor({
     });
   }
 
+  function releaseSvgCapture(pointerId?: number) {
+    if (pointerId === undefined) return;
+    const svg = svgRef.current;
+    try {
+      if (svg?.hasPointerCapture?.(pointerId)) {
+        svg.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
+  }
+
   function handleSvgPointerUp(event: ReactPointerEvent<SVGSVGElement>) {
     if (activeKnot === null) return;
     const finalVal = clientYToValue(event.clientY);
@@ -159,9 +176,14 @@ export function ToneCurveEditor({
     setActiveKnot(null);
     setDraftCurve(null);
     onChange({ [channelMeta.field]: next }, label);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
+    releaseSvgCapture(event.pointerId);
+  }
+
+  function handleSvgPointerCancel(event: ReactPointerEvent<SVGSVGElement>) {
+    if (activeKnot === null) return;
+    setActiveKnot(null);
+    setDraftCurve(null);
+    releaseSvgCapture(event.pointerId);
   }
 
   function resetCurrentChannel() {
@@ -182,7 +204,11 @@ export function ToneCurveEditor({
               aria-selected={channel === item.key}
               className={`curve-channel-btn ${channel === item.key ? "active" : ""} ${isDirty(item) ? "is-dirty" : ""}`}
               style={{ "--channel-color": item.stroke } as React.CSSProperties}
-              onClick={() => setChannel(item.key)}
+              onClick={() => {
+                setActiveKnot(null);
+                setDraftCurve(null);
+                setChannel(item.key);
+              }}
             >
               <span className="curve-channel-dot" aria-hidden="true" />
               {item.label}
@@ -210,7 +236,8 @@ export function ToneCurveEditor({
           aria-label={`${channelMeta.label} 影调曲线编辑器`}
           onPointerMove={handleSvgPointerMove}
           onPointerUp={handleSvgPointerUp}
-          onPointerCancel={handleSvgPointerUp}
+          onPointerCancel={handleSvgPointerCancel}
+          onLostPointerCapture={handleSvgPointerCancel}
         >
           {histogramPath && <path d={histogramPath} className="tone-curve-hist" />}
           <g className="tone-curve-grid" aria-hidden="true">

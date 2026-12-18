@@ -11,8 +11,13 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
 
   useEffect(() => {
     const node = dialogRef.current;
-    node?.showModal();
-    return () => node?.close();
+    if (!node) return;
+    if (!node.open) {
+      node.showModal?.();
+    }
+    return () => {
+      if (node.open) node.close?.();
+    };
   }, []);
 
   return (

@@ -316,7 +316,7 @@ export function LiquifyCanvas({
   };
 
   function handlePointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
-    if (!effectiveActive || event.button !== 0 || isDisabled) return;
+    if (!effectiveActive || event.button !== 0 || !event.isPrimary || isDisabled) return;
     event.preventDefault();
     event.stopPropagation();
     const normPt = pointerToNormalized(event);
@@ -325,7 +325,11 @@ export function LiquifyCanvas({
     const dyn = resolvePointerDynamics(event, 0.85);
     activePointsRef.current = [srcPt];
     activePressuresRef.current = [dyn.effectivePressure];
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
 
     if (isFreezeTool) {
       const ctx = event.currentTarget.getContext("2d");
@@ -399,8 +403,12 @@ export function LiquifyCanvas({
     const savedPressures = activePressuresRef.current;
     activePointsRef.current = null;
     activePressuresRef.current = [];
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
     const dyn = resolvePointerDynamics(event, 0.85);
     const appended = appendInterpolatedStrokePoint(
@@ -432,6 +440,12 @@ export function LiquifyCanvas({
     }
   }
 
+  function cancelStroke() {
+    if (!activePointsRef.current) return;
+    activePointsRef.current = null;
+    activePressuresRef.current = [];
+  }
+
   const canvasRect = canvasRef.current?.getBoundingClientRect();
   const displayDiameter = canvasRect && canvasRect.width > 0
     ? brushDisplaySize(
@@ -451,7 +465,8 @@ export function LiquifyCanvas({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishStroke}
-        onPointerCancel={finishStroke}
+        onPointerCancel={cancelStroke}
+        onLostPointerCapture={cancelStroke}
         onPointerLeave={() => {
           if (!activePointsRef.current) setCursor(null);
         }}

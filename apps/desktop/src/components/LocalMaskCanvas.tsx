@@ -171,7 +171,11 @@ export function LocalMaskCanvas({
     draftPressuresRef.current = pressures;
     setDraft(stroke);
     setCursor({ ...nextCursor, isPen: dyn.isPen, pressure: dyn.effectivePressure });
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
   };
 
   const pointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
@@ -221,8 +225,12 @@ export function LocalMaskCanvas({
     draftRef.current = null;
     draftPressuresRef.current = [];
     setDraft(null);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
   };
 

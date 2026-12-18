@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Aperture, Cpu, Pipette, Sparkles } from "lucide-react";
 import { fetchAutoLensProfile } from "../../services/client";
 import { formatKelvinLabel } from "../../services/kelvinScale";
@@ -109,6 +109,17 @@ export function DarkroomTonePanel({
   const defaultColor = defaultSettings[scope];
 
   const [lensBusy, setLensBusy] = useState(false);
+  const lensAbortRef = useRef<AbortController | null>(null);
+  const latestLensRef = useRef({ inputPath, recipe, onChange, onNotice });
+  latestLensRef.current = { inputPath, recipe, onChange, onNotice };
+
+  useEffect(() => {
+    return () => {
+      lensAbortRef.current?.abort();
+      lensAbortRef.current = null;
+      setLensBusy(false);
+    };
+  }, [inputPath]);
 
   const colorSliders = (specs: PortraitRangeSpec<NumberField<ColorAdjustments>>[]) =>
     specs.map(({ field, label, ...range }) => {
@@ -129,34 +140,47 @@ export function DarkroomTonePanel({
     });
 
   async function applyAutoLensCorrection() {
+    const reqPath = inputPath;
     let target: LensProfileMatch | null = autoLensProfile;
-    if ((!target || !target.matched) && inputPath) {
+    if ((!target || !target.matched) && reqPath) {
+      lensAbortRef.current?.abort();
+      const controller = new AbortController();
+      lensAbortRef.current = controller;
       setLensBusy(true);
       try {
-        const res = await fetchAutoLensProfile(inputPath);
+        const res = await fetchAutoLensProfile(reqPath, controller.signal);
+        if (controller.signal.aborted || latestLensRef.current.inputPath !== reqPath) return;
         target = res.profile;
       } catch (problem) {
-        onNotice?.(problem instanceof Error ? problem.message : "读取镜头 EXIF 标定失败。");
+        if (controller.signal.aborted) return;
+        latestLensRef.current.onNotice?.(problem instanceof Error ? problem.message : "读取镜头 EXIF 标定失败。");
         return;
       } finally {
-        setLensBusy(false);
+        if (lensAbortRef.current === controller) {
+          lensAbortRef.current = null;
+          setLensBusy(false);
+        }
       }
     }
+    const current = latestLensRef.current;
+    if (reqPath && current.inputPath !== reqPath) return;
     if (!target || !target.matched) {
-      onNotice?.("当前照片未包含镜头型号或焦段 EXIF，无法执行自动镜头标定。");
+      current.onNotice?.("当前照片未包含镜头型号或焦段 EXIF，无法执行自动镜头标定。");
       return;
     }
-    onChange(
+    const activeSettings = current.recipe.adjustments;
+    const activeDefringe = { ...defaultDefringe(), ...(activeSettings.defringe ?? {}) };
+    current.onChange(
       {
-        ...recipe,
+        ...current.recipe,
         adjustments: {
-          ...settings,
-          framing: { ...settings.framing, lens_distortion: Math.round(target.lens_distortion) },
+          ...activeSettings,
+          framing: { ...activeSettings.framing, lens_distortion: Math.round(target.lens_distortion) },
           vignette_amount: Math.round(target.vignette_amount),
           vignette_midpoint: Math.round(target.vignette_midpoint),
           vignette_feather: Math.round(target.vignette_feather),
           defringe: {
-            ...defringe,
+            ...activeDefringe,
             purple_amount: Math.round(target.purple_defringe),
             green_amount: Math.round(target.green_defringe),
           },
@@ -164,7 +188,7 @@ export function DarkroomTonePanel({
       },
       `EXIF 自动镜头校正 (${target.profile_name})`,
     );
-    onNotice?.(
+    current.onNotice?.(
       `已套用「${target.profile_name}」光学标定：畸变 ${target.lens_distortion > 0 ? "+" : ""}${Math.round(target.lens_distortion)} · 暗角 +${Math.round(target.vignette_amount)} · 去紫边 ${Math.round(target.purple_defringe)}`,
     );
   }

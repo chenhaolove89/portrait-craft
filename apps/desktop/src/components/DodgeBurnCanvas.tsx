@@ -155,7 +155,11 @@ export function DodgeBurnCanvas({
     draftRef.current = stroke;
     draftPressuresRef.current = pressures;
     setDraft(stroke);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLCanvasElement>) {
@@ -192,8 +196,12 @@ export function DodgeBurnCanvas({
     draftRef.current = null;
     draftPressuresRef.current = [];
     setDraft(null);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
     const dyn = resolvePointerDynamics(event, sensitivity);
     const appended = appendInterpolatedStrokePoint(
@@ -213,6 +221,13 @@ export function DodgeBurnCanvas({
     }
   }
 
+  function cancelStroke() {
+    if (!draftRef.current) return;
+    draftRef.current = null;
+    draftPressuresRef.current = [];
+    setDraft(null);
+  }
+
   const canvasRect = canvasRef.current?.getBoundingClientRect();
   const displayDiameter = canvasRect && canvasRect.width > 0
     ? brushDisplaySize(state.radius * 2, preview.source_size, framing, [canvasRect.width, canvasRect.height])
@@ -227,7 +242,8 @@ export function DodgeBurnCanvas({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishStroke}
-        onPointerCancel={finishStroke}
+        onPointerCancel={cancelStroke}
+        onLostPointerCapture={cancelStroke}
         onPointerLeave={() => {
           if (!draftRef.current) setCursor(null);
         }}
