@@ -258,25 +258,47 @@ Write-Host "==> Sidecar built: $TargetBinaryPath ($SidecarSizeMB MiB)" -Foregrou
 if (-not $SkipSelfTest) {
     Write-Host "==> Running sidecar --self-test smoke verification..." -ForegroundColor Cyan
     $TempDataDir = Join-Path ([System.IO.Path]::GetTempPath()) "portrait-craft-sidecar-selftest"
+    $SelfTestReportPath = Join-Path $TempDataDir "self-test-report.json"
     $SavedTelUrl = $env:PORTRAIT_CRAFT_TELEMETRY_URL
     $SavedTelKey = $env:PORTRAIT_CRAFT_TELEMETRY_KEY
     try {
+        New-Item -ItemType Directory -Force -Path $TempDataDir | Out-Null
         if ($ResolvedGpu -eq "cuda") {
             $env:PORTRAIT_CRAFT_CUDA_ARCHIVE = $TauriCudaArchivePath
             $env:PORTRAIT_CRAFT_DATA_DIR = $TempDataDir
         }
         Remove-Item Env:PORTRAIT_CRAFT_TELEMETRY_URL -ErrorAction SilentlyContinue
         Remove-Item Env:PORTRAIT_CRAFT_TELEMETRY_KEY -ErrorAction SilentlyContinue
-        $SelfTestOut = & $TargetBinaryPath --self-test --data-dir $TempDataDir
-        if ($LASTEXITCODE -ne 0) {
-            throw "Sidecar --self-test failed with exit code $LASTEXITCODE."
-        }
-        Write-Host ($SelfTestOut -join "`n")
-        if ($TelemetryInjectedByBuild) {
-            $SelfTestObj = ($SelfTestOut -join "`n") | ConvertFrom-Json
-            if (-not $SelfTestObj.telemetry_configured) {
-                throw "Sidecar --self-test failed: bundled telemetry_defaults.json was not loaded."
+        # Sidecar is built with console=False (Windows GUI subsystem), so PowerShell `&` returns
+        # immediately without waiting or capturing stdout. Use Start-Process -Wait + --self-test-out.
+        $SelfTestArgs = @(
+            "--self-test",
+            "--data-dir", "`"$TempDataDir`"",
+            "--self-test-out", "`"$SelfTestReportPath`""
+        )
+        $SelfTestProc = Start-Process -FilePath $TargetBinaryPath -ArgumentList $SelfTestArgs -Wait -PassThru -NoNewWindow
+        if ($SelfTestProc.ExitCode -ne 0) {
+            $SidecarLogPath = Join-Path $TempDataDir "sidecar.log"
+            if (Test-Path $SidecarLogPath) {
+                Write-Host (Get-Content -Raw -Encoding UTF8 $SidecarLogPath) -ForegroundColor Yellow
             }
+            throw "Sidecar --self-test failed with exit code $($SelfTestProc.ExitCode)."
+        }
+        if (-not (Test-Path $SelfTestReportPath)) {
+            $SidecarLogPath = Join-Path $TempDataDir "sidecar.log"
+            if (Test-Path $SidecarLogPath) {
+                Write-Host (Get-Content -Raw -Encoding UTF8 $SidecarLogPath) -ForegroundColor Yellow
+            }
+            throw "Sidecar --self-test did not write expected report file: $SelfTestReportPath"
+        }
+        $SelfTestJson = Get-Content -Raw -Encoding UTF8 $SelfTestReportPath
+        Write-Host $SelfTestJson
+        $SelfTestObj = $SelfTestJson | ConvertFrom-Json
+        if ($SelfTestObj.status -ne "ok") {
+            throw "Sidecar --self-test returned non-ok status: $($SelfTestObj.status)"
+        }
+        if ($TelemetryInjectedByBuild -and (-not $SelfTestObj.telemetry_configured)) {
+            throw "Sidecar --self-test failed: bundled telemetry_defaults.json was not loaded."
         }
     }
     finally {

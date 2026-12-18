@@ -1235,4 +1235,42 @@ async def test_telemetry_client_rate_limit_backoff_and_oversized_guard(tmp_path:
     assert svc.get_status().queued_bundles == 0
 
 
+def test_sidecar_self_test_out_file_and_telemetry_flag(tmp_path: Path, monkeypatch: Any) -> None:
+    import sys as _sys
+
+    from portrait_craft import sidecar_main
+
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_URL", raising=False)
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_KEY", raising=False)
+
+    # 1. Without bundled defaults -> telemetry_configured is False
+    report_off = tmp_path / "out_off" / "report.json"
+    rc_off = sidecar_main.main(
+        ["--self-test", "--data-dir", str(tmp_path / "data_off"), "--self-test-out", str(report_off)]
+    )
+    assert rc_off == 0
+    payload_off = json.loads(report_off.read_text(encoding="utf-8"))
+    assert payload_off["status"] == "ok"
+    assert payload_off["telemetry_configured"] is False
+
+    # 2. With frozen _MEIPASS telemetry_defaults.json and empty env -> telemetry_configured is True
+    fake_meipass = tmp_path / "meipass_selftest"
+    bundled = fake_meipass / "portrait_craft" / "core" / "telemetry_defaults.json"
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.write_text(
+        json.dumps({"endpoint_url": "https://telemetry.fuckclaude.online", "api_key": "ingest-key-selftest-1234"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(_sys, "_MEIPASS", str(fake_meipass), raising=False)
+    report_on = tmp_path / "out_on" / "report.json"
+    rc_on = sidecar_main.main(
+        ["--self-test", "--data-dir", str(tmp_path / "data_on"), "--self-test-out", str(report_on)]
+    )
+    assert rc_on == 0
+    payload_on = json.loads(report_on.read_text(encoding="utf-8"))
+    assert payload_on["status"] == "ok"
+    assert payload_on["telemetry_configured"] is True
+
+
+
 

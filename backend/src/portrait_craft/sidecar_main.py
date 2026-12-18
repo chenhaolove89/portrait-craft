@@ -65,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Verify bundled imaging dependencies and FastAPI wiring, then exit 0",
     )
+    parser.add_argument(
+        "--self-test-out",
+        default=None,
+        help="Optional UTF-8 JSON file path to write the --self-test report (useful for console=False Windows builds)",
+    )
     return parser
 
 
@@ -120,7 +125,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.self_test:
         report = _run_self_test(data_dir)
-        print(json.dumps(report, ensure_ascii=False))
+        payload = json.dumps(report, ensure_ascii=False)
+        if args.self_test_out:
+            out_path = Path(args.self_test_out).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(payload + "\n", encoding="utf-8")
+        print(payload)
         return 0
 
     data_dir.mkdir(parents=True, exist_ok=True)
