@@ -936,3 +936,126 @@ def test_builtin_telemetry_defaults_fallback(tmp_path: Path, monkeypatch: Any) -
     assert status.has_api_key is True
     assert status.api_key_preview == "orac••••9999"
 
+
+async def test_oracle_receiver_hardening_rbac_disk_guard_and_rate_limit(tmp_path: Path) -> None:
+    from collections import namedtuple
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    oracle_mod = _load_oracle_receiver_module()
+
+    ingest_tok = "ingest-only-token-32chars-abcdef1234"
+    admin_tok = "admin-only-token-32chars-xyz9876543"
+    disk_state = {"free": 20 * 1024**3}
+
+    def fake_disk_usage(_path: Path) -> Any:
+        total = 50 * 1024**3
+        free = disk_state["free"]
+        return DiskUsage(total=total, used=total - free, free=free)
+
+    app = oracle_mod.create_oracle_receiver_app(
+        tmp_path / "hardened_oracle_disk",
+        ingest_token=ingest_tok,
+        admin_token=admin_tok,
+        min_free_gb=5.0,
+        max_bundle_bytes=1 * 1024 * 1024,
+        rate_limit_per_minute=20,
+        disk_usage_fn=fake_disk_usage,
+    )
+    client = TestClient(app)
+
+    # 1. Missing or invalid token rejected with 401
+    assert client.get("/v1/telemetry/health").status_code == 401
+    assert client.get("/v1/telemetry/stats", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+    # 2. Client write-only ingest token gets minimal health ping and is denied /stats (403)
+    h_ingest = client.get("/v1/telemetry/health", headers={"Authorization": f"Bearer {ingest_tok}"})
+    assert h_ingest.status_code == 200
+    h_ingest_body = h_ingest.json()
+    assert h_ingest_body["status"] == "ok"
+    assert h_ingest_body["role"] == "ingest"
+    assert "stored_bundles" not in h_ingest_body
+    assert "disk_free_bytes" not in h_ingest_body
+
+    s_ingest = client.get("/v1/telemetry/stats", headers={"Authorization": f"Bearer {ingest_tok}"})
+    assert s_ingest.status_code == 403
+
+    # End-to-end client TelemetryService.test_connection() succeeds with write-only ingest token
+    service = TelemetryService(tmp_path / "client_ingest_only", transport=httpx.ASGITransport(app=app))
+    service.update_config(
+        TelemetryConfigUpdate(
+            mode="anonymous_recipe",
+            endpoint_url="http://127.0.0.1:8900",
+            api_key=ingest_tok,
+            auto_upload=False,
+        )
+    )
+    conn_res = await service.test_connection()
+    assert conn_res.ok is True
+    assert conn_res.stored_bundles is None
+
+    # 3. Client ingest token can submit valid bundles; admin token can inspect /health & /stats
+    meta_ok = json.dumps(
+        {
+            "bundle_id": "bundle_rbac_001",
+            "mode": "training_flywheel",
+            "source_sha256": "a" * 64,
+            "has_manual_strokes": True,
+            "recipe": {"preset": "commercial_portrait"},
+        }
+    )
+    ing_ok = client.post(
+        "/v1/telemetry/ingest",
+        headers={"Authorization": f"Bearer {ingest_tok}"},
+        data={"meta_json": meta_ok},
+    )
+    assert ing_ok.status_code == 200
+    assert ing_ok.json()["accepted"] is True
+
+    s_admin = client.get("/v1/telemetry/stats", headers={"Authorization": f"Bearer {admin_tok}"})
+    assert s_admin.status_code == 200
+    s_body = s_admin.json()
+    assert s_body["stored_bundles"] == 1
+    assert s_body["manual_stroke_bundles"] == 1
+    assert s_body["storage_writable"] is True
+
+    # 4. Bundle size limit enforced with HTTP 413
+    oversized_bytes = b"0" * (1100 * 1024)
+    ing_big = client.post(
+        "/v1/telemetry/ingest",
+        headers={"Authorization": f"Bearer {ingest_tok}"},
+        data={"meta_json": json.dumps({"bundle_id": "bundle_big_001", "mode": "training_flywheel"})},
+        files=[("files", ("source_ref.webp", oversized_bytes, "image/webp"))],
+    )
+    assert ing_big.status_code == 413
+
+    # 5. Low disk free-space circuit breaker triggers HTTP 507 and marks admin health degraded
+    disk_state["free"] = 2 * 1024**3
+    ing_full = client.post(
+        "/v1/telemetry/ingest",
+        headers={"Authorization": f"Bearer {ingest_tok}"},
+        data={"meta_json": json.dumps({"bundle_id": "bundle_lowdisk_001", "mode": "anonymous_recipe"})},
+    )
+    assert ing_full.status_code == 507
+    h_admin_low = client.get("/v1/telemetry/health", headers={"Authorization": f"Bearer {admin_tok}"})
+    assert h_admin_low.status_code == 200
+    assert h_admin_low.json()["status"] == "degraded_low_disk"
+    assert h_admin_low.json()["storage_writable"] is False
+
+    # 6. Per-IP sliding-window rate limiter enforces HTTP 429 independently per X-Forwarded-For IP
+    rl_app = oracle_mod.create_oracle_receiver_app(
+        tmp_path / "ratelimit_oracle_disk",
+        ingest_token=ingest_tok,
+        min_free_gb=0.0,
+        rate_limit_per_minute=2,
+    )
+    rl_client = TestClient(rl_app)
+    hdr_a = {"Authorization": f"Bearer {ingest_tok}", "X-Forwarded-For": "203.0.113.10"}
+    hdr_b = {"Authorization": f"Bearer {ingest_tok}", "X-Forwarded-For": "203.0.113.11"}
+    assert rl_client.get("/v1/telemetry/health", headers=hdr_a).status_code == 200
+    assert rl_client.get("/v1/telemetry/health", headers=hdr_a).status_code == 200
+    third_a = rl_client.get("/v1/telemetry/health", headers=hdr_a)
+    assert third_a.status_code == 429
+    assert third_a.headers.get("retry-after") == "60"
+    assert rl_client.get("/v1/telemetry/health", headers=hdr_b).status_code == 200
+
+

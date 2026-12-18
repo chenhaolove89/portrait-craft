@@ -1,0 +1,44 @@
+# Replace telemetry.example.com with your real domain pointing to the Oracle Cloud public IP.
+# Caddy automatically provisions and renews Let's Encrypt TLS certificates over ports 80/443.
+
+telemetry.example.com {
+	encode zstd gzip
+
+	# Allow up to 40 MB multipart uploads (1x WebP source + up to 8x 512px PNG ROI patches + JSON)
+	request_body {
+		max_size 40MB
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
+	# Expose strictly the telemetry API prefix; hide all other routes from scanners
+	@telemetry_api path /v1/telemetry/health /v1/telemetry/ingest /v1/telemetry/stats
+	handle @telemetry_api {
+		reverse_proxy 127.0.0.1:8900 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 45s
+			}
+		}
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+
+	log {
+		output file /var/log/caddy/portrait-craft-telemetry.access.log {
+			roll_size 50mb
+			roll_keep 5
+			roll_keep_for 336h
+		}
+		format json
+	}
+}
