@@ -1,4 +1,4 @@
-import { getApiBaseUrl } from "./client";
+import { getApiBaseUrl, getSessionAuthHeaders } from "./client";
 import type {
   AccountInput,
   CollaborationConnection,
@@ -158,8 +158,16 @@ export class CollaborationClient {
   }
 
   bootstrap(input: AccountInput): Promise<CollaborationSession> {
+    let isLocalDesktopApi = false;
+    try {
+      isLocalDesktopApi = this.baseUrl === normalizeCollaborationUrl(getApiBaseUrl());
+    } catch {
+      isLocalDesktopApi = false;
+    }
     return this.request("/collaboration/bootstrap", undefined, {
-      method: "POST", body: JSON.stringify(input),
+      method: "POST",
+      body: JSON.stringify(input),
+      ...(isLocalDesktopApi ? { headers: getSessionAuthHeaders() } : {}),
     });
   }
 

@@ -52,7 +52,7 @@ import type { CullFilter, CullingState } from "./services/culling";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
 import { useWorkbenchPersistence } from "./services/useWorkbenchPersistence";
 import { FALLBACK_PRESETS } from "./services/fallbackPresets";
-import { computeSlotBaselineRecipe, createEmptyPresetStack, reconcileManualEdit } from "./services/presetStack";
+import { computeSlotBaselineRecipe, createEmptyPresetStack, reconcileManualEdit, reconcileStackForRecipeChange } from "./services/presetStack";
 import { usePresetV2Stack, usePresetV2Thumbnails } from "./services/usePresetV2Stack";
 import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
@@ -154,13 +154,14 @@ interface AppProps {
   onBackToProjectHub?: () => void;
   onOpenProjectSettings?: () => void;
   onChangeProjectStatus?: (status: ProjectStatus) => void;
+  onProjectUpdated?: (project: ProjectSummary) => void;
   initialAssistantOpen?: boolean;
 }
 
 export function App({
   initialWorkspace, workspaceError, activeProject = null, initialProjectCulling,
   projectOfflinePaths = [], existingProjectPhotos, onPersistProjectWorkspace, onBackToProjectHub, onOpenProjectSettings,
-  initialAssistantOpen,
+  onProjectUpdated, initialAssistantOpen,
 }: AppProps) {
   const [initialRecipe] = useState(() => {
     const key = initialWorkspace?.preview_path || "__workspace__";
@@ -380,7 +381,7 @@ export function App({
     nextStack?: PresetStackState,
   ) => {
     if (isTrialActive) {
-      const trialNextStack = nextStack ?? reconcileManualEdit(recipe, updated, presetStack);
+      const trialNextStack = nextStack ?? reconcileStackForRecipeChange(recipe, updated, presetStack);
       setTrialPreview(updated, trialNextStack, label);
       return;
     }
@@ -1357,7 +1358,11 @@ export function App({
     const hasMissingMask =
       Boolean(maskTarget && !stagedPreview.preview.portrait_mask) ||
       Boolean(localMaskTargetId && stagedPreview.preview.local_mask_layer_id !== localMaskTargetId);
-    requestedPreview.current = hasMissingMask
+    const renderedMatchesCurrent =
+      renderedPreview.current?.path === proposal.sourcePath &&
+      renderedPreview.current?.key === nextRenderKey &&
+      renderedPreview.current?.modelKey === modelKey;
+    requestedPreview.current = (hasMissingMask || !renderedMatchesCurrent)
       ? null
       : JSON.stringify([proposal.sourcePath, nextRenderKey, modelKey, maskTarget, localMaskTargetId]);
     commitOrTrial(proposal.recipe, `AI: ${proposal.changes.join("; ").slice(0, 100)}`, false);
@@ -2070,7 +2075,7 @@ export function App({
               <ProjectVersionPanel activeProjectId={activeProject?.project_id} activeProjectName={activeProject?.project_name}
                 inputDir={inputDir} outputDir={outputDir} computeMode={computeMode}
                 images={images ?? []} culling={culling} histories={histories} fallbackRecipe={committedRecipe}
-                previewPath={previewSource} onRestore={handleRestoreProject} onNotice={setEditorFeedback} />
+                previewPath={previewSource} onRestore={handleRestoreProject} onProjectUpdated={onProjectUpdated} onNotice={setEditorFeedback} />
               <CollaborationPanel workspace={collaboration} />
             </GalleryInspector>
           </div>

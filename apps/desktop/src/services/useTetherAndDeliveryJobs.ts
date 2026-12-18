@@ -376,6 +376,16 @@ export function useTetherAndDeliveryJobs({
   const attachTether = useCallback((session: TetherSession) => {
     if (unmountedRef.current) return;
     setTetherSession(session);
+    const hydratedConfig: TetherLiveConfig = {
+      autoGrade: session.auto_grade ?? tetherLiveConfigRef.current.autoGrade,
+      autoAdvance: session.auto_advance ?? tetherLiveConfigRef.current.autoAdvance,
+      gradeSource:
+        !lockedTetherRecipeRef.current && session.live_preset
+          ? session.live_preset
+          : tetherLiveConfigRef.current.gradeSource,
+    };
+    setTetherLiveConfig(hydratedConfig);
+    tetherLiveConfigRef.current = hydratedConfig;
     const prevWs = tetherSocketRef.current;
     tetherSocketRef.current = null;
     if (prevWs) {

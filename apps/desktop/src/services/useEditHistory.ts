@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import type { PresetStackState, SessionFaceIdentity, WorkbenchRecipe } from "../types/api";
-import { createEmptyPresetStack, reconcileManualEdit } from "./presetStack";
+import { createEmptyPresetStack, reconcileStackForRecipeChange } from "./presetStack";
 import { syncRecipeFields, undoSelectiveRecipeSync } from "./recipeSync";
 import type { RecipeSyncBatch, SyncField } from "./recipeSync";
 import type { EditHistoryEntry, ImageEditHistory } from "./workspace";
@@ -117,9 +117,13 @@ export function syncPhotoHistories(histories: Histories, request: PhotoSyncReque
     };
     const synced = syncRecipeFields(previous.recipe, recipe, fields, undefined, syncOptions);
     if (saved && synced === previous.recipe) continue;
-    const syncedStack = previous.preset_stack
-      ? reconcileManualEdit(previous.recipe, synced, previous.preset_stack)
+    const reconciledSyncedStack = previous.preset_stack
+      ? reconcileStackForRecipeChange(previous.recipe, synced, previous.preset_stack)
       : undefined;
+    const syncedStack =
+      reconciledSyncedStack && (reconciledSyncedStack.portrait || reconciledSyncedStack.scene)
+        ? reconciledSyncedStack
+        : undefined;
     const updated = appendHistory(before, synced, "分项同步", now, false, syncedStack);
     next[path] = updated;
     entries.push({ path, beforeId: previous.id, afterId: updated.entries[updated.index].id });
@@ -172,9 +176,13 @@ export function undoPhotoSync(
       );
       if (restored === active) continue;
       const activeEntry = current.entries[current.index];
-      const restoredStack = activeEntry.preset_stack
-        ? reconcileManualEdit(active, restored, activeEntry.preset_stack)
+      const reconciledRestoredStack = activeEntry.preset_stack
+        ? reconcileStackForRecipeChange(active, restored, activeEntry.preset_stack)
         : undefined;
+      const restoredStack =
+        reconciledRestoredStack && (reconciledRestoredStack.portrait || reconciledRestoredStack.scene)
+          ? reconciledRestoredStack
+          : undefined;
       next[path] = appendHistory(current, restored, "撤销分项同步", now, false, restoredStack);
     }
     reverted += 1;
@@ -266,10 +274,13 @@ export function useEditHistory(
               ),
             }
           : baseHistory;
+      const reconciledCommitStack = prevEntry?.preset_stack
+        ? reconcileStackForRecipeChange(prevEntry.recipe, updated, prevEntry.preset_stack)
+        : undefined;
       const effectiveStack = nextStack !== undefined
         ? nextStack
-        : (prevEntry?.preset_stack
-          ? reconcileManualEdit(prevEntry.recipe, updated, prevEntry.preset_stack)
+        : (reconciledCommitStack && (reconciledCommitStack.portrait || reconciledCommitStack.scene)
+          ? reconciledCommitStack
           : undefined);
       const effectiveCopyId =
         copyMeta?.activeCopyId ?? activeVirtualCopyIdRef?.current ?? prevEntry?.virtual_copy_id ?? "master";

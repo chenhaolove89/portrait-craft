@@ -1917,11 +1917,12 @@ export function AIModelCenterDialog({
                                   ? "btn-accent"
                                   : "btn-glass"
                               }`}
-                              disabled={busyAction !== null || isDownloading}
+                              disabled={busyAction !== null || isDownloading || isCloudOnly}
+                              title={isCloudOnly ? "该模型仅在云端算力档 (T5/T6) 运行，无需下载到本机" : undefined}
                               onClick={() => void handleDownloadModel(model)}
                             >
                               <Download size={12} aria-hidden="true" />
-                              {isDownloading ? `${pct}%` : "下载"}
+                              {isDownloading ? `${pct}%` : isCloudOnly ? "仅云端" : "下载"}
                             </button>
                           )}
                         </div>
@@ -2131,6 +2132,7 @@ export function AIModelCenterDialog({
                   onCloudChanged={() => {
                     setCloudCardSyncVersion((v) => v + 1);
                     onPersonalEngineChanged?.();
+                    void refresh(true);
                   }}
                 />
               </>
@@ -2142,6 +2144,7 @@ export function AIModelCenterDialog({
               onCloudChanged={() => {
                 setPersonalCloudSyncVersion((v) => v + 1);
                 onPersonalEngineChanged?.();
+                void refresh(true);
               }}
               defaultCollapsed={Boolean(personalBeautyGRPO)}
               sharedWithPersonal={Boolean(personalBeautyGRPO)}

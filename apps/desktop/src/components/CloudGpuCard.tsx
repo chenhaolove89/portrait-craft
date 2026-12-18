@@ -159,6 +159,9 @@ export function CloudGpuCard({
       });
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setTestResult(result);
+      if (result.ok && status?.enabled) {
+        onCloudChanged?.();
+      }
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "云算力连通性测试失败");

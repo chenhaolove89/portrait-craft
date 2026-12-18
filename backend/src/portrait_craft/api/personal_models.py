@@ -640,6 +640,7 @@ def register_personal_model_routes(
             cloud_config_path.unlink(missing_ok=True)
 
         if not cloud.is_configured:
+            deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return PersonalCloudStatus(
                 configured=False,
                 base_url="",

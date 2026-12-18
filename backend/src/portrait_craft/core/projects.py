@@ -1133,6 +1133,29 @@ class ProjectStore:
                 preserved_desktop = True
                 photo_entry = existing_photo
             else:
+                updated_history: dict[str, Any] | None = None
+                if existing_photo and isinstance(existing_photo.history, dict):
+                    raw_entries = existing_photo.history.get("entries")
+                    if isinstance(raw_entries, list) and raw_entries:
+                        entries_copy = list(raw_entries)
+                        new_entry: dict[str, Any] = {
+                            "id": f"mobile_sync_{len(entries_copy)}_{int(now.timestamp())}",
+                            "label": "手机同步更新",
+                            "created_at": now.isoformat(),
+                            "recipe": desktop_recipe,
+                            "virtual_copy_id": "master",
+                        }
+                        if preset_stack is not None:
+                            new_entry["preset_stack"] = preset_stack
+                        entries_copy.append(new_entry)
+                        updated_history = {
+                            **existing_photo.history,
+                            "entries": entries_copy,
+                            "index": len(entries_copy) - 1,
+                            "updated_at": now.isoformat(),
+                        }
+                    else:
+                        updated_history = existing_photo.history
                 photo_entry = ProjectWorkspacePhoto(
                     source_path=staged_str,
                     filename=(request.filename or staged.name).strip() or staged.name,
@@ -1144,17 +1167,20 @@ class ProjectStore:
                     culling=dict(request.culling) if request.culling else (
                         dict(existing_photo.culling) if existing_photo else {}
                     ),
-                    history=existing_photo.history if existing_photo else None,
+                    history=updated_history,
                     mobile_synced_at=now,
                     updated_at=now,
                 )
                 ws.photos[staged_str] = photo_entry
+                if ws.selected_path == staged_str:
+                    ws.active_recipe = desktop_recipe
 
             ws.source_dirs = _dedup_paths([*ws.source_dirs, staged_dir])
             if not ws.input_dir:
                 ws.input_dir = staged_dir
             if not ws.selected_path:
                 ws.selected_path = staged_str
+                ws.active_recipe = photo_entry.recipe
             if ws.imported_paths is not None and existing_photo is None:
                 ws.imported_paths.append(staged_str)
             ws.updated_at = now

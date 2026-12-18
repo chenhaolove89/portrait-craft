@@ -925,19 +925,38 @@ impl DesktopTsnetHostManager {
                 .as_ref()
                 .map(|p| (p.control_addr, p.control_secret.clone()))
         };
+        let mut stopped_via_control = false;
         if let Some((ctrl_addr, ctrl_secret)) = active_ctrl {
             let body = serde_json::json!({
                 "disableAutoStart": disable_auto_start.unwrap_or(false),
             })
             .to_string();
-            let _ = local_control_request(
+            if let Ok((status_code, _)) = local_control_request(
                 ctrl_addr,
                 &ctrl_secret,
                 "POST",
                 "/control/stop",
                 Some(&body),
             )
-            .await;
+            .await
+            {
+                stopped_via_control = (200..300).contains(&status_code);
+            }
+        }
+        if disable_auto_start == Some(true) && !stopped_via_control {
+            let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");
+            if tsnet_cfg_path.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&tsnet_cfg_path) {
+                    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(obj) = parsed.as_object_mut() {
+                            obj.insert("autoStart".to_string(), serde_json::Value::Bool(false));
+                            if let Ok(serialized) = serde_json::to_string_pretty(&parsed) {
+                                let _ = std::fs::write(&tsnet_cfg_path, serialized);
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.status(
             resource_dir,

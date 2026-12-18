@@ -387,7 +387,11 @@ export function MobileP2pDialog({
       const next = await doStopTsnetHost(true);
       statusSeqRef.current += 1;
       applyTsnetStatus(next);
-      emitNotice("已关闭开机自动上线内嵌 Tailscale。");
+      if (next.autoStart) {
+        setErrorText("未能关闭内嵌 Tailscale 开机自启动，请重试或检查配置文件权限。");
+      } else {
+        emitNotice("已关闭开机自动上线内嵌 Tailscale。");
+      }
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {

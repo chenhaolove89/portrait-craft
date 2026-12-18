@@ -1047,6 +1047,8 @@ def create_app(
             )
             if deps.local_compute.vision_suite.cloud_bridge is not None:
                 deps.local_compute.vision_suite.cloud_bridge.reset_cooldown()
+            if not deps.cloud_compute.is_configured:
+                deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return updated
         except CloudEndpointValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

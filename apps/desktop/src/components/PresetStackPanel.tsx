@@ -1,5 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -1132,6 +1132,13 @@ export function PresetStackPanel({
     }
     return list;
   }, [hasClassicPresets, countsByKind.modifier, community]);
+
+  useEffect(() => {
+    if (navTabs.length > 0 && !navTabs.some((tab) => tab.key === activeTab)) {
+      const fallbackTab = navTabs.find((tab) => tab.key === "portrait")?.key ?? navTabs[0].key;
+      switchTab(fallbackTab);
+    }
+  }, [activeTab, navTabs]);
 
   const hasAnyActiveSlot = Boolean(stack.portrait || stack.scene);
   const recipeUnretouched = useMemo(() => isRecipeUnretouched(recipe), [recipe]);

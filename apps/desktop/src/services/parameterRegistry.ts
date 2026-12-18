@@ -491,102 +491,232 @@ const BASE_ZERO_STRENGTHS: RetouchStrengths = {
   ...ZERO_EXTENDED_STRENGTHS,
 };
 
-function finiteOr(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+function clampUnit(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(0, Math.min(1, value))
+    : fallback;
+}
+
+function clampSigned(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(-1, Math.min(1, value))
+    : fallback;
+}
+
+const VALID_SUBJECT_ROLE_OVERRIDES: readonly SubjectRoleOverride[] = [
+  "auto",
+  "child",
+  "female",
+  "male",
+  "senior",
+];
+
+const SIGNED_FACE_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
+  "eye_size",
+  "nose_width",
+  "mouth_width",
+  "chin_length",
+  "face_scale",
+  "hairline_height",
+  "eye_distance",
+  "head_scale",
+  "shoulder_width",
+  "hip_width",
+  "leg_length",
+]);
+
+const UNIT_FACE_OVERRIDE_KEYS: readonly string[] = [
+  "skin_smoothing",
+  "neutral_gray",
+  "skin_whitening",
+  "skin_tone_unify",
+  "body_skin_tone",
+  "blemish_removal",
+  "freckle_reduction",
+  "mole_removal",
+  "shine_removal",
+  "eyeglass_glare_removal",
+  "eye_bag_removal",
+  "nasolabial_fold",
+  "fine_wrinkle_removal",
+  "smile_line_sculpt",
+  "double_chin_removal",
+  "neck_wrinkle_removal",
+  "under_eye_cleanup",
+  "dodge_burn",
+  "preserve_texture",
+  "eye_white",
+  "eye_redness_removal",
+  "teeth_whitening",
+  "teeth_neatness",
+  "gummy_smile_reduce",
+  "lip_color",
+  "lip_wrinkle_smooth",
+  "eyebrow_detail",
+  "jaw_slim",
+  "cheekbone_slim",
+  "smooth_face_contour",
+  "smile_lift",
+  "hair_part_fill",
+  "hairline_fluff_fill",
+  "hair_shine",
+  "white_hair_darken",
+  "hair_root_touchup",
+  "hair_volume",
+  "eye_symmetry",
+  "brow_symmetry",
+  "head_tilt_correct",
+  "lipstick",
+  "blush",
+  "eyeshadow",
+  "aegyo_sal",
+  "contour",
+  "eyebrow_fill",
+  "iris_clarity",
+  "contact_lens_tint",
+  "dewy_skin_highlight",
+  "body_skin_smoothing",
+  "body_skin_evenness",
+  "hand_beautify",
+  "underarm_cleanup",
+  "clothing_dewrinkle",
+  "clothing_lint_removal",
+  "waist_slim",
+  "arm_slim",
+  "leg_slim",
+  "swan_neck",
+  "trapezius_slim",
+  "accessory_breast_removal",
+  "shoulder_balance",
+  "full_body_height",
+];
+
+export function normalizeFaceRetouchOverrides(raw: unknown): FaceRetouchOverrides {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const input = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of UNIT_FACE_OVERRIDE_KEYS) {
+    const val = input[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      out[key] = Math.max(0, Math.min(1, val));
+    }
+  }
+  for (const key of SIGNED_FACE_OVERRIDE_KEYS) {
+    const val = input[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      out[key] = Math.max(-1, Math.min(1, val));
+    }
+  }
+  if ((VALID_LIPSTICK_SHADES as readonly string[]).includes(String(input.lipstick_shade ?? ""))) {
+    out.lipstick_shade = input.lipstick_shade as LipstickShade;
+  }
+  if ((VALID_LIPSTICK_FINISHES as readonly string[]).includes(String(input.lipstick_finish ?? ""))) {
+    out.lipstick_finish = input.lipstick_finish as LipstickFinish;
+  }
+  if ((VALID_BLUSH_SHADES as readonly string[]).includes(String(input.blush_shade ?? ""))) {
+    out.blush_shade = input.blush_shade as BlushShade;
+  }
+  if ((VALID_CONTACT_LENS_SHADES as readonly string[]).includes(String(input.contact_lens_shade ?? ""))) {
+    out.contact_lens_shade = input.contact_lens_shade as ContactLensShade;
+  }
+  if ((VALID_SUBJECT_ROLE_OVERRIDES as readonly string[]).includes(String(input.subject_role_override ?? ""))) {
+    out.subject_role_override = input.subject_role_override as SubjectRoleOverride;
+  }
+  return out as FaceRetouchOverrides;
 }
 
 export function normalizeRetouchStrengths(raw?: Partial<RetouchStrengths> | null): RetouchStrengths {
   const input = raw ?? {};
   return {
-    skin_smoothing: finiteOr(input.skin_smoothing, BASE_ZERO_STRENGTHS.skin_smoothing),
-    blemish_removal: finiteOr(input.blemish_removal, BASE_ZERO_STRENGTHS.blemish_removal),
-    under_eye_cleanup: finiteOr(input.under_eye_cleanup, BASE_ZERO_STRENGTHS.under_eye_cleanup),
-    dodge_burn: finiteOr(input.dodge_burn, BASE_ZERO_STRENGTHS.dodge_burn),
-    warmth_shift: finiteOr(input.warmth_shift, BASE_ZERO_STRENGTHS.warmth_shift),
-    highlight_recovery: finiteOr(input.highlight_recovery, BASE_ZERO_STRENGTHS.highlight_recovery),
-    shadow_lift: finiteOr(input.shadow_lift, BASE_ZERO_STRENGTHS.shadow_lift),
-    preserve_texture: finiteOr(input.preserve_texture, BASE_ZERO_STRENGTHS.preserve_texture),
-    neutral_gray: finiteOr(input.neutral_gray, 0),
-    skin_whitening: finiteOr(input.skin_whitening, 0),
-    skin_tone_unify: finiteOr(input.skin_tone_unify, 0),
-    body_skin_tone: finiteOr(input.body_skin_tone, 0),
-    freckle_reduction: finiteOr(input.freckle_reduction, 0),
-    mole_removal: finiteOr(input.mole_removal, 0),
-    shine_removal: finiteOr(input.shine_removal, 0),
-    eyeglass_glare_removal: finiteOr(input.eyeglass_glare_removal, 0),
-    eye_bag_removal: finiteOr(input.eye_bag_removal, 0),
-    nasolabial_fold: finiteOr(input.nasolabial_fold, 0),
-    fine_wrinkle_removal: finiteOr(input.fine_wrinkle_removal, 0),
-    smile_line_sculpt: finiteOr(input.smile_line_sculpt, 0),
-    double_chin_removal: finiteOr(input.double_chin_removal, 0),
-    neck_wrinkle_removal: finiteOr(input.neck_wrinkle_removal, 0),
-    eye_white: finiteOr(input.eye_white, 0),
-    eye_redness_removal: finiteOr(input.eye_redness_removal, 0),
-    teeth_whitening: finiteOr(input.teeth_whitening, 0),
-    teeth_neatness: finiteOr(input.teeth_neatness, 0),
-    gummy_smile_reduce: finiteOr(input.gummy_smile_reduce, 0),
-    lip_color: finiteOr(input.lip_color, 0),
-    lip_wrinkle_smooth: finiteOr(input.lip_wrinkle_smooth, 0),
-    eyebrow_detail: finiteOr(input.eyebrow_detail, 0),
-    eye_size: finiteOr(input.eye_size, 0),
-    nose_width: finiteOr(input.nose_width, 0),
-    mouth_width: finiteOr(input.mouth_width, 0),
-    jaw_slim: finiteOr(input.jaw_slim, 0),
-    cheekbone_slim: finiteOr(input.cheekbone_slim, 0),
-    smooth_face_contour: finiteOr(input.smooth_face_contour, 0),
-    chin_length: finiteOr(input.chin_length, 0),
-    face_scale: finiteOr(input.face_scale, 0),
-    smile_lift: finiteOr(input.smile_lift, 0),
-    hairline_height: finiteOr(input.hairline_height, 0),
-    hair_part_fill: finiteOr(input.hair_part_fill, 0),
-    hairline_fluff_fill: finiteOr(input.hairline_fluff_fill, 0),
-    hair_shine: finiteOr(input.hair_shine, 0),
-    white_hair_darken: finiteOr(input.white_hair_darken, 0),
-    hair_root_touchup: finiteOr(input.hair_root_touchup, 0),
-    hair_volume: finiteOr(input.hair_volume, 0),
-    eye_distance: finiteOr(input.eye_distance, 0),
-    eye_symmetry: finiteOr(input.eye_symmetry, 0),
-    brow_symmetry: finiteOr(input.brow_symmetry, 0),
-    head_tilt_correct: finiteOr(input.head_tilt_correct, 0),
-    lipstick: finiteOr(input.lipstick, 0),
+    skin_smoothing: clampUnit(input.skin_smoothing, BASE_ZERO_STRENGTHS.skin_smoothing),
+    blemish_removal: clampUnit(input.blemish_removal, BASE_ZERO_STRENGTHS.blemish_removal),
+    under_eye_cleanup: clampUnit(input.under_eye_cleanup, BASE_ZERO_STRENGTHS.under_eye_cleanup),
+    dodge_burn: clampUnit(input.dodge_burn, BASE_ZERO_STRENGTHS.dodge_burn),
+    warmth_shift: clampSigned(input.warmth_shift, BASE_ZERO_STRENGTHS.warmth_shift),
+    highlight_recovery: clampUnit(input.highlight_recovery, BASE_ZERO_STRENGTHS.highlight_recovery),
+    shadow_lift: clampUnit(input.shadow_lift, BASE_ZERO_STRENGTHS.shadow_lift),
+    preserve_texture: clampUnit(input.preserve_texture, BASE_ZERO_STRENGTHS.preserve_texture),
+    neutral_gray: clampUnit(input.neutral_gray, 0),
+    skin_whitening: clampUnit(input.skin_whitening, 0),
+    skin_tone_unify: clampUnit(input.skin_tone_unify, 0),
+    body_skin_tone: clampUnit(input.body_skin_tone, 0),
+    freckle_reduction: clampUnit(input.freckle_reduction, 0),
+    mole_removal: clampUnit(input.mole_removal, 0),
+    shine_removal: clampUnit(input.shine_removal, 0),
+    eyeglass_glare_removal: clampUnit(input.eyeglass_glare_removal, 0),
+    eye_bag_removal: clampUnit(input.eye_bag_removal, 0),
+    nasolabial_fold: clampUnit(input.nasolabial_fold, 0),
+    fine_wrinkle_removal: clampUnit(input.fine_wrinkle_removal, 0),
+    smile_line_sculpt: clampUnit(input.smile_line_sculpt, 0),
+    double_chin_removal: clampUnit(input.double_chin_removal, 0),
+    neck_wrinkle_removal: clampUnit(input.neck_wrinkle_removal, 0),
+    eye_white: clampUnit(input.eye_white, 0),
+    eye_redness_removal: clampUnit(input.eye_redness_removal, 0),
+    teeth_whitening: clampUnit(input.teeth_whitening, 0),
+    teeth_neatness: clampUnit(input.teeth_neatness, 0),
+    gummy_smile_reduce: clampUnit(input.gummy_smile_reduce, 0),
+    lip_color: clampUnit(input.lip_color, 0),
+    lip_wrinkle_smooth: clampUnit(input.lip_wrinkle_smooth, 0),
+    eyebrow_detail: clampUnit(input.eyebrow_detail, 0),
+    eye_size: clampSigned(input.eye_size, 0),
+    nose_width: clampSigned(input.nose_width, 0),
+    mouth_width: clampSigned(input.mouth_width, 0),
+    jaw_slim: clampUnit(input.jaw_slim, 0),
+    cheekbone_slim: clampUnit(input.cheekbone_slim, 0),
+    smooth_face_contour: clampUnit(input.smooth_face_contour, 0),
+    chin_length: clampSigned(input.chin_length, 0),
+    face_scale: clampSigned(input.face_scale, 0),
+    smile_lift: clampUnit(input.smile_lift, 0),
+    hairline_height: clampSigned(input.hairline_height, 0),
+    hair_part_fill: clampUnit(input.hair_part_fill, 0),
+    hairline_fluff_fill: clampUnit(input.hairline_fluff_fill, 0),
+    hair_shine: clampUnit(input.hair_shine, 0),
+    white_hair_darken: clampUnit(input.white_hair_darken, 0),
+    hair_root_touchup: clampUnit(input.hair_root_touchup, 0),
+    hair_volume: clampUnit(input.hair_volume, 0),
+    eye_distance: clampSigned(input.eye_distance, 0),
+    eye_symmetry: clampUnit(input.eye_symmetry, 0),
+    brow_symmetry: clampUnit(input.brow_symmetry, 0),
+    head_tilt_correct: clampUnit(input.head_tilt_correct, 0),
+    lipstick: clampUnit(input.lipstick, 0),
     lipstick_shade: (VALID_LIPSTICK_SHADES as readonly string[]).includes(String(input.lipstick_shade ?? ""))
       ? (input.lipstick_shade as LipstickShade)
       : "bean_paste",
     lipstick_finish: (VALID_LIPSTICK_FINISHES as readonly string[]).includes(String(input.lipstick_finish ?? ""))
       ? (input.lipstick_finish as LipstickFinish)
       : "satin",
-    blush: finiteOr(input.blush, 0),
+    blush: clampUnit(input.blush, 0),
     blush_shade: (VALID_BLUSH_SHADES as readonly string[]).includes(String(input.blush_shade ?? ""))
       ? (input.blush_shade as BlushShade)
       : "peach",
-    eyeshadow: finiteOr(input.eyeshadow, 0),
-    aegyo_sal: finiteOr(input.aegyo_sal, 0),
-    contour: finiteOr(input.contour, 0),
-    eyebrow_fill: finiteOr(input.eyebrow_fill, 0),
-    iris_clarity: finiteOr(input.iris_clarity, 0),
-    contact_lens_tint: finiteOr(input.contact_lens_tint, 0),
+    eyeshadow: clampUnit(input.eyeshadow, 0),
+    aegyo_sal: clampUnit(input.aegyo_sal, 0),
+    contour: clampUnit(input.contour, 0),
+    eyebrow_fill: clampUnit(input.eyebrow_fill, 0),
+    iris_clarity: clampUnit(input.iris_clarity, 0),
+    contact_lens_tint: clampUnit(input.contact_lens_tint, 0),
     contact_lens_shade: (VALID_CONTACT_LENS_SHADES as readonly string[]).includes(String(input.contact_lens_shade ?? ""))
       ? (input.contact_lens_shade as ContactLensShade)
       : "natural",
-    dewy_skin_highlight: finiteOr(input.dewy_skin_highlight, 0),
-    body_skin_smoothing: finiteOr(input.body_skin_smoothing, 0),
-    body_skin_evenness: finiteOr(input.body_skin_evenness, 0),
-    hand_beautify: finiteOr(input.hand_beautify, 0),
-    underarm_cleanup: finiteOr(input.underarm_cleanup, 0),
-    clothing_dewrinkle: finiteOr(input.clothing_dewrinkle, 0),
-    clothing_lint_removal: finiteOr(input.clothing_lint_removal, 0),
-    head_scale: finiteOr(input.head_scale, 0),
-    shoulder_width: finiteOr(input.shoulder_width, 0),
-    waist_slim: finiteOr(input.waist_slim, 0),
-    arm_slim: finiteOr(input.arm_slim, 0),
-    hip_width: finiteOr(input.hip_width, 0),
-    leg_slim: finiteOr(input.leg_slim, 0),
-    leg_length: finiteOr(input.leg_length, 0),
-    swan_neck: finiteOr(input.swan_neck, 0),
-    trapezius_slim: finiteOr(input.trapezius_slim, 0),
-    accessory_breast_removal: finiteOr(input.accessory_breast_removal, 0),
-    shoulder_balance: finiteOr(input.shoulder_balance, 0),
-    full_body_height: finiteOr(input.full_body_height, 0),
+    dewy_skin_highlight: clampUnit(input.dewy_skin_highlight, 0),
+    body_skin_smoothing: clampUnit(input.body_skin_smoothing, 0),
+    body_skin_evenness: clampUnit(input.body_skin_evenness, 0),
+    hand_beautify: clampUnit(input.hand_beautify, 0),
+    underarm_cleanup: clampUnit(input.underarm_cleanup, 0),
+    clothing_dewrinkle: clampUnit(input.clothing_dewrinkle, 0),
+    clothing_lint_removal: clampUnit(input.clothing_lint_removal, 0),
+    head_scale: clampSigned(input.head_scale, 0),
+    shoulder_width: clampSigned(input.shoulder_width, 0),
+    waist_slim: clampUnit(input.waist_slim, 0),
+    arm_slim: clampUnit(input.arm_slim, 0),
+    hip_width: clampSigned(input.hip_width, 0),
+    leg_slim: clampUnit(input.leg_slim, 0),
+    leg_length: clampSigned(input.leg_length, 0),
+    swan_neck: clampUnit(input.swan_neck, 0),
+    trapezius_slim: clampUnit(input.trapezius_slim, 0),
+    accessory_breast_removal: clampUnit(input.accessory_breast_removal, 0),
+    shoulder_balance: clampUnit(input.shoulder_balance, 0),
+    full_body_height: clampUnit(input.full_body_height, 0),
     allow_liquify: input.allow_liquify === true,
     allow_face_reshape: input.allow_face_reshape === true,
     allow_body_reshape: input.allow_body_reshape === true,

@@ -150,6 +150,7 @@ export function LiquifyCanvas({
   }, []);
 
   const hasUncommittedWarpRef = useRef(false);
+  const liveFreezeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prevLiquifyLenRef = useRef(liquifyStrokes.length);
 
   // Keep canvas resolution capped for safe memory footprint while aligned with container aspect.
@@ -424,17 +425,16 @@ export function LiquifyCanvas({
 
     const paintLiveFreeze = (canvas: HTMLCanvasElement, pts: SourcePoint[], flow: number) => {
       if (!state.showFreezeMask) return;
-      let off = freezeOverlayRef.current;
-      if (!off || off.width !== canvas.width || off.height !== canvas.height) {
-        off = document.createElement("canvas");
-        off.width = canvas.width;
-        off.height = canvas.height;
-        freezeOverlayRef.current = off;
-      }
-      const octx = off.getContext("2d");
-      if (octx) {
+      const live = document.createElement("canvas");
+      live.width = canvas.width;
+      live.height = canvas.height;
+      const lctx = live.getContext("2d");
+      if (lctx) {
+        if (freezeOverlayRef.current) {
+          lctx.drawImage(freezeOverlayRef.current, 0, 0, live.width, live.height);
+        }
         drawFreezeStroke(
-          octx,
+          lctx,
           {
             mode: state.mode === "freeze_erase" ? "erase" : "paint",
             size: state.radius,
@@ -446,13 +446,14 @@ export function LiquifyCanvas({
           preview,
         );
       }
+      liveFreezeCanvasRef.current = live;
       const ctx = canvas.getContext("2d");
       if (ctx) {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         if (hasUncommittedWarpRef.current && workBufferRef.current) {
           ctx.putImageData(workBufferRef.current, 0, 0);
         }
-        ctx.drawImage(off, 0, 0);
+        ctx.drawImage(live, 0, 0);
       }
     };
 
@@ -485,17 +486,21 @@ export function LiquifyCanvas({
     if (isFreezeTool) {
       if (!state.showFreezeMask) return;
       const canvas = event.currentTarget;
-      let off = freezeOverlayRef.current;
-      if (!off || off.width !== canvas.width || off.height !== canvas.height) {
-        off = document.createElement("canvas");
-        off.width = canvas.width;
-        off.height = canvas.height;
-        freezeOverlayRef.current = off;
+      let live = liveFreezeCanvasRef.current;
+      if (!live || live.width !== canvas.width || live.height !== canvas.height) {
+        live = document.createElement("canvas");
+        live.width = canvas.width;
+        live.height = canvas.height;
+        const initCtx = live.getContext("2d");
+        if (initCtx && freezeOverlayRef.current) {
+          initCtx.drawImage(freezeOverlayRef.current, 0, 0, live.width, live.height);
+        }
+        liveFreezeCanvasRef.current = live;
       }
-      const octx = off.getContext("2d");
-      if (octx) {
+      const lctx = live.getContext("2d");
+      if (lctx) {
         drawFreezeStroke(
-          octx,
+          lctx,
           {
             mode: state.mode === "freeze_erase" ? "erase" : "paint",
             size: state.radius,
@@ -513,7 +518,7 @@ export function LiquifyCanvas({
         if (hasUncommittedWarpRef.current && workBufferRef.current) {
           ctx.putImageData(workBufferRef.current, 0, 0);
         }
-        ctx.drawImage(off, 0, 0);
+        ctx.drawImage(live, 0, 0);
       }
     } else {
       const prevNorm = toFramedPointUnclamped(prevSrc, preview.source_size, framing);
@@ -534,6 +539,7 @@ export function LiquifyCanvas({
     activePointsRef.current = null;
     activePressuresRef.current = [];
     activePointerIdRef.current = null;
+    liveFreezeCanvasRef.current = null;
     try {
       if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
@@ -552,7 +558,7 @@ export function LiquifyCanvas({
           if (base) {
             workBufferRef.current = new ImageData(new Uint8ClampedArray(base.data), base.width, base.height);
           }
-          if (freezeOverlayRef.current) {
+          if (state.showFreezeMask && freezeOverlayRef.current) {
             ctx.drawImage(freezeOverlayRef.current, 0, 0);
           }
         }
@@ -594,6 +600,7 @@ export function LiquifyCanvas({
     activePointsRef.current = null;
     activePressuresRef.current = [];
     activePointerIdRef.current = null;
+    liveFreezeCanvasRef.current = null;
     hasUncommittedWarpRef.current = false;
     const canvas = canvasRef.current;
     const base = baseBufferRef.current;
@@ -624,6 +631,7 @@ export function LiquifyCanvas({
       activePointsRef.current = null;
       activePressuresRef.current = [];
       activePointerIdRef.current = null;
+      liveFreezeCanvasRef.current = null;
       hasUncommittedWarpRef.current = false;
     };
   }, []);

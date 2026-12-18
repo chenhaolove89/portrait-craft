@@ -1,7 +1,7 @@
 import { normalizeFraming } from "./framing";
 import { normalizeLocalLayers } from "./local";
 import { withoutManualEdits } from "./manualRepair";
-import { normalizeRetouchStrengths, presetVirtualLights, VALID_CATCHLIGHT_STYLES } from "./parameterRegistry";
+import { normalizeFaceRetouchOverrides, normalizeRetouchStrengths, presetVirtualLights, VALID_CATCHLIGHT_STYLES } from "./parameterRegistry";
 import type {
   ArtFrameSettings,
   ArtFrameStyle,
@@ -19,6 +19,7 @@ import type {
   EditSettings,
   ExportColorSpace,
   ExportFormat,
+  FaceEdit,
   FaceRetouchOverrides,
   FacialDetailSettings,
   FilenameTemplate,
@@ -29,6 +30,7 @@ import type {
   PresetConfig,
   RelightPreset,
   RelightSettings,
+  RepairStroke,
   RestoreMode,
   RestoreSettings,
   SourcePoint,
@@ -524,6 +526,84 @@ function normalizeFreezeStrokes(value: unknown): BrushStroke[] {
   }).slice(0, 64);
 }
 
+function normalizeRepairStrokes(value: unknown): RepairStroke[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): RepairStroke[] => {
+    const rec = record(item);
+    if (!rec || (rec.kind !== "heal" && rec.kind !== "clone")) return [];
+    if (!Array.isArray(rec.points) || rec.points.length < 1 || rec.points.length > 1024) return [];
+    const points = rec.points.filter(
+      (pt): pt is SourcePoint =>
+        Array.isArray(pt) &&
+        pt.length === 2 &&
+        typeof pt[0] === "number" &&
+        Number.isFinite(pt[0]) &&
+        pt[0] >= 0 &&
+        pt[0] <= 1 &&
+        typeof pt[1] === "number" &&
+        Number.isFinite(pt[1]) &&
+        pt[1] >= 0 &&
+        pt[1] <= 1,
+    );
+    if (!points.length || points.length !== rec.points.length) return [];
+    let source: SourcePoint | null = null;
+    if (
+      Array.isArray(rec.source) &&
+      rec.source.length === 2 &&
+      typeof rec.source[0] === "number" &&
+      Number.isFinite(rec.source[0]) &&
+      rec.source[0] >= 0 &&
+      rec.source[0] <= 1 &&
+      typeof rec.source[1] === "number" &&
+      Number.isFinite(rec.source[1]) &&
+      rec.source[1] >= 0 &&
+      rec.source[1] <= 1
+    ) {
+      source = [rec.source[0], rec.source[1]];
+    }
+    if (rec.kind === "clone" && !source) return [];
+    const size = typeof rec.size === "number" && Number.isFinite(rec.size)
+      ? Math.max(0.002, Math.min(0.5, rec.size))
+      : 0.08;
+    const feather = typeof rec.feather === "number" && Number.isFinite(rec.feather)
+      ? Math.max(0, Math.min(1, rec.feather))
+      : 0.5;
+    const flow = typeof rec.flow === "number" && Number.isFinite(rec.flow)
+      ? Math.max(0.001, Math.min(1, rec.flow))
+      : 0.7;
+    const engine = rec.engine === "ai" || rec.engine === "cv" ? rec.engine : "auto";
+    const pressures = normalizePressures(rec.pressures, points.length);
+    return [{
+      kind: rec.kind,
+      source,
+      engine,
+      size,
+      feather,
+      flow,
+      points: points.map((p): SourcePoint => [p[0], p[1]]),
+      ...(pressures ? { pressures } : {}),
+    }];
+  }).slice(0, 64);
+}
+
+function normalizeFaceEdits(value: unknown): FaceEdit[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<number>();
+  const result: FaceEdit[] = [];
+  for (const item of value) {
+    const rec = record(item);
+    if (!rec || typeof rec.face_index !== "number" || !Number.isInteger(rec.face_index)) continue;
+    if (rec.face_index < 0 || rec.face_index > 31 || seen.has(rec.face_index)) continue;
+    seen.add(rec.face_index);
+    result.push({
+      face_index: rec.face_index,
+      overrides: normalizeFaceRetouchOverrides(rec.overrides),
+    });
+    if (result.length >= 32) break;
+  }
+  return result;
+}
+
 function neutralColor(): ColorAdjustments {
   return {
     exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
@@ -981,17 +1061,21 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
   const normalizedExportQuality =
     typeof recipe.export_quality === "number" && Number.isFinite(recipe.export_quality)
       ? Math.round(Math.max(1, Math.min(100, recipe.export_quality)))
-      : undefined;
+      : 95;
   const normalizedExportMaxEdge =
     recipe.export_max_edge === null
       ? null
       : typeof recipe.export_max_edge === "number" && Number.isFinite(recipe.export_max_edge)
         ? Math.round(Math.max(160, Math.min(12000, recipe.export_max_edge)))
-        : undefined;
+        : null;
+  const normalizedTiffCompression: WorkbenchRecipe["tiff_compression"] =
+    recipe.tiff_compression === "lzw" || recipe.tiff_compression === "deflate"
+      ? recipe.tiff_compression
+      : "none";
   return {
     ...recipe,
     strength_overrides: normalizeRetouchStrengths(recipe.strength_overrides),
-    face_edits: Array.isArray(recipe.face_edits) ? recipe.face_edits : [],
+    face_edits: normalizeFaceEdits(recipe.face_edits),
     adjustments: {
       color: normalizeColor(rawAdj.color),
       color_grading: normalizeColorGrading(rawAdj.color_grading),
@@ -1024,10 +1108,10 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       ...(normalizedAiSkin !== undefined ? { ai_skin: normalizedAiSkin } : {}),
       ...(normalizedAiColor ? { ai_color: normalizedAiColor } : {}),
       ...(normalizedCleanupId !== undefined ? { cleanup_id: normalizedCleanupId } : {}),
-      repairs: Array.isArray(rawAdj.repairs) ? rawAdj.repairs : [],
+      repairs: normalizeRepairStrokes(rawAdj.repairs),
       mask_corrections: {
-        skin: Array.isArray(rawAdj.mask_corrections?.skin) ? rawAdj.mask_corrections.skin : [],
-        hairline: Array.isArray(rawAdj.mask_corrections?.hairline) ? rawAdj.mask_corrections.hairline : [],
+        skin: normalizeFreezeStrokes(rawAdj.mask_corrections?.skin),
+        hairline: normalizeFreezeStrokes(rawAdj.mask_corrections?.hairline),
         protect: normalizeFreezeStrokes(rawAdj.mask_corrections?.protect),
       },
       dodge_burn_strokes: normalizeDodgeBurnStrokes(rawAdj.dodge_burn_strokes),
@@ -1048,9 +1132,9 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       ? recipe.export_color_space
       : "srgb",
     preserve_exif: recipe.preserve_exif ?? true,
-    tiff_compression: recipe.tiff_compression ?? "none",
-    ...(normalizedExportQuality !== undefined ? { export_quality: normalizedExportQuality } : {}),
-    ...(normalizedExportMaxEdge !== undefined ? { export_max_edge: normalizedExportMaxEdge } : {}),
+    tiff_compression: normalizedTiffCompression,
+    export_quality: normalizedExportQuality,
+    export_max_edge: normalizedExportMaxEdge,
     webp_lossless: recipe.webp_lossless === true,
     color_match: (() => {
       const cm = record(recipe.color_match);

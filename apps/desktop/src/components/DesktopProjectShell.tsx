@@ -156,8 +156,9 @@ export function DesktopProjectShell({
       }
     };
   }, []);
+  const [nativeBackendSettled, setNativeBackendSettled] = useState(() => !isTauri());
   const hubDeepLink = useDeepLinkInstall({
-    enabled: !activeSession && !quickDraftMode.open,
+    enabled: nativeBackendSettled && !activeSession && !quickDraftMode.open,
     onInstalled: (preset) => {
       setPresetsV2((prev) => [preset, ...prev.filter((item) => item.id !== preset.id)]);
       showHubNotice(`已安装社区预设「${preset.name}」，进入任意项目即可在「风格预设」中套用。`);
@@ -344,21 +345,25 @@ export function DesktopProjectShell({
     initializedRef.current = true;
     void (async () => {
       if (isTauri()) {
-        const status = await getNativeBackendStatus();
-        const needsWait = Boolean(
-          status &&
-            (status.starting ||
-              ((status.auto_started || status.managed_running) && !status.reachable)),
-        );
-        if (needsWait) {
-          setEngineStarting(true);
-          setLoading(true);
-          setHubError(null);
-          await waitForNativeBackendReady({ timeoutMs: 90000 });
-          setEngineStarting(false);
+        try {
+          const status = await getNativeBackendStatus();
+          const needsWait = Boolean(
+            status &&
+              (status.starting ||
+                ((status.auto_started || status.managed_running) && !status.reachable)),
+          );
+          if (needsWait) {
+            setEngineStarting(true);
+            setLoading(true);
+            setHubError(null);
+            await waitForNativeBackendReady({ timeoutMs: 90000 });
+            setEngineStarting(false);
+          }
+          loadPresetsV2();
+          loadMobileP2pStatus();
+        } finally {
+          setNativeBackendSettled(true);
         }
-        loadPresetsV2();
-        loadMobileP2pStatus();
       }
 
       const loaded = await refreshProjects(false);
@@ -651,9 +656,24 @@ export function DesktopProjectShell({
       if (activeSession?.project.project_id === projectId) {
         await openProjectByRecord(res.project);
       }
+      return res;
     },
     [activeSession, flushPendingWorkspaceSave, openProjectByRecord],
   );
+
+  const handleProjectUpdated = useCallback((updated: ProjectSummary) => {
+    projectsSeqRef.current += 1;
+    setProjects((prev) => {
+      const exists = prev.some((p) => p.project_id === updated.project_id);
+      return exists
+        ? prev.map((p) => (p.project_id === updated.project_id ? updated : p))
+        : [updated, ...prev];
+    });
+    setActiveSession((cur) =>
+      cur && cur.project.project_id === updated.project_id ? { ...cur, project: updated } : cur,
+    );
+    setSettingsProject((cur) => (cur?.project_id === updated.project_id ? updated : cur));
+  }, []);
 
   const handleChangeStatus = useCallback(async (projectId: string, status: ProjectStatus) => {
     try {
@@ -745,6 +765,7 @@ export function DesktopProjectShell({
           onChangeProjectStatus={(st) =>
             void handleChangeStatus(activeSession.project.project_id, st).catch(() => {})
           }
+          onProjectUpdated={handleProjectUpdated}
         />
         {saveAlert}
         <ProjectSettingsDialog

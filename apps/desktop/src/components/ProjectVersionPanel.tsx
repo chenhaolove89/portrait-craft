@@ -20,6 +20,7 @@ interface ProjectVersionPanelProps {
   fallbackRecipe: WorkbenchRecipe;
   previewPath: string;
   onRestore: (result: ProjectRestoreResult) => Promise<void>;
+  onProjectUpdated?: (project: ProjectSummary) => void;
   onNotice: (message: string) => void;
 }
 
@@ -105,6 +106,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
         ...current.filter((project) => project.project_id !== created.project.project_id),
       ]);
       setSelectedId(created.project.project_id);
+      props.onProjectUpdated?.(created.project);
       const message = `已保存第 ${created.snapshot.version} 版，包含 ${created.snapshot.image_count} 张照片的配方与选片。`;
       setNotice(message);
       props.onNotice(message);
@@ -173,7 +175,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
       </select>}
       {activeProjectId && (
         <span className="project-version-active-label">
-          当前项目：{activeProjectName || selected?.project_name || "当前项目"}
+          当前项目：{selected?.project_name || activeProjectName || "当前项目"}
         </span>
       )}
       <button type="button" className="project-version-refresh" aria-label="刷新项目版本"

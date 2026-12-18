@@ -240,8 +240,16 @@ export function isRecipeUnretouched(recipe: WorkbenchRecipe): boolean {
   if ((adj.local_adjustments?.length ?? 0) > 0) return false;
   if (adj.ai_skin || adj.ai_color?.strength) return false;
   if (adj.cleanup_id || (adj.repairs?.length ?? 0) > 0) return false;
+  if (
+    (adj.mask_corrections?.skin?.length ?? 0) > 0 ||
+    (adj.mask_corrections?.hairline?.length ?? 0) > 0 ||
+    (adj.mask_corrections?.protect?.length ?? 0) > 0
+  ) {
+    return false;
+  }
   if ((adj.dodge_burn_strokes?.length ?? 0) > 0) return false;
   if ((adj.liquify_strokes?.length ?? 0) > 0) return false;
+  if ((adj.liquify_freeze_strokes?.length ?? 0) > 0) return false;
   if (
     adj.frequency_separation &&
     ((adj.frequency_separation.low_strokes?.length ?? 0) > 0 ||
@@ -1755,7 +1763,10 @@ export function computeSlotBaselineRecipe(
   if (!stack.portrait && !stack.scene) return fallbackDefault;
   let result = fallbackDefault;
   if (stack.portrait) {
-    result = resetScopesToNeutral(result, PORTRAIT_SCOPES);
+    result = resetScopesToNeutral(
+      result,
+      stack.scene ? PORTRAIT_SCOPES : [...PORTRAIT_SCOPES, ...SCENE_SCOPES],
+    );
     result = materializeSlotIntoRecipe(result, {
       ...stack.portrait,
       manualDelta: {},
@@ -1787,6 +1798,24 @@ export function reconcileManualEdit(
     : null;
   if (nextPortrait === stack.portrait && nextScene === stack.scene) return stack;
   return { portrait: nextPortrait, scene: nextScene };
+}
+
+/**
+ * Reconcile a preset stack across arbitrary recipe transitions (sync, paste, AI edit, undo).
+ * Detaches `stack.portrait` whenever `recipe.preset` changes so `childSafe` / preset base never desyncs.
+ */
+export function reconcileStackForRecipeChange(
+  prevRecipe: WorkbenchRecipe,
+  nextRecipe: WorkbenchRecipe,
+  stack: PresetStackState,
+): PresetStackState {
+  if (prevRecipe.preset !== nextRecipe.preset && stack.portrait) {
+    const nextScene = stack.scene
+      ? reconcileSlotManualEdit(prevRecipe, nextRecipe, stack.scene)
+      : null;
+    return { portrait: null, scene: nextScene };
+  }
+  return reconcileManualEdit(prevRecipe, nextRecipe, stack);
 }
 
 function isColorToneNonNeutral(color: ColorAdjustments): boolean {
@@ -1866,7 +1895,12 @@ export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
   const rel = adj.relight ?? defaultRelightSettings();
   const bd = adj.backdrop ?? defaultBackdropSettings();
   if (
-    (rel.preset !== "none" && rel.strength > EPSILON) ||
+    (rel.preset !== "none" && (
+      rel.strength > EPSILON ||
+      (rel.ambient_dim ?? 0) > EPSILON ||
+      rel.shadow_lift > EPSILON ||
+      Math.abs(rel.warmth) > EPSILON
+    )) ||
     bd.cleanup_strength > EPSILON ||
     (bd.edge_extend ?? 0) > EPSILON ||
     bd.replace_mode !== "none" ||

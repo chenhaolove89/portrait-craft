@@ -70,12 +70,32 @@ export function LocalGradientOverlay({
     const rawStart = toFramedPointUnclamped(activeLinear.start, preview.source_size, framing);
     const rawEnd = toFramedPointUnclamped(activeLinear.end, preview.source_size, framing);
     const rawMid: SourcePoint = [(rawStart[0] + rawEnd[0]) * 0.5, (rawStart[1] + rawEnd[1]) * 0.5];
+    const w1 = Math.max(1, preview.source_size[0] - 1);
+    const h1 = Math.max(1, preview.source_size[1] - 1);
+    const vxPx = (activeLinear.end[0] - activeLinear.start[0]) * w1;
+    const vyPx = (activeLinear.end[1] - activeLinear.start[1]) * h1;
+    let linearGradientTransform: string | null = null;
+    if (Math.hypot(vxPx, vyPx) > 1e-3) {
+      const perpSrc: SourcePoint = [
+        activeLinear.start[0] - vyPx / w1,
+        activeLinear.start[1] + vxPx / h1,
+      ];
+      const rawPerp = toFramedPointUnclamped(perpSrc, preview.source_size, framing);
+      const ax = (rawEnd[0] - rawStart[0]) * 100;
+      const ay = (rawEnd[1] - rawStart[1]) * 100;
+      const ix = (rawPerp[0] - rawStart[0]) * 100;
+      const iy = (rawPerp[1] - rawStart[1]) * 100;
+      if (Math.abs(ax * iy - ay * ix) > 1e-4) {
+        linearGradientTransform = `matrix(${ax} ${ay} ${ix} ${iy} ${rawStart[0] * 100} ${rawStart[1] * 100})`;
+      }
+    }
     return {
       rawStart,
       rawEnd,
       start: [clamp01(rawStart[0]), clamp01(rawStart[1])] as SourcePoint,
       end: [clamp01(rawEnd[0]), clamp01(rawEnd[1])] as SourcePoint,
       mid: [clamp01(rawMid[0]), clamp01(rawMid[1])] as SourcePoint,
+      linearGradientTransform,
     };
   }, [activeLinear, framing, preview.source_size]);
 
@@ -371,10 +391,11 @@ export function LocalGradientOverlay({
             <linearGradient
               id={`lin-${gradId}`}
               gradientUnits="userSpaceOnUse"
-              x1={linearFramed.rawStart[0] * 100}
-              y1={linearFramed.rawStart[1] * 100}
-              x2={linearFramed.rawEnd[0] * 100}
-              y2={linearFramed.rawEnd[1] * 100}
+              x1={linearFramed.linearGradientTransform ? 0 : linearFramed.rawStart[0] * 100}
+              y1={linearFramed.linearGradientTransform ? 0 : linearFramed.rawStart[1] * 100}
+              x2={linearFramed.linearGradientTransform ? 1 : linearFramed.rawEnd[0] * 100}
+              y2={linearFramed.linearGradientTransform ? 0 : linearFramed.rawEnd[1] * 100}
+              gradientTransform={linearFramed.linearGradientTransform ?? undefined}
             >
               <stop offset="0%" stopColor={stop0} />
               <stop offset="50%" stopColor="rgba(214, 184, 141, 0.16)" />

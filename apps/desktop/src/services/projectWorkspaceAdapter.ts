@@ -163,14 +163,42 @@ export function projectWorkspaceToAppInitialState(
         ? Math.trunc(rawHistory.index)
         : sanitizedEntries.length - 1;
       const clampedIndex = Math.max(0, Math.min(rawIdx, sanitizedEntries.length - 1));
-      histories[photo.source_path] = {
-        ...(rawHistory?.initial_edited === true ? { initial_edited: true } : {}),
-        entries: sanitizedEntries,
-        index: clampedIndex,
-        updated_at: typeof rawHistory?.updated_at === "string" && rawHistory.updated_at
+      const historyUpdatedAt =
+        typeof rawHistory?.updated_at === "string" && rawHistory.updated_at
           ? rawHistory.updated_at
-          : (sanitizedEntries[sanitizedEntries.length - 1]?.created_at || photo.updated_at || ws.updated_at),
-      };
+          : (sanitizedEntries[sanitizedEntries.length - 1]?.created_at || photo.updated_at || ws.updated_at);
+      const mobileSyncedMs = Date.parse(photo.mobile_synced_at ?? "");
+      const historyUpdatedMs = Date.parse(historyUpdatedAt ?? "");
+      const currentEntry = sanitizedEntries[clampedIndex];
+      const mobileHasNewerDiff =
+        Number.isFinite(mobileSyncedMs) &&
+        (!Number.isFinite(historyUpdatedMs) || mobileSyncedMs > historyUpdatedMs) &&
+        (JSON.stringify(coercedRecipe) !== JSON.stringify(currentEntry?.recipe) ||
+          JSON.stringify(photo.preset_stack ?? null) !== JSON.stringify(currentEntry?.preset_stack ?? null));
+      if (mobileHasNewerDiff && photo.mobile_synced_at) {
+        const syncedEntry = {
+          id: `mobile_sync_${photo.filename || "photo"}_${sanitizedEntries.length}`,
+          label: "手机同步更新",
+          created_at: photo.mobile_synced_at,
+          recipe: coercedRecipe,
+          virtual_copy_id: currentEntry?.virtual_copy_id ?? "master",
+          ...(photo.preset_stack ? { preset_stack: photo.preset_stack } : {}),
+        };
+        const mergedEntries = [...sanitizedEntries, syncedEntry];
+        histories[photo.source_path] = {
+          ...(rawHistory?.initial_edited === true ? { initial_edited: true } : {}),
+          entries: mergedEntries,
+          index: mergedEntries.length - 1,
+          updated_at: photo.mobile_synced_at,
+        };
+      } else {
+        histories[photo.source_path] = {
+          ...(rawHistory?.initial_edited === true ? { initial_edited: true } : {}),
+          entries: sanitizedEntries,
+          index: clampedIndex,
+          updated_at: historyUpdatedAt,
+        };
+      }
     } else if (
       photo.origin === "mobile_upload" ||
       photo.preset_stack ||
@@ -215,9 +243,11 @@ export function projectWorkspaceToAppInitialState(
   const selectedEntry = selectedPath && histories[selectedPath]
     ? histories[selectedPath].entries[histories[selectedPath].index]
     : undefined;
-  const activeRecipe = ws.active_recipe
-    ? ensureChildSafeIfStacked(coercePhotoRecipe(ws.active_recipe, fallback), selectedEntry?.preset_stack)
-    : selectedEntry?.recipe ?? fallback;
+  const activeRecipe = selectedEntry
+    ? selectedEntry.recipe
+    : ws.active_recipe
+      ? ensureChildSafeIfStacked(coercePhotoRecipe(ws.active_recipe, fallback), undefined)
+      : fallback;
 
   return {
     workspace: {

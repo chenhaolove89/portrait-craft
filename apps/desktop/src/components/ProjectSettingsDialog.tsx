@@ -6,6 +6,7 @@ import {
   PROJECT_STATUS_META,
   PROJECT_STATUS_ORDER,
   type ProjectRelinkRequest,
+  type ProjectRelinkResult,
   type ProjectStatus,
   type ProjectSummary,
   type ProjectUpdateRequest,
@@ -19,7 +20,7 @@ export interface ProjectSettingsDialogProps {
   presetsV2: PresetV2[];
   onClose: () => void;
   onSave: (projectId: string, payload: ProjectUpdateRequest) => Promise<void>;
-  onRelink?: (projectId: string, payload: ProjectRelinkRequest) => Promise<void>;
+  onRelink?: (projectId: string, payload: ProjectRelinkRequest) => Promise<ProjectRelinkResult | void>;
 }
 
 export function ProjectSettingsDialog({
@@ -134,11 +135,19 @@ export function ProjectSettingsDialog({
     setErrorText(null);
     setRelinkNotice(null);
     try {
-      await onRelink(project.project_id, {
+      const res = await onRelink(project.project_id, {
         old_prefix: oldPrefix.trim(),
         new_dir: newDir.trim(),
       });
-      setRelinkNotice("原片目录已重新定位，离线照片已恢复。");
+      if (res && res.relinked_count === 0) {
+        setErrorText("未匹配到任何可恢复的原片，请检查原目录前缀与新目录位置。");
+      } else if (res && res.still_missing_count > 0) {
+        setRelinkNotice(
+          `已重新定位 ${res.relinked_count} 张原片，仍有 ${res.still_missing_count} 张处于离线状态。`,
+        );
+      } else {
+        setRelinkNotice("原片目录已重新定位，离线照片已恢复。");
+      }
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {

@@ -530,40 +530,6 @@ export function buildBurstEyeMatrix<T extends { path: string; filename: string }
   };
 }
 
-function makeManualAnalysisPlaceholder(path: string, groupId: string, rank: number, isBest: boolean): PhotoCullAnalysis {
-  return {
-    path,
-    filename: path.split(/[\\/]/).pop() ?? path,
-    is_raw: false,
-    width: 0,
-    height: 0,
-    captured_at: null,
-    overall_score: isBest ? 100 : 75,
-    eye_open_score: 0,
-    focus_score: 0,
-    expression_score: 0,
-    exposure_composition_score: 0,
-    face_count: 0,
-    closed_eye_faces: [],
-    blurry_eye_faces: [],
-    awkward_mouth_faces: [],
-    has_closed_eye: false,
-    has_blurry_eye: false,
-    has_awkward_mouth: false,
-    manual_best: isBest,
-    burst_group_id: groupId,
-    burst_rank: rank,
-    burst_role: isBest ? "recommended_best" : "backup",
-    recommended_flag: isBest ? "keep" : "none",
-    recommended_rating: isBest ? 5 : 3,
-    recommendation_reason: isBest ? "人工已设为组内最佳" : "人工连拍组成员",
-    tags: isBest ? ["人工最佳"] : [],
-    faces: [],
-    cached: false,
-    duration_ms: 0,
-  };
-}
-
 function pickBestPhotoPath(
   photoPaths: readonly string[],
   aiByPath: Record<string, PhotoCullAnalysis>,
@@ -661,8 +627,8 @@ export function buildEffectiveCullView(
       const rank = idx + 1;
       const existing = nextAiByPath[p];
       if (!existing) {
-        if (isManualBest || needsChampionReconcile) {
-          nextAiByPath[p] = makeManualAnalysisPlaceholder(p, group.group_id, rank, p === bestPath);
+        if (p !== bestPath) {
+          backupPaths.push(p);
         }
         return;
       }
@@ -800,8 +766,12 @@ export function mergePathsIntoBurstGroup(
   }
 
   const bestCandidate = pickBestPhotoPath(orderedSelected, aiByPath);
-  const avgScore = orderedSelected.reduce((acc, p) => acc + (aiByPath[p]?.overall_score ?? 75), 0)
-    / orderedSelected.length;
+  const scoredSelected = orderedSelected
+    .map((p) => aiByPath[p]?.overall_score)
+    .filter((s): s is number => typeof s === "number" && Number.isFinite(s));
+  const avgScore = scoredSelected.length > 0
+    ? scoredSelected.reduce((acc, s) => acc + s, 0) / scoredSelected.length
+    : 0;
   const newGroup: BurstGroup = {
     group_id: `manual_burst_${Date.now().toString(36)}`,
     label: `手工连拍组 #${remainingGroups.length + 1}`,
@@ -852,7 +822,7 @@ export function splitPathFromBurstGroup(
       backup_paths: [],
       reject_paths: [],
       reason: "人工从连拍组拆分为独立照片",
-      avg_score: aiByPath[targetPath]?.overall_score ?? 75,
+      avg_score: aiByPath[targetPath]?.overall_score ?? 0,
       is_burst: false,
     });
   }

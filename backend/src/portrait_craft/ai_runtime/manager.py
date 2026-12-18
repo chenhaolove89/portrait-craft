@@ -1513,6 +1513,10 @@ class ModelManager:
     ) -> DownloadProgress:
         """Schedule an asynchronous download task if not already running."""
         spec = self._validate_model_id(model_id, enforce_commercial=self._config.commercial_only)
+        if spec.runtime == "cloud_slot" and self.snapshot.effective_tier not in ("cloud_studio", "cloud_flagship"):
+            raise ModelSecurityError(
+                f"Model {model_id!r} runs only on Cloud GPU tiers (cloud_studio/cloud_flagship) and cannot be downloaded locally."
+            )
         total_expected = spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
         target = self.resolve_model_path(spec)
         part_path = target.with_suffix(target.suffix + ".part")

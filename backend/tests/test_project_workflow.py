@@ -481,3 +481,108 @@ def test_hub_project_first_snapshot_output_dir_sync_and_child_safe_default(tmp_p
         assert snap.status_code == 201, snap.text
         assert snap.json()["snapshot"]["version"] == 1
 
+
+def test_mobile_resync_appends_history_and_blocks_cloud_slot_local_download(tmp_path: Path) -> None:
+    client, workspace, exports, headers = _setup(tmp_path)
+    img_bytes = _make_jpeg_bytes((205, 168, 150))
+
+    with client:
+        # 1. Create a desktop project, ingest mobile photo v1, simulate desktop saving history, then re-sync mobile v2
+        created = client.post(
+            "/projects",
+            headers=headers,
+            json={"project_name": "移动二次同步历史保护", "output_dir": str(exports)},
+        )
+        assert created.status_code == 201, created.text
+        pid = created.json()["project_id"]
+
+        b64_img = __import__("base64").b64encode(img_bytes).decode("ascii")
+        upload = client.post(
+            "/api/remote/upload",
+            headers=headers,
+            json={"filename": "phone_01.jpg", "data_b64": b64_img},
+        )
+        assert upload.status_code == 200, upload.text
+        uploaded_staged_path = upload.json()["staged_path"]
+
+        v1 = client.post(
+            f"/api/remote/projects/{pid}/ingest",
+            headers=headers,
+            json={
+                "staged_path": uploaded_staged_path,
+                "filename": "phone_01.jpg",
+                "mobile_photo_id": "mob-1",
+                "preset": "natural_family",
+                "adjustments": {"color": {"exposure": 0.15}},
+            },
+        )
+        assert v1.status_code == 200, v1.text
+        staged_path = v1.json()["staged_path"]
+
+        # Simulate desktop opening & auto-saving initial 1-entry history at t1
+        ws_after_v1 = client.get(f"/projects/{pid}/workspace", headers=headers).json()
+        p_entry = ws_after_v1["photos"][staged_path]
+        saved = client.put(
+            f"/projects/{pid}/workspace",
+            headers=headers,
+            json={
+                "input_dir": ws_after_v1["input_dir"],
+                "source_dirs": ws_after_v1["source_dirs"],
+                "output_dir": ws_after_v1["output_dir"],
+                "compute_mode": ws_after_v1["compute_mode"],
+                "selected_path": staged_path,
+                "import_scope": ws_after_v1["import_scope"],
+                "active_recipe": p_entry["recipe"],
+                "photos": {
+                    staged_path: {
+                        **p_entry,
+                        "history": {
+                            "entries": [
+                                {
+                                    "id": "init_v1",
+                                    "label": "手机同步初始配方",
+                                    "created_at": p_entry["updated_at"],
+                                    "recipe": p_entry["recipe"],
+                                }
+                            ],
+                            "index": 0,
+                            "updated_at": p_entry["updated_at"],
+                        },
+                    }
+                },
+            },
+        )
+        assert saved.status_code == 200, saved.text
+
+        # Mobile pushes newer edit v2 (exposure=0.7) with future updated_at
+        v2 = client.post(
+            f"/api/remote/projects/{pid}/ingest",
+            headers=headers,
+            json={
+                "staged_path": uploaded_staged_path,
+                "filename": "phone_01.jpg",
+                "mobile_photo_id": "mob-1",
+                "preset": "natural_family",
+                "adjustments": {"color": {"exposure": 0.7}},
+                "updated_at": "2099-01-01T00:00:00+00:00",
+            },
+        )
+        assert v2.status_code == 200, v2.text
+        ws_after_v2 = client.get(f"/projects/{pid}/workspace", headers=headers).json()
+        p2 = ws_after_v2["photos"][staged_path]
+        assert p2["history"] is not None
+        assert len(p2["history"]["entries"]) == 2
+        assert p2["history"]["index"] == 1
+        assert p2["history"]["entries"][1]["label"] == "手机同步更新"
+        assert p2["history"]["entries"][1]["recipe"]["adjustments"]["color"]["exposure"] == 0.7
+        assert ws_after_v2["active_recipe"]["adjustments"]["color"]["exposure"] == 0.7
+
+        # 2. Local tier must reject downloading cloud_slot-only model weights
+        dl = client.post(
+            "/api/models/download",
+            headers=headers,
+            json={"model_id": "gemma-4-e4b-q4km"},
+        )
+        assert dl.status_code == 422, dl.text
+
+
