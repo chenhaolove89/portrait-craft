@@ -169,6 +169,8 @@ export function PresetMigrationDialog({
   const backdropPointerDownRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
+  const pairSeqRef = useRef(0);
+  const panelSeqRef = useRef(0);
   const isSaving = haldBusy || lutDecomposeBusy || pairSaving || panelSaving;
   const isSavingRef = useRef(isSaving);
   isSavingRef.current = isSaving;
@@ -182,7 +184,11 @@ export function PresetMigrationDialog({
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      pairSeqRef.current += 1;
+      panelSeqRef.current += 1;
+      return;
+    }
     let alive = true;
     listLutAssets()
       .then((assets) => {
@@ -207,6 +213,8 @@ export function PresetMigrationDialog({
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
       alive = false;
+      pairSeqRef.current += 1;
+      panelSeqRef.current += 1;
       window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
@@ -343,7 +351,8 @@ export function PresetMigrationDialog({
   }
 
   async function handleRunPairInfer() {
-    if (!beforeFile || !afterFile) return;
+    if (!beforeFile || !afterFile || pairBusy) return;
+    const seq = ++pairSeqRef.current;
     setPairBusy(true);
     setPairError("");
     setToast("");
@@ -356,12 +365,14 @@ export function PresetMigrationDialog({
         namePrefix: pairNamePrefix.trim() || "像素蛋糕反推",
         save: false,
       });
+      if (pairSeqRef.current !== seq || !openRef.current) return;
       setPairResult(res);
       setToast("已完成双图样片反推分析，请核对测量参数后试看或入库。");
     } catch (problem) {
+      if (pairSeqRef.current !== seq || !openRef.current) return;
       setPairError(problem instanceof Error ? problem.message : "双图反推失败，请确认上传了两张有效图片。");
     } finally {
-      setPairBusy(false);
+      if (pairSeqRef.current === seq) setPairBusy(false);
     }
   }
 
@@ -408,7 +419,8 @@ export function PresetMigrationDialog({
   }
 
   async function handleParsePanel() {
-    if (!panelScreenshot && !panelRecipeText.trim()) return;
+    if ((!panelScreenshot && !panelRecipeText.trim()) || panelBusy) return;
+    const seq = ++panelSeqRef.current;
     setPanelBusy(true);
     setPanelError("");
     setToast("");
@@ -421,14 +433,16 @@ export function PresetMigrationDialog({
         presetName: panelPresetName.trim() || "商业软件参数迁移",
         save: false,
       });
+      if (panelSeqRef.current !== seq || !openRef.current) return;
       setPanelResult(res);
       if (res.mapped_rows.length) {
         setToast(`已匹配 ${res.mapped_rows.length} 项真实滑块参数，请核对下方对照表后确认入库。`);
       }
     } catch (problem) {
+      if (panelSeqRef.current !== seq || !openRef.current) return;
       setPanelError(problem instanceof Error ? problem.message : "参数解析失败。");
     } finally {
-      setPanelBusy(false);
+      if (panelSeqRef.current === seq) setPanelBusy(false);
     }
   }
 
@@ -761,6 +775,7 @@ export function PresetMigrationDialog({
                       onChange={(event) => {
                         const file = event.target.files?.[0] || null;
                         event.currentTarget.value = "";
+                        pairSeqRef.current += 1;
                         setBeforeFile(file);
                         setPairResult(null);
                         setPairError("");
@@ -769,6 +784,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="migration-pair-drop"
+                      disabled={pairBusy}
                       onClick={() => beforeInputRef.current?.click()}
                     >
                       {beforePreviewUrl ? (
@@ -789,6 +805,7 @@ export function PresetMigrationDialog({
                       onChange={(event) => {
                         const file = event.target.files?.[0] || null;
                         event.currentTarget.value = "";
+                        pairSeqRef.current += 1;
                         setAfterFile(file);
                         setPairResult(null);
                         setPairError("");
@@ -797,6 +814,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="migration-pair-drop"
+                      disabled={pairBusy}
                       onClick={() => afterInputRef.current?.click()}
                     >
                       {afterPreviewUrl ? (
@@ -817,6 +835,7 @@ export function PresetMigrationDialog({
                         aria-label="双图反推预设名称前缀"
                         value={pairNamePrefix}
                         maxLength={40}
+                        disabled={pairBusy}
                         onChange={(event) => setPairNamePrefix(event.target.value)}
                       />
                     </label>
@@ -825,7 +844,12 @@ export function PresetMigrationDialog({
                       <select
                         aria-label="双图反推目标模式"
                         value={pairMode}
-                        onChange={(event) => setPairMode(event.target.value as PairInferMode)}
+                        disabled={pairBusy}
+                        onChange={(event) => {
+                          pairSeqRef.current += 1;
+                          setPairMode(event.target.value as PairInferMode);
+                          setPairResult(null);
+                        }}
                       >
                         <option value="both">人物预设 + 场景色彩（双反推）</option>
                         <option value="portrait">仅反推人物预设（磨皮/美白/美型）</option>
@@ -838,7 +862,12 @@ export function PresetMigrationDialog({
                     <input
                       type="checkbox"
                       checked={pairChildSafe}
-                      onChange={(event) => setPairChildSafe(event.target.checked)}
+                      disabled={pairBusy}
+                      onChange={(event) => {
+                        pairSeqRef.current += 1;
+                        setPairChildSafe(event.target.checked);
+                        setPairResult(null);
+                      }}
                     />
                     <ShieldCheck size={13} aria-hidden="true" />
                     <span>启用护童锁（严格禁用瘦脸/大眼/液化，并限制磨皮与美白上限）</span>
@@ -1037,7 +1066,12 @@ export function PresetMigrationDialog({
                       aria-label="商业软件参数配方文本"
                       rows={5}
                       value={panelRecipeText}
-                      onChange={(event) => setPanelRecipeText(event.target.value)}
+                      disabled={panelBusy}
+                      onChange={(event) => {
+                        panelSeqRef.current += 1;
+                        setPanelRecipeText(event.target.value);
+                        setPanelResult(null);
+                      }}
                       placeholder={"中性灰磨皮 55\n肤色美白 50\n祛黑眼圈 45\n瘦脸 25"}
                     />
                   </label>
@@ -1051,13 +1085,16 @@ export function PresetMigrationDialog({
                       onChange={(event) => {
                         const file = event.target.files?.[0] || null;
                         event.currentTarget.value = "";
+                        panelSeqRef.current += 1;
                         setPanelScreenshot(file);
+                        setPanelResult(null);
                         setPanelError("");
                       }}
                     />
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
+                      disabled={panelBusy}
                       onClick={() => panelInputRef.current?.click()}
                     >
                       <Upload size={12} aria-hidden="true" />
@@ -1067,9 +1104,12 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="link-btn"
+                        disabled={panelBusy}
                         onClick={() => {
                           if (panelInputRef.current) panelInputRef.current.value = "";
+                          panelSeqRef.current += 1;
                           setPanelScreenshot(null);
+                          setPanelResult(null);
                         }}
                       >
                         清除截图
@@ -1081,7 +1121,12 @@ export function PresetMigrationDialog({
                     <input
                       type="checkbox"
                       checked={panelChildSafe}
-                      onChange={(event) => setPanelChildSafe(event.target.checked)}
+                      disabled={panelBusy}
+                      onChange={(event) => {
+                        panelSeqRef.current += 1;
+                        setPanelChildSafe(event.target.checked);
+                        setPanelResult(null);
+                      }}
                     />
                     <ShieldCheck size={13} aria-hidden="true" />
                     <span>启用护童锁（自动过滤瘦脸/美型并钳制磨皮与美白上限）</span>

@@ -26,11 +26,14 @@ export function buildBatchItemsFromImages(
   recipe: WorkbenchRecipe,
 ): DeliveryItem[] {
   const sharedRecipe = structuredClone(recipeForNewPhoto(recipe));
+  if (sharedRecipe.filename_template) {
+    sharedRecipe.filename_template = sanitizeFilenameTemplate(sharedRecipe.filename_template);
+  }
   return images.map((image) => {
     const entry = getCulling(culling, image.path);
     return {
       input_path: image.path,
-      recipe: sharedRecipe,
+      recipe: structuredClone(sharedRecipe),
       rating: entry.rating,
       flag: entry.flag,
     };

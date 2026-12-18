@@ -22,6 +22,7 @@ export function useWorkbenchPersistence(params: {
   onPersistProjectWorkspace?: (payload: ProjectWorkspaceUpdateRequest) => void;
   inputDir: string;
   outputDir: string;
+  recursive: boolean;
   computeMode: ComputeMode;
   previewSource: string;
   importScope: ImportScope;
@@ -42,6 +43,7 @@ export function useWorkbenchPersistence(params: {
     onPersistProjectWorkspace,
     inputDir,
     outputDir,
+    recursive,
     computeMode,
     previewSource,
     importScope,
@@ -87,6 +89,7 @@ export function useWorkbenchPersistence(params: {
       version: 1,
       input_dir: inputDir,
       output_dir: outputDir,
+      ...(recursive ? { recursive: true } : {}),
       compute_mode: computeMode,
       preview_path: previewSource,
       import_scope: importScope,
@@ -128,6 +131,7 @@ export function useWorkbenchPersistence(params: {
     persistenceTrimShown,
     previewSource,
     recipe,
+    recursive,
     setEditorFeedback,
     workspaceError,
   ]);

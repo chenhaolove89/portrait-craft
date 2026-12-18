@@ -323,7 +323,16 @@ export function PresetStackPanel({
 
   const busy = saving || importing || rescanning || mutating;
   const busyRef = useRef(false);
-  busyRef.current = busy;
+  const acquireBusy = (setter: (value: boolean) => void): boolean => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    setter(true);
+    return true;
+  };
+  const releaseBusy = (setter: (value: boolean) => void): void => {
+    busyRef.current = false;
+    setter(false);
+  };
 
   const countsByKind = useMemo(() => {
     const counts: Record<PresetKind, number> = { portrait: 0, scene: 0, combo: 0, modifier: 0 };
@@ -477,10 +486,8 @@ export function PresetStackPanel({
   }
 
   async function saveNewPreset() {
-    if (busyRef.current) return;
     const title = saveName.trim();
-    if (!title || !saveScopes.length) return;
-    setSaving(true);
+    if (!title || !saveScopes.length || !acquireBusy(setSaving)) return;
     setError("");
     setStatus("");
     try {
@@ -585,13 +592,12 @@ export function PresetStackPanel({
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "保存开放预设失败。");
     } finally {
-      setSaving(false);
+      releaseBusy(setSaving);
     }
   }
 
   async function importFiles(files: File[]) {
-    if (busyRef.current) return;
-    setImporting(true);
+    if (!acquireBusy(setImporting)) return;
     setError("");
     setStatus("");
     setLastImportResult(null);
@@ -822,15 +828,14 @@ export function PresetStackPanel({
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "商业预设导入失败。");
     } finally {
-      setImporting(false);
+      releaseBusy(setImporting);
       if (fileInputRef.current) fileInputRef.current.value = "";
       if (folderInputRef.current) folderInputRef.current.value = "";
     }
   }
 
   async function handleRescan() {
-    if (busyRef.current) return;
-    setRescanning(true);
+    if (!acquireBusy(setRescanning)) return;
     setError("");
     setStatus("");
     try {
@@ -840,7 +845,7 @@ export function PresetStackPanel({
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "扫描本地预设目录失败。");
     } finally {
-      setRescanning(false);
+      releaseBusy(setRescanning);
     }
   }
 
@@ -856,8 +861,7 @@ export function PresetStackPanel({
   }
 
   async function downloadPack(ids: string[], packTitle: string) {
-    if (!ids.length || busyRef.current) return;
-    setMutating(true);
+    if (!ids.length || !acquireBusy(setMutating)) return;
     setError("");
     try {
       const blob = await exportPresetPackV2(ids, packTitle);
@@ -871,27 +875,25 @@ export function PresetStackPanel({
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "打包导出失败。");
     } finally {
-      setMutating(false);
+      releaseBusy(setMutating);
     }
   }
 
   async function handleToggleFavorite(item: PresetV2) {
-    if (item.builtin || busyRef.current) return;
-    setMutating(true);
+    if (item.builtin || !acquireBusy(setMutating)) return;
     try {
       const updated = await updatePresetV2(item.id, { favorite: !item.favorite });
       onPresetsChanged(presetsV2Ref.current.map((entry) => (entry.id === item.id ? updated : entry)));
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "更新收藏状态失败。");
     } finally {
-      setMutating(false);
+      releaseBusy(setMutating);
     }
   }
 
   async function handleRename(item: PresetV2) {
     const nextName = renameText.trim();
-    if (!nextName || item.builtin || busyRef.current) return;
-    setMutating(true);
+    if (!nextName || item.builtin || !acquireBusy(setMutating)) return;
     setError("");
     try {
       const updated = await updatePresetV2(item.id, { name: nextName });
@@ -902,13 +904,12 @@ export function PresetStackPanel({
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "重命名失败。");
     } finally {
-      setMutating(false);
+      releaseBusy(setMutating);
     }
   }
 
   async function handleDuplicate(item: PresetV2) {
-    if (busyRef.current) return;
-    setMutating(true);
+    if (!acquireBusy(setMutating)) return;
     setError("");
     setStatus("");
     try {
@@ -936,13 +937,12 @@ export function PresetStackPanel({
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "复制预设失败。");
     } finally {
-      setMutating(false);
+      releaseBusy(setMutating);
     }
   }
 
   async function handleDelete(item: PresetV2) {
-    if (busyRef.current) return;
-    setMutating(true);
+    if (!acquireBusy(setMutating)) return;
     try {
       await deletePresetV2(item.id);
       onPresetsChanged(presetsV2Ref.current.filter((entry) => entry.id !== item.id));
@@ -951,13 +951,12 @@ export function PresetStackPanel({
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "删除预设失败。");
     } finally {
-      setMutating(false);
+      releaseBusy(setMutating);
     }
   }
 
   async function handleShareToCommunity(item: PresetV2) {
-    if (busyRef.current) return;
-    setMutating(true);
+    if (!acquireBusy(setMutating)) return;
     setError("");
     setStatus("");
     try {
@@ -988,14 +987,13 @@ export function PresetStackPanel({
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "生成社区脱敏分享码失败。");
     } finally {
-      setMutating(false);
+      releaseBusy(setMutating);
     }
   }
 
   async function handleImportShareCode() {
     const raw = shareCodeText.trim();
-    if (!raw || busyRef.current) return;
-    setImporting(true);
+    if (!raw || !acquireBusy(setImporting)) return;
     setError("");
     setStatus("");
     try {
@@ -1064,7 +1062,7 @@ export function PresetStackPanel({
         setError(problem instanceof Error ? problem.message : "分享码无效或校验失败。");
       }
     } finally {
-      setImporting(false);
+      releaseBusy(setImporting);
     }
   }
 
@@ -1331,17 +1329,23 @@ export function PresetStackPanel({
                 {!isCollapsed && (
                   <div className="preset-group-rows">
                     {groupItems.map((item) => {
+                      let isComboCurrent = false;
+                      if (item.kind === "combo") {
+                        const hasPortraitScope = item.scopes.some((sc) => sc.startsWith("portrait."));
+                        const hasSceneScope = item.scopes.some((sc) => sc.startsWith("scene."));
+                        const expectedPortraitId =
+                          item.combo_refs?.portrait_id ?? (hasPortraitScope ? item.id : null);
+                        const expectedSceneId =
+                          item.combo_refs?.scene_id ?? (hasSceneScope ? item.id : null);
+                        isComboCurrent =
+                          (expectedPortraitId !== null || expectedSceneId !== null) &&
+                          (expectedPortraitId === null || stack.portrait?.presetId === expectedPortraitId) &&
+                          (expectedSceneId === null || stack.scene?.presetId === expectedSceneId);
+                      }
                       const isCurrent =
                         (item.kind === "portrait" && stack.portrait?.presetId === item.id) ||
                         (item.kind === "scene" && stack.scene?.presetId === item.id) ||
-                        (item.kind === "combo" &&
-                          (item.combo_refs && (item.combo_refs.portrait_id || item.combo_refs.scene_id)
-                            ? (!item.combo_refs.portrait_id ||
-                                item.combo_refs.portrait_id === stack.portrait?.presetId) &&
-                              (!item.combo_refs.scene_id ||
-                                item.combo_refs.scene_id === stack.scene?.presetId)
-                            : stack.portrait?.presetId === item.id ||
-                              stack.scene?.presetId === item.id));
+                        isComboCurrent;
                       const originBadge = ORIGIN_BADGES[item.origin.source];
                       const isInlineEditing = !item.builtin && (deleteId === item.id || renameId === item.id);
 
@@ -1359,18 +1363,19 @@ export function PresetStackPanel({
                                 aria-label="重命名预设"
                                 value={renameText}
                                 maxLength={60}
+                                disabled={busy}
                                 onChange={(event) => setRenameText(event.target.value)}
                               />
-                              <button type="submit" className="link-btn" disabled={!renameText.trim()}>存</button>
-                              <button type="button" className="link-btn" onClick={() => setRenameId("")}>×</button>
+                              <button type="submit" className="link-btn" disabled={busy || !renameText.trim()}>存</button>
+                              <button type="button" className="link-btn" disabled={busy} onClick={() => setRenameId("")}>×</button>
                             </form>
                           ) : !item.builtin && deleteId === item.id ? (
                             <div className="preset-list-confirm">
                               <span className="preset-list-name">删除「{item.name}」？</span>
-                              <button type="button" className="link-btn text-warn" onClick={() => void handleDelete(item)}>
+                              <button type="button" className="link-btn text-warn" disabled={busy} onClick={() => void handleDelete(item)}>
                                 确认删
                               </button>
-                              <button type="button" className="link-btn" onClick={() => setDeleteId("")}>
+                              <button type="button" className="link-btn" disabled={busy} onClick={() => setDeleteId("")}>
                                 取消
                               </button>
                             </div>
@@ -1398,6 +1403,7 @@ export function PresetStackPanel({
                                       type="button"
                                       className={`preset-v2-mini-btn ${item.favorite ? "active is-pinned" : ""}`}
                                       title={item.favorite ? "取消收藏" : "收藏"}
+                                      disabled={busy}
                                       onClick={() => void handleToggleFavorite(item)}
                                     >
                                       <Star size={11} fill={item.favorite ? "currentColor" : "none"} />
@@ -1408,6 +1414,7 @@ export function PresetStackPanel({
                                       type="button"
                                       className="preset-v2-mini-btn"
                                       title="重命名预设"
+                                      disabled={busy}
                                       onClick={() => {
                                         setDeleteId("");
                                         setRenameId(item.id);
@@ -1421,6 +1428,7 @@ export function PresetStackPanel({
                                     type="button"
                                     className="preset-v2-mini-btn"
                                     title={item.builtin ? "复制内置预设为可编辑副本" : "复制预设"}
+                                    disabled={busy}
                                     onClick={() => void handleDuplicate(item)}
                                   >
                                     <Copy size={11} />
@@ -1438,6 +1446,7 @@ export function PresetStackPanel({
                                       type="button"
                                       className="preset-v2-mini-btn"
                                       title="一键脱敏分享到社区广场"
+                                      disabled={busy}
                                       onClick={() => void handleShareToCommunity(item)}
                                     >
                                       <Share2 size={11} />
@@ -1448,6 +1457,7 @@ export function PresetStackPanel({
                                       type="button"
                                       className="preset-v2-mini-btn"
                                       title="删除本地预设"
+                                      disabled={busy}
                                       onClick={() => {
                                         setRenameId("");
                                         setDeleteId(item.id);
@@ -1706,12 +1716,11 @@ export function PresetStackPanel({
         onCancelTrial={community?.onCancelTrial}
         onPresetsImported={(created, applyImmediately) => {
           if (!created.length) return;
-          const existingIds = new Set(presetsV2.map((item) => item.id));
-          const merged = [
-            ...presetsV2,
-            ...created.filter((item) => !existingIds.has(item.id)),
-          ];
-          onPresetsChanged(merged);
+          const byId = new Map(presetsV2Ref.current.map((item) => [item.id, item]));
+          for (const item of created) {
+            byId.set(item.id, item);
+          }
+          onPresetsChanged([...byId.values()]);
           const last = created[created.length - 1];
           if (last) {
             switchTab(last.kind);

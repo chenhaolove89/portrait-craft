@@ -2,6 +2,7 @@
 
 import type { CullRating, CullingState, ImageCulling } from "./culling";
 import { FALLBACK_PRESETS } from "./fallbackPresets";
+import { projectPathKey } from "./projectSnapshots";
 import { fromPreset, normalizeRecipe } from "./recipes";
 import { isHistoryEdited } from "./workflowPipeline";
 import type { ImageEditHistory, PersistedWorkspace } from "./workspace";
@@ -171,6 +172,15 @@ export function projectWorkspaceToAppInitialState(
   const useExplicitPaths =
     importedPaths.length > 0 &&
     (ws.import_scope === "files" || ws.import_scope === "mixed" || !ws.input_dir);
+  const inputDir = ws.input_dir || project.input_dir || "";
+  const baseDirKey = projectPathKey(inputDir);
+  const hasNestedSubdirPhotos =
+    !useExplicitPaths &&
+    Boolean(baseDirKey) &&
+    photoPaths.some((p) => {
+      const pk = projectPathKey(p);
+      return pk.startsWith(`${baseDirKey}/`) && pk.slice(baseDirKey.length + 1).includes("/");
+    });
   const selectedPath = ws.selected_path || importedPaths[0] || "";
   const activeRecipe = ws.active_recipe
     ? coercePhotoRecipe(ws.active_recipe, fallback)
@@ -181,10 +191,11 @@ export function projectWorkspaceToAppInitialState(
   return {
     workspace: {
       version: 1,
-      input_dir: ws.input_dir || project.input_dir || "",
+      input_dir: inputDir,
       output_dir: ws.output_dir || project.output_dir || "",
       compute_mode: ws.compute_mode || "local",
       preview_path: selectedPath,
+      ...(hasNestedSubdirPhotos ? { recursive: true } : {}),
       import_scope: useExplicitPaths ? "paths" : "folder",
       ...(useExplicitPaths ? { imported_paths: importedPaths } : {}),
       active_recipe: activeRecipe,

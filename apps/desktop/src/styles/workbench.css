@@ -243,19 +243,21 @@
   color: var(--pc-accent-bright);
 }
 
-.studio-workbench select,
-.studio-workbench input[type="text"],
-.studio-workbench input[type="search"],
-.studio-workbench input[type="url"],
-.studio-workbench input[type="password"],
-.studio-workbench input[type="email"],
-.pc-glass-dialog select,
-.pc-glass-dialog input[type="text"],
-.pc-glass-dialog input[type="search"],
-.pc-glass-dialog input[type="url"],
-.pc-glass-dialog input[type="password"],
-.pc-glass-dialog input[type="email"],
-.pc-glass-dialog textarea {
+:where(
+  .studio-workbench select,
+  .studio-workbench input[type="text"],
+  .studio-workbench input[type="search"],
+  .studio-workbench input[type="url"],
+  .studio-workbench input[type="password"],
+  .studio-workbench input[type="email"],
+  .pc-glass-dialog select,
+  .pc-glass-dialog input[type="text"],
+  .pc-glass-dialog input[type="search"],
+  .pc-glass-dialog input[type="url"],
+  .pc-glass-dialog input[type="password"],
+  .pc-glass-dialog input[type="email"],
+  .pc-glass-dialog textarea
+) {
   min-width: 0;
   min-height: 32px;
   max-width: 100%;
@@ -277,8 +279,7 @@
   color: rgba(178, 183, 194, 0.44);
 }
 
-.studio-workbench select,
-.pc-glass-dialog select {
+:where(.studio-workbench select, .pc-glass-dialog select) {
   appearance: none;
   -webkit-appearance: none;
   padding-right: 30px;
@@ -294,31 +295,39 @@
   color: var(--pc-text-primary);
 }
 
-.studio-workbench select:hover:not(:disabled),
-.studio-workbench input[type="text"]:hover:not(:disabled),
-.studio-workbench input[type="search"]:hover:not(:disabled),
-.studio-workbench input[type="url"]:hover:not(:disabled),
-.studio-workbench input[type="password"]:hover:not(:disabled),
-.pc-glass-dialog select:hover:not(:disabled),
-.pc-glass-dialog input[type="text"]:hover:not(:disabled),
-.pc-glass-dialog input[type="search"]:hover:not(:disabled),
-.pc-glass-dialog input[type="url"]:hover:not(:disabled),
-.pc-glass-dialog input[type="password"]:hover:not(:disabled),
-.pc-glass-dialog textarea:hover:not(:disabled) {
+:where(
+  .studio-workbench select,
+  .studio-workbench input[type="text"],
+  .studio-workbench input[type="search"],
+  .studio-workbench input[type="url"],
+  .studio-workbench input[type="password"],
+  .studio-workbench input[type="email"],
+  .pc-glass-dialog select,
+  .pc-glass-dialog input[type="text"],
+  .pc-glass-dialog input[type="search"],
+  .pc-glass-dialog input[type="url"],
+  .pc-glass-dialog input[type="password"],
+  .pc-glass-dialog input[type="email"],
+  .pc-glass-dialog textarea
+):hover:not(:disabled) {
   border-color: rgba(255, 255, 255, 0.2);
 }
 
-.studio-workbench select:focus,
-.studio-workbench input[type="text"]:focus,
-.studio-workbench input[type="search"]:focus,
-.studio-workbench input[type="url"]:focus,
-.studio-workbench input[type="password"]:focus,
-.pc-glass-dialog select:focus,
-.pc-glass-dialog input[type="text"]:focus,
-.pc-glass-dialog input[type="search"]:focus,
-.pc-glass-dialog input[type="url"]:focus,
-.pc-glass-dialog input[type="password"]:focus,
-.pc-glass-dialog textarea:focus {
+:where(
+  .studio-workbench select,
+  .studio-workbench input[type="text"],
+  .studio-workbench input[type="search"],
+  .studio-workbench input[type="url"],
+  .studio-workbench input[type="password"],
+  .studio-workbench input[type="email"],
+  .pc-glass-dialog select,
+  .pc-glass-dialog input[type="text"],
+  .pc-glass-dialog input[type="search"],
+  .pc-glass-dialog input[type="url"],
+  .pc-glass-dialog input[type="password"],
+  .pc-glass-dialog input[type="email"],
+  .pc-glass-dialog textarea
+):focus {
   border-color: var(--pc-accent-border);
   box-shadow: 0 0 0 2px rgba(214, 184, 141, 0.16);
   outline: 2px solid transparent;
@@ -1249,7 +1258,6 @@
   height: 100%;
   background: var(--pc-stage-bg);
   overflow: hidden;
-  contain: layout paint;
 }
 
 .viewer-stage.comparing {
@@ -3186,11 +3194,12 @@
 .preset-search-box input {
   width: 100%;
   min-width: 0;
+  min-height: 0;
   height: 28px;
   padding: 0 8px 0 27px;
   border-radius: 7px;
   border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.035);
+  background-color: rgba(255, 255, 255, 0.035);
   color: var(--pc-text-primary);
   font-size: 11.5px;
   outline: none;
@@ -3204,7 +3213,7 @@
 
 .preset-search-box input:focus {
   border-color: rgba(214, 184, 141, 0.45);
-  background: rgba(255, 255, 255, 0.055);
+  background-color: rgba(255, 255, 255, 0.055);
 }
 
 .preset-text-list {
@@ -3468,13 +3477,18 @@
 .preset-v2-filterbar input,
 .preset-v2-filterbar select {
   min-width: 0;
+  min-height: 0;
   height: 26px;
   padding: 0 7px;
   border-radius: 6px;
   border: 1px solid var(--pc-card-border);
-  background: rgba(14, 16, 20, 0.72);
+  background-color: rgba(14, 16, 20, 0.72);
   color: var(--pc-text-primary);
   font-size: 11px;
+}
+
+.preset-v2-filterbar select {
+  padding-right: 24px;
 }
 
 .preset-v2-fav-filter {
@@ -4658,13 +4672,21 @@
   .viewer-stage {
     min-height: 440px;
   }
-  .viewer-pane,
-  .viewer-safe-bounds {
+  .viewer-stage.comparing {
+    padding-right: 0;
+  }
+  .viewer-pane {
     padding: 16px;
+  }
+  .viewer-safe-bounds {
     inset: 16px;
   }
   .floating-canvas-pill,
-  .workbench-filmstrip {
+  .workbench-filmstrip,
+  .workbench-filmstrip.is-collapsed,
+  .viewer-brush-pill,
+  .viewer-split-pill,
+  .studio-workbench .crop-floating-bar {
     position: relative;
     left: auto;
     right: auto;
@@ -4673,6 +4695,7 @@
     margin: 10px auto;
     width: calc(100% - 24px);
     max-width: none;
+    grid-column: 1 / -1;
   }
   .delivery-jobs,
   .shortcuts-grid {
@@ -5218,9 +5241,10 @@
 
 .studio-workbench .crop-ratio-select {
   min-width: 92px;
-  padding: 4px 8px;
+  min-height: 0;
+  padding: 4px 26px 4px 8px;
   border-radius: 8px;
-  background: rgba(13, 14, 16, 0.68);
+  background-color: rgba(13, 14, 16, 0.68);
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: var(--pc-text-primary);
   font-size: 11.5px;
@@ -7842,8 +7866,9 @@
 
 .vc-rename-form input {
   width: 108px;
+  min-height: 0;
   border: 0;
-  background: transparent;
+  background-color: transparent;
   color: var(--pc-text-primary);
   font-size: 11px;
   padding: 2px 4px;
@@ -7999,9 +8024,10 @@
 .reference-path-form input {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   border: 1px solid var(--pc-card-border);
   border-radius: 6px;
-  background: rgba(13, 14, 16, 0.72);
+  background-color: rgba(13, 14, 16, 0.72);
   color: var(--pc-text-primary);
   font-size: 11.5px;
   padding: 4px 8px;
@@ -8124,11 +8150,12 @@
 }
 
 .id-format-select {
+  min-height: 0;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 24px 0 8px;
   border-radius: 6px;
   border: 1px solid var(--pc-border-subtle);
-  background: var(--pc-field-bg, rgba(255, 255, 255, 0.05));
+  background-color: var(--pc-field-bg, rgba(255, 255, 255, 0.05));
   color: var(--pc-text-primary);
   font-size: 11px;
 }
@@ -8136,11 +8163,12 @@
 .id-photo-export-row input {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   height: 26px;
   padding: 0 8px;
   border-radius: 6px;
   border: 1px solid var(--pc-border-subtle);
-  background: var(--pc-field-bg, rgba(255, 255, 255, 0.05));
+  background-color: var(--pc-field-bg, rgba(255, 255, 255, 0.05));
   color: var(--pc-text-primary);
   font-size: 11px;
 }
@@ -8648,11 +8676,12 @@
 
 .local-modifier-add-row select {
   min-width: 0;
+  min-height: 0;
   height: 26px;
   font-size: 11px;
   border-radius: 7px;
-  padding: 0 6px;
-  background: rgba(0, 0, 0, 0.35);
+  padding: 0 24px 0 6px;
+  background-color: rgba(0, 0, 0, 0.35);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: var(--pc-text-primary);
 }
@@ -8806,11 +8835,12 @@
 
 .eye-matrix-group-select {
   height: 28px;
-  padding: 0 8px;
+  min-height: 0;
+  padding: 0 24px 0 8px;
   border-radius: 7px;
   font-size: 11.5px;
   color: var(--pc-text-primary);
-  background: rgba(0, 0, 0, 0.36);
+  background-color: rgba(0, 0, 0, 0.36);
   border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
@@ -9979,10 +10009,11 @@
   flex: 1 1 auto;
   min-width: 0;
   height: 28px;
+  min-height: 0;
   padding: 0 9px;
   border-radius: 7px;
   border: 1px solid var(--pc-hairline);
-  background: rgba(0, 0, 0, 0.28);
+  background-color: rgba(0, 0, 0, 0.28);
   color: var(--pc-text-primary);
   font-size: 11.5px;
 }
@@ -10142,10 +10173,11 @@
 .community-feed-form input {
   width: 100%;
   height: 27px;
+  min-height: 0;
   padding: 0 8px;
   border-radius: 6px;
   border: 1px solid var(--pc-hairline);
-  background: rgba(0, 0, 0, 0.34);
+  background-color: rgba(0, 0, 0, 0.34);
   color: var(--pc-text-primary);
   font-size: 11px;
 }

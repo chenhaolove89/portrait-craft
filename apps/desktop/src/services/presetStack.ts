@@ -1136,9 +1136,10 @@ export function applyPresetV2ToRecipe(
 
     if (pRef || preset.scopes.some((sc) => sc.startsWith("portrait."))) {
       nextRecipe = resetScopesToNeutral(nextRecipe, PORTRAIT_SCOPES);
-      const pSlot = pRef
+      const pSlotBase = pRef
         ? buildSlot(pRef, "portrait", preset.combo_refs?.portrait_strength ?? 1.0)
         : buildSlot(preset, "portrait", preset.default_strength);
+      const pSlot = preset.child_safe ? { ...pSlotBase, childSafe: true } : pSlotBase;
       nextRecipe = materializeSlotIntoRecipe(nextRecipe, pSlot);
       nextStack = { ...nextStack, portrait: pSlot };
     }

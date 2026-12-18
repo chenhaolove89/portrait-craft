@@ -193,14 +193,14 @@ export function useEditHistory(
     histories: initialHistories,
     lastSync: initialBatch,
     syncNotice: null as { text: string } | null,
+    trial: null as {
+      key: string;
+      recipe: WorkbenchRecipe;
+      presetStack: PresetStackState;
+      label: string;
+    } | null,
   });
-  const [trial, setTrial] = useState<{
-    key: string;
-    recipe: WorkbenchRecipe;
-    presetStack: PresetStackState;
-    label: string;
-  } | null>(null);
-  const { histories, lastSync, syncNotice } = state;
+  const { histories, lastSync, syncNotice, trial } = state;
   const key = imageKey || "__workspace__";
   const active = histories[key];
   const activeEntry = active?.entries[active.index];
@@ -212,24 +212,34 @@ export function useEditHistory(
 
   const setTrialPreview = useCallback(
     (nextRecipe: WorkbenchRecipe, nextStack: PresetStackState, label = "社区试看") => {
-      setTrial({
-        key,
-        recipe: structuredClone(nextRecipe),
-        presetStack: structuredClone(nextStack),
-        label,
-      });
+      setState((current) => ({
+        ...current,
+        trial: {
+          key,
+          recipe: structuredClone(nextRecipe),
+          presetStack: structuredClone(nextStack),
+          label,
+        },
+      }));
     },
     [key],
   );
 
   const clearTrialPreview = useCallback(() => {
-    setTrial(null);
+    setState((current) => (current.trial === null ? current : { ...current, trial: null }));
   }, []);
 
   const replaceHistories = useCallback((update: Histories | ((current: Histories) => Histories)) => {
     setState((current) => {
       const next = typeof update === "function" ? update(current.histories) : update;
-      return next === current.histories ? current : { ...current, histories: next };
+      if (next === current.histories) return current;
+      const shouldClearTrial =
+        current.trial !== null && next[current.trial.key] !== current.histories[current.trial.key];
+      return {
+        ...current,
+        histories: next,
+        trial: shouldClearTrial ? null : current.trial,
+      };
     });
   }, []);
 
@@ -240,11 +250,10 @@ export function useEditHistory(
     nextStack?: PresetStackState,
     copyMeta?: { activeCopyId?: string; prevCopyId?: string },
   ) => {
-    setTrial(null);
-    replaceHistories((current) => {
+    setState((current) => {
       const createdAt = new Date().toISOString();
       const initialCopyId = copyMeta?.prevCopyId ?? activeVirtualCopyIdRef?.current ?? "master";
-      const baseHistory = current[key] ?? createHistory(fallbackRecipe, createdAt, undefined, initialCopyId);
+      const baseHistory = current.histories[key] ?? createHistory(fallbackRecipe, createdAt, undefined, initialCopyId);
       const prevEntry = baseHistory.entries[baseHistory.index];
       const history =
         copyMeta?.prevCopyId && prevEntry && !prevEntry.virtual_copy_id
@@ -266,38 +275,58 @@ export function useEditHistory(
         copyMeta?.activeCopyId ?? activeVirtualCopyIdRef?.current ?? prevEntry?.virtual_copy_id ?? "master";
       return {
         ...current,
-        [key]: appendHistory(history, updated, label, createdAt, coalesce, effectiveStack, effectiveCopyId),
+        histories: {
+          ...current.histories,
+          [key]: appendHistory(history, updated, label, createdAt, coalesce, effectiveStack, effectiveCopyId),
+        },
+        trial: null,
       };
     });
-  }, [activeVirtualCopyIdRef, fallbackRecipe, key, replaceHistories]);
+  }, [activeVirtualCopyIdRef, fallbackRecipe, key]);
 
   const jump = useCallback((index: number) => {
-    setTrial(null);
-    replaceHistories((current) => {
-      const history = current[key];
-      if (!history) return current;
+    setState((current) => {
+      const history = current.histories[key];
+      if (!history) {
+        return current.trial === null ? current : { ...current, trial: null };
+      }
       const updated = jumpHistory(history, index);
-      return updated === history ? current : { ...current, [key]: updated };
+      if (updated === history && current.trial === null) return current;
+      return {
+        ...current,
+        histories: updated === history ? current.histories : { ...current.histories, [key]: updated },
+        trial: null,
+      };
     });
-  }, [key, replaceHistories]);
+  }, [key]);
 
   const undo = useCallback(() => {
-    setTrial(null);
-    replaceHistories((current) => {
-      const history = current[key];
-      if (!history || history.index <= 0) return current;
-      return { ...current, [key]: jumpHistory(history, history.index - 1) };
+    setState((current) => {
+      const history = current.histories[key];
+      if (!history || history.index <= 0) {
+        return current.trial === null ? current : { ...current, trial: null };
+      }
+      return {
+        ...current,
+        histories: { ...current.histories, [key]: jumpHistory(history, history.index - 1) },
+        trial: null,
+      };
     });
-  }, [key, replaceHistories]);
+  }, [key]);
 
   const redo = useCallback(() => {
-    setTrial(null);
-    replaceHistories((current) => {
-      const history = current[key];
-      if (!history || history.index >= history.entries.length - 1) return current;
-      return { ...current, [key]: jumpHistory(history, history.index + 1) };
+    setState((current) => {
+      const history = current.histories[key];
+      if (!history || history.index >= history.entries.length - 1) {
+        return current.trial === null ? current : { ...current, trial: null };
+      }
+      return {
+        ...current,
+        histories: { ...current.histories, [key]: jumpHistory(history, history.index + 1) },
+        trial: null,
+      };
     });
-  }, [key, replaceHistories]);
+  }, [key]);
 
   const lastChildSafePresetsRef = useRef<ReadonlySet<string> | undefined>(undefined);
 
@@ -305,9 +334,13 @@ export function useEditHistory(
     lastChildSafePresetsRef.current = request.childSafePresets;
     setState((current) => {
       const { histories, batch } = syncPhotoHistories(current.histories, request);
+      const shouldClearTrial =
+        current.trial !== null && histories[current.trial.key] !== current.histories[current.trial.key];
       return {
-        histories, lastSync: batch ?? current.lastSync,
+        histories,
+        lastSync: batch ?? current.lastSync,
         syncNotice: { text: batch ? `已同步 ${batch.entries.length} 张照片。` : "所选参数已一致。" },
+        trial: shouldClearTrial ? null : current.trial,
       };
     });
   }, []);
@@ -321,7 +354,14 @@ export function useEditHistory(
       const text = unavailable > 0
         ? `已撤销 ${reverted} 张照片的同步。${unavailable} 张照片的同步记录已失效。`
         : reverted > 0 ? `已撤销 ${reverted} 张照片的同步。` : "同步参数已修改或撤销。";
-      return { histories, lastSync: null, syncNotice: { text } };
+      const shouldClearTrial =
+        current.trial !== null && histories[current.trial.key] !== current.histories[current.trial.key];
+      return {
+        histories,
+        lastSync: null,
+        syncNotice: { text },
+        trial: shouldClearTrial ? null : current.trial,
+      };
     });
   }, []);
 

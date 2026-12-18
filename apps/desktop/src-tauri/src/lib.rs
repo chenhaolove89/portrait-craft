@@ -643,17 +643,27 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
             chosen_port,
             &ephemeral_token,
         ) {
-            Some((mut child, mode)) => {
-                if managed.is_exiting() {
-                    terminate_process_tree(&mut child);
+            Some((child, mode)) => {
+                let (prev_to_terminate, orphan_to_terminate) = {
+                    if let Ok(mut guard) = managed.child.lock() {
+                        if managed.is_exiting() {
+                            (None, Some(child))
+                        } else {
+                            let prev = guard.take();
+                            *guard = Some(child);
+                            (prev, None)
+                        }
+                    } else {
+                        (None, Some(child))
+                    }
+                };
+                if let Some(mut prev) = prev_to_terminate {
+                    terminate_process_tree(&mut prev);
+                }
+                if let Some(mut orphan) = orphan_to_terminate {
+                    terminate_process_tree(&mut orphan);
                     managed.set_starting(false);
                     return;
-                }
-                if let Ok(mut guard) = managed.child.lock() {
-                    if let Some(mut prev) = guard.take() {
-                        terminate_process_tree(&mut prev);
-                    }
-                    *guard = Some(child);
                 }
                 managed.set_auto_started(true);
                 managed.set_launch_mode(mode);

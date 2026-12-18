@@ -1,6 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiHttpError, confirmCommunityInstallV2, previewCommunityInstallV2 } from "./client";
 import { decodePc2ShareCodeOffline, isPortraitCraftDeepLink } from "./shareCodeV2";
 import type { CommunityInstallPreview, PresetV2 } from "../types/api";
@@ -17,25 +17,63 @@ export function useDeepLinkInstall({
   enabled?: boolean;
 }) {
   const [pendingDeepLink, setPendingDeepLink] = useState<string | null>(null);
+  const [pendingExpectedSha256, setPendingExpectedSha256] = useState<string | undefined>(undefined);
   const [preview, setPreview] = useState<CommunityInstallPreview | null>(null);
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState("");
+  const previewSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const enabledRef = useRef(enabled);
+  const installingRef = useRef(installing);
+  enabledRef.current = enabled;
+  installingRef.current = installing;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!enabled && !installingRef.current) {
+      previewSeqRef.current += 1;
+      setPreview(null);
+      setPendingDeepLink(null);
+      setPendingExpectedSha256(undefined);
+      setError("");
+    }
+  }, [enabled]);
 
   const openInstallPreview = useCallback(
     async (request: { deep_link?: string; code?: string; url?: string; expected_sha256?: string }): Promise<boolean> => {
+      if (!enabledRef.current || installingRef.current) return false;
+      const seq = ++previewSeqRef.current;
       setError("");
       try {
         const res = await previewCommunityInstallV2(request);
+        if (!mountedRef.current || !enabledRef.current || installingRef.current || previewSeqRef.current !== seq) {
+          return false;
+        }
         setPendingDeepLink(request.deep_link || request.code || request.url || null);
+        setPendingExpectedSha256(request.expected_sha256);
         setPreview(res);
         return true;
       } catch (err) {
+        if (!mountedRef.current || !enabledRef.current || installingRef.current || previewSeqRef.current !== seq) {
+          return false;
+        }
         // Offline PC2 fallback when backend is unreachable
         const candidate = request.deep_link || request.code || "";
         if (!(err instanceof ApiHttpError) && candidate.includes("PC2-")) {
           try {
             const offlineReq = await decodePc2ShareCodeOffline(candidate);
+            if (!mountedRef.current || !enabledRef.current || installingRef.current || previewSeqRef.current !== seq) {
+              return false;
+            }
             setPendingDeepLink(candidate);
+            setPendingExpectedSha256(request.expected_sha256);
             setPreview({
               source_type: "pc2",
               source_label: "社区一键安装 (离线解析)",
@@ -49,6 +87,7 @@ export function useDeepLinkInstall({
             // surface original error below
           }
         }
+        if (!mountedRef.current || !enabledRef.current || previewSeqRef.current !== seq) return false;
         onNotice(err instanceof Error ? `无法解析社区安装链接：${err.message}` : "无法解析社区安装链接。");
         return false;
       }
@@ -117,11 +156,13 @@ export function useDeepLinkInstall({
   }, [enabled, openInstallPreview]);
 
   const confirmInstall = useCallback(async () => {
-    if (!preview || installing) return;
+    if (!preview || installingRef.current) return;
+    previewSeqRef.current += 1;
+    installingRef.current = true;
     setInstalling(true);
     setError("");
     try {
-      const payload =
+      const basePayload =
         pendingDeepLink && isPortraitCraftDeepLink(pendingDeepLink)
           ? { deep_link: pendingDeepLink }
           : preview.share_code
@@ -130,13 +171,18 @@ export function useDeepLinkInstall({
               ? { url: preview.source_url }
               : null;
 
-      if (!payload) throw new Error("缺少安装源参数。");
+      if (!basePayload) throw new Error("缺少安装源参数。");
+      const payload = pendingExpectedSha256
+        ? { ...basePayload, expected_sha256: pendingExpectedSha256 }
+        : basePayload;
 
       try {
         const res = await confirmCommunityInstallV2(payload);
+        if (!mountedRef.current) return;
         onInstalled(res.preset);
         onNotice(`已通过社区一键安装入库「${res.preset.name}」并叠加应用。`);
       } catch (installErr) {
+        if (!mountedRef.current) return;
         if (installErr instanceof ApiHttpError || !preview.preset) {
           throw installErr;
         }
@@ -170,18 +216,29 @@ export function useDeepLinkInstall({
         onInstalled(offlinePreset);
         onNotice(`当前引擎离线，已将「${offlinePreset.name}」暂存于内存并直接叠加应用。`);
       }
-      setPreview(null);
-      setPendingDeepLink(null);
+      if (mountedRef.current) {
+        setPreview(null);
+        setPendingDeepLink(null);
+        setPendingExpectedSha256(undefined);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "安装社区预设失败。");
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : "安装社区预设失败。");
+      }
     } finally {
-      setInstalling(false);
+      installingRef.current = false;
+      if (mountedRef.current) {
+        setInstalling(false);
+      }
     }
-  }, [installing, onInstalled, onNotice, pendingDeepLink, preview]);
+  }, [onInstalled, onNotice, pendingDeepLink, pendingExpectedSha256, preview]);
 
   const dismiss = useCallback(() => {
+    if (installingRef.current) return;
+    previewSeqRef.current += 1;
     setPreview(null);
     setPendingDeepLink(null);
+    setPendingExpectedSha256(undefined);
     setError("");
   }, []);
 

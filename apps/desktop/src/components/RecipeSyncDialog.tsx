@@ -47,9 +47,6 @@ export function RecipeSyncDialog({
         node.setAttribute("open", "true");
       }
     }
-    return () => {
-      if (node.open) node.close?.();
-    };
   }, []);
 
   const allSelected = SYNC_CATEGORIES.every(([key]) => fields.includes(key));
@@ -65,6 +62,7 @@ export function RecipeSyncDialog({
       onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
       onClose={(event) => {
+        if (event.currentTarget.open) return;
         if (busy) {
           const node = event.currentTarget;
           try {

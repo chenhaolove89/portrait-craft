@@ -177,6 +177,31 @@ export function RelightGizmoOverlay({
     );
   }
 
+  const onUpdateRelightRef = useRef(onUpdateRelight);
+  onUpdateRelightRef.current = onUpdateRelight;
+
+  useEffect(() => {
+    const onWindowBlur = () => {
+      const activeDrag = dragRef.current;
+      if (!activeDrag) return;
+      dragRef.current = null;
+      setDrag(null);
+      try {
+        if (stageRef.current?.hasPointerCapture?.(activeDrag.pointerId)) {
+          stageRef.current.releasePointerCapture(activeDrag.pointerId);
+        }
+      } catch {
+        // Ignore already-released capture.
+      }
+      onUpdateRelightRef.current(activeDrag.origSettings, false, "取消 3D 光源拖拽");
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      dragRef.current = null;
+    };
+  }, []);
+
   function handleStageCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
     const activeDrag = dragRef.current;
     if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;

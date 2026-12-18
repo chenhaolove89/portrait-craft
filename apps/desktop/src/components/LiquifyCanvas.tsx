@@ -168,20 +168,25 @@ export function LiquifyCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     hasUncommittedWarpRef.current = false;
+    baseBufferRef.current = null;
+    workBufferRef.current = null;
     ctx.clearRect(0, 0, w, h);
     if (freezeOverlayRef.current) {
       ctx.drawImage(freezeOverlayRef.current, 0, 0, w, h);
     }
 
     if (!preview.after) {
-      baseBufferRef.current = null;
-      workBufferRef.current = null;
       return;
     }
 
     let cancelled = false;
     const img = new Image();
     img.crossOrigin = "anonymous";
+    img.onerror = () => {
+      if (cancelled) return;
+      baseBufferRef.current = null;
+      workBufferRef.current = null;
+    };
     img.onload = () => {
       if (cancelled || !canvasRef.current) return;
       try {
@@ -294,7 +299,7 @@ export function LiquifyCanvas({
   ) => {
     const canvas = canvasRef.current;
     const work = workBufferRef.current;
-    if (!canvas || !work) return;
+    if (!canvas || !work || work.width !== canvas.width || work.height !== canvas.height) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const w = work.width;
@@ -547,12 +552,12 @@ export function LiquifyCanvas({
     }
   }
 
-  function cancelStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
+  const resetActiveStroke = () => {
     if (!activePointsRef.current) return;
-    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     activePointsRef.current = null;
     activePressuresRef.current = [];
     activePointerIdRef.current = null;
+    hasUncommittedWarpRef.current = false;
     const canvas = canvasRef.current;
     const base = baseBufferRef.current;
     if (canvas) {
@@ -567,6 +572,29 @@ export function LiquifyCanvas({
         }
       }
     }
+  };
+
+  const resetActiveStrokeRef = useRef(resetActiveStroke);
+  resetActiveStrokeRef.current = resetActiveStroke;
+
+  useEffect(() => {
+    const onWindowBlur = () => {
+      resetActiveStrokeRef.current();
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      activePointsRef.current = null;
+      activePressuresRef.current = [];
+      activePointerIdRef.current = null;
+      hasUncommittedWarpRef.current = false;
+    };
+  }, []);
+
+  function cancelStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (!activePointsRef.current) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    resetActiveStroke();
   }
 
   const displayDiameter = canvasSize[0] > 0 && canvasSize[1] > 0

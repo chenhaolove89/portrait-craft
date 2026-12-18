@@ -499,6 +499,7 @@ export function AIModelCenterDialog({
       try {
         if (!silent && !loaders?.fetchModels && isTauri()) {
           const nativeStatus = await getNativeBackendStatus();
+          if (!openRef.current || refreshSeqRef.current !== seq) return;
           const booting = Boolean(
             nativeStatus &&
               (nativeStatus.starting ||
@@ -519,7 +520,7 @@ export function AIModelCenterDialog({
         }
 
         const data = await api.fetchModels();
-        if (refreshSeqRef.current !== seq) return;
+        if (!openRef.current || refreshSeqRef.current !== seq) return;
         applyModelsUpdate(data.models);
         setPersonalBeautyGRPO(data.personal_beautygrpo);
         setAcceleration(data.acceleration);
@@ -527,9 +528,10 @@ export function AIModelCenterDialog({
         setWaitingForEngine(false);
         setError(null);
       } catch (err) {
-        if (refreshSeqRef.current !== seq) return;
+        if (!openRef.current || refreshSeqRef.current !== seq) return;
         if (!silent && !loaders?.fetchModels && isTauri()) {
           const nativeStatus = await getNativeBackendStatus();
+          if (!openRef.current || refreshSeqRef.current !== seq) return;
           const stillBooting = Boolean(
             nativeStatus &&
               (nativeStatus.starting ||
@@ -545,7 +547,7 @@ export function AIModelCenterDialog({
             if (ready) {
               try {
                 const retryData = await api.fetchModels();
-                if (refreshSeqRef.current !== seq) return;
+                if (!openRef.current || refreshSeqRef.current !== seq) return;
                 applyModelsUpdate(retryData.models);
                 setPersonalBeautyGRPO(retryData.personal_beautygrpo);
                 setAcceleration(retryData.acceleration);
@@ -553,6 +555,7 @@ export function AIModelCenterDialog({
                 setError(null);
                 return;
               } catch (retryErr) {
+                if (!openRef.current || refreshSeqRef.current !== seq) return;
                 setError(formatEngineConnectionError(retryErr));
                 return;
               }
@@ -793,8 +796,11 @@ export function AIModelCenterDialog({
   const handleMirrorChange = async (mirrorMode: DownloadMirrorMode) => {
     setBusyAction(`mirror:${mirrorMode}`);
     setError(null);
+    const seq = ++refreshSeqRef.current;
     try {
       const next = await api.updateConfig({ download_mirror: mirrorMode });
+      if (!openRef.current || refreshSeqRef.current !== seq) return;
+      refreshSeqRef.current += 1;
       setAcceleration(next);
       onAccelerationChange?.(next);
       const picked = MIRROR_OPTIONS.find((item) => item.value === mirrorMode);
@@ -805,9 +811,10 @@ export function AIModelCenterDialog({
           : `模型下载源已切换为：${picked?.label ?? mirrorMode}`,
       );
     } catch (err) {
+      if (!openRef.current) return;
       setError(err instanceof Error ? err.message : "切换模型下载源失败");
     } finally {
-      setBusyAction(null);
+      if (openRef.current) setBusyAction(null);
     }
   };
 

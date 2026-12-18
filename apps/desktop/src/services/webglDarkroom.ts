@@ -46,6 +46,7 @@ interface ScopeGpuParams {
   hasWbDelta: boolean;
   hasSatDelta: boolean;
   hasHslDelta: boolean;
+  hasUnsupportedSatLimitDelta: boolean;
   /** 8 x vec4: [dHueDeg, dSat, dLight, satLimit] */
   hslDeltaVec4: Float32Array;
   toneLut: Uint8Array | null;
@@ -461,6 +462,7 @@ function computeScopeParams(cur: ColorAdjustments, old: ColorAdjustments): Scope
 
   const hslDeltaVec4 = new Float32Array(HUE_ORDER.length * 4);
   let hasHslDelta = false;
+  let hasUnsupportedSatLimitDelta = false;
   for (let i = 0; i < HUE_ORDER.length; i += 1) {
     const key = HUE_ORDER[i];
     const nb = cur.hsl?.[key];
@@ -468,19 +470,27 @@ function computeScopeParams(cur: ColorAdjustments, old: ColorAdjustments): Scope
     const dHue = (nb?.hue ?? 0) - (ob?.hue ?? 0);
     const dSat = (nb?.saturation ?? 0) - (ob?.saturation ?? 0);
     const dLight = (nb?.lightness ?? 0) - (ob?.lightness ?? 0);
-    const satLimit = nb?.saturation_limit ?? ob?.saturation_limit ?? 1;
-    if (
+    const curSatLimit = nb?.saturation_limit ?? 1;
+    const oldSatLimit = ob?.saturation_limit ?? 1;
+    const satLimitChanged = Math.abs(curSatLimit - oldSatLimit) > FLOAT_EPS;
+    const oldBandActive =
+      Math.abs(ob?.hue ?? 0) > FLOAT_EPS ||
+      Math.abs(ob?.saturation ?? 0) > FLOAT_EPS ||
+      Math.abs(ob?.lightness ?? 0) > FLOAT_EPS;
+    const hasShiftDelta =
       Math.abs(dHue) > FLOAT_EPS ||
       Math.abs(dSat) > FLOAT_EPS ||
-      Math.abs(dLight) > FLOAT_EPS ||
-      (nb !== undefined && Math.abs((nb.saturation_limit ?? 1) - (ob?.saturation_limit ?? 1)) > FLOAT_EPS)
-    ) {
+      Math.abs(dLight) > FLOAT_EPS;
+    if (satLimitChanged && oldBandActive) {
+      hasUnsupportedSatLimitDelta = true;
+    }
+    if (hasShiftDelta) {
       hasHslDelta = true;
     }
     hslDeltaVec4[i * 4] = dHue;
     hslDeltaVec4[i * 4 + 1] = dSat;
     hslDeltaVec4[i * 4 + 2] = dLight;
-    hslDeltaVec4[i * 4 + 3] = satLimit;
+    hslDeltaVec4[i * 4 + 3] = curSatLimit;
   }
 
   const dExposure = cur.exposure - old.exposure;
@@ -518,6 +528,7 @@ function computeScopeParams(cur: ColorAdjustments, old: ColorAdjustments): Scope
     hasWbDelta,
     hasSatDelta,
     hasHslDelta,
+    hasUnsupportedSatLimitDelta,
     hslDeltaVec4,
     toneLut,
     redLut,
@@ -1036,6 +1047,15 @@ export function computeDarkroomGpuDelta(
   const subjectScope = computeScopeParams(current.adjustments.subject, rendered.adjustments.subject);
   const backgroundScope = computeScopeParams(current.adjustments.background, rendered.adjustments.background);
   const clothingScope = computeScopeParams(current.adjustments.clothing, rendered.adjustments.clothing);
+
+  if (
+    globalScope.hasUnsupportedSatLimitDelta ||
+    subjectScope.hasUnsupportedSatLimitDelta ||
+    backgroundScope.hasUnsupportedSatLimitDelta ||
+    clothingScope.hasUnsupportedSatLimitDelta
+  ) {
+    return null;
+  }
 
   const hasSubjectDelta = scopeHasAnyDelta(subjectScope);
   const hasBackgroundDelta = scopeHasAnyDelta(backgroundScope);

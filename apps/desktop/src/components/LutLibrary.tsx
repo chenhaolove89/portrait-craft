@@ -6,11 +6,13 @@ import { OpticalSlider } from "./OpticalSlider";
 
 export function LutLibrary({
   settings,
+  defaultSettings = null,
   inputPath,
   activeVirtualCopyId,
   onChange,
 }: {
   settings: LutSettings | null;
+  defaultSettings?: LutSettings | null;
   inputPath?: string;
   activeVirtualCopyId?: string;
   onChange: (settings: LutSettings | null, label?: string) => void;
@@ -30,6 +32,10 @@ export function LutLibrary({
   const pendingDeleteAsset = deleteId
     ? assets.find((candidate) => candidate.id === deleteId) ?? null
     : null;
+  const defaultStrength =
+    settings && defaultSettings?.asset_id === settings.asset_id
+      ? defaultSettings.strength
+      : 1;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -108,17 +114,26 @@ export function LutLibrary({
   async function removeAsset() {
     const item = assets.find((candidate) => candidate.id === deleteId);
     if (!item) return;
+    const reqPath = inputPath;
     setBusy(true);
     setError("");
     try {
       await deleteLutAsset(item.id);
+      if (!isMountedRef.current) return;
       setAssets((prev) => prev.filter((candidate) => candidate.id !== item.id));
       setDeleteId("");
-      setStatus(`已从本地库移除 “${item.name}”。已有配方保留原哈希引用，可重新导入或切换为“不使用 LUT”。`);
+      if (latestRef.current.inputPath === reqPath) {
+        setStatus(`已从本地库移除 “${item.name}”。已有配方保留原哈希引用，可重新导入或切换为“不使用 LUT”。`);
+      }
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "无法移除此 LUT 资产。");
+      if (!isMountedRef.current) return;
+      if (latestRef.current.inputPath === reqPath) {
+        setError(problem instanceof Error ? problem.message : "无法移除此 LUT 资产。");
+      }
     } finally {
-      setBusy(false);
+      if (isMountedRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -164,7 +179,7 @@ export function LutLibrary({
             min={0}
             max={1}
             step={0.01}
-            defaultValue={1}
+            defaultValue={defaultStrength}
             suffix="%"
             disabled={busy}
             value={settings.strength}

@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import {
   toFramedPointUnclamped,
@@ -279,6 +279,31 @@ export function LocalGradientOverlay({
     if ("start" in activeDrag.draft) applyLinearDraft(activeDrag.draft, true);
     else applyRadialDraft(activeDrag.draft, true);
   }
+
+  const onUpdateLayerRef = useRef(onUpdateLayer);
+  onUpdateLayerRef.current = onUpdateLayer;
+
+  useEffect(() => {
+    const onWindowBlur = () => {
+      const activeDrag = dragRef.current;
+      if (!activeDrag) return;
+      dragRef.current = null;
+      setDrag(null);
+      try {
+        if (stageRef.current?.hasPointerCapture?.(activeDrag.pointerId)) {
+          stageRef.current.releasePointerCapture(activeDrag.pointerId);
+        }
+      } catch {
+        // Ignore already-released capture.
+      }
+      onUpdateLayerRef.current(activeDrag.origLayer, false, "取消渐变蒙版拖拽");
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      dragRef.current = null;
+    };
+  }, []);
 
   function handleCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
     const activeDrag = dragRef.current;

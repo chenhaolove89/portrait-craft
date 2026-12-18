@@ -278,7 +278,7 @@ body,
   gap: 6px;
 }
 
-input[type="text"] {
+:where(input[type="text"]) {
   width: 100%;
   background: var(--bg-root);
   border: 1px solid var(--border);
@@ -290,7 +290,7 @@ input[type="text"] {
   outline-offset: 2px;
 }
 
-input[type="text"]:focus {
+:where(input[type="text"]):focus {
   border-color: var(--accent);
 }
 

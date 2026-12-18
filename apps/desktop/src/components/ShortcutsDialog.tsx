@@ -14,12 +14,25 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
     const node = dialogRef.current;
     if (!node) return;
     if (!node.open) {
-      node.showModal?.();
+      try {
+        node.showModal?.();
+      } catch {
+        node.setAttribute("open", "true");
+      }
     }
-    return () => {
-      if (node.open) node.close?.();
-    };
   }, []);
+
+  const isPointerOutside = (event: React.PointerEvent<HTMLDialogElement>): boolean => {
+    const node = dialogRef.current;
+    if (!node) return false;
+    const rect = node.getBoundingClientRect();
+    return (
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom
+    );
+  };
 
   return (
     <dialog
@@ -31,12 +44,15 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
         event.preventDefault();
         onClose();
       }}
-      onClose={onClose}
+      onClose={(event) => {
+        if (event.currentTarget.open) return;
+        onClose();
+      }}
       onPointerDown={(event) => {
-        backdropPointerDownRef.current = event.target === event.currentTarget;
+        backdropPointerDownRef.current = isPointerOutside(event);
       }}
       onPointerUp={(event) => {
-        if (backdropPointerDownRef.current && event.target === event.currentTarget) {
+        if (backdropPointerDownRef.current && isPointerOutside(event)) {
           onClose();
         }
         backdropPointerDownRef.current = false;

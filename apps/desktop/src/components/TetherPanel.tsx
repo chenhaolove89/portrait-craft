@@ -75,43 +75,68 @@ export function TetherPanel({
   }, [inputDir]);
   useEffect(() => setSessionDir(buildDefaultCapturesDir(outputDir)), [outputDir]);
 
+  const ftpSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      ftpSeqRef.current += 1;
+    };
+  }, []);
+
   useEffect(() => {
     if (!panelOpen && !ftpStatus?.running) return;
     let cancelled = false;
-    const poll = () => {
-      void getFtpTetherStatus()
-        .then((st) => {
-          if (!cancelled) setFtpStatus(st);
-        })
-        .catch(() => {});
+    let timer: number | undefined;
+    const runPoll = async () => {
+      const seq = ++ftpSeqRef.current;
+      try {
+        const st = await getFtpTetherStatus();
+        if (!cancelled && mountedRef.current && ftpSeqRef.current === seq) {
+          setFtpStatus(st);
+        }
+      } catch {
+        // Ignore transient offline FTP probe failures.
+      } finally {
+        if (!cancelled && mountedRef.current && ftpStatus?.running) {
+          timer = window.setTimeout(() => {
+            void runPoll();
+          }, 2500);
+        }
+      }
     };
-    poll();
-    if (!ftpStatus?.running) return () => { cancelled = true; };
-    const timer = window.setInterval(poll, 2500);
+    void runPoll();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      ftpSeqRef.current += 1;
+      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [panelOpen, ftpStatus?.running]);
 
   const handleToggleFtp = async () => {
+    const seq = ++ftpSeqRef.current;
     setFtpBusy(true);
     setFtpNotice(null);
     try {
       if (ftpStatus?.running) {
         const stopped = await stopFtpTether();
+        if (!mountedRef.current || ftpSeqRef.current !== seq) return;
         setFtpStatus(stopped);
       } else {
         const started = await startFtpTether({
           targetDir: watchDir.trim() || undefined,
           projectId: activeProjectId ?? null,
         });
+        if (!mountedRef.current || ftpSeqRef.current !== seq) return;
         setFtpStatus(started);
       }
     } catch (err) {
+      if (!mountedRef.current || ftpSeqRef.current !== seq) return;
       setFtpNotice(err instanceof Error ? err.message : "无线 FTP 操作失败");
     } finally {
-      setFtpBusy(false);
+      if (mountedRef.current && ftpSeqRef.current === seq) setFtpBusy(false);
     }
   };
 

@@ -309,6 +309,14 @@ export function EditWorkbench({
 
   const selectCategory = (next: InspectorCategoryKey) => {
     setActiveCategory(next);
+    if (next !== "color") {
+      if (wbEyedropperActive) {
+        onToggleWbEyedropper?.();
+      }
+      if (relightGizmoVisible) {
+        onToggleRelightGizmo?.(false);
+      }
+    }
     if (next !== "local") {
       if (manualRepair.state.tool) {
         manualRepair.onState({ tool: null });
@@ -774,6 +782,7 @@ export function EditWorkbench({
                 <div className="slider-stack">
                   <LutLibrary
                     settings={settings.lut}
+                    defaultSettings={defaultSettings.lut}
                     inputPath={inputPath}
                     activeVirtualCopyId={activeVirtualCopyId}
                     onChange={(lut, label) => onLocalSettings({ ...settings, lut }, label)}

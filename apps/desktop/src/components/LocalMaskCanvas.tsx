@@ -192,7 +192,7 @@ export function LocalMaskCanvas({
     const prevP = draftPressuresRef.current.at(-1);
     const dyn = resolvePointerDynamics(event, pressureSensitivity, prevP);
     setCursor({ ...nextCursor, isPen: dyn.isPen, pressure: dyn.effectivePressure });
-    if (!current) return;
+    if (!current || !active) return;
     event.preventDefault();
     const appended = appendInterpolatedStrokePoint(
       current.points,
@@ -247,6 +247,24 @@ export function LocalMaskCanvas({
     };
     if (active) onStroke(stroke);
   };
+
+  useEffect(() => {
+    const onWindowBlur = () => {
+      if (!draftRef.current && activePointerIdRef.current === null) return;
+      draftRef.current = null;
+      draftPressuresRef.current = [];
+      activePointerIdRef.current = null;
+      setDraft(null);
+      setCursor(null);
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      draftRef.current = null;
+      draftPressuresRef.current = [];
+      activePointerIdRef.current = null;
+    };
+  }, []);
 
   const cancelDraftOnly = (event: PointerEvent<HTMLCanvasElement>) => {
     if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;

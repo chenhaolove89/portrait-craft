@@ -32,6 +32,7 @@ export interface PersistedWorkspace {
   version: 1;
   input_dir: string;
   output_dir: string;
+  recursive?: boolean;
   compute_mode: ComputeMode;
   preview_path: string;
   import_scope?: ImportScope;
@@ -187,6 +188,7 @@ export function parseWorkspace(stored: unknown): PersistedWorkspace | null {
       ? workspace.compute_mode as ComputeMode
       : "local",
     preview_path: typeof workspace.preview_path === "string" ? workspace.preview_path : "",
+    ...(workspace.recursive === true ? { recursive: true } : {}),
     ...(hasExplicitPaths ? { import_scope: "paths" as const, imported_paths: importedPaths } : {}),
     active_recipe: normalizeRecipe(workspace.active_recipe),
     histories: parseHistories(workspace.histories),
@@ -196,7 +198,7 @@ export function parseWorkspace(stored: unknown): PersistedWorkspace | null {
 
 export type WorkspaceRestoreAction =
   | { kind: "paths"; paths: string[] }
-  | { kind: "folder"; folder: string }
+  | { kind: "folder"; folder: string; recursive: boolean }
   | { kind: "none" };
 
 export function resolveWorkspaceRestoreAction(workspace: PersistedWorkspace | null): WorkspaceRestoreAction {
@@ -205,7 +207,7 @@ export function resolveWorkspaceRestoreAction(workspace: PersistedWorkspace | nu
     return { kind: "paths", paths: workspace.imported_paths };
   }
   if (workspace.input_dir) {
-    return { kind: "folder", folder: workspace.input_dir };
+    return { kind: "folder", folder: workspace.input_dir, recursive: workspace.recursive === true };
   }
   return { kind: "none" };
 }

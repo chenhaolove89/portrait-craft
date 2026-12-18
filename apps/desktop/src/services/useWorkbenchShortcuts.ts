@@ -234,6 +234,7 @@ export function useWorkbenchShortcuts({
             if (nextPath && nextPath !== previewSource) {
               setSelection(null);
               setPreviewPath(nextPath);
+              discardPreview();
             }
             break;
           }

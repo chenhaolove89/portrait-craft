@@ -639,6 +639,7 @@ export function useManualCanvasTools({
     setWbEyedropperActive,
     handleSampleWhiteBalance,
     handleQuickToolAction,
+    deactivateInteractiveTools,
     resetTransientCanvasTools,
     resetCanvasToolsOnPhotoChange,
   };

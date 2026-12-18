@@ -25,9 +25,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-export function loadVirtualCopies(): VirtualCopiesStore {
+function storageKeyForProject(projectId?: string | null): string {
+  const cleaned = typeof projectId === "string" ? projectId.trim() : "";
+  return cleaned ? `${STORAGE_KEY}.${cleaned}` : STORAGE_KEY;
+}
+
+export function loadVirtualCopies(projectId?: string | null): VirtualCopiesStore {
   try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null") as unknown;
+    const parsed = JSON.parse(localStorage.getItem(storageKeyForProject(projectId)) || "null") as unknown;
     if (!isRecord(parsed)) return {};
     const store: VirtualCopiesStore = {};
     for (const [path, entry] of Object.entries(parsed)) {
@@ -62,10 +67,10 @@ export function loadVirtualCopies(): VirtualCopiesStore {
   }
 }
 
-export function saveVirtualCopies(store: VirtualCopiesStore): void {
+export function saveVirtualCopies(store: VirtualCopiesStore, projectId?: string | null): void {
   try {
     const entries = Object.entries(store).slice(-MAX_STORED_PHOTOS);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    localStorage.setItem(storageKeyForProject(projectId), JSON.stringify(Object.fromEntries(entries)));
   } catch {
     // Ignore storage quota errors cleanly so editing is never interrupted.
   }

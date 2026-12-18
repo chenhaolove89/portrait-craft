@@ -63,21 +63,34 @@ export function CloudGpuCard({
   );
   const [baseUrl, setBaseUrl] = useState(initialStatus?.base_url ?? "");
   const [tokenDraft, setTokenDraft] = useState("");
-  const [busy, setBusy] = useState<"load" | "save" | "test" | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [actionBusy, setActionBusy] = useState<"save" | "test" | null>(null);
+  const busy: "load" | "save" | "test" | null = actionBusy ?? (loading ? "load" : null);
   const [testResult, setTestResult] = useState<CloudComputeTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const formDirtyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const dataSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (initialStatus) {
-      setBusy((prev) => (prev === "load" ? null : prev));
+      setLoading(false);
       return;
     }
     let active = true;
-    setBusy("load");
+    const seq = ++dataSeqRef.current;
+    setLoading(true);
     void fetchCloudComputeConfig()
       .then((next) => {
-        if (!active) return;
+        if (!active || !mountedRef.current || dataSeqRef.current !== seq) return;
         setStatus(next);
         if (!formDirtyRef.current) {
           setProviderKind(next.provider_kind);
@@ -89,7 +102,9 @@ export function CloudGpuCard({
         // Optional feature; ignore errors when running against remote/non-local host
       })
       .finally(() => {
-        if (active) setBusy((prev) => (prev === "load" ? null : prev));
+        if (active && mountedRef.current && dataSeqRef.current === seq) {
+          setLoading(false);
+        }
       });
     return () => {
       active = false;
@@ -100,7 +115,9 @@ export function CloudGpuCard({
     PROVIDER_OPTIONS.find((item) => item.value === providerKind) ?? PROVIDER_OPTIONS[0];
 
   const handleSave = async (enable: boolean) => {
-    setBusy("save");
+    const dataSeq = ++dataSeqRef.current;
+    const actionSeq = ++actionSeqRef.current;
+    setActionBusy("save");
     setError(null);
     setTestResult(null);
     try {
@@ -111,6 +128,7 @@ export function CloudGpuCard({
         ...(tokenDraft.trim() ? { token: tokenDraft.trim() } : {}),
         fallback_to_local: true,
       });
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       formDirtyRef.current = false;
       setStatus(next);
       setBaseUrl(next.base_url);
@@ -122,14 +140,16 @@ export function CloudGpuCard({
           : "已关闭云端算力，保持 100% 本机离线推理",
       );
     } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "保存云算力配置失败");
     } finally {
-      setBusy(null);
+      if (mountedRef.current && actionSeqRef.current === actionSeq) setActionBusy(null);
     }
   };
 
   const handleTest = async () => {
-    setBusy("test");
+    const actionSeq = ++actionSeqRef.current;
+    setActionBusy("test");
     setError(null);
     setTestResult(null);
     try {
@@ -137,11 +157,13 @@ export function CloudGpuCard({
         base_url: baseUrl.trim() || undefined,
         token: tokenDraft.trim() || undefined,
       });
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setTestResult(result);
     } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "云算力连通性测试失败");
     } finally {
-      setBusy(null);
+      if (mountedRef.current && actionSeqRef.current === actionSeq) setActionBusy(null);
     }
   };
 

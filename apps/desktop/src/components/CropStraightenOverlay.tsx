@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import {
   Check,
@@ -86,6 +86,19 @@ export function CropStraightenOverlay({
     startClientY: number;
     origBox: [number, number, number, number];
   } | null>(null);
+
+  useEffect(() => {
+    const cancelDrag = () => {
+      if (!dragStateRef.current) return;
+      dragStateRef.current = null;
+      setDraggingHandle(null);
+    };
+    window.addEventListener("blur", cancelDrag);
+    return () => {
+      window.removeEventListener("blur", cancelDrag);
+      dragStateRef.current = null;
+    };
+  }, []);
 
   function startDrag(kind: HandleKind, event: ReactPointerEvent<HTMLElement>) {
     if (suspended || event.button !== 0 || !event.isPrimary || dragStateRef.current) return;
@@ -251,6 +264,19 @@ export function CropFloatingBar({
     startClientX: number;
     startAngle: number;
   } | null>(null);
+
+  useEffect(() => {
+    const cancelRulerDrag = () => {
+      if (!rulerDragRef.current) return;
+      rulerDragRef.current = null;
+      setRulerDragging(false);
+    };
+    window.addEventListener("blur", cancelRulerDrag);
+    return () => {
+      window.removeEventListener("blur", cancelRulerDrag);
+      rulerDragRef.current = null;
+    };
+  }, []);
 
   const cropBox = useMemo<[number, number, number, number]>(
     () => resolveNormalizedCropBox(sourceSize, normalized),

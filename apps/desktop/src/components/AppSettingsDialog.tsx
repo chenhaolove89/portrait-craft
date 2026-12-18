@@ -261,6 +261,8 @@ export function AppSettingsDialog({
   const [flushBusy, setFlushBusy] = useState(false);
   const [clearBusy, setClearBusy] = useState(false);
   const [telError, setTelError] = useState<string | null>(null);
+  const telSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   // Foundation & Updates state
   const [foundationBusy, setFoundationBusy] = useState(false);
@@ -290,7 +292,10 @@ export function AppSettingsDialog({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      telSeqRef.current += 1;
       if (inlineNoticeTimerRef.current !== null) window.clearTimeout(inlineNoticeTimerRef.current);
     };
   }, []);
@@ -320,6 +325,7 @@ export function AppSettingsDialog({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    const seq = ++telSeqRef.current;
     setAutoOpenLast(loadProjectHubPreferences().autoOpenLastProject);
     const updatePrefs = loadUpdatePreferences();
     setAutoUpdate(updatePrefs.autoCheckEnabled);
@@ -330,15 +336,19 @@ export function AppSettingsDialog({
     setFoundationFeedback(null);
     void fetchTelemetrySettings()
       .then((res) => {
-        if (!cancelled) setTelemetry(res);
+        if (!cancelled && mountedRef.current && telSeqRef.current === seq) {
+          setTelemetry(res);
+        }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && mountedRef.current && telSeqRef.current === seq) {
           setTelError(err instanceof Error ? err.message : "读取体验改善配置失败");
         }
       })
       .finally(() => {
-        if (!cancelled) setTelLoading(false);
+        if (!cancelled && mountedRef.current && telSeqRef.current === seq) {
+          setTelLoading(false);
+        }
       });
     void fetchFoundationModels()
       .then((res) => {
@@ -408,6 +418,7 @@ export function AppSettingsDialog({
   const tierCode = resolvedAccel?.hardware.active_profile.tier_code;
   const currentVersion = updateResult?.current_version || resolvedHealth?.version || "0.4.0";
   const currentMeta = SECTION_META[section];
+  const telBusy = telLoading || telSaving || flushBusy || clearBusy;
 
   const isPointerOutside = (e: React.PointerEvent<HTMLDialogElement>) => {
     const node = dialogRef.current;
@@ -425,28 +436,33 @@ export function AppSettingsDialog({
     patch: Parameters<typeof updateTelemetrySettings>[0],
     noticeText?: string,
   ) {
-    if (telSaving) return;
+    if (telBusy) return;
+    const seq = ++telSeqRef.current;
     setTelSaving(true);
     setTelError(null);
     try {
       const updated = await updateTelemetrySettings(patch);
+      if (!mountedRef.current || telSeqRef.current !== seq) return;
       setTelemetry(updated);
       if (noticeText) emitNotice(noticeText, "info");
     } catch (err) {
+      if (!mountedRef.current || telSeqRef.current !== seq) return;
       const msg = err instanceof Error ? err.message : "保存体验改善设置失败";
       setTelError(msg);
       emitNotice(msg, "error");
     } finally {
-      setTelSaving(false);
+      if (mountedRef.current && telSeqRef.current === seq) setTelSaving(false);
     }
   }
 
   async function handleFlushQueue() {
-    if (flushBusy || clearBusy) return;
+    if (telBusy) return;
+    const seq = ++telSeqRef.current;
     setFlushBusy(true);
     setTelError(null);
     try {
       const res = await flushTelemetryQueue();
+      if (!mountedRef.current || telSeqRef.current !== seq) return;
       setTelemetry(res.status);
       if (res.deferred) {
         emitNotice(
@@ -470,24 +486,28 @@ export function AppSettingsDialog({
         );
       }
     } catch (err) {
+      if (!mountedRef.current || telSeqRef.current !== seq) return;
       setTelError(err instanceof Error ? err.message : "同步缓冲队列失败");
     } finally {
-      setFlushBusy(false);
+      if (mountedRef.current && telSeqRef.current === seq) setFlushBusy(false);
     }
   }
 
   async function handleClearQueue() {
-    if (clearBusy || flushBusy) return;
+    if (telBusy) return;
+    const seq = ++telSeqRef.current;
     setClearBusy(true);
     setTelError(null);
     try {
       const next = await clearTelemetryQueue();
+      if (!mountedRef.current || telSeqRef.current !== seq) return;
       setTelemetry(next);
       emitNotice("已清空本地待传缓冲队列。", "info");
     } catch (err) {
+      if (!mountedRef.current || telSeqRef.current !== seq) return;
       setTelError(err instanceof Error ? err.message : "清空缓冲失败");
     } finally {
-      setClearBusy(false);
+      if (mountedRef.current && telSeqRef.current === seq) setClearBusy(false);
     }
   }
 
@@ -961,7 +981,7 @@ export function AppSettingsDialog({
                             type="radio"
                             name="telemetry-mode"
                             checked={selected}
-                            disabled={telLoading || telSaving}
+                            disabled={telBusy}
                             onChange={() =>
                               void applyTelemetryPatch(
                                 { mode: item.mode },
@@ -996,7 +1016,7 @@ export function AppSettingsDialog({
                           className="pc-switch"
                           {...({ switch: "" } as Record<string, unknown>)}
                           checked={telemetry.auto_upload}
-                          disabled={telLoading || telSaving}
+                          disabled={telBusy}
                           onChange={(e) =>
                             void applyTelemetryPatch({ auto_upload: e.target.checked })
                           }
@@ -1012,7 +1032,7 @@ export function AppSettingsDialog({
                           className="pc-switch"
                           {...({ switch: "" } as Record<string, unknown>)}
                           checked={telemetry.include_downsampled_source}
-                          disabled={telLoading || telSaving}
+                          disabled={telBusy}
                           onChange={(e) =>
                             void applyTelemetryPatch({
                               include_downsampled_source: e.target.checked,
@@ -1030,7 +1050,7 @@ export function AppSettingsDialog({
                           className="pc-switch"
                           {...({ switch: "" } as Record<string, unknown>)}
                           checked={telemetry.include_roi_patches}
-                          disabled={telLoading || telSaving}
+                          disabled={telBusy}
                           onChange={(e) =>
                             void applyTelemetryPatch({ include_roi_patches: e.target.checked })
                           }
@@ -1070,8 +1090,7 @@ export function AppSettingsDialog({
                           type="button"
                           className="btn btn-glass btn-xs"
                           disabled={
-                            flushBusy ||
-                            clearBusy ||
+                            telBusy ||
                             !telemetry?.queued_bundles ||
                             !telemetry?.endpoint_url
                           }
@@ -1087,7 +1106,7 @@ export function AppSettingsDialog({
                         <button
                           type="button"
                           className="btn btn-glass btn-xs"
-                          disabled={clearBusy || flushBusy || !telemetry?.queued_bundles}
+                          disabled={telBusy || !telemetry?.queued_bundles}
                           onClick={() => void handleClearQueue()}
                         >
                           <Trash2 size={12} aria-hidden="true" />

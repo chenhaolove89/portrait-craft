@@ -288,10 +288,28 @@ export function DarkroomTonePanel({
     }, label);
   };
   const hasCal = Object.values(calibration).some((v) => Math.abs(v) > 0);
+  const calDirty = (Object.keys(defaultCal) as Array<keyof CameraCalibrationSettings>).some(
+    (key) => Math.abs((calibration[key] ?? 0) - (defaultCal[key] ?? 0)) > 0.5,
+  );
   const hasLens =
     Math.abs(activeFraming.lens_distortion ?? 0) > 0 ||
     defringe.purple_amount > 0 ||
     defringe.green_amount > 0;
+  const defringeDirty =
+    Math.abs(defringe.purple_amount - defaultDef.purple_amount) > 0.5 ||
+    Math.abs(defringe.green_amount - defaultDef.green_amount) > 0.5 ||
+    ((defringe.purple_amount > 0.5 || defaultDef.purple_amount > 0.5) && (
+      Math.abs(defringe.purple_hue_low - defaultDef.purple_hue_low) > 0.5 ||
+      Math.abs(defringe.purple_hue_high - defaultDef.purple_hue_high) > 0.5
+    )) ||
+    ((defringe.green_amount > 0.5 || defaultDef.green_amount > 0.5) && (
+      Math.abs(defringe.green_hue_low - defaultDef.green_hue_low) > 0.5 ||
+      Math.abs(defringe.green_hue_high - defaultDef.green_hue_high) > 0.5
+    ));
+  const defaultLensDistortion = defaultSettings.framing.lens_distortion ?? 0;
+  const lensDirty =
+    Math.abs((activeFraming.lens_distortion ?? 0) - defaultLensDistortion) > 0.05 ||
+    defringeDirty;
   const hasGrading =
     colorGrading.shadows.saturation > 0 ||
     Math.abs(colorGrading.shadows.luminance) > 0 ||
@@ -578,7 +596,7 @@ export function DarkroomTonePanel({
 
           <CollapsibleDetails
             className="edit-subdetails"
-            autoOpen={hasCal}
+            autoOpen={hasCal || calDirty}
             summary="相机三原色校准（Camera Calibration）"
           >
             <div className="slider-stack">
@@ -587,11 +605,11 @@ export function DarkroomTonePanel({
                 <button
                   type="button"
                   className="link-btn"
-                  disabled={!hasCal}
+                  disabled={!calDirty}
                   onClick={() =>
                     onChange({
                       ...recipe,
-                      adjustments: { ...settings, camera_calibration: defaultCameraCalibration() },
+                      adjustments: { ...settings, camera_calibration: { ...defaultCal } },
                     }, "复位相机三原色校准")
                   }
                 >
@@ -675,7 +693,7 @@ export function DarkroomTonePanel({
 
           <CollapsibleDetails
             className="edit-subdetails"
-            autoOpen={hasLens}
+            autoOpen={hasLens || lensDirty}
             summary="镜头光学与去紫边 / 绿边（Lens）"
           >
             <div className="slider-stack">
@@ -703,16 +721,19 @@ export function DarkroomTonePanel({
                   <button
                     type="button"
                     className="link-btn"
-                    disabled={!hasLens}
+                    disabled={!lensDirty}
                     onClick={() => {
                       if (cropMode && onDraftFramingChange) {
-                        onDraftFramingChange({ ...(draftFraming ?? settings.framing), lens_distortion: 0 });
-                        if (defringe.purple_amount > 0 || defringe.green_amount > 0) {
+                        onDraftFramingChange({
+                          ...(draftFraming ?? settings.framing),
+                          lens_distortion: defaultLensDistortion,
+                        });
+                        if (defringeDirty) {
                           onChange({
                             ...recipe,
                             adjustments: {
                               ...settings,
-                              defringe: defaultDefringe(),
+                              defringe: { ...defaultDef },
                             },
                           }, "复位镜头去色差");
                         }
@@ -722,8 +743,8 @@ export function DarkroomTonePanel({
                         ...recipe,
                         adjustments: {
                           ...settings,
-                          framing: { ...settings.framing, lens_distortion: 0 },
-                          defringe: defaultDefringe(),
+                          framing: { ...settings.framing, lens_distortion: defaultLensDistortion },
+                          defringe: { ...defaultDef },
                         },
                       }, "复位镜头光学与去色差");
                     }}

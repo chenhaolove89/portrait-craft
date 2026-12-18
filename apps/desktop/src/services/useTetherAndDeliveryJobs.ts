@@ -21,6 +21,7 @@ import {
   chunkDeliveryItems,
   findDuplicateOutputStem,
   resolveChunkedDeliverySessionContext,
+  sanitizeFilenameTemplate,
 } from "./delivery";
 import type { ImportScope } from "./delivery";
 import { hasManualEdits } from "./manualRepair";
@@ -507,6 +508,10 @@ export function useTetherAndDeliveryJobs({
       lockedTetherRecipeRef.current = sanitizeLiveRecipe(recipeRef.current);
     }
     if (tetherSession?.status === "watching") {
+      if (!isTetherSessionOwnedByProject(tetherSession, activeProjectDirsRef.current, localSessionIdsRef.current)) {
+        setEditorFeedback("当前联机监听属于其他项目，已仅更新本地预设配置，未修改外部联机会话。");
+        return;
+      }
       try {
         const updated = await updateTetherSessionSettings(
           tetherSession.session_id,
@@ -578,6 +583,9 @@ export function useTetherAndDeliveryJobs({
       export_quality, webp_lossless, export_max_edge, create_psd, create_proof, watermark,
       filename_template, art_frame, export_before_after, before_after_layout,
     } = recipe;
+    const safeFilenameTemplate = filename_template
+      ? sanitizeFilenameTemplate(filename_template)
+      : filename_template;
     let submitted = 0;
     try {
       const preparedItems = items.map((item, index) => ({
@@ -586,11 +594,11 @@ export function useTetherAndDeliveryJobs({
         recipe: {
           ...item.recipe, export_format, export_bit_depth, export_color_space, preserve_exif,
           tiff_compression, export_quality, webp_lossless, export_max_edge, create_psd,
-          create_proof, watermark, filename_template, art_frame, export_before_after,
-          before_after_layout,
+          create_proof, watermark, filename_template: safeFilenameTemplate, art_frame,
+          export_before_after, before_after_layout,
         },
       }));
-      const duplicateStem = filename_template?.enabled ? null : findDuplicateOutputStem(preparedItems);
+      const duplicateStem = safeFilenameTemplate?.enabled ? null : findDuplicateOutputStem(preparedItems);
       if (duplicateStem) {
         setEditorFeedback(
           `检测到重复的输出文件名 "${duplicateStem}"（不同目录或格式重名会导致导出互相覆盖），请移除重名项后再导出。`,

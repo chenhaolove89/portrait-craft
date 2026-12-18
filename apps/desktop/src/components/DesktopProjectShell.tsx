@@ -100,6 +100,8 @@ export function DesktopProjectShell({
 
   const saveTimerRef = useRef<number | null>(null);
   const saveSeqRef = useRef(0);
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
   const [hubNotice, setHubNotice] = useState<string | null>(null);
   const hubNoticeTimerRef = useRef<number | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -107,6 +109,20 @@ export function DesktopProjectShell({
     projectId: string; payload: ProjectWorkspaceUpdateRequest; seq: number;
   }>(async ({ projectId, payload, seq }) => {
     const saved = await saveProjectWorkspace(projectId, payload);
+    const curRef = activeSessionRef.current;
+    if (curRef?.project.project_id === projectId) {
+      activeSessionRef.current = {
+        ...curRef,
+        project:
+          saveSeqRef.current === seq &&
+          typeof saved.output_dir === "string" &&
+          saved.output_dir !== curRef.project.output_dir
+            ? { ...curRef.project, output_dir: saved.output_dir }
+            : curRef.project,
+        workspaceState: saved,
+        offlinePaths: saved.offline_paths,
+      };
+    }
     setActiveSession((cur) =>
       cur?.project.project_id === projectId
         ? {
@@ -151,6 +167,8 @@ export function DesktopProjectShell({
   const initializedRef = useRef(false);
   const sessionCounter = useRef(0);
   const openProjectSeqRef = useRef(0);
+  const projectsSeqRef = useRef(0);
+  const projectsPollInFlightRef = useRef(false);
   const presetsLoadedRef = useRef(false);
 
   const loadPresetsV2 = useCallback(() => {
@@ -190,25 +208,37 @@ export function DesktopProjectShell({
 
   const refreshProjects = useCallback(
     async (silent = false) => {
-      if (!silent) {
+      if (silent && projectsPollInFlightRef.current) {
+        return null;
+      }
+      const seq = ++projectsSeqRef.current;
+      if (silent) {
+        projectsPollInFlightRef.current = true;
+      } else {
         setLoading(true);
         setHubError(null);
       }
       try {
         const list = await listProjects({ includeArchived: true });
-        setProjects(list);
-        setHubError(null);
+        if (projectsSeqRef.current === seq) {
+          setProjects(list);
+          setHubError(null);
+        }
         if (!presetsLoadedRef.current) {
           loadPresetsV2();
         }
         return list;
       } catch (err) {
-        if (!silent) {
+        if (!silent && projectsSeqRef.current === seq) {
           setHubError(err instanceof Error ? err.message : String(err));
         }
         return null;
       } finally {
-        if (!silent) setLoading(false);
+        if (silent) {
+          projectsPollInFlightRef.current = false;
+        } else {
+          setLoading(false);
+        }
       }
     },
     [loadPresetsV2],
@@ -280,6 +310,7 @@ export function DesktopProjectShell({
         const hydrated = projectWorkspaceToAppInitialState(updatedProj, ws);
         const nextPrefs = saveProjectHubPreferences({ lastProjectId: updatedProj.project_id });
         setPrefs(nextPrefs);
+        projectsSeqRef.current += 1;
         setProjects((prev) => [
           updatedProj,
           ...prev.filter((item) => item.project_id !== updatedProj.project_id),
@@ -406,10 +437,20 @@ export function DesktopProjectShell({
   // Periodically refresh hub every 6s while visible so newly created mobile projects appear live.
   useEffect(() => {
     if (activeSession || quickDraftMode.open || engineStarting) return;
-    const timer = window.setInterval(() => {
-      void refreshProjects(true);
-    }, 6000);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | null = null;
+    const schedule = () => {
+      timer = window.setTimeout(() => {
+        void refreshProjects(true).finally(() => {
+          if (!cancelled) schedule();
+        });
+      }, 6000);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [activeSession, engineStarting, quickDraftMode.open, refreshProjects]);
 
   const existingNames = useMemo(() => projects.map((p) => p.project_name), [projects]);
@@ -570,7 +611,9 @@ export function DesktopProjectShell({
 
   const handleCreateProject = useCallback(
     async (payload: ProjectCreateRequest) => {
+      projectsSeqRef.current += 1;
       const created = await createProject(payload);
+      projectsSeqRef.current += 1;
       setProjects((prev) => [created, ...prev]);
       await openProjectByRecord(created);
     },
@@ -579,20 +622,31 @@ export function DesktopProjectShell({
 
   const handleSaveSettings = useCallback(
     async (projectId: string, payload: ProjectUpdateRequest) => {
+      if (activeSession?.project.project_id === projectId) {
+        await flushPendingWorkspaceSave();
+        saveSeqRef.current += 1;
+      }
+      projectsSeqRef.current += 1;
       const updated = await updateProject(projectId, payload);
+      projectsSeqRef.current += 1;
       setProjects((prev) => prev.map((p) => (p.project_id === projectId ? updated : p)));
       setActiveSession((cur) =>
         cur && cur.project.project_id === projectId ? { ...cur, project: updated } : cur,
       );
+      setSettingsProject((cur) => (cur?.project_id === projectId ? updated : cur));
     },
-    [],
+    [activeSession?.project.project_id, flushPendingWorkspaceSave],
   );
 
   const handleRelink = useCallback(
     async (projectId: string, payload: ProjectRelinkRequest) => {
       await flushPendingWorkspaceSave();
+      saveSeqRef.current += 1;
+      projectsSeqRef.current += 1;
       const res = await relinkProjectDirectory(projectId, payload);
+      projectsSeqRef.current += 1;
       setProjects((prev) => prev.map((p) => (p.project_id === projectId ? res.project : p)));
+      setSettingsProject((cur) => (cur?.project_id === projectId ? res.project : cur));
       if (activeSession?.project.project_id === projectId) {
         await openProjectByRecord(res.project);
       }
@@ -602,11 +656,14 @@ export function DesktopProjectShell({
 
   const handleChangeStatus = useCallback(async (projectId: string, status: ProjectStatus) => {
     try {
+      projectsSeqRef.current += 1;
       const updated = await updateProject(projectId, { status });
+      projectsSeqRef.current += 1;
       setProjects((prev) => prev.map((p) => (p.project_id === projectId ? updated : p)));
       setActiveSession((cur) =>
         cur && cur.project.project_id === projectId ? { ...cur, project: updated } : cur,
       );
+      setSettingsProject((cur) => (cur?.project_id === projectId ? updated : cur));
       setHubError(null);
     } catch (err) {
       setHubError(err instanceof Error ? err.message : String(err));
@@ -617,7 +674,9 @@ export function DesktopProjectShell({
   const handleDeleteProject = useCallback(
     async (project: ProjectSummary) => {
       try {
+        projectsSeqRef.current += 1;
         await deleteProject(project.project_id);
+        projectsSeqRef.current += 1;
         setProjects((prev) => prev.filter((p) => p.project_id !== project.project_id));
         if (prefs.lastProjectId === project.project_id) {
           setPrefs(saveProjectHubPreferences({ lastProjectId: null }));
@@ -630,6 +689,19 @@ export function DesktopProjectShell({
     },
     [prefs.lastProjectId],
   );
+
+  const handleOpenActiveProjectSettings = useCallback(() => {
+    const projectIdToOpen = activeSessionRef.current?.project.project_id;
+    if (!projectIdToOpen) return;
+    void flushPendingWorkspaceSave()
+      .catch(() => {})
+      .finally(() => {
+        const latest = activeSessionRef.current;
+        if (latest && latest.project.project_id === projectIdToOpen) {
+          setSettingsProject(latest.project);
+        }
+      });
+  }, [flushPendingWorkspaceSave]);
 
   const saveAlert = saveError && (
     <div className="workbench-notice" role="alert">
@@ -668,7 +740,7 @@ export function DesktopProjectShell({
           initialAssistantOpen={activeSession.initialAssistantOpen}
           onPersistProjectWorkspace={handleScheduleWorkspaceSave}
           onBackToProjectHub={() => void handleBackToHub()}
-          onOpenProjectSettings={() => setSettingsProject(activeSession.project)}
+          onOpenProjectSettings={handleOpenActiveProjectSettings}
           onChangeProjectStatus={(st) =>
             void handleChangeStatus(activeSession.project.project_id, st).catch(() => {})
           }

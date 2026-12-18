@@ -96,6 +96,22 @@ export function LocalInteractiveOverlay({
   }, [framing, layer.feather, layer.invert, prompt.box, prompt.labels, prompt.points, promptKey, showMask, sourcePath]);
 
   const activePointerIdRef = useRef<number | null>(null);
+  const dragBoxRef = useRef<{ start: SourcePoint; current: SourcePoint } | null>(null);
+
+  useEffect(() => {
+    const onWindowBlur = () => {
+      if (activePointerIdRef.current === null && dragBoxRef.current === null) return;
+      activePointerIdRef.current = null;
+      dragBoxRef.current = null;
+      setDragBox(null);
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      activePointerIdRef.current = null;
+      dragBoxRef.current = null;
+    };
+  }, []);
 
   const framedPoints = useMemo(
     () =>
@@ -109,13 +125,21 @@ export function LocalInteractiveOverlay({
 
   const framedBox = useMemo(() => {
     if (!prompt.box) return null;
-    const p0 = toFramedPointUnclamped([prompt.box[0], prompt.box[1]], preview.source_size, framing);
-    const p1 = toFramedPointUnclamped([prompt.box[2], prompt.box[3]], preview.source_size, framing);
+    const [bx0, by0, bx1, by1] = prompt.box;
+    const corners: SourcePoint[] = [
+      [bx0, by0],
+      [bx1, by0],
+      [bx1, by1],
+      [bx0, by1],
+    ];
+    const mapped = corners.map((pt) => toFramedPointUnclamped(pt, preview.source_size, framing));
+    const xs = mapped.map((p) => p[0]);
+    const ys = mapped.map((p) => p[1]);
     return [
-      Math.min(p0[0], p1[0]),
-      Math.min(p0[1], p1[1]),
-      Math.max(p0[0], p1[0]),
-      Math.max(p0[1], p1[1]),
+      Math.min(...xs),
+      Math.min(...ys),
+      Math.max(...xs),
+      Math.max(...ys),
     ] as const;
   }, [framing, preview.source_size, prompt.box]);
 
@@ -134,28 +158,31 @@ export function LocalInteractiveOverlay({
     event.stopPropagation();
     const norm = clientToNorm(event.clientX, event.clientY);
     activePointerIdRef.current = event.pointerId;
+    const nextBox = { start: norm, current: norm };
+    dragBoxRef.current = nextBox;
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
       // Ignore synthetic events where pointer capture is unavailable.
     }
-    setDragBox({ start: norm, current: norm });
+    setDragBox(nextBox);
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!dragBox || suspended) return;
+    const currentDrag = dragBoxRef.current;
+    if (!currentDrag || suspended) return;
     if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const norm = clientToNorm(event.clientX, event.clientY);
-    setDragBox({ ...dragBox, current: norm });
+    const nextBox = { ...currentDrag, current: norm };
+    dragBoxRef.current = nextBox;
+    setDragBox(nextBox);
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!dragBox) return;
+    const currentDrag = dragBoxRef.current;
     if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     activePointerIdRef.current = null;
-    const endNorm = clientToNorm(event.clientX, event.clientY);
-    const dx = Math.abs(endNorm[0] - dragBox.start[0]);
-    const dy = Math.abs(endNorm[1] - dragBox.start[1]);
+    dragBoxRef.current = null;
     setDragBox(null);
     try {
       if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
@@ -164,16 +191,30 @@ export function LocalInteractiveOverlay({
     } catch {
       // Ignore already-released capture.
     }
-    if (suspended) return;
+    if (!currentDrag || suspended) return;
+
+    const endNorm = clientToNorm(event.clientX, event.clientY);
+    const dx = Math.abs(endNorm[0] - currentDrag.start[0]);
+    const dy = Math.abs(endNorm[1] - currentDrag.start[1]);
 
     if (dx >= 0.02 && dy >= 0.02) {
-      const s0 = toSourcePoint(dragBox.start, preview.source_size, framing);
-      const s1 = toSourcePoint(endNorm, preview.source_size, framing);
+      const fx0 = Math.min(currentDrag.start[0], endNorm[0]);
+      const fy0 = Math.min(currentDrag.start[1], endNorm[1]);
+      const fx1 = Math.max(currentDrag.start[0], endNorm[0]);
+      const fy1 = Math.max(currentDrag.start[1], endNorm[1]);
+      const sourceCorners = ([
+        [fx0, fy0],
+        [fx1, fy0],
+        [fx1, fy1],
+        [fx0, fy1],
+      ] as SourcePoint[]).map((pt) => toSourcePoint(pt, preview.source_size, framing));
+      const xs = sourceCorners.map((p) => p[0]);
+      const ys = sourceCorners.map((p) => p[1]);
       const box: [number, number, number, number] = [
-        round4(clamp01(Math.min(s0[0], s1[0]))),
-        round4(clamp01(Math.min(s0[1], s1[1]))),
-        round4(clamp01(Math.max(s0[0], s1[0]))),
-        round4(clamp01(Math.max(s0[1], s1[1]))),
+        round4(clamp01(Math.min(...xs))),
+        round4(clamp01(Math.min(...ys))),
+        round4(clamp01(Math.max(...xs))),
+        round4(clamp01(Math.max(...ys))),
       ];
       if (box[2] - box[0] >= 0.008 && box[3] - box[1] >= 0.008) {
         onUpdateLayer(
@@ -216,6 +257,7 @@ export function LocalInteractiveOverlay({
   function handleCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
     if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     activePointerIdRef.current = null;
+    dragBoxRef.current = null;
     setDragBox(null);
   }
 

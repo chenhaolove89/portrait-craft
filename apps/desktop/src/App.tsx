@@ -58,6 +58,7 @@ import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
 import { syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
+import { normalizeFraming } from "./services/framing";
 import { presetVirtualLights } from "./services/parameterRegistry";
 import { createNeutralRecipe, defaultRelightSettings, fromPreset, localizePresetName } from "./services/recipes";
 import {
@@ -186,7 +187,7 @@ export function App({
   const [appSettingsTab, setAppSettingsTab] = useState<AppSettingsTab>("general");
   const [livePreview, setLivePreview] = useState(true);
   const [inspecting, setInspecting] = useState(false);
-  const [recursive, setRecursive] = useState(false);
+  const [recursive, setRecursive] = useState(() => Boolean(initialWorkspace?.recursive));
   const [importScope, setImportScope] = useState<ImportScope>(
     () => (initialWorkspace?.import_scope === "paths" && initialWorkspace.imported_paths?.length ? "paths" : "folder"),
   );
@@ -255,7 +256,7 @@ export function App({
   const [softProofMode, setSoftProofMode] = useState<SoftProofMode>("off");
   const [gamutWarning, setGamutWarning] = useState(false);
   const [referencePath, setReferencePath] = useState<string | null>(null);
-  const [virtualCopiesStore, setVirtualCopiesStore] = useState<VirtualCopiesStore>(() => loadVirtualCopies());
+  const [virtualCopiesStore, setVirtualCopiesStore] = useState<VirtualCopiesStore>(() => loadVirtualCopies(activeProject?.project_id));
   const [faceRegions, setFaceRegions] = useState<FaceRegion[]>([]);
   const [faceDiagnostics, setFaceDiagnostics] = useState<FaceDiagnostic[]>([]);
   const [bodyFaceIndices, setBodyFaceIndices] = useState<Array<number | null>>([]);
@@ -430,6 +431,7 @@ export function App({
     setWbEyedropperActive,
     handleSampleWhiteBalance,
     handleQuickToolAction,
+    deactivateInteractiveTools,
     resetTransientCanvasTools,
     resetCanvasToolsOnPhotoChange,
   } = useManualCanvasTools({
@@ -663,12 +665,15 @@ export function App({
   }, [hydrateBackendData, refreshHealth]);
 
   const handleSharedChange = useCallback((path: string) => {
-    if (path === previewSource) discardPreview();
-  }, [discardPreview, previewSource]);
+    if (path === previewSource) {
+      clearTrialPreview();
+      discardPreview();
+    }
+  }, [clearTrialPreview, discardPreview, previewSource]);
   const collaboration = useSharedWorkspace({
     imagePaths: inspection?.images.map((image) => image.path) ?? [],
     previewPath: previewSource,
-    fallbackRecipe: recipe,
+    fallbackRecipe: committedRecipe,
     histories,
     culling,
     replaceHistories,
@@ -884,7 +889,8 @@ export function App({
     if (action.kind === "paths") {
       void handleInspectPaths(action.paths, { restoring: true });
     } else {
-      void handleInspect(action.folder, false);
+      setRecursive(action.recursive);
+      void handleInspect(action.folder, action.recursive);
     }
   }, [handleInspect, handleInspectPaths, initialWorkspace]);
 
@@ -904,7 +910,7 @@ export function App({
 
   useWorkbenchPersistence({
     workspaceError, activeProject, existingProjectPhotos, onPersistProjectWorkspace,
-    inputDir, outputDir, computeMode, previewSource, importScope, importedPaths,
+    inputDir, outputDir, computeMode, previewSource, recursive, importScope, importedPaths,
     images, recipe: committedRecipe, histories, culling, lastSync, persistenceTrimShown, persistenceErrorShown, setEditorFeedback,
   });
 
@@ -1332,12 +1338,16 @@ export function App({
     requestedPreview.current = hasMissingMask
       ? null
       : JSON.stringify([proposal.sourcePath, nextRenderKey, modelKey, maskTarget, localMaskTargetId]);
-    commit(proposal.recipe, `AI: ${proposal.changes.join("; ").slice(0, 100)}`);
+    commitOrTrial(proposal.recipe, `AI: ${proposal.changes.join("; ").slice(0, 100)}`, false);
     setEditPreview(stagedPreview.preview);
     setAgentPreview(null);
-    setEditorFeedback("AI proposal added to undo history. Camera originals were not changed.");
+    setEditorFeedback(
+      isTrialActive
+        ? "AI 建议已应用至当前试看画布（未写入撤销历史；安装并保存试看后生效）。"
+        : "AI proposal added to undo history. Camera originals were not changed.",
+    );
     return true;
-  }, [commit, localMaskTargetId, maskTarget, modelKey, previewSource, stagedPreview]);
+  }, [commitOrTrial, isTrialActive, localMaskTargetId, maskTarget, modelKey, previewSource, stagedPreview]);
 
   const handleRestoreProject = useCallback(async (result: ProjectRestoreResult) => {
     if (!result.can_restore) throw new Error("项目依赖检查未通过，当前工作台没有被替换。");
@@ -1359,6 +1369,7 @@ export function App({
     resetAiCullState({ resetFilter: true });
     setSelection(null);
     setSyncScope(null);
+    clearTrialPreview();
     replaceHistories((current) => mergeProjectHistories(current, snapshot));
     setCulling((current) => mergeProjectCulling(current, snapshot));
     setInspection(inspectionFromSnapshot(snapshot));
@@ -1386,7 +1397,7 @@ export function App({
         setEditorFeedback(`版本已恢复，但图库刷新失败：${error instanceof Error ? error.message : "请重新检查目录"}`);
       }
     }
-  }, [activeProject, discardPreview, recursive, replaceHistories, resetAiCullState, resetCanvasToolsOnPhotoChange, setCulling, setDeliveryVerification]);
+  }, [activeProject, clearTrialPreview, discardPreview, recursive, replaceHistories, resetAiCullState, resetCanvasToolsOnPhotoChange, setCulling, setDeliveryVerification]);
 
   const selectedPhoto = images?.find((image) => image.path === previewSource);
   const selectedCulling = getCulling(culling, previewSource);
@@ -1397,6 +1408,10 @@ export function App({
     ...fromPreset(presets.find((preset) => preset.name === recipe.preset) ?? FALLBACK_PRESETS[0]),
     face_edits: [],
   }), [presets, recipe.preset]);
+  const committedDefaultPhotoRecipe = useMemo(() => ({
+    ...fromPreset(presets.find((preset) => preset.name === committedRecipe.preset) ?? FALLBACK_PRESETS[0]),
+    face_edits: [],
+  }), [presets, committedRecipe.preset]);
   const activePresetDefaults = useMemo(
     () => computeSlotBaselineRecipe(defaultPhotoRecipe, presetStack),
     [defaultPhotoRecipe, presetStack],
@@ -1441,7 +1456,7 @@ export function App({
       sourceRecipe: sourceCommittedRecipe,
       targets,
       fields,
-      defaultRecipe: defaultPhotoRecipe,
+      defaultRecipe: committedDefaultPhotoRecipe,
       childSafePresets,
       matchFaceByIdentity: wantIdentity,
       identityByPath,
@@ -1454,7 +1469,7 @@ export function App({
         const sourceFaces = identityByPath?.[sourcePath];
         const items: DeliveryItem[] = allPaths.map((path) => {
           const hist = histories[path];
-          const existing = hist?.entries[hist.index]?.recipe ?? defaultPhotoRecipe;
+          const existing = hist?.entries[hist.index]?.recipe ?? committedDefaultPhotoRecipe;
           const nextRecipe = path === sourcePath
             ? sourceCommittedRecipe
             : syncRecipeFields(existing, sourceCommittedRecipe, fields, undefined, {
@@ -1486,12 +1501,15 @@ export function App({
   const activeHistoryCopyId = activeHistoryEntry ? (activeHistoryEntry.virtual_copy_id ?? "master") : undefined;
 
   useEffect(() => {
-    saveVirtualCopies(virtualCopiesStore);
-  }, [virtualCopiesStore]);
+    saveVirtualCopies(virtualCopiesStore, activeProject?.project_id);
+  }, [activeProject?.project_id, virtualCopiesStore]);
 
   useEffect(() => {
     if (!previewSource) return;
     setVirtualCopiesStore((current) => {
+      if (!activeHistoryCopyId && current[previewSource]) {
+        return current;
+      }
       const ensured = ensurePhotoVirtualCopies(current, previewSource, committedRecipe);
       if (activeHistoryCopyId) {
         const targetExists = ensured.copies.some((c) => c.id === activeHistoryCopyId);
@@ -1848,15 +1866,18 @@ export function App({
               relightGizmoVisible={relightGizmoVisible}
               onToggleRelightGizmo={(visible) => {
                 if (visible) {
-                  handleQuickToolAction("hand");
                   const cur = recipe.adjustments.relight ?? defaultRelightSettings();
                   if (cur.preset === "none") {
                     const initLights = presetVirtualLights("studio_left");
-                    commit(
+                    const baseAdjustments = cropMode && draftFraming
+                      ? { ...recipe.adjustments, framing: normalizeFraming(draftFraming) }
+                      : recipe.adjustments;
+                    deactivateInteractiveTools({ resetFreqSolo: true });
+                    commitOrTrial(
                       {
                         ...recipe,
                         adjustments: {
-                          ...recipe.adjustments,
+                          ...baseAdjustments,
                           relight: {
                             ...cur,
                             preset: "custom",
@@ -1867,7 +1888,10 @@ export function App({
                         },
                       },
                       "开启 3D 双光源画布追光",
+                      false,
                     );
+                  } else {
+                    handleQuickToolAction("hand");
                   }
                 }
                 setRelightGizmoVisible(visible);

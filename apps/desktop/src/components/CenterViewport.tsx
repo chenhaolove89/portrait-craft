@@ -268,6 +268,8 @@ export function CenterViewport({
     startY: number;
     origPanX: number;
     origPanY: number;
+    captureTarget: HTMLElement | null;
+    fromComparePane: boolean;
   } | null>(null);
   const lastRoiRequestKey = useRef("");
   const onRequestRoiRef = useRef(onRequestRoi);
@@ -917,6 +919,7 @@ export function CenterViewport({
 
   function startSplitDrag(event: ReactPointerEvent<HTMLElement>, allowWhenPanLocked = false) {
     if (event.button !== 0) return;
+    if (draggingSplit.current || !event.isPrimary) return;
     if (panKeyActive) return;
     if (!allowWhenPanLocked && panToolLocked) return;
     event.preventDefault();
@@ -994,6 +997,52 @@ export function CenterViewport({
   const effectivePanActive = panKeyActive || panToolLocked;
   const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive);
 
+  const endPanDrag = useCallback((pointerId?: number) => {
+    const drag = panDragRef.current;
+    if (!drag) return;
+    if (pointerId !== undefined && drag.pointerId !== pointerId) return;
+    const target = drag.captureTarget;
+    panDragRef.current = null;
+    setIsPanning(false);
+    if (target) {
+      try {
+        if (target.hasPointerCapture?.(drag.pointerId)) {
+          target.releasePointerCapture(drag.pointerId);
+        }
+      } catch {
+        // Ignore already-released capture.
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isPanning || typeof window === "undefined") return;
+    const onWindowPointerEnd = (event: PointerEvent) => {
+      endPanDrag(event.pointerId);
+    };
+    const onWindowBlur = () => {
+      endPanDrag();
+    };
+    window.addEventListener("pointerup", onWindowPointerEnd);
+    window.addEventListener("pointercancel", onWindowPointerEnd);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [endPanDrag, isPanning]);
+
+  useEffect(() => {
+    endPanDrag();
+  }, [endPanDrag, sourcePath]);
+
+  useEffect(() => {
+    if (!comparing && panDragRef.current?.fromComparePane) {
+      endPanDrag();
+    }
+  }, [comparing, endPanDrag]);
+
   function handlePanePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0 && event.button !== 1) return;
     if (panDragRef.current || (event.pointerType === "touch" && !event.isPrimary)) return;
@@ -1009,6 +1058,8 @@ export function CenterViewport({
       startY: event.clientY,
       origPanX: clampedPan.panX,
       origPanY: clampedPan.panY,
+      captureTarget: event.currentTarget,
+      fromComparePane: event.currentTarget === compareWheelPaneRef.current,
     };
     setIsPanning(true);
     try {
@@ -1028,17 +1079,7 @@ export function CenterViewport({
   }
 
   function handlePanePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    const drag = panDragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    panDragRef.current = null;
-    setIsPanning(false);
-    try {
-      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-    } catch {
-      // Ignore already-released capture.
-    }
+    endPanDrag(event.pointerId);
   }
 
   function handleDrop(event: DragEvent<HTMLElement>) {
@@ -1474,6 +1515,7 @@ export function CenterViewport({
                 )}
                 {cropActive && basePreview && draftFraming && onDraftFramingChange && (
                   <CropStraightenOverlay
+                    key={sourcePath}
                     sourceSize={basePreview.source_size}
                     draftFraming={draftFraming}
                     suspended={effectivePanActive || isPanning}
@@ -1540,6 +1582,7 @@ export function CenterViewport({
                       )}
                     {liquifyActive && liquifyState && onLiquifyStroke && onFreezeStroke ? (
                       <LiquifyCanvas
+                        key={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
                         liquifyStrokes={recipe.adjustments.liquify_strokes ?? []}
@@ -1551,6 +1594,7 @@ export function CenterViewport({
                       />
                     ) : dodgeBurnActive && dodgeBurnState && onDodgeBurnStroke ? (
                       <DodgeBurnCanvas
+                        key={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
                         strokes={recipe.adjustments.dodge_burn_strokes ?? []}
@@ -1560,6 +1604,7 @@ export function CenterViewport({
                       />
                     ) : freqSepActive && freqSepState && onFreqSepLowStroke && onFreqSepHighStroke && onFreqSepPickCloneSource && onFreqSepPickLowSample ? (
                       <FrequencySeparationCanvas
+                        key={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
                         lowStrokes={recipe.adjustments.frequency_separation?.low_strokes ?? []}
@@ -1573,6 +1618,7 @@ export function CenterViewport({
                       />
                     ) : !repairActive && localActive && localLayer && !localBrushRefine && localMaskType === "interactive_ai" && onLocalUpdateLayer ? (
                       <LocalInteractiveOverlay
+                        key={`${sourcePath}:${localLayer.id}`}
                         sourcePath={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
@@ -1584,6 +1630,7 @@ export function CenterViewport({
                       />
                     ) : !repairActive && localActive && localLayer && !localBrushRefine && (localMaskType === "linear_gradient" || localMaskType === "radial_gradient") && onLocalUpdateLayer ? (
                       <LocalGradientOverlay
+                        key={`${sourcePath}:${localLayer.id}`}
                         preview={basePreview}
                         framing={renderedFraming}
                         layer={localLayer}
@@ -1593,7 +1640,7 @@ export function CenterViewport({
                       />
                     ) : (
                       <LocalMaskCanvas
-                        key={tool ?? `${localLayer?.id ?? "local"}_${localBrushRefine ? "refine" : "base"}`}
+                        key={`${sourcePath}:${tool ?? `${localLayer?.id ?? "local"}_${localBrushRefine ? "refine" : "base"}`}`}
                         preview={basePreview}
                         framing={renderedFraming}
                         strokes={
@@ -1635,6 +1682,7 @@ export function CenterViewport({
                     )}
                     {relightGizmoActive && relightSettings && onUpdateRelight && (
                       <RelightGizmoOverlay
+                        key={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
                         relight={relightSettings}

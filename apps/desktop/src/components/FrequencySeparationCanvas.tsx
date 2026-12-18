@@ -361,6 +361,23 @@ export function FrequencySeparationCanvas({
     }
   }
 
+  useEffect(() => {
+    const onWindowBlur = () => {
+      if (!draftRef.current && activePointerIdRef.current === null) return;
+      draftRef.current = null;
+      draftPressuresRef.current = [];
+      activePointerIdRef.current = null;
+      setDraft(null);
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      draftRef.current = null;
+      draftPressuresRef.current = [];
+      activePointerIdRef.current = null;
+    };
+  }, []);
+
   function cancelStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
     if (!draftRef.current) return;
     if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;

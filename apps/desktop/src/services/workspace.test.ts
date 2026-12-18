@@ -197,6 +197,7 @@ describe("workspace persistence", () => {
     expect(resolveWorkspaceRestoreAction(fallback)).toEqual({
       kind: "folder",
       folder: "D:\\ShootA",
+      recursive: false,
     });
   });
 });
