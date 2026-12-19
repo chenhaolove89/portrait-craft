@@ -288,6 +288,11 @@ export function App({
   const [relightGizmoVisible, setRelightGizmoVisible] = useState(false);
   const images = inspection?.images;
   const clearSelection = useCallback(() => setSelection(null), []);
+  const discardPreviewRef = useRef<() => void>(() => {});
+  const setPreviewPathWithDiscard = useCallback((path: string) => {
+    setPreviewPath(path);
+    discardPreviewRef.current();
+  }, []);
   const {
     culling,
     setCulling,
@@ -334,7 +339,7 @@ export function App({
     persistToGlobalStorage: !activeProject,
     inspectionVersionRef: inspectionVersion,
     restoredSnapshotScopeRef,
-    setPreviewPath,
+    setPreviewPath: setPreviewPathWithDiscard,
     setMode,
     clearSelection,
     setEditorFeedback,
@@ -350,12 +355,6 @@ export function App({
   const filmstrip = mode === "edit" ? editPoolImages : libraryVisibleImages;
   const visiblePaths = useMemo(() => filmstrip.map((image) => image.path), [filmstrip]);
   const editPoolEmptyGate = mode === "edit" && (images?.length ?? 0) > 0 && editPoolImages.length === 0;
-  useEffect(() => {
-    if ((mode !== "library" && mode !== "edit") || !visiblePaths.length) return;
-    if (!visiblePaths.includes(previewSource)) {
-      setPreviewPath(visiblePaths[0]);
-    }
-  }, [mode, previewSource, visiblePaths]);
   const selectedPaths = useMemo(() => {
     const picked = new Set(selection?.paths ?? [previewSource]);
     return new Set(visiblePaths.filter((path) => picked.has(path)));
@@ -477,6 +476,15 @@ export function App({
     setZoomMode("fit");
     resetTransientCanvasTools();
   }, [resetTransientCanvasTools]);
+  discardPreviewRef.current = discardPreview;
+
+  useEffect(() => {
+    if ((mode !== "library" && mode !== "edit") || !visiblePaths.length) return;
+    if (!visiblePaths.includes(previewSource)) {
+      setPreviewPath(visiblePaths[0]);
+      discardPreview();
+    }
+  }, [discardPreview, mode, previewSource, visiblePaths]);
 
   const handleAutoAdvanceCapture = useCallback((path: string) => {
     prefetchSchedulerRef.current?.cancelAll();
@@ -1566,8 +1574,8 @@ export function App({
 
   const activePhotoCopies = useMemo(() => {
     if (!previewSource) return null;
-    return ensurePhotoVirtualCopies(virtualCopiesStore, previewSource, committedRecipe);
-  }, [previewSource, committedRecipe, virtualCopiesStore]);
+    return ensurePhotoVirtualCopies(virtualCopiesStore, previewSource, committedRecipe, committedPresetStack);
+  }, [previewSource, committedRecipe, committedPresetStack, virtualCopiesStore]);
   activeVirtualCopyIdRef.current = activePhotoCopies?.activeId;
 
   const activeHistoryEntry = historyEntries[historyIndex];
@@ -1584,33 +1592,45 @@ export function App({
       if (!activeHistoryCopyId && current[previewSource]) {
         return current;
       }
-      const ensured = ensurePhotoVirtualCopies(current, previewSource, committedRecipe);
+      const ensured = ensurePhotoVirtualCopies(current, previewSource, committedRecipe, committedPresetStack);
       if (activeHistoryCopyId) {
         const targetExists = ensured.copies.some((c) => c.id === activeHistoryCopyId);
         if (!targetExists) {
           return current;
         }
         if (activeHistoryCopyId !== ensured.activeId) {
-          const nextCopies = ensured.copies.map((copy) =>
-            copy.id === activeHistoryCopyId
-              ? { ...copy, recipe: structuredClone(committedRecipe), updatedAt: new Date().toISOString() }
-              : copy,
-          );
+          const hasActiveStack = Boolean(committedPresetStack.portrait || committedPresetStack.scene);
+          const nextCopies = ensured.copies.map((copy) => {
+            if (copy.id !== activeHistoryCopyId) return copy;
+            const { presetStack: _prevStack, ...rest } = copy;
+            return {
+              ...rest,
+              recipe: structuredClone(committedRecipe),
+              updatedAt: new Date().toISOString(),
+              ...(hasActiveStack ? { presetStack: structuredClone(committedPresetStack) } : {}),
+            };
+          });
           return {
             ...current,
             [previewSource]: { activeId: activeHistoryCopyId, copies: nextCopies },
           };
         }
       }
-      return syncActiveVirtualCopyRecipe(current, previewSource, committedRecipe);
+      return syncActiveVirtualCopyRecipe(current, previewSource, committedRecipe, committedPresetStack);
     });
-  }, [activeHistoryCopyId, activeHistoryEntryId, previewSource, committedRecipe]);
+  }, [activeHistoryCopyId, activeHistoryEntryId, previewSource, committedRecipe, committedPresetStack]);
 
   const handleCreateVirtualCopy = useCallback(() => {
     if (!previewSource) return;
     const prevActiveId = activePhotoCopies?.activeId ?? "master";
     const prevCount = virtualCopiesStore[previewSource]?.copies.length ?? 1;
-    const { store, created } = createVirtualCopy(virtualCopiesStore, previewSource, committedRecipe);
+    const { store, created } = createVirtualCopy(
+      virtualCopiesStore,
+      previewSource,
+      committedRecipe,
+      undefined,
+      committedPresetStack,
+    );
     const nextCount = store[previewSource]?.copies.length ?? prevCount;
     setVirtualCopiesStore(store);
     if (nextCount === prevCount) {
@@ -1628,20 +1648,21 @@ export function App({
   const handleSelectVirtualCopy = useCallback((copyId: string) => {
     if (!previewSource) return;
     const prevActiveId = activePhotoCopies?.activeId ?? "master";
-    const { store, recipe: targetRecipe, target } = switchVirtualCopy(
+    const { store, recipe: targetRecipe, presetStack: targetPresetStack, target } = switchVirtualCopy(
       virtualCopiesStore,
       previewSource,
       committedRecipe,
       copyId,
+      committedPresetStack,
     );
     if (!targetRecipe || !target) return;
     activeVirtualCopyIdRef.current = target.id;
     setVirtualCopiesStore(store);
-    commit(targetRecipe, `切换虚拟副本 · ${target.name}`, false, createEmptyPresetStack(), {
+    commit(targetRecipe, `切换虚拟副本 · ${target.name}`, false, targetPresetStack ?? createEmptyPresetStack(), {
       activeCopyId: target.id,
       prevCopyId: prevActiveId,
     });
-  }, [activePhotoCopies?.activeId, commit, committedRecipe, previewSource, virtualCopiesStore]);
+  }, [activePhotoCopies?.activeId, commit, committedPresetStack, committedRecipe, previewSource, virtualCopiesStore]);
 
   const handleRenameVirtualCopy = useCallback((copyId: string, name: string) => {
     if (!previewSource) return;
@@ -1650,12 +1671,12 @@ export function App({
 
   const handleDeleteVirtualCopy = useCallback((copyId: string) => {
     if (!previewSource) return;
-    const { store, nextRecipe } = deleteVirtualCopy(virtualCopiesStore, previewSource, copyId);
+    const { store, nextRecipe, nextPresetStack } = deleteVirtualCopy(virtualCopiesStore, previewSource, copyId);
     const nextActiveId = store[previewSource]?.activeId ?? "master";
     setVirtualCopiesStore(store);
     if (nextRecipe) {
       activeVirtualCopyIdRef.current = nextActiveId;
-      commit(nextRecipe, "删除虚拟副本并切回保留方案", false, createEmptyPresetStack(), {
+      commit(nextRecipe, "删除虚拟副本并切回保留方案", false, nextPresetStack ?? createEmptyPresetStack(), {
         activeCopyId: nextActiveId,
         prevCopyId: copyId,
       });

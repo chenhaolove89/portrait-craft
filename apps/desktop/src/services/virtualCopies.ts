@@ -1,5 +1,7 @@
+import { createEmptyPresetStack } from "./presetStack";
 import { normalizeRecipe } from "./recipes";
-import type { WorkbenchRecipe } from "../types/api";
+import { sanitizePresetStack } from "./workspace";
+import type { PresetStackState, WorkbenchRecipe } from "../types/api";
 
 const STORAGE_KEY = "portrait-craft.virtual-copies.v1";
 const MAX_COPIES_PER_PHOTO = 12;
@@ -12,6 +14,7 @@ export interface VirtualCopy {
   createdAt: string;
   updatedAt: string;
   recipe: WorkbenchRecipe;
+  presetStack?: PresetStackState;
 }
 
 export interface PhotoVirtualCopiesState {
@@ -23,6 +26,15 @@ export type VirtualCopiesStore = Record<string, PhotoVirtualCopiesState>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function cloneOptionalStack(stack?: PresetStackState): PresetStackState | undefined {
+  if (!stack || (!stack.portrait && !stack.scene)) return undefined;
+  return structuredClone(stack);
+}
+
+function restoreStack(stack?: PresetStackState): PresetStackState {
+  return stack && (stack.portrait || stack.scene) ? structuredClone(stack) : createEmptyPresetStack();
 }
 
 function storageKeyForProject(projectId?: string | null): string {
@@ -43,6 +55,7 @@ export function loadVirtualCopies(projectId?: string | null): VirtualCopiesStore
         }
         try {
           const normalized = normalizeRecipe(raw.recipe as unknown as WorkbenchRecipe);
+          const presetStack = sanitizePresetStack(raw.presetStack);
           return [{
             id: raw.id.slice(0, 64),
             name: raw.name.trim().slice(0, 48) || "方案",
@@ -50,6 +63,7 @@ export function loadVirtualCopies(projectId?: string | null): VirtualCopiesStore
             createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
             updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
             recipe: normalized,
+            ...(presetStack ? { presetStack } : {}),
           }];
         } catch {
           return [];
@@ -80,6 +94,7 @@ export function ensurePhotoVirtualCopies(
   store: VirtualCopiesStore,
   photoPath: string,
   currentRecipe: WorkbenchRecipe,
+  currentPresetStack?: PresetStackState,
 ): PhotoVirtualCopiesState {
   const existing = store[photoPath];
   if (existing && existing.copies.length > 0) {
@@ -87,6 +102,7 @@ export function ensurePhotoVirtualCopies(
   }
   const now = new Date().toISOString();
   const baseId = "master";
+  const clonedStack = cloneOptionalStack(currentPresetStack);
   return {
     activeId: baseId,
     copies: [
@@ -97,6 +113,7 @@ export function ensurePhotoVirtualCopies(
         createdAt: now,
         updatedAt: now,
         recipe: structuredClone(currentRecipe),
+        ...(clonedStack ? { presetStack: clonedStack } : {}),
       },
     ],
   };
@@ -107,15 +124,23 @@ export function createVirtualCopy(
   photoPath: string,
   currentRecipe: WorkbenchRecipe,
   customName?: string,
+  currentPresetStack?: PresetStackState,
 ): { store: VirtualCopiesStore; created: VirtualCopy } {
-  const base = ensurePhotoVirtualCopies(store, photoPath, currentRecipe);
+  const base = ensurePhotoVirtualCopies(store, photoPath, currentRecipe, currentPresetStack);
   const now = new Date().toISOString();
+  const clonedStack = currentPresetStack !== undefined ? cloneOptionalStack(currentPresetStack) : undefined;
   // Persist current edits on the currently active copy before branching a new copy.
-  const syncedCopies = base.copies.map((copy) =>
-    copy.id === base.activeId
-      ? { ...copy, recipe: structuredClone(currentRecipe), updatedAt: now }
-      : copy,
-  );
+  const syncedCopies = base.copies.map((copy) => {
+    if (copy.id !== base.activeId) return copy;
+    const nextStack = currentPresetStack !== undefined ? clonedStack : copy.presetStack;
+    const { presetStack: _prevStack, ...rest } = copy;
+    return {
+      ...rest,
+      recipe: structuredClone(currentRecipe),
+      updatedAt: now,
+      ...(nextStack ? { presetStack: structuredClone(nextStack) } : {}),
+    };
+  });
   if (syncedCopies.length >= MAX_COPIES_PER_PHOTO) {
     const activeCopy = syncedCopies.find((copy) => copy.id === base.activeId) ?? syncedCopies[0];
     return {
@@ -139,6 +164,8 @@ export function createVirtualCopy(
     }
   }
   const name = customName?.trim().slice(0, 48) || defaultName;
+  const activeCopy = syncedCopies.find((copy) => copy.id === base.activeId);
+  const createdStack = currentPresetStack !== undefined ? clonedStack : activeCopy?.presetStack;
   const created: VirtualCopy = {
     id: `vc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     name,
@@ -146,6 +173,7 @@ export function createVirtualCopy(
     createdAt: now,
     updatedAt: now,
     recipe: structuredClone(currentRecipe),
+    ...(createdStack ? { presetStack: structuredClone(createdStack) } : {}),
   };
   const nextCopies = [...syncedCopies, created];
   return {
@@ -165,16 +193,29 @@ export function switchVirtualCopy(
   photoPath: string,
   currentRecipe: WorkbenchRecipe,
   targetCopyId: string,
-): { store: VirtualCopiesStore; recipe: WorkbenchRecipe | null; target: VirtualCopy | null } {
-  const base = ensurePhotoVirtualCopies(store, photoPath, currentRecipe);
+  currentPresetStack?: PresetStackState,
+): {
+  store: VirtualCopiesStore;
+  recipe: WorkbenchRecipe | null;
+  presetStack: PresetStackState | null;
+  target: VirtualCopy | null;
+} {
+  const base = ensurePhotoVirtualCopies(store, photoPath, currentRecipe, currentPresetStack);
   const target = base.copies.find((copy) => copy.id === targetCopyId) ?? null;
-  if (!target) return { store, recipe: null, target: null };
+  if (!target) return { store, recipe: null, presetStack: null, target: null };
   const now = new Date().toISOString();
-  const syncedCopies = base.copies.map((copy) =>
-    copy.id === base.activeId
-      ? { ...copy, recipe: structuredClone(currentRecipe), updatedAt: now }
-      : copy,
-  );
+  const clonedStack = currentPresetStack !== undefined ? cloneOptionalStack(currentPresetStack) : undefined;
+  const syncedCopies = base.copies.map((copy) => {
+    if (copy.id !== base.activeId) return copy;
+    const nextStack = currentPresetStack !== undefined ? clonedStack : copy.presetStack;
+    const { presetStack: _prevStack, ...rest } = copy;
+    return {
+      ...rest,
+      recipe: structuredClone(currentRecipe),
+      updatedAt: now,
+      ...(nextStack ? { presetStack: structuredClone(nextStack) } : {}),
+    };
+  });
   const nextTarget = syncedCopies.find((copy) => copy.id === targetCopyId) ?? target;
   return {
     store: {
@@ -185,6 +226,7 @@ export function switchVirtualCopy(
       },
     },
     recipe: structuredClone(nextTarget.recipe),
+    presetStack: restoreStack(nextTarget.presetStack),
     target: nextTarget,
   };
 }
@@ -193,19 +235,27 @@ export function syncActiveVirtualCopyRecipe(
   store: VirtualCopiesStore,
   photoPath: string,
   currentRecipe: WorkbenchRecipe,
+  currentPresetStack?: PresetStackState,
 ): VirtualCopiesStore {
   const existing = store[photoPath];
   if (!existing) return store;
   const now = new Date().toISOString();
+  const clonedStack = currentPresetStack !== undefined ? cloneOptionalStack(currentPresetStack) : undefined;
   return {
     ...store,
     [photoPath]: {
       ...existing,
-      copies: existing.copies.map((copy) =>
-        copy.id === existing.activeId
-          ? { ...copy, recipe: structuredClone(currentRecipe), updatedAt: now }
-          : copy,
-      ),
+      copies: existing.copies.map((copy) => {
+        if (copy.id !== existing.activeId) return copy;
+        const nextStack = currentPresetStack !== undefined ? clonedStack : copy.presetStack;
+        const { presetStack: _prevStack, ...rest } = copy;
+        return {
+          ...rest,
+          recipe: structuredClone(currentRecipe),
+          updatedAt: now,
+          ...(nextStack ? { presetStack: structuredClone(nextStack) } : {}),
+        };
+      }),
     },
   };
 }
@@ -234,13 +284,17 @@ export function deleteVirtualCopy(
   store: VirtualCopiesStore,
   photoPath: string,
   copyId: string,
-): { store: VirtualCopiesStore; nextRecipe: WorkbenchRecipe | null } {
+): {
+  store: VirtualCopiesStore;
+  nextRecipe: WorkbenchRecipe | null;
+  nextPresetStack: PresetStackState | null;
+} {
   const existing = store[photoPath];
   if (!existing || existing.copies.length <= 1) {
-    return { store, nextRecipe: null };
+    return { store, nextRecipe: null, nextPresetStack: null };
   }
   const remaining = existing.copies.filter((copy) => copy.id !== copyId);
-  if (!remaining.length) return { store, nextRecipe: null };
+  if (!remaining.length) return { store, nextRecipe: null, nextPresetStack: null };
   const removedActive = existing.activeId === copyId;
   const nextActive = removedActive ? remaining[0] : existing.copies.find((c) => c.id === existing.activeId) ?? remaining[0];
   return {
@@ -252,5 +306,6 @@ export function deleteVirtualCopy(
       },
     },
     nextRecipe: removedActive ? structuredClone(nextActive.recipe) : null,
+    nextPresetStack: removedActive ? restoreStack(nextActive.presetStack) : null,
   };
 }

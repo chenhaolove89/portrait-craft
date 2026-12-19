@@ -912,15 +912,42 @@ export function AIModelCenterDialog({
           setAcceleration(next);
           onAccelerationChange?.(next);
         }
-        await Promise.allSettled(targets.map((m) => api.downloadModel(m.id)));
+        const settled = await Promise.allSettled(targets.map((m) => api.downloadModel(m.id)));
         if (!isCurrent()) return;
         await refresh(true);
         if (!isCurrent()) return;
+        const rejected = settled.filter(
+          (item): item is PromiseRejectedResult => item.status === "rejected",
+        );
+        const startedCount = targets.length - rejected.length;
+        const firstReason =
+          rejected[0]?.reason instanceof Error
+            ? rejected[0].reason.message
+            : rejected[0]
+              ? String(rejected[0].reason)
+              : null;
+        if (startedCount === 0) {
+          throw new Error(firstReason || "重试下载失败");
+        }
+        if (rejected.length > 0) {
+          setError(
+            firstReason
+              ? `部分模型重试失败：${firstReason}`
+              : `${rejected.length} 个模型重试失败`,
+          );
+          emitNotice(
+            "warn",
+            switchToCnMirror
+              ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${startedCount}/${targets.length} 个失败模型（${rejected.length} 个启动失败）`
+              : `已重新开始下载 ${startedCount}/${targets.length} 个失败模型（${rejected.length} 个启动失败）`,
+          );
+          return;
+        }
         emitNotice(
           "info",
           switchToCnMirror
-            ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${targets.length} 个失败模型`
-            : `已重新开始下载 ${targets.length} 个失败模型`,
+            ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${startedCount} 个失败模型`
+            : `已重新开始下载 ${startedCount} 个失败模型`,
         );
       },
       "重试下载失败",

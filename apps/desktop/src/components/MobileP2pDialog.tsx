@@ -301,6 +301,8 @@ export function MobileP2pDialog({
         emitNotice("内嵌 Tailscale 已就绪，请点击「前往浏览器授权登录」完成账号绑定。");
       } else if (next.backendState === "Running") {
         emitNotice("内嵌 Tailscale 联机已在线，手机扫码 PCM3 二维码即可全网直连。");
+      } else if (next.running) {
+        emitNotice("内嵌 Tailscale 节点已启动，正在连接控制平面，请稍候…");
       }
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -523,6 +525,7 @@ export function MobileP2pDialog({
   if (!open) return null;
 
   const tsOnline = Boolean(tsnetStatus?.running && tsnetStatus.backendState === "Running");
+  const tsStarting = Boolean(tsnetStatus?.running && !tsOnline && !tsnetStatus?.needsLogin);
   const sysTsOnline = Boolean(tsnetStatus?.systemTailscale?.running);
   const irohOnline = Boolean(irohStatus?.running);
   const anyOnline = tsOnline || sysTsOnline || irohOnline;
@@ -554,11 +557,13 @@ export function MobileP2pDialog({
                 ? "已连接"
                 : tsnetStatus?.needsLogin
                   ? "等待授权"
-                  : irohOnline
-                    ? "备用在线"
-                    : sysTsOnline
-                      ? "系统在线"
-                      : "未开启"}
+                  : tsStarting
+                    ? "连接中"
+                    : irohOnline
+                      ? "备用在线"
+                      : sysTsOnline
+                        ? "系统在线"
+                        : "未开启"}
             </span>
           </div>
           <button
@@ -643,6 +648,40 @@ export function MobileP2pDialog({
                   </button>
                 </div>
               </div>
+            ) : tsStarting && !hasUnifiedPairing && tsnetStatus ? (
+              <div className="mobile-p2p-idle-box">
+                <div className="mobile-p2p-feature-row">
+                  <Loader2 size={17} className="accent-icon spin" aria-hidden="true" />
+                  <div>
+                    <strong>
+                      内嵌 Tailscale 节点正在连接控制平面（状态：{tsnetStatus.backendState || "Starting"}）
+                    </strong>
+                    <p>
+                      正在完成 WireGuard 密钥交换与控制面握手，请稍候片刻；如自建 Headscale 地址不可达，可随时点击「停止 / 取消」后修改配置。
+                    </p>
+                  </div>
+                </div>
+                <div className="mobile-p2p-code-actions">
+                  <button
+                    type="button"
+                    className="btn btn-glass btn-xs"
+                    disabled={Boolean(busyLabel)}
+                    onClick={() => void refreshAll()}
+                  >
+                    <RefreshCw size={13} />
+                    <span>检查状态</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-glass btn-xs mobile-p2p-stop-btn"
+                    disabled={Boolean(busyLabel)}
+                    onClick={() => void handleStopTsnet()}
+                  >
+                    <Power size={13} />
+                    <span>停止 / 取消</span>
+                  </button>
+                </div>
+              </div>
             ) : hasUnifiedPairing && tsnetStatus ? (
               <div className="mobile-p2p-active-grid">
                 <div className="mobile-p2p-qr-card">
@@ -699,26 +738,26 @@ export function MobileP2pDialog({
                         <span>轮换密钥</span>
                       </button>
                       {tsOnline && (
-                        <>
-                          <button
-                            type="button"
-                            className="btn btn-glass btn-xs"
-                            disabled={Boolean(busyLabel)}
-                            onClick={() => void handleLogoutTsnet()}
-                          >
-                            <LogOut size={13} />
-                            <span>退出账号</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-glass btn-xs mobile-p2p-stop-btn"
-                            disabled={Boolean(busyLabel)}
-                            onClick={() => void handleStopTsnet()}
-                          >
-                            <Power size={13} />
-                            <span>停止</span>
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-xs"
+                          disabled={Boolean(busyLabel)}
+                          onClick={() => void handleLogoutTsnet()}
+                        >
+                          <LogOut size={13} />
+                          <span>退出账号</span>
+                        </button>
+                      )}
+                      {(tsOnline || tsStarting) && (
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-xs mobile-p2p-stop-btn"
+                          disabled={Boolean(busyLabel)}
+                          onClick={() => void handleStopTsnet()}
+                        >
+                          <Power size={13} />
+                          <span>{tsStarting ? "停止连接" : "停止"}</span>
+                        </button>
                       )}
                     </div>
                   </div>

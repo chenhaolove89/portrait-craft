@@ -4,10 +4,11 @@ import { Check, Copy, RotateCcw, Sparkles, Undo2, Upload } from "lucide-react";
 import { resolveLocalBrushToolActive } from "../services/local";
 import type { LocalBrushSyncState } from "../services/local";
 import {
-  isPortraitDomainNeutral,
   isRecipeUnretouched,
-  PORTRAIT_SCOPES,
+  isSceneDomainNeutral,
+  neutralizeUntouchedPortraitScopes,
   resetScopesToNeutral,
+  SCENE_SCOPES,
 } from "../services/presetStack";
 import { createNeutralRecipe, localizePresetName } from "../services/recipes";
 import type { VirtualCopy } from "../services/virtualCopies";
@@ -416,11 +417,13 @@ export function EditWorkbench({
   const unretouched = useMemo(() => isRecipeUnretouched(recipe), [recipe]);
   const effectivePresetDefaults = useMemo(() => {
     if (unretouched) return createNeutralRecipe(recipe);
-    if (isPortraitDomainNeutral(recipe) && !isPortraitDomainNeutral(presetDefaults)) {
-      return resetScopesToNeutral(presetDefaults, PORTRAIT_SCOPES);
+    if (activeSlotSummary) return presetDefaults;
+    let base = neutralizeUntouchedPortraitScopes(presetDefaults, recipe);
+    if (isSceneDomainNeutral(recipe)) {
+      base = resetScopesToNeutral(base, SCENE_SCOPES);
     }
-    return presetDefaults;
-  }, [presetDefaults, recipe, unretouched]);
+    return base;
+  }, [activeSlotSummary, presetDefaults, recipe, unretouched]);
   const defaultSettings = effectivePresetDefaults.adjustments;
   const color = settings[scope];
   const defaultColor = defaultSettings[scope];

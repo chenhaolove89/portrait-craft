@@ -621,26 +621,33 @@ export function buildEffectiveCullView(
   }
 
   const effectiveGroups: BurstGroup[] = sourceGroups.map((group) => {
+    const isUngrouped = group.group_id === "ungrouped";
     const forced = overrides.forcedBestByGroup[group.group_id];
     const isManualBest = Boolean(
-      group.group_id !== "ungrouped" &&
+      !isUngrouped &&
         group.photo_paths.length > 1 &&
         forced &&
         group.photo_paths.includes(forced),
     );
     const originalBestVisible =
-      group.photo_paths.includes(group.best_path) && !dismissedPaths.has(group.best_path);
+      !isUngrouped &&
+      group.photo_paths.includes(group.best_path) &&
+      !dismissedPaths.has(group.best_path);
     const nonDismissedPaths = group.photo_paths.filter((p) => !dismissedPaths.has(p));
-    const bestPath = isManualBest
-      ? forced!
-      : originalBestVisible
-        ? group.best_path
-        : nonDismissedPaths.length > 0
-          ? pickBestPhotoPath(nonDismissedPaths, nextAiByPath, dismissedPaths)
-          : "";
-    const needsChampionReconcile = Boolean(
-      overrides.customGroups || !group.photo_paths.includes(group.best_path) || !originalBestVisible,
-    );
+    const bestPath = isUngrouped
+      ? ""
+      : isManualBest
+        ? forced!
+        : originalBestVisible
+          ? group.best_path
+          : nonDismissedPaths.length > 0
+            ? pickBestPhotoPath(nonDismissedPaths, nextAiByPath, dismissedPaths)
+            : "";
+    const needsChampionReconcile =
+      !isUngrouped &&
+      Boolean(
+        overrides.customGroups || !group.photo_paths.includes(group.best_path) || !originalBestVisible,
+      );
     if (isManualBest && bestPath) {
       manualBestPaths.add(bestPath);
     }
@@ -659,6 +666,13 @@ export function buildEffectiveCullView(
         if (p !== bestPath) {
           backupPaths.push(p);
         }
+        return;
+      }
+
+      if (isUngrouped) {
+        const finalRole = existing.burst_role;
+        if (finalRole === "reject_candidate") rejectPaths.push(p);
+        else backupPaths.push(p);
         return;
       }
 
@@ -730,21 +744,31 @@ export function buildEffectiveCullView(
     });
 
     const bestName = bestPath.split(/[\\/]/).pop() ?? bestPath;
-    const prunedToSingleton = prunedGroupIds.has(group.group_id) && group.photo_paths.length <= 1;
-    const resolvedReason = isManualBest
-      ? `人工指定冠军：${bestName}`
-      : prunedToSingleton
-        ? "单拍照片"
-        : group.reason.startsWith("人工指定冠军：")
-          ? (group.photo_paths.length > 1 ? "组内自动重选最佳" : "单拍照片")
-          : group.reason;
+    const wasPruned = prunedGroupIds.has(group.group_id);
+    const prunedToSingleton = wasPruned && group.photo_paths.length <= 1;
+    const resolvedLabel =
+      !isUngrouped && prunedToSingleton
+        ? group.label.replace(/^手工连拍组|连拍组/, "单拍")
+        : group.label;
+    const resolvedReason = isUngrouped
+      ? group.reason
+      : isManualBest
+        ? `人工指定冠军：${bestName}`
+        : !bestPath
+          ? "已手工取消 AI 推荐标签"
+          : wasPruned
+            ? recomputeShrunkGroupReason(group.photo_paths.length)
+            : bestPath !== group.best_path || group.reason.startsWith("人工指定冠军：")
+              ? (group.photo_paths.length > 1 ? "组内自动重选最佳" : "单拍照片")
+              : group.reason;
     return {
       ...group,
+      label: resolvedLabel,
       best_path: bestPath,
       backup_paths: backupPaths,
       reject_paths: rejectPaths,
-      is_burst: group.photo_paths.length > 1,
-      ...(prunedGroupIds.has(group.group_id)
+      is_burst: !isUngrouped && group.photo_paths.length > 1,
+      ...(wasPruned
         ? { avg_score: computeGroupAvgScore(group.photo_paths, nextAiByPath) }
         : {}),
       reason: resolvedReason,
@@ -754,16 +778,9 @@ export function buildEffectiveCullView(
   return { groups: effectiveGroups, aiByPath: nextAiByPath, manualBestPaths, dismissedPaths };
 }
 
-function recomputeShrunkGroupReason(group: BurstGroup, remainingCount: number, nextBest: string): string {
+function recomputeShrunkGroupReason(remainingCount: number): string {
   if (remainingCount <= 1) return "单拍照片";
-  if (
-    nextBest !== group.best_path ||
-    group.reason.startsWith("人工指定冠军：") ||
-    group.reason.startsWith("人工合并 ")
-  ) {
-    return `连拍组（${remainingCount} 张）`;
-  }
-  return group.reason;
+  return `连拍组（${remainingCount} 张）`;
 }
 
 function seedBaselineGroups(
@@ -816,7 +833,7 @@ export function mergePathsIntoBurstGroup(
       is_burst: kept.length > 1,
       avg_score: shrank ? computeGroupAvgScore(kept, aiByPath) : g.avg_score,
       label: kept.length > 1 ? g.label : g.label.replace(/^手工连拍组|连拍组/, "单拍"),
-      reason: shrank ? recomputeShrunkGroupReason(g, kept.length, best) : g.reason,
+      reason: shrank ? recomputeShrunkGroupReason(kept.length) : g.reason,
     });
   }
 
@@ -863,7 +880,7 @@ export function splitPathFromBurstGroup(
       is_burst: rest.length > 1,
       avg_score: computeGroupAvgScore(rest, aiByPath),
       label: rest.length > 1 ? g.label : `单拍 (${rest[0].split(/[\\/]/).pop() ?? ""})`,
-      reason: recomputeShrunkGroupReason(g, rest.length, restBest),
+      reason: recomputeShrunkGroupReason(rest.length),
     });
     result.push({
       group_id: `manual_split_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,

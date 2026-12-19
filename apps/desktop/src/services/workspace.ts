@@ -118,7 +118,7 @@ function sanitizePresetSlot(raw: unknown, expectedKind: "portrait" | "scene"): A
   };
 }
 
-function sanitizePresetStack(raw: unknown): PresetStackState | undefined {
+export function sanitizePresetStack(raw: unknown): PresetStackState | undefined {
   if (!isRecord(raw)) return undefined;
   const portrait = sanitizePresetSlot(raw.portrait, "portrait");
   const scene = sanitizePresetSlot(raw.scene, "scene");

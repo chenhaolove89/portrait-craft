@@ -27,7 +27,10 @@ import {
   updateProject,
 } from "../services/projects";
 import { projectPathKey } from "../services/projectSnapshots";
-import { projectWorkspaceToAppInitialState } from "../services/projectWorkspaceAdapter";
+import {
+  projectWorkspaceToAppInitialState,
+  syncProjectMetadataFromSavedWorkspace,
+} from "../services/projectWorkspaceAdapter";
 import { draftWriter, openWorkbench } from "../services/desktopWorkspace";
 import { useDeepLinkInstall } from "../services/useDeepLinkInstall";
 import { recipeForNewPhoto } from "../services/workflowPipeline";
@@ -115,10 +118,8 @@ export function DesktopProjectShell({
       activeSessionRef.current = {
         ...curRef,
         project:
-          saveSeqRef.current === seq &&
-          typeof saved.output_dir === "string" &&
-          saved.output_dir !== curRef.project.output_dir
-            ? { ...curRef.project, output_dir: saved.output_dir }
+          saveSeqRef.current === seq
+            ? syncProjectMetadataFromSavedWorkspace(curRef.project, saved)
             : curRef.project,
         workspaceState: saved,
         offlinePaths: saved.offline_paths,
@@ -129,10 +130,8 @@ export function DesktopProjectShell({
         ? {
             ...cur,
             project:
-              saveSeqRef.current === seq &&
-              typeof saved.output_dir === "string" &&
-              saved.output_dir !== cur.project.output_dir
-                ? { ...cur.project, output_dir: saved.output_dir }
+              saveSeqRef.current === seq
+                ? syncProjectMetadataFromSavedWorkspace(cur.project, saved)
                 : cur.project,
             workspaceState: saved,
             offlinePaths: saved.offline_paths,

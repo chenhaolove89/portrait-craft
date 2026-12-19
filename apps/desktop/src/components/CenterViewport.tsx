@@ -431,8 +431,10 @@ export function CenterViewport({
   // Decode currently inspected preview into a lightweight offscreen buffer for Lab readout & clipping warning.
   useEffect(() => {
     sampleImageDataRef.current = null;
+    setSampleVersion((v) => v + 1);
     if (!inspectedSrc || typeof document === "undefined") {
       setClippingStats(null);
+      setSoftProofStats(null);
       return;
     }
     let cancelled = false;
@@ -442,7 +444,13 @@ export function CenterViewport({
       if (cancelled) return;
       const nw = img.naturalWidth;
       const nh = img.naturalHeight;
-      if (nw <= 0 || nh <= 0) return;
+      if (nw <= 0 || nh <= 0) {
+        sampleImageDataRef.current = null;
+        setClippingStats(null);
+        setSoftProofStats(null);
+        setSampleVersion((v) => v + 1);
+        return;
+      }
       const maxDim = 960;
       const scale = Math.min(1, maxDim / Math.max(nw, nh));
       const sw = Math.max(1, Math.round(nw * scale));
@@ -452,19 +460,30 @@ export function CenterViewport({
       canvas.width = sw;
       canvas.height = sh;
       const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) return;
+      if (!ctx) {
+        sampleImageDataRef.current = null;
+        setClippingStats(null);
+        setSoftProofStats(null);
+        setSampleVersion((v) => v + 1);
+        return;
+      }
       ctx.drawImage(img, 0, 0, sw, sh);
       try {
         sampleImageDataRef.current = ctx.getImageData(0, 0, sw, sh);
         setSampleVersion((v) => v + 1);
       } catch {
         sampleImageDataRef.current = null;
+        setClippingStats(null);
+        setSoftProofStats(null);
+        setSampleVersion((v) => v + 1);
       }
     };
     img.onerror = () => {
       if (!cancelled) {
         sampleImageDataRef.current = null;
         setClippingStats(null);
+        setSoftProofStats(null);
+        setSampleVersion((v) => v + 1);
       }
     };
     img.src = inspectedSrc;
@@ -520,7 +539,7 @@ export function CenterViewport({
         const ctx = overlay.getContext("2d");
         ctx?.clearRect(0, 0, overlay.width, overlay.height);
       }
-      if (!clippingWarning) setClippingStats(null);
+      setClippingStats(null);
       return;
     }
     overlay.width = srcData.width;
@@ -560,6 +579,7 @@ export function CenterViewport({
     if (!srcData) {
       const ctx = overlay.getContext("2d");
       ctx?.clearRect(0, 0, overlay.width, overlay.height);
+      setSoftProofStats(null);
       return;
     }
     overlay.width = srcData.width;

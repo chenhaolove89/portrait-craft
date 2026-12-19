@@ -2,6 +2,7 @@
 
 import type { CullRating, CullingState, ImageCulling } from "./culling";
 import { FALLBACK_PRESETS } from "./fallbackPresets";
+import { enforceChildSafeOnRecipe } from "./presetStack";
 import { projectPathKey } from "./projectSnapshots";
 import { fromPreset, normalizeRecipe } from "./recipes";
 import { isHistoryEdited } from "./workflowPipeline";
@@ -13,6 +14,35 @@ import type {
   ProjectWorkspaceState,
   ProjectWorkspaceUpdateRequest,
 } from "../types/project";
+
+/** Sync backend-confirmed workspace directory metadata back onto the active project summary without churn. */
+export function syncProjectMetadataFromSavedWorkspace(
+  project: ProjectSummary,
+  saved: Pick<ProjectWorkspaceState, "input_dir" | "source_dirs" | "output_dir">,
+): ProjectSummary {
+  const nextInputDir = typeof saved.input_dir === "string" ? saved.input_dir : project.input_dir;
+  const nextOutputDir = typeof saved.output_dir === "string" ? saved.output_dir : project.output_dir;
+  const nextSourceDirs = Array.isArray(saved.source_dirs)
+    ? saved.source_dirs.filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0)
+    : (project.source_dirs ?? []);
+  const prevSourceDirs = project.source_dirs ?? [];
+  const sourceDirsSame =
+    prevSourceDirs.length === nextSourceDirs.length &&
+    prevSourceDirs.every((dir, idx) => dir === nextSourceDirs[idx]);
+  if (
+    nextInputDir === project.input_dir &&
+    nextOutputDir === project.output_dir &&
+    sourceDirsSame
+  ) {
+    return project;
+  }
+  return {
+    ...project,
+    input_dir: nextInputDir,
+    output_dir: nextOutputDir,
+    source_dirs: nextSourceDirs,
+  };
+}
 
 function defaultFallbackRecipe(presetName?: string | null): WorkbenchRecipe {
   const found =
@@ -90,24 +120,13 @@ export function projectWorkspaceToAppInitialState(
     recipe: WorkbenchRecipe,
     stack?: { portrait?: { childSafe?: boolean } | null } | null,
   ): WorkbenchRecipe => {
-    if (stack?.portrait?.childSafe && recipe.preset !== "child_safe") {
-      return {
-        ...recipe,
-        preset: "child_safe",
-        strength_overrides: {
-          ...recipe.strength_overrides,
-          allow_liquify: false,
-          allow_face_reshape: false,
-          allow_body_reshape: false,
-          smooth_face_contour: 0,
-          skin_smoothing: Math.min(recipe.strength_overrides.skin_smoothing, 0.35),
-          fine_wrinkle_removal: Math.min(recipe.strength_overrides.fine_wrinkle_removal, 0.45),
-          smile_line_sculpt: Math.min(recipe.strength_overrides.smile_line_sculpt, 0.45),
-          skin_whitening: Math.min(recipe.strength_overrides.skin_whitening, 0.25),
-        },
-      };
-    }
-    return recipe;
+    const childSafe = Boolean(stack?.portrait?.childSafe) || recipe.preset === "child_safe";
+    if (!childSafe) return recipe;
+    const withPreset =
+      stack?.portrait?.childSafe && recipe.preset !== "child_safe"
+        ? { ...recipe, preset: "child_safe" }
+        : recipe;
+    return enforceChildSafeOnRecipe(withPreset, true);
   };
 
   for (const photo of photoEntries) {
@@ -245,13 +264,16 @@ export function projectWorkspaceToAppInitialState(
       return pk.startsWith(`${baseDirKey}/`) && pk.slice(baseDirKey.length + 1).includes("/");
     });
   const selectedPath = ws.selected_path || importedPaths[0] || "";
+  const selectedPhoto = selectedPath
+    ? photoEntries.find((photo) => photo?.source_path === selectedPath)
+    : undefined;
   const selectedEntry = selectedPath && histories[selectedPath]
     ? histories[selectedPath].entries[histories[selectedPath].index]
     : undefined;
   const activeRecipe = selectedEntry
     ? selectedEntry.recipe
     : ws.active_recipe
-      ? ensureChildSafeIfStacked(coercePhotoRecipe(ws.active_recipe, fallback), undefined)
+      ? ensureChildSafeIfStacked(coercePhotoRecipe(ws.active_recipe, fallback), selectedPhoto?.preset_stack)
       : fallback;
 
   return {
