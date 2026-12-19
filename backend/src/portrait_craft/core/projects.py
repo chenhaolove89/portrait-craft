@@ -789,7 +789,9 @@ class ProjectStore:
             self._save_workspace_unlocked(ws)
 
             record.input_dir = ws.input_dir or record.input_dir
-            if source_dirs:
+            if ws.import_scope == "folder" and ws.input_dir:
+                record.source_dirs = [ws.input_dir]
+            elif source_dirs:
                 record.source_dirs = _dedup_paths([*record.source_dirs, *source_dirs])
             record.output_dir = ws.output_dir
             record.stats = _compute_stats(ws.photos)

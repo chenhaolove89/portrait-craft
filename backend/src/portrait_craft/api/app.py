@@ -47,6 +47,7 @@ from portrait_craft.api.telemetry_routes import register_telemetry_routes
 from portrait_craft.compute.cloud_provider import (
     CloudEndpointValidationError,
     CloudProviderKind,
+    validate_cloud_endpoint_url,
 )
 from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
@@ -1036,6 +1037,7 @@ def create_app(
     ) -> dict[str, Any]:
         _require_local_cloud_admin(request)
         response.headers["Cache-Control"] = "no-store"
+        prev_url = deps.cloud_compute.base_url
         try:
             updated = deps.cloud_compute.configure(
                 enabled=payload.enabled,
@@ -1048,7 +1050,8 @@ def create_app(
             )
             if deps.local_compute.vision_suite.cloud_bridge is not None:
                 deps.local_compute.vision_suite.cloud_bridge.reset_cooldown()
-            if not deps.cloud_compute.is_configured:
+            deps.pipeline.clear_preview_cache()
+            if not deps.cloud_compute.is_configured or deps.cloud_compute.base_url != prev_url:
                 deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return updated
         except CloudEndpointValidationError as exc:
@@ -1064,12 +1067,18 @@ def create_app(
         _require_local_cloud_admin(request)
         response.headers["Cache-Control"] = "no-store"
         try:
+            tested_url = (
+                validate_cloud_endpoint_url(payload.base_url)
+                if payload is not None and payload.base_url is not None
+                else None
+            )
             result = await deps.cloud_compute.test_connection(
                 base_url=payload.base_url if payload else None,
                 token=payload.token if payload else None,
                 timeout_seconds=payload.timeout_seconds if payload else 15.0,
             )
-            if result.get("ok") and deps.cloud_compute.is_configured:
+            testing_saved = tested_url is None or tested_url == deps.cloud_compute.base_url
+            if result.get("ok") and deps.cloud_compute.is_configured and testing_saved:
                 remote = result.get("remote") or {}
                 vram_mb = remote.get("vram_total_mb")
                 if isinstance(vram_mb, int) and vram_mb > 0:

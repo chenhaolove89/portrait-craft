@@ -631,4 +631,45 @@ def test_inspect_paths_allow_missing_loads_online_and_enforces_path_guard(tmp_pa
         assert escape_res.status_code == 403
 
 
+def test_folder_scoped_project_switch_replaces_source_dirs(tmp_path: Path) -> None:
+    client, workspace, _exports, headers = _setup(tmp_path)
+    folder_a = workspace / "shoot_a"
+    folder_b = workspace / "shoot_b"
+    folder_a.mkdir()
+    folder_b.mkdir()
+    (folder_a / "a1.jpg").write_bytes(_make_jpeg_bytes((200, 175, 160)))
+    (folder_b / "b1.jpg").write_bytes(_make_jpeg_bytes((185, 165, 155)))
+
+    with client:
+        created = client.post(
+            "/projects",
+            headers=headers,
+            json={"project_name": "Folder Switch Test", "input_dir": str(folder_a)},
+        )
+        assert created.status_code == 201, created.text
+        pid = created.json()["project_id"]
+
+        saved = client.put(
+            f"/projects/{pid}/workspace",
+            headers=headers,
+            json={
+                "input_dir": str(folder_b),
+                "source_dirs": [str(folder_b)],
+                "output_dir": "",
+                "compute_mode": "local",
+                "selected_path": str(folder_b / "b1.jpg"),
+                "import_scope": "folder",
+                "imported_paths": None,
+                "active_recipe": {},
+                "photos": {},
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        listed = client.get("/projects", headers=headers).json()
+        proj = next(p for p in listed if p["project_id"] == pid)
+        assert proj["input_dir"] == str(folder_b)
+        assert proj["source_dirs"] == [str(folder_b)]
+
+
+
 

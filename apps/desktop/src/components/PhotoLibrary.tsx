@@ -773,6 +773,7 @@ export function PhotoLibrary({
               (!ai &&
                 Boolean(
                   groupForCandidate &&
+                    groupForCandidate.group_id !== "ungrouped" &&
                     groupForCandidate.photo_paths.length > 1 &&
                     groupForCandidate.best_path === candidate.path,
                 ));

@@ -94,6 +94,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
   imagesRef.current = images;
   const busyRef = useRef(false);
   const generationRef = useRef(0);
+  const projectsSeqRef = useRef(0);
 
   const updateImages = useCallback((imageId: string, state: SharedImageState) => {
     const next = { ...imagesRef.current, [imageId]: state };
@@ -559,9 +560,12 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     const client = new CollaborationClient(account.server_url);
     const detail = await client.createProject(account.token, name);
     if (generation !== generationRef.current || sessionRef.current?.token !== account.token) return;
+    const listSeq = ++projectsSeqRef.current;
     const listed = await client.listProjects(account.token);
     if (generation !== generationRef.current || sessionRef.current?.token !== account.token) return;
-    setProjects(listed);
+    if (projectsSeqRef.current === listSeq) {
+      setProjects(listed);
+    }
     await activateProject(detail);
     if (generation !== generationRef.current) return;
     setNotice(`已创建共享项目“${detail.name}”。接下来可导入当前图库并邀请成员。`);
@@ -612,16 +616,31 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       setOriginalStorage(storage);
       setError(null);
       if (!serviceStatus.enabled) return;
-      if (session?.token && session.server_url === client.baseUrl) {
+      const currentToken = session?.token;
+      const currentServer = session?.server_url;
+      if (currentToken && currentServer === client.baseUrl) {
+        const listSeq = ++projectsSeqRef.current;
         const [identity, loaded] = await Promise.all([
-          client.me(session.token), client.listProjects(session.token),
+          client.me(currentToken), client.listProjects(currentToken),
         ]);
         if (cancelled) return;
-        setSession(storeCollaborationSession(
-          { user: identity.user, token: session.token, expires_at: identity.expires_at } as CollaborationSession,
+        const refreshed = storeCollaborationSession(
+          { user: identity.user, token: currentToken, expires_at: identity.expires_at } as CollaborationSession,
           client.baseUrl,
-        ));
-        setProjects(loaded);
+        );
+        const prev = sessionRef.current;
+        const sessionUnchanged =
+          prev !== null &&
+          prev.token === refreshed.token &&
+          prev.server_url === refreshed.server_url &&
+          prev.expires_at === refreshed.expires_at &&
+          JSON.stringify(prev.user) === JSON.stringify(refreshed.user);
+        if (!sessionUnchanged) {
+          setSession(refreshed);
+        }
+        if (projectsSeqRef.current === listSeq) {
+          setProjects(loaded);
+        }
       }
     }).catch((reason) => {
       if (!cancelled) reportError(reason);
@@ -629,15 +648,19 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     return () => { cancelled = true; };
   }, [reportError, serverUrl, session?.token, session?.server_url]);
 
+  const sessionToken = session?.token ?? null;
+  const sessionServerUrl = session?.server_url ?? null;
   useEffect(() => {
-    const account = session;
     const projectId = project?.project_id;
-    if (!account || !projectId) {
+    if (!sessionToken || !sessionServerUrl || !projectId) {
       setConnection("offline");
       return;
     }
     return connectCollaborationSocket({
-      baseUrl: account.server_url, projectId, token: account.token, after: project?.revision ?? 0,
+      baseUrl: sessionServerUrl,
+      projectId,
+      token: sessionToken,
+      after: projectRef.current?.revision ?? 0,
       onEvent: (event) => receiveEvent(projectId, event),
       onResync: (after) => { void resync(projectId, after); },
       onStatus: setConnection,
@@ -648,7 +671,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
         clearWorkspace();
       },
     });
-  }, [clearWorkspace, project?.project_id, receiveEvent, resync, session]);
+  }, [clearWorkspace, project?.project_id, receiveEvent, resync, sessionServerUrl, sessionToken]);
 
   useEffect(() => () => { generationRef.current += 1; }, []);
 

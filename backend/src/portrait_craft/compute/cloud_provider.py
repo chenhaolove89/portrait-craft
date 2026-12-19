@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import httpx
 import numpy as np
 from PIL import Image
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from portrait_craft.ai_runtime.hardware import (
     ALL_CAPABILITY_SLOTS,
@@ -118,6 +118,11 @@ class CloudComputeSettings(BaseModel):
     fallback_to_local: bool = True
 
 
+_VALID_LICENSE_TIERS: frozenset[str] = frozenset(
+    {"commercial_safe", "conditional_community", "personal_non_commercial"}
+)
+
+
 class CloudSlotModelInfo(BaseModel):
     """Single heavy model advertised as available by a remote cloud GPU worker."""
 
@@ -130,6 +135,12 @@ class CloudSlotModelInfo(BaseModel):
     commercial_ok: bool = False
     loaded_in_vram: bool = False
     max_input_size: int = 2048
+
+    @field_validator("license_tier", mode="before")
+    @classmethod
+    def _normalize_license_tier(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        return text if text in _VALID_LICENSE_TIERS else "personal_non_commercial"
 
 
 class CloudCapabilities(BaseModel):

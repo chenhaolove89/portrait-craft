@@ -198,7 +198,7 @@ export async function waitForNativeBackendReady(options?: {
     if (!status) return false;
     syncNativeBindingFromStatus(status);
     if (!status.starting && status.reachable && await checkHealth()) return true;
-    if (!status.starting && !status.auto_started && !status.managed_running && !status.reachable) return false;
+    if (!status.starting && !status.managed_running && !status.reachable) return false;
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
   }

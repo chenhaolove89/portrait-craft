@@ -337,20 +337,27 @@ export function buildProjectWorkspaceUpdatePayload(params: {
     };
   }
 
+  const trimmedInputDir = params.inputDir.trim();
   const dirs = new Set<string>();
-  if (params.inputDir.trim()) dirs.add(params.inputDir.trim());
-  for (const d of params.sourceDirs ?? []) {
-    if (d.trim()) dirs.add(d.trim());
+  if (trimmedInputDir) dirs.add(trimmedInputDir);
+  if (params.importScope === "paths") {
+    for (const d of params.sourceDirs ?? []) {
+      if (d.trim()) dirs.add(d.trim());
+    }
   }
 
   return {
-    input_dir: params.inputDir.trim(),
+    input_dir: trimmedInputDir,
     source_dirs: Array.from(dirs),
     output_dir: params.outputDir.trim(),
     compute_mode: params.computeMode,
     selected_path: params.previewPath,
     import_scope:
-      dirs.size > 1 ? "mixed" : params.importScope === "paths" ? "files" : "folder",
+      params.importScope === "folder"
+        ? "folder"
+        : dirs.size > 1
+          ? "mixed"
+          : "files",
     imported_paths: params.importScope === "paths" ? params.importedPaths : null,
     active_recipe: params.activeRecipe as unknown as Record<string, unknown>,
     photos,

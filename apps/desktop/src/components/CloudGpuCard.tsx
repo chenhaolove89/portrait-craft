@@ -121,16 +121,21 @@ export function CloudGpuCard({
     setError(null);
     setTestResult(null);
     try {
-      const next = await updateCloudComputeConfig({
-        enabled: enable,
-        provider_kind: providerKind,
-        base_url: baseUrl.trim(),
-        ...(tokenDraft.trim() ? { token: tokenDraft.trim() } : {}),
-        fallback_to_local: true,
-      });
+      const next = await updateCloudComputeConfig(
+        enable
+          ? {
+              enabled: true,
+              provider_kind: providerKind,
+              base_url: baseUrl.trim(),
+              ...(tokenDraft.trim() ? { token: tokenDraft.trim() } : {}),
+              fallback_to_local: true,
+            }
+          : { enabled: false },
+      );
       if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       formDirtyRef.current = false;
       setStatus(next);
+      setProviderKind(next.provider_kind);
       setBaseUrl(next.base_url);
       setTokenDraft("");
       onCloudChanged?.();
@@ -149,17 +154,20 @@ export function CloudGpuCard({
 
   const handleTest = async () => {
     const actionSeq = ++actionSeqRef.current;
+    const trimmedDraft = baseUrl.trim();
+    const savedBase = (status?.base_url ?? "").trim().replace(/\/+$/, "");
+    const testingSavedEndpoint = !trimmedDraft || trimmedDraft.replace(/\/+$/, "") === savedBase;
     setActionBusy("test");
     setError(null);
     setTestResult(null);
     try {
       const result = await testCloudComputeConnection({
-        base_url: baseUrl.trim() || undefined,
+        base_url: trimmedDraft || undefined,
         token: tokenDraft.trim() || undefined,
       });
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setTestResult(result);
-      if (result.ok && status?.enabled) {
+      if (result.ok && status?.enabled && testingSavedEndpoint) {
         onCloudChanged?.();
       }
     } catch (err) {

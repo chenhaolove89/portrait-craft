@@ -144,6 +144,7 @@ struct ActiveDesktopHost {
 /// Thread-safe Tauri managed state controlling the desktop P2P hole-punching host.
 #[derive(Default)]
 pub struct DesktopP2pHostManager {
+    lifecycle: Mutex<()>,
     inner: Mutex<Option<ActiveDesktopHost>>,
 }
 
@@ -428,6 +429,16 @@ impl DesktopP2pHostManager {
         backend_addr: SocketAddr,
         options: Option<DesktopP2pStartOptions>,
     ) -> Result<DesktopP2pHostStatus, String> {
+        let _lifecycle_guard = self.lifecycle.lock().await;
+        self.start_locked(config_path, backend_addr, options).await
+    }
+
+    async fn start_locked(
+        &self,
+        config_path: &Path,
+        backend_addr: SocketAddr,
+        options: Option<DesktopP2pStartOptions>,
+    ) -> Result<DesktopP2pHostStatus, String> {
         let mut cfg = load_or_create_config(config_path)?;
         let opts = options.unwrap_or_default();
 
@@ -451,7 +462,7 @@ impl DesktopP2pHostManager {
         let (access_token, using_env_token) = effective_token_for(&cfg);
 
         // Cleanly stop any previous host instance before binding a fresh endpoint.
-        self.shutdown().await;
+        self.shutdown_locked().await;
 
         let secret_key = SecretKey::from_bytes(&secret_bytes);
         let endpoint = if disable_relay {
@@ -534,9 +545,13 @@ impl DesktopP2pHostManager {
             accept_task,
             metrics,
         };
-        {
+        let replaced = {
             let mut guard = self.inner.lock().await;
-            *guard = Some(active);
+            guard.replace(active)
+        };
+        if let Some(prev) = replaced {
+            prev.accept_task.abort();
+            prev.endpoint.close().await;
         }
 
         Ok(DesktopP2pHostStatus {
@@ -563,11 +578,14 @@ impl DesktopP2pHostManager {
         backend_addr: SocketAddr,
         disable_auto_start: Option<bool>,
     ) -> Result<DesktopP2pHostStatus, String> {
-        self.shutdown().await;
-        if disable_auto_start == Some(true) {
-            let mut cfg = load_or_create_config(config_path)?;
-            cfg.auto_start = false;
-            save_config(config_path, &cfg)?;
+        {
+            let _lifecycle_guard = self.lifecycle.lock().await;
+            self.shutdown_locked().await;
+            if disable_auto_start == Some(true) {
+                let mut cfg = load_or_create_config(config_path)?;
+                cfg.auto_start = false;
+                save_config(config_path, &cfg)?;
+            }
         }
         self.status(config_path, backend_addr).await
     }
@@ -577,18 +595,26 @@ impl DesktopP2pHostManager {
         config_path: &Path,
         backend_addr: SocketAddr,
     ) -> Result<DesktopP2pHostStatus, String> {
-        let mut cfg = load_or_create_config(config_path)?;
-        cfg.access_token = generate_random_token(48);
-        save_config(config_path, &cfg)?;
+        {
+            let _lifecycle_guard = self.lifecycle.lock().await;
+            let mut cfg = load_or_create_config(config_path)?;
+            cfg.access_token = generate_random_token(48);
+            save_config(config_path, &cfg)?;
 
-        let was_running = self.inner.lock().await.is_some();
-        if was_running {
-            return self.start(config_path, backend_addr, None).await;
+            let was_running = self.inner.lock().await.is_some();
+            if was_running {
+                return self.start_locked(config_path, backend_addr, None).await;
+            }
         }
         self.status(config_path, backend_addr).await
     }
 
     pub async fn shutdown(&self) {
+        let _lifecycle_guard = self.lifecycle.lock().await;
+        self.shutdown_locked().await;
+    }
+
+    async fn shutdown_locked(&self) {
         let previous = {
             let mut guard = self.inner.lock().await;
             guard.take()

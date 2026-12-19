@@ -83,8 +83,9 @@ function isAnalysisSlot(slot: string) {
   return Object.hasOwn(SLOT_LABELS, slot) && slot !== "inpaint" && slot !== "restore";
 }
 
-function renderLicenseBadge(tier: LicenseTier, license: string) {
-  const meta = LICENSE_BADGE_META[tier];
+function renderLicenseBadge(tier: LicenseTier | string, license: string) {
+  const meta =
+    LICENSE_BADGE_META[tier as LicenseTier] ?? LICENSE_BADGE_META.personal_non_commercial;
   return (
     <span className={`ai-model-tag ${meta.className}`} title={`${meta.prefix} · ${license}`}>
       {meta.prefix} · {license}
@@ -262,6 +263,9 @@ export function PersonalMaxQualityPanel({
       const next = await loadCloud(true);
       if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       setCloud(next);
+      if (!cloudUrlDirtyRef.current && next.base_url) {
+        setCloudUrlDraft(next.base_url);
+      }
       (onCloudChanged ?? onCloudProbedRef.current)?.();
       if (next.status === "unreachable" && next.error) {
         setError(`云端探测失败：${next.error}`);
@@ -297,14 +301,18 @@ export function PersonalMaxQualityPanel({
         const syncSeq = probedCloud ? dataSeq : ++dataSeqRef.current;
         if (probedCloud && dataSeqRef.current !== syncSeq) return;
         if (report.cloud_status === "unreachable") {
+          const nextBaseUrl = report.cloud_base_url || cloud?.base_url || "";
           setCloud((prev) => ({
             configured: true,
-            base_url: prev?.base_url ?? report.cloud_base_url ?? "",
+            base_url: report.cloud_base_url || prev?.base_url || "",
             has_token: prev?.has_token ?? false,
             status: "unreachable",
             capabilities: null,
             error: report.cloud_error ?? prev?.error ?? null,
           }));
+          if (!cloudUrlDirtyRef.current && nextBaseUrl) {
+            setCloudUrlDraft(nextBaseUrl);
+          }
           if (report.cloud_error) {
             setError(`云端探测失败：${report.cloud_error}`);
           }
@@ -313,6 +321,9 @@ export function PersonalMaxQualityPanel({
           if (!mountedRef.current || dataSeqRef.current !== syncSeq) return;
           if (cloudRes.status === "fulfilled") {
             setCloud(cloudRes.value);
+            if (!cloudUrlDirtyRef.current && cloudRes.value.base_url) {
+              setCloudUrlDraft(cloudRes.value.base_url);
+            }
             if (cloudRes.value.status === "unreachable" && cloudRes.value.error) {
               setError(`云端探测失败：${cloudRes.value.error}`);
             }

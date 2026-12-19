@@ -719,4 +719,49 @@ def test_round9_cloud_probe_syncs_model_manager_tier_and_blocks_local_cloud_slot
         assert cloud.cached_capabilities is None
         assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "pro"
 
+        # 8. Round 12: /api/system/cloud-compute/test with unsaved draft URL must NOT mutate hardware tier,
+        # and PUT /api/system/cloud-compute switching base_url must clear preview cache and reset stale cloud VRAM.
+        from portrait_craft.compute.cloud_provider import CloudSlotModelInfo
+
+        coerced = CloudSlotModelInfo(
+            slot="matte", model_id="custom", license_tier="unknown_custom_tier"
+        )
+        assert coerced.license_tier == "personal_non_commercial"
+
+        # Start with configured server A at T6
+        monkeypatch.setattr(cloud, "fetch_slot_capabilities", _ok_caps)
+        assert client.get("/api/models/personal/cloud?probe=true").json()["status"] == "ready"
+        assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "cloud_flagship"
+
+        # Draft test against a DIFFERENT URL returning 24GB must NOT overwrite T6 tier
+        async def _fake_test_conn(
+            *, base_url: str | None = None, token: str | None = None, timeout_seconds: float = 15.0  # noqa: ARG001
+        ):
+            return {"ok": True, "remote": {"gpu": "L4", "vram_total_mb": 24576}}
+
+        monkeypatch.setattr(cloud, "test_connection", _fake_test_conn)
+        draft_test = client.post(
+            "/api/system/cloud-compute/test",
+            json={"base_url": "https://other-worker.example.com"},
+        )
+        assert draft_test.status_code == 200, draft_test.text
+        assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "cloud_flagship"
+
+        # Switching base_url via PUT /api/system/cloud-compute clears preview cache & resets stale cloud VRAM to local pro
+        cache_cleared: list[bool] = []
+        orig_clear = app.state.container.pipeline.clear_preview_cache
+        monkeypatch.setattr(
+            app.state.container.pipeline,
+            "clear_preview_cache",
+            lambda: (cache_cleared.append(True), orig_clear())[1],
+        )
+        switch_res = client.put(
+            "/api/system/cloud-compute",
+            json={"enabled": True, "base_url": "https://new-worker.example.com"},
+        )
+        assert switch_res.status_code == 200, switch_res.text
+        assert len(cache_cleared) == 1
+        assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "pro"
+
+
 

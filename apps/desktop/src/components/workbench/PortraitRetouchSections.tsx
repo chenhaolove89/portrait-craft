@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Lock, SlidersHorizontal, Sparkles, Unlock } from "lucide-react";
 import {
+  ALL_GEOMETRY_STRENGTH_FIELDS,
   BODY_DEPENDENT_PORTRAIT_FIELDS,
   BODY_RESHAPE_SPECS,
   BLUSH_SHADE_OPTIONS,
@@ -41,6 +42,8 @@ import type {
   SubjectRoleOverride,
   WorkbenchRecipe,
 } from "../../types/api";
+
+const CHILD_SAFE_LOCKED_GEOMETRY_FIELDS: ReadonlySet<string> = new Set(ALL_GEOMETRY_STRENGTH_FIELDS);
 
 export type PortraitSubTab = "skin" | "detail" | "face" | "body";
 
@@ -248,22 +251,31 @@ export function PortraitRetouchSections({
 
   const renderPortraitSpecs = (specs: ReadonlyArray<PortraitRangeSpec<PortraitField>>) =>
     specs.map(({ field, max, ...range }) => {
-      const childSafeCap = !geometryAvailable ? CHILD_SAFE_MAX_BY_FIELD[field] : undefined;
+      const lockedByChildSafe = !geometryAvailable && CHILD_SAFE_LOCKED_GEOMETRY_FIELDS.has(field);
+      const childSafeCap = !geometryAvailable && !lockedByChildSafe ? CHILD_SAFE_MAX_BY_FIELD[field] : undefined;
       const boundedMax = childSafeCap !== undefined ? Math.min(max, childSafeCap) : max;
       const cappedByChildSafe = childSafeCap !== undefined && childSafeCap < max;
       const disabled =
-        field === "body_skin_tone" ? bodyToneDisabled
-          : BODY_DEPENDENT_PORTRAIT_FIELDS.has(field) ? bodyUnavailable
-            : false;
-      const defaultVal = Math.min(boundedMax, portraitDefault(field));
-      const val = Math.min(boundedMax, portraitValue(field));
+        lockedByChildSafe
+          ? true
+          : field === "body_skin_tone" ? bodyToneDisabled
+            : BODY_DEPENDENT_PORTRAIT_FIELDS.has(field) ? bodyUnavailable
+              : false;
+      const defaultVal = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitDefault(field));
+      const val = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitValue(field));
       const displayScale = range.scale ?? 100;
       return (
         <OpticalSlider
           key={field}
           {...range}
           max={boundedMax}
-          capLabel={cappedByChildSafe ? `护童 ≤${Math.round(boundedMax * displayScale)}` : undefined}
+          capLabel={
+            lockedByChildSafe
+              ? "护童锁定"
+              : cappedByChildSafe
+                ? `护童 ≤${Math.round(boundedMax * displayScale)}`
+                : undefined
+          }
           defaultValue={defaultVal}
           value={val}
           disabled={disabled}
@@ -276,6 +288,7 @@ export function PortraitRetouchSections({
   const countModified = (specs: ReadonlyArray<{ field: PortraitField; step?: number }>) => {
     let modified = 0;
     for (const spec of specs) {
+      if (!geometryAvailable && CHILD_SAFE_LOCKED_GEOMETRY_FIELDS.has(spec.field)) continue;
       const tol = (spec.step ?? 0.01) * 0.45;
       if (Math.abs(portraitValue(spec.field) - portraitDefault(spec.field)) > tol) {
         modified += 1;

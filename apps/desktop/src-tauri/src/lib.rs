@@ -707,31 +707,54 @@ fn get_backend_url(state: tauri::State<'_, ManagedBackend>) -> Option<String> {
 #[tauri::command]
 fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Value {
     let starting = state.is_starting();
-    let auto_started = state.auto_started.lock().map(|v| *v).unwrap_or(false);
-    let launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
     let port = state.active_port();
     let token = state.get_session_token();
+    let mut child_exited = false;
     let running_child = state
         .child
         .lock()
         .ok()
-        .and_then(|mut g| g.as_mut().map(|c| c.try_wait().ok().flatten().is_none()))
+        .map(|mut g| match g.as_mut() {
+            Some(c) => match c.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) => {
+                    *g = None;
+                    child_exited = true;
+                    false
+                }
+                Err(_) => false,
+            },
+            None => false,
+        })
         .unwrap_or(false);
+    if !starting && child_exited {
+        if let Ok(mut auto) = state.auto_started.lock() {
+            *auto = false;
+        }
+    }
+    let auto_started = state.auto_started.lock().map(|v| *v).unwrap_or(false);
+    let mut launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
     let explicit_url = std::env::var("PORTRAIT_CRAFT_API_URL")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+    let reachable = if explicit_url.is_some() && launch_mode == "external" {
+        !starting
+    } else {
+        !starting && is_port_reachable(port)
+    };
+    if !starting && child_exited && !reachable {
+        if let Ok(mut mode) = state.launch_mode.lock() {
+            *mode = "none";
+            launch_mode = "none";
+        }
+    }
     let url = if launch_mode == "external" || launch_mode == "none" {
         explicit_url
             .clone()
             .unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
     } else {
         format!("http://127.0.0.1:{port}")
-    };
-    let reachable = if explicit_url.is_some() && launch_mode == "external" {
-        !starting
-    } else {
-        !starting && is_port_reachable(port)
     };
     serde_json::json!({
         "auto_started": auto_started,

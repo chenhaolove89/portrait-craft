@@ -166,28 +166,45 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
   }
   const data = rawParsed;
   const rawScopes: unknown[] = rawParsed.sc;
-  const validatedScopes = rawScopes
-    .map(String)
-    .filter((sc: string): sc is PresetScope => VALID_SCOPES.has(sc));
+  const validatedScopes = Array.from(
+    new Set(
+      rawScopes
+        .map(String)
+        .filter((sc: string): sc is PresetScope => VALID_SCOPES.has(sc)),
+    ),
+  );
   if (validatedScopes.length === 0) {
     throw new Error("PC2 分享码缺少有效的参数板块声明。");
   }
-  const kindRaw = String(data.k || "scene");
-  const kind: PresetKind =
-    kindRaw === "portrait" || kindRaw === "scene" || kindRaw === "combo" || kindRaw === "modifier"
-      ? kindRaw
-      : "scene";
+  const kindRaw = typeof data.k === "string" ? data.k.trim() : "";
+  if (kindRaw !== "portrait" && kindRaw !== "scene" && kindRaw !== "combo" && kindRaw !== "modifier") {
+    throw new Error(`PC2 分享码包含不受支持的预设类型：${kindRaw || "空"}。`);
+  }
+  const kind: PresetKind = kindRaw;
+  if (kind === "portrait" && validatedScopes.some((sc) => !sc.startsWith("portrait."))) {
+    throw new Error("人物预设仅允许包含 portrait.* 参数板块。");
+  }
+  if (kind === "scene" && validatedScopes.some((sc) => !sc.startsWith("scene."))) {
+    throw new Error("场景调色预设仅允许包含 scene.* 参数板块。");
+  }
   const rawAuthor = isPlainObject(data.a) ? data.a : {};
+  const trimmedName = typeof data.n === "string" ? data.n.trim() : "";
+  const trimmedCategory = typeof data.c === "string" ? data.c.trim() : "";
+  const trimmedAuthorName = typeof rawAuthor.name === "string" ? rawAuthor.name.trim() : "";
+  const rawStrength = typeof data.ds === "number" && Number.isFinite(data.ds) ? data.ds : 1.0;
+  const clampedStrength = Math.max(0, Math.min(1.5, rawStrength));
   return {
     kind,
-    name: String(data.n || "社区预设").slice(0, 60),
-    category: String(data.c || "社区分享").slice(0, 40),
-    tags: Array.isArray(data.t) ? data.t.map(String).slice(0, 12) : ["社区分享"],
-    description: String(data.d || "").slice(0, 240),
+    name: (trimmedName || "社区预设").slice(0, 60),
+    category: (trimmedCategory || "社区分享").slice(0, 40),
+    tags: Array.isArray(data.t)
+      ? Array.from(new Set(data.t.map((item) => String(item).trim()).filter(Boolean))).slice(0, 12)
+      : ["社区分享"],
+    description: typeof data.d === "string" ? data.d.trim().slice(0, 240) : "",
     author: {
-      name: String(rawAuthor.name || "Community Creator").slice(0, 60),
+      name: (trimmedAuthorName || "Community Creator").slice(0, 60),
       url: typeof rawAuthor.url === "string" && rawAuthor.url.startsWith("https://") ? rawAuthor.url : null,
-      license: typeof rawAuthor.license === "string" ? rawAuthor.license : "CC0-1.0",
+      license: typeof rawAuthor.license === "string" && rawAuthor.license.trim() ? rawAuthor.license.trim() : "CC0-1.0",
     },
     origin: {
       source: "community",
@@ -195,7 +212,7 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
       fidelity_note: "PC2 开放协议离线解码（已剥离单图路径）",
     },
     scopes: validatedScopes,
-    default_strength: typeof data.ds === "number" && Number.isFinite(data.ds) ? data.ds : 1.0,
+    default_strength: clampedStrength,
     child_safe: Boolean(data.cs),
     role_profiles: isPlainObject(data.rp) ? (data.rp as unknown as PresetV2["role_profiles"]) : null,
     payload: {

@@ -10,7 +10,9 @@
  */
 
 import {
+  ALL_GEOMETRY_STRENGTH_FIELDS,
   BODY_GEOMETRY_FIELDS,
+  CHILD_SAFE_MAX_BY_FIELD,
   CHILD_SAFE_MAX_SKIN_SMOOTHING,
   CHILD_SAFE_MAX_WHITENING,
   CHILD_SAFE_MAX_WRINKLE_SCULPT,
@@ -274,6 +276,12 @@ export function isRecipeUnretouched(recipe: WorkbenchRecipe): boolean {
     return false;
   }
   return detectChangedScopes(recipe).length === 0;
+}
+
+export function isPortraitDomainNeutral(recipe: WorkbenchRecipe): boolean {
+  if (recipe.face_edits && recipe.face_edits.length > 0) return false;
+  if (recipe.adjustments.ai_skin) return false;
+  return !detectChangedScopes(recipe).some((sc) => sc.startsWith("portrait."));
 }
 
 export function createEmptyPresetStack(): PresetStackState {
@@ -1367,6 +1375,84 @@ export function applyPresetV2ToRecipe(
   };
 }
 
+function pruneRedundantSlotDeltas(slot: ActivePresetSlot): ActivePresetSlot {
+  const s = slot.enabled ? clamp(slot.strength, 0, 1.5) : 0;
+  if (s <= 0 || Object.keys(slot.manualDelta).length === 0) return slot;
+  const deltas: Record<string, DeltaValue> = { ...slot.manualDelta };
+  const baseStrengths = slot.baseline.strengths ?? {};
+  const baseAdj = slot.baseline.adjustments ?? {};
+  const neutralS = neutralRetouchStrengths();
+  const scopeSet = new Set(slot.scopes);
+  let pruned = false;
+
+  for (const scope of slot.scopes) {
+    for (const field of SCOPE_STRENGTH_FIELDS[scope]) {
+      const key = `s.${field}`;
+      if (!(key in deltas)) continue;
+      if (BOOL_STRENGTH_FIELDS.has(field)) {
+        const bBool = typeof baseStrengths[field] === "boolean"
+          ? baseStrengths[field]
+          : Boolean(neutralS[field]);
+        if (deltas[key] === bBool) {
+          delete deltas[key];
+          pruned = true;
+        }
+      } else if (ENUM_STRENGTH_FIELDS.has(field)) {
+        const bEnum = typeof baseStrengths[field] === "string"
+          ? baseStrengths[field]
+          : String(neutralS[field]);
+        if (deltas[key] === bEnum) {
+          delete deltas[key];
+          pruned = true;
+        }
+      }
+    }
+  }
+
+  if (scopeSet.has("scene.lut") && "a.lut.asset_id" in deltas) {
+    const bLut = baseAdj.lut ?? (slot.baseline.lut_bundle
+      ? { asset_id: slot.baseline.lut_bundle.asset_id, strength: slot.baseline.lut_bundle.strength }
+      : null);
+    if (deltas["a.lut.asset_id"] === (bLut?.asset_id ?? null)) {
+      delete deltas["a.lut.asset_id"];
+      pruned = true;
+    }
+  }
+
+  if (scopeSet.has("scene.lighting_backdrop")) {
+    const bRelPreset = baseAdj.relight?.preset ?? "none";
+    if ("a.relight.preset" in deltas && deltas["a.relight.preset"] === bRelPreset) {
+      delete deltas["a.relight.preset"];
+      pruned = true;
+    }
+    const bBdMode = baseAdj.backdrop?.replace_mode ?? "none";
+    if ("a.backdrop.replace_mode" in deltas && deltas["a.backdrop.replace_mode"] === bBdMode) {
+      delete deltas["a.backdrop.replace_mode"];
+      pruned = true;
+    }
+  }
+
+  if (scopeSet.has("scene.detail_effects")) {
+    const bResMode = baseAdj.restore?.mode ?? "off";
+    if ("a.restore.mode" in deltas && deltas["a.restore.mode"] === bResMode) {
+      delete deltas["a.restore.mode"];
+      pruned = true;
+    }
+    const bFaceRestoreEn = Boolean(baseAdj.restore?.face_restore_enabled);
+    if ("a.restore.face_restore_enabled" in deltas && deltas["a.restore.face_restore_enabled"] === bFaceRestoreEn) {
+      delete deltas["a.restore.face_restore_enabled"];
+      pruned = true;
+    }
+  }
+
+  if (!pruned) return slot;
+  return {
+    ...slot,
+    manualDelta: deltas,
+    modified: Object.keys(deltas).length > 0,
+  };
+}
+
 export function setPresetSlotStrength(
   recipe: WorkbenchRecipe,
   stack: PresetStackState,
@@ -1376,7 +1462,7 @@ export function setPresetSlotStrength(
   const existing = stack[slotKind];
   if (!existing) return { recipe, stack };
   const clamped = round4(clamp(strength, 0, 1.5));
-  const updatedSlot: ActivePresetSlot = { ...existing, strength: clamped };
+  const updatedSlot = pruneRedundantSlotDeltas({ ...existing, strength: clamped });
   const nextRecipe = materializeSlotIntoRecipe(recipe, updatedSlot);
   return {
     recipe: nextRecipe,
@@ -1392,7 +1478,7 @@ export function togglePresetSlotEnabled(
 ): { recipe: WorkbenchRecipe; stack: PresetStackState } {
   const existing = stack[slotKind];
   if (!existing || existing.enabled === enabled) return { recipe, stack };
-  const updatedSlot: ActivePresetSlot = { ...existing, enabled };
+  const updatedSlot = pruneRedundantSlotDeltas({ ...existing, enabled });
   const nextRecipe = materializeSlotIntoRecipe(recipe, updatedSlot);
   return {
     recipe: nextRecipe,
@@ -1526,12 +1612,37 @@ function reconcileSlotManualEdit(
   const scopeSet = new Set(slot.scopes);
   let changed = false;
 
+  const childSafeActive = Boolean(slot.childSafe || nextRecipe.preset === "child_safe");
+  const childSafeLockedGeometry = childSafeActive
+    ? new Set<string>(ALL_GEOMETRY_STRENGTH_FIELDS)
+    : null;
+
   for (const scope of slot.scopes) {
     for (const field of SCOPE_STRENGTH_FIELDS[scope]) {
-      const pv = prevRecipe.strength_overrides[field];
-      const nv = nextRecipe.strength_overrides[field];
-      if (pv === nv) continue;
       const deltaKey = `s.${field}`;
+      if (
+        childSafeActive &&
+        (field === "allow_liquify" ||
+          field === "allow_face_reshape" ||
+          field === "allow_body_reshape" ||
+          childSafeLockedGeometry?.has(field))
+      ) {
+        if (deltaKey in deltas) {
+          delete deltas[deltaKey];
+          changed = true;
+        }
+        continue;
+      }
+      const pv = prevRecipe.strength_overrides[field];
+      const rawNv = nextRecipe.strength_overrides[field];
+      const childSafeCap = childSafeActive
+        ? CHILD_SAFE_MAX_BY_FIELD[field as keyof typeof CHILD_SAFE_MAX_BY_FIELD]
+        : undefined;
+      const nv =
+        typeof rawNv === "number" && childSafeCap !== undefined
+          ? Math.min(rawNv, childSafeCap)
+          : rawNv;
+      if (pv === nv) continue;
       const baseVal = baseStrengths[field];
       const neutralVal = neutralS[field];
 
@@ -1582,7 +1693,13 @@ function reconcileSlotManualEdit(
       if (nFd[key].enabled === autoEn) delete deltas[enKey];
       else deltas[enKey] = nFd[key].enabled;
     }
-    if (pFd.catchlight_style !== nFd.catchlight_style) {
+    const catchlightActive = nFd.catchlight.enabled || Boolean(bFd.catchlight?.enabled && s > 0);
+    if (!catchlightActive) {
+      if ("a.facial_details.catchlight_style" in deltas) {
+        delete deltas["a.facial_details.catchlight_style"];
+        changed = true;
+      }
+    } else if (pFd.catchlight_style !== nFd.catchlight_style) {
       changed = true;
       const bStyle = bFd.catchlight_style ?? "natural";
       if (nFd.catchlight_style === bStyle) delete deltas["a.facial_details.catchlight_style"];
@@ -1613,7 +1730,13 @@ function reconcileSlotManualEdit(
     const bCg = baseAdj.color_grading ?? defaultColorGrading();
     for (const wheel of ["shadows", "midtones", "highlights"] as const) {
       const bw = { ...defaultColorGrading()[wheel], ...(bCg[wheel] ?? {}) };
-      if (Math.abs(pCg[wheel].hue - nCg[wheel].hue) > EPSILON) {
+      const wheelNeutralSat = nCg[wheel].saturation <= EPSILON && bw.saturation * s <= EPSILON;
+      if (wheelNeutralSat) {
+        if (`a.color_grading.${wheel}.hue` in deltas) {
+          delete deltas[`a.color_grading.${wheel}.hue`];
+          changed = true;
+        }
+      } else if (Math.abs(pCg[wheel].hue - nCg[wheel].hue) > EPSILON) {
         changed = true;
         if (Math.abs(nCg[wheel].hue - bw.hue) <= EPSILON) delete deltas[`a.color_grading.${wheel}.hue`];
         else deltas[`a.color_grading.${wheel}.hue`] = round4(nCg[wheel].hue);
@@ -1650,11 +1773,33 @@ function reconcileSlotManualEdit(
     const nDef = nextRecipe.adjustments.defringe ?? defDef;
     const bDef = { ...defDef, ...(baseAdj.defringe ?? {}) };
     if (updateScalarDelta(deltas, "a.defringe.purple_amount", pDef.purple_amount, nDef.purple_amount, 0, bDef.purple_amount, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.defringe.purple_hue_low", pDef.purple_hue_low, nDef.purple_hue_low, defDef.purple_hue_low, bDef.purple_hue_low, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.defringe.purple_hue_high", pDef.purple_hue_high, nDef.purple_hue_high, defDef.purple_hue_high, bDef.purple_hue_high, s)) changed = true;
+    if (nDef.purple_amount <= EPSILON && bDef.purple_amount * s <= EPSILON) {
+      if ("a.defringe.purple_hue_low" in deltas) {
+        delete deltas["a.defringe.purple_hue_low"];
+        changed = true;
+      }
+      if ("a.defringe.purple_hue_high" in deltas) {
+        delete deltas["a.defringe.purple_hue_high"];
+        changed = true;
+      }
+    } else {
+      if (updateScalarDelta(deltas, "a.defringe.purple_hue_low", pDef.purple_hue_low, nDef.purple_hue_low, defDef.purple_hue_low, bDef.purple_hue_low, s)) changed = true;
+      if (updateScalarDelta(deltas, "a.defringe.purple_hue_high", pDef.purple_hue_high, nDef.purple_hue_high, defDef.purple_hue_high, bDef.purple_hue_high, s)) changed = true;
+    }
     if (updateScalarDelta(deltas, "a.defringe.green_amount", pDef.green_amount, nDef.green_amount, 0, bDef.green_amount, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.defringe.green_hue_low", pDef.green_hue_low, nDef.green_hue_low, defDef.green_hue_low, bDef.green_hue_low, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.defringe.green_hue_high", pDef.green_hue_high, nDef.green_hue_high, defDef.green_hue_high, bDef.green_hue_high, s)) changed = true;
+    if (nDef.green_amount <= EPSILON && bDef.green_amount * s <= EPSILON) {
+      if ("a.defringe.green_hue_low" in deltas) {
+        delete deltas["a.defringe.green_hue_low"];
+        changed = true;
+      }
+      if ("a.defringe.green_hue_high" in deltas) {
+        delete deltas["a.defringe.green_hue_high"];
+        changed = true;
+      }
+    } else {
+      if (updateScalarDelta(deltas, "a.defringe.green_hue_low", pDef.green_hue_low, nDef.green_hue_low, defDef.green_hue_low, bDef.green_hue_low, s)) changed = true;
+      if (updateScalarDelta(deltas, "a.defringe.green_hue_high", pDef.green_hue_high, nDef.green_hue_high, defDef.green_hue_high, bDef.green_hue_high, s)) changed = true;
+    }
   }
 
   if (scopeSet.has("scene.regions")) {
@@ -1701,30 +1846,50 @@ function reconcileSlotManualEdit(
     const bRel = { ...defRel, ...(baseAdj.relight ?? {}) };
     const baseRelPreset = bRel.preset ?? "none";
     const presetChanged = pRel.preset !== nRel.preset;
-    if (presetChanged) {
-      changed = true;
-      const effPreset = s > 0 ? baseRelPreset : "none";
-      if (nRel.preset === effPreset) delete deltas["a.relight.preset"];
-      else deltas["a.relight.preset"] = nRel.preset;
-    }
-    const sameRelPreset = nRel.preset === baseRelPreset;
-    const effBaseRel = sameRelPreset ? bRel : defRel;
-    if (syncScalarWithReset("a.relight.strength", pRel.strength, nRel.strength, 0, effBaseRel.strength, presetChanged)) changed = true;
-    if (syncScalarWithReset("a.relight.warmth", pRel.warmth, nRel.warmth, 0, effBaseRel.warmth, presetChanged)) changed = true;
-    if (syncScalarWithReset("a.relight.shadow_lift", pRel.shadow_lift, nRel.shadow_lift, 0, effBaseRel.shadow_lift, presetChanged)) changed = true;
-    if (syncScalarWithReset("a.relight.preserve_background", pRel.preserve_background, nRel.preserve_background, 85, effBaseRel.preserve_background, presetChanged)) changed = true;
-    if (syncScalarWithReset("a.relight.ambient_dim", pRel.ambient_dim ?? 0, nRel.ambient_dim ?? 0, 0, effBaseRel.ambient_dim ?? 0, presetChanged)) changed = true;
-    if (syncScalarWithReset("a.relight.shadow_contrast", pRel.shadow_contrast ?? 35, nRel.shadow_contrast ?? 35, 35, effBaseRel.shadow_contrast ?? 35, presetChanged)) changed = true;
-    for (const lightKey of ["key_light", "rim_light"] as const) {
-      const prevLight = pRel[lightKey] ?? null;
-      const nextLight = nRel[lightKey] ?? null;
-      const effBaseLight = sameRelPreset && s > 0 ? (bRel[lightKey] ?? null) : null;
-      if (presetChanged || JSON.stringify(prevLight) !== JSON.stringify(nextLight)) {
+    const relightInactive = nRel.preset === "none" && (baseRelPreset === "none" || s === 0);
+    if (relightInactive) {
+      for (const relKey of [
+        "a.relight.preset",
+        "a.relight.strength",
+        "a.relight.warmth",
+        "a.relight.shadow_lift",
+        "a.relight.preserve_background",
+        "a.relight.ambient_dim",
+        "a.relight.shadow_contrast",
+        "a.relight.key_light",
+        "a.relight.rim_light",
+      ]) {
+        if (relKey in deltas) {
+          delete deltas[relKey];
+          changed = true;
+        }
+      }
+    } else {
+      if (presetChanged) {
         changed = true;
-        if (JSON.stringify(nextLight) === JSON.stringify(effBaseLight)) {
-          delete deltas[`a.relight.${lightKey}`];
-        } else {
-          deltas[`a.relight.${lightKey}`] = nextLight ? structuredClone(nextLight) : null;
+        const effPreset = s > 0 ? baseRelPreset : "none";
+        if (nRel.preset === effPreset) delete deltas["a.relight.preset"];
+        else deltas["a.relight.preset"] = nRel.preset;
+      }
+      const sameRelPreset = nRel.preset === baseRelPreset;
+      const effBaseRel = sameRelPreset ? bRel : defRel;
+      if (syncScalarWithReset("a.relight.strength", pRel.strength, nRel.strength, 0, effBaseRel.strength, presetChanged)) changed = true;
+      if (syncScalarWithReset("a.relight.warmth", pRel.warmth, nRel.warmth, 0, effBaseRel.warmth, presetChanged)) changed = true;
+      if (syncScalarWithReset("a.relight.shadow_lift", pRel.shadow_lift, nRel.shadow_lift, 0, effBaseRel.shadow_lift, presetChanged)) changed = true;
+      if (syncScalarWithReset("a.relight.preserve_background", pRel.preserve_background, nRel.preserve_background, 85, effBaseRel.preserve_background, presetChanged)) changed = true;
+      if (syncScalarWithReset("a.relight.ambient_dim", pRel.ambient_dim ?? 0, nRel.ambient_dim ?? 0, 0, effBaseRel.ambient_dim ?? 0, presetChanged)) changed = true;
+      if (syncScalarWithReset("a.relight.shadow_contrast", pRel.shadow_contrast ?? 35, nRel.shadow_contrast ?? 35, 35, effBaseRel.shadow_contrast ?? 35, presetChanged)) changed = true;
+      for (const lightKey of ["key_light", "rim_light"] as const) {
+        const prevLight = pRel[lightKey] ?? null;
+        const nextLight = nRel[lightKey] ?? null;
+        const effBaseLight = sameRelPreset && s > 0 ? (bRel[lightKey] ?? null) : null;
+        if (presetChanged || JSON.stringify(prevLight) !== JSON.stringify(nextLight)) {
+          changed = true;
+          if (JSON.stringify(nextLight) === JSON.stringify(effBaseLight)) {
+            delete deltas[`a.relight.${lightKey}`];
+          } else {
+            deltas[`a.relight.${lightKey}`] = nextLight ? structuredClone(nextLight) : null;
+          }
         }
       }
     }
@@ -1734,19 +1899,35 @@ function reconcileSlotManualEdit(
     const bBd = { ...defaultBackdropSettings(), ...(baseAdj.backdrop ?? {}) };
     if (updateScalarDelta(deltas, "a.backdrop.cleanup_strength", pBd.cleanup_strength, nBd.cleanup_strength, 0, bBd.cleanup_strength, s)) changed = true;
     if (updateScalarDelta(deltas, "a.backdrop.edge_extend", pBd.edge_extend ?? 0, nBd.edge_extend ?? 0, 0, bBd.edge_extend ?? 0, s)) changed = true;
-    if (pBd.replace_mode !== nBd.replace_mode) {
-      changed = true;
-      if (nBd.replace_mode === (s > 0 ? bBd.replace_mode : "none")) delete deltas["a.backdrop.replace_mode"];
-      else deltas["a.backdrop.replace_mode"] = nBd.replace_mode;
+    const replaceInactive = nBd.replace_mode === "none" && (bBd.replace_mode === "none" || s === 0);
+    if (replaceInactive) {
+      for (const bdKey of [
+        "a.backdrop.replace_mode",
+        "a.backdrop.replace_color",
+        "a.backdrop.gradient_edge_darken",
+        "a.backdrop.decontaminate_edges",
+        "a.backdrop.edge_match_strength",
+      ]) {
+        if (bdKey in deltas) {
+          delete deltas[bdKey];
+          changed = true;
+        }
+      }
+    } else {
+      if (pBd.replace_mode !== nBd.replace_mode) {
+        changed = true;
+        if (nBd.replace_mode === (s > 0 ? bBd.replace_mode : "none")) delete deltas["a.backdrop.replace_mode"];
+        else deltas["a.backdrop.replace_mode"] = nBd.replace_mode;
+      }
+      if (pBd.replace_color !== nBd.replace_color) {
+        changed = true;
+        if (nBd.replace_color === bBd.replace_color) delete deltas["a.backdrop.replace_color"];
+        else deltas["a.backdrop.replace_color"] = nBd.replace_color;
+      }
+      if (updateScalarDelta(deltas, "a.backdrop.gradient_edge_darken", pBd.gradient_edge_darken, nBd.gradient_edge_darken, 0.25, bBd.gradient_edge_darken, s)) changed = true;
+      if (updateScalarDelta(deltas, "a.backdrop.decontaminate_edges", pBd.decontaminate_edges, nBd.decontaminate_edges, 0.65, bBd.decontaminate_edges, s)) changed = true;
+      if (updateScalarDelta(deltas, "a.backdrop.edge_match_strength", pBd.edge_match_strength, nBd.edge_match_strength, 0.3, bBd.edge_match_strength, s)) changed = true;
     }
-    if (pBd.replace_color !== nBd.replace_color) {
-      changed = true;
-      if (nBd.replace_color === bBd.replace_color) delete deltas["a.backdrop.replace_color"];
-      else deltas["a.backdrop.replace_color"] = nBd.replace_color;
-    }
-    if (updateScalarDelta(deltas, "a.backdrop.gradient_edge_darken", pBd.gradient_edge_darken, nBd.gradient_edge_darken, 0.25, bBd.gradient_edge_darken, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.backdrop.decontaminate_edges", pBd.decontaminate_edges, nBd.decontaminate_edges, 0.65, bBd.decontaminate_edges, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.backdrop.edge_match_strength", pBd.edge_match_strength, nBd.edge_match_strength, 0.3, bBd.edge_match_strength, s)) changed = true;
     if (updateScalarDelta(deltas, "a.background_blur", prevRecipe.adjustments.background_blur, nextRecipe.adjustments.background_blur, 0, baseAdj.background_blur ?? 0, s)) {
       changed = true;
     }
@@ -1773,17 +1954,25 @@ function reconcileSlotManualEdit(
       ? { asset_id: slot.baseline.lut_bundle.asset_id, strength: slot.baseline.lut_bundle.strength }
       : null);
     const baseLutId = bLut?.asset_id ?? null;
+    const effBaseLutId = s > 0 ? baseLutId : null;
     const prevLutId = pLut?.asset_id ?? null;
-    const nextLutId = nLut?.asset_id ?? null;
+    const rawNextLutId = nLut?.asset_id ?? null;
+    const nextStrength = nLut?.strength ?? 0;
+    const nextLutId =
+      rawNextLutId && nextStrength <= EPSILON && (s === 0 || !baseLutId)
+        ? null
+        : rawNextLutId;
     const lutIdChanged = prevLutId !== nextLutId;
     if (lutIdChanged) {
       changed = true;
-      const effBaseLutId = s > 0 ? baseLutId : null;
       if (nextLutId === effBaseLutId) delete deltas["a.lut.asset_id"];
       else deltas["a.lut.asset_id"] = nextLutId;
+    } else if ("a.lut.asset_id" in deltas && deltas["a.lut.asset_id"] === effBaseLutId) {
+      delete deltas["a.lut.asset_id"];
+      changed = true;
     }
     const effBaseLutStr = nextLutId && nextLutId === baseLutId ? (bLut?.strength ?? 0) : 0;
-    if (syncScalarWithReset("a.lut.strength", pLut?.strength ?? 0, nLut?.strength ?? 0, 0, effBaseLutStr, lutIdChanged)) {
+    if (syncScalarWithReset("a.lut.strength", pLut?.strength ?? 0, nextStrength, 0, effBaseLutStr, lutIdChanged)) {
       changed = true;
     }
   }
@@ -1806,24 +1995,48 @@ function reconcileSlotManualEdit(
     const bRes = { ...defRes, ...(baseAdj.restore ?? {}) };
     const baseRestoreMode = bRes.mode ?? "off";
     const restoreModeChanged = pRes.mode !== nRes.mode;
-    if (restoreModeChanged) {
-      changed = true;
-      const effMode = s > 0 ? baseRestoreMode : "off";
-      if (nRes.mode === effMode) delete deltas["a.restore.mode"];
-      else deltas["a.restore.mode"] = nRes.mode;
+    const restoreInactive = nRes.mode === "off" && (baseRestoreMode === "off" || s === 0);
+    if (restoreInactive) {
+      for (const resKey of ["a.restore.mode", "a.restore.strength", "a.restore.detail_preserve"]) {
+        if (resKey in deltas) {
+          delete deltas[resKey];
+          changed = true;
+        }
+      }
+    } else {
+      if (restoreModeChanged) {
+        changed = true;
+        const effMode = s > 0 ? baseRestoreMode : "off";
+        if (nRes.mode === effMode) delete deltas["a.restore.mode"];
+        else deltas["a.restore.mode"] = nRes.mode;
+      }
+      const sameRestoreMode = nRes.mode === baseRestoreMode;
+      const effBaseRes = sameRestoreMode ? bRes : defRes;
+      if (syncScalarWithReset("a.restore.strength", pRes.strength, nRes.strength, 0, effBaseRes.strength, restoreModeChanged)) changed = true;
+      if (syncScalarWithReset("a.restore.detail_preserve", pRes.detail_preserve, nRes.detail_preserve, defRes.detail_preserve, effBaseRes.detail_preserve, restoreModeChanged)) changed = true;
     }
-    const sameRestoreMode = nRes.mode === baseRestoreMode;
-    const effBaseRes = sameRestoreMode ? bRes : defRes;
-    if (syncScalarWithReset("a.restore.strength", pRes.strength, nRes.strength, 0, effBaseRes.strength, restoreModeChanged)) changed = true;
-    if (syncScalarWithReset("a.restore.detail_preserve", pRes.detail_preserve, nRes.detail_preserve, defRes.detail_preserve, effBaseRes.detail_preserve, restoreModeChanged)) changed = true;
-    if (pRes.face_restore_enabled !== nRes.face_restore_enabled) {
-      changed = true;
-      const effFaceEn = s > 0 ? Boolean(bRes.face_restore_enabled) : false;
-      if (nRes.face_restore_enabled === effFaceEn) delete deltas["a.restore.face_restore_enabled"];
-      else deltas["a.restore.face_restore_enabled"] = nRes.face_restore_enabled;
+    const faceRestoreInactive = !nRes.face_restore_enabled && !(bRes.face_restore_enabled && s > 0);
+    if (faceRestoreInactive) {
+      for (const frKey of [
+        "a.restore.face_restore_enabled",
+        "a.restore.face_restore_fidelity",
+        "a.restore.face_restore_strength",
+      ]) {
+        if (frKey in deltas) {
+          delete deltas[frKey];
+          changed = true;
+        }
+      }
+    } else {
+      if (pRes.face_restore_enabled !== nRes.face_restore_enabled) {
+        changed = true;
+        const effFaceEn = s > 0 ? Boolean(bRes.face_restore_enabled) : false;
+        if (nRes.face_restore_enabled === effFaceEn) delete deltas["a.restore.face_restore_enabled"];
+        else deltas["a.restore.face_restore_enabled"] = nRes.face_restore_enabled;
+      }
+      if (updateScalarDelta(deltas, "a.restore.face_restore_fidelity", pRes.face_restore_fidelity, nRes.face_restore_fidelity, defRes.face_restore_fidelity, bRes.face_restore_fidelity, s)) changed = true;
+      if (updateScalarDelta(deltas, "a.restore.face_restore_strength", pRes.face_restore_strength, nRes.face_restore_strength, defRes.face_restore_strength, bRes.face_restore_strength, s)) changed = true;
     }
-    if (updateScalarDelta(deltas, "a.restore.face_restore_fidelity", pRes.face_restore_fidelity, nRes.face_restore_fidelity, defRes.face_restore_fidelity, bRes.face_restore_fidelity, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.restore.face_restore_strength", pRes.face_restore_strength, nRes.face_restore_strength, defRes.face_restore_strength, bRes.face_restore_strength, s)) changed = true;
   }
 
   if (!changed) return slot;
@@ -1841,8 +2054,14 @@ function reconcileSlotManualEdit(
 export function computeSlotBaselineRecipe(
   fallbackDefault: WorkbenchRecipe,
   stack: PresetStackState,
+  currentRecipe?: WorkbenchRecipe,
 ): WorkbenchRecipe {
-  if (!stack.portrait && !stack.scene) return fallbackDefault;
+  if (!stack.portrait && !stack.scene) {
+    if (currentRecipe && isPortraitDomainNeutral(currentRecipe)) {
+      return resetScopesToNeutral(fallbackDefault, PORTRAIT_SCOPES);
+    }
+    return fallbackDefault;
+  }
   let result = fallbackDefault;
   if (stack.portrait) {
     result = resetScopesToNeutral(
@@ -1854,6 +2073,8 @@ export function computeSlotBaselineRecipe(
       manualDelta: {},
       modified: false,
     });
+  } else if (!currentRecipe || isPortraitDomainNeutral(currentRecipe)) {
+    result = resetScopesToNeutral(result, PORTRAIT_SCOPES);
   }
   if (stack.scene) {
     result = resetScopesToNeutral(result, SCENE_SCOPES);

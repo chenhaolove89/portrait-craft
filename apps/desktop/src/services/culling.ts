@@ -455,6 +455,7 @@ export function buildBurstEyeMatrix<T extends { path: string; filename: string }
     const isPreAiGroupBest = Boolean(
       !analysis &&
         activeGroup &&
+        activeGroup.group_id !== "ungrouped" &&
         activeGroup.photo_paths.length > 1 &&
         activeGroup.best_path === image.path,
     );
@@ -622,7 +623,10 @@ export function buildEffectiveCullView(
   const effectiveGroups: BurstGroup[] = sourceGroups.map((group) => {
     const forced = overrides.forcedBestByGroup[group.group_id];
     const isManualBest = Boolean(
-      group.photo_paths.length > 1 && forced && group.photo_paths.includes(forced),
+      group.group_id !== "ungrouped" &&
+        group.photo_paths.length > 1 &&
+        forced &&
+        group.photo_paths.includes(forced),
     );
     const originalBestVisible =
       group.photo_paths.includes(group.best_path) && !dismissedPaths.has(group.best_path);
@@ -726,6 +730,14 @@ export function buildEffectiveCullView(
     });
 
     const bestName = bestPath.split(/[\\/]/).pop() ?? bestPath;
+    const prunedToSingleton = prunedGroupIds.has(group.group_id) && group.photo_paths.length <= 1;
+    const resolvedReason = isManualBest
+      ? `人工指定冠军：${bestName}`
+      : prunedToSingleton
+        ? "单拍照片"
+        : group.reason.startsWith("人工指定冠军：")
+          ? (group.photo_paths.length > 1 ? "组内自动重选最佳" : "单拍照片")
+          : group.reason;
     return {
       ...group,
       best_path: bestPath,
@@ -735,11 +747,23 @@ export function buildEffectiveCullView(
       ...(prunedGroupIds.has(group.group_id)
         ? { avg_score: computeGroupAvgScore(group.photo_paths, nextAiByPath) }
         : {}),
-      reason: isManualBest ? `人工指定冠军：${bestName}` : group.reason,
+      reason: resolvedReason,
     };
   });
 
   return { groups: effectiveGroups, aiByPath: nextAiByPath, manualBestPaths, dismissedPaths };
+}
+
+function recomputeShrunkGroupReason(group: BurstGroup, remainingCount: number, nextBest: string): string {
+  if (remainingCount <= 1) return "单拍照片";
+  if (
+    nextBest !== group.best_path ||
+    group.reason.startsWith("人工指定冠军：") ||
+    group.reason.startsWith("人工合并 ")
+  ) {
+    return `连拍组（${remainingCount} 张）`;
+  }
+  return group.reason;
 }
 
 function seedBaselineGroups(
@@ -792,6 +816,7 @@ export function mergePathsIntoBurstGroup(
       is_burst: kept.length > 1,
       avg_score: shrank ? computeGroupAvgScore(kept, aiByPath) : g.avg_score,
       label: kept.length > 1 ? g.label : g.label.replace(/^手工连拍组|连拍组/, "单拍"),
+      reason: shrank ? recomputeShrunkGroupReason(g, kept.length, best) : g.reason,
     });
   }
 
@@ -838,6 +863,7 @@ export function splitPathFromBurstGroup(
       is_burst: rest.length > 1,
       avg_score: computeGroupAvgScore(rest, aiByPath),
       label: rest.length > 1 ? g.label : `单拍 (${rest[0].split(/[\\/]/).pop() ?? ""})`,
+      reason: recomputeShrunkGroupReason(g, rest.length, restBest),
     });
     result.push({
       group_id: `manual_split_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,

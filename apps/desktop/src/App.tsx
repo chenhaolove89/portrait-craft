@@ -1487,8 +1487,8 @@ export function App({
     face_edits: [],
   }), [presets, committedRecipe.preset]);
   const activePresetDefaults = useMemo(
-    () => computeSlotBaselineRecipe(defaultPhotoRecipe, presetStack),
-    [defaultPhotoRecipe, presetStack],
+    () => computeSlotBaselineRecipe(defaultPhotoRecipe, presetStack, recipe),
+    [defaultPhotoRecipe, presetStack, recipe],
   );
 
   async function applyPhotoSync(

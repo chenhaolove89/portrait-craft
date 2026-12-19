@@ -26,6 +26,7 @@ import {
   saveProjectWorkspace,
   updateProject,
 } from "../services/projects";
+import { projectPathKey } from "../services/projectSnapshots";
 import { projectWorkspaceToAppInitialState } from "../services/projectWorkspaceAdapter";
 import { draftWriter, openWorkbench } from "../services/desktopWorkspace";
 import { useDeepLinkInstall } from "../services/useDeepLinkInstall";
@@ -349,8 +350,7 @@ export function DesktopProjectShell({
           const status = await getNativeBackendStatus();
           const needsWait = Boolean(
             status &&
-              (status.starting ||
-                ((status.auto_started || status.managed_running) && !status.reachable)),
+              (status.starting || (status.managed_running && !status.reachable)),
           );
           if (needsWait) {
             setEngineStarting(true);
@@ -471,10 +471,12 @@ export function DesktopProjectShell({
         const inspection = await inspectPaths(cleaned);
         const paths = inspection.images.map((image) => image.path);
         if (paths.length === 0) throw new Error("未找到支持的原片。");
-        const normalizeFolder = (path: string) => path.replace(/\\/g, "/").replace(/\/+$/, "");
-        const folder = cleaned.length === 1 && normalizeFolder(cleaned[0]) === normalizeFolder(inspection.folder)
-          ? inspection.folder
-          : "";
+        const folder =
+          cleaned.length === 1 &&
+          Boolean(inspection.folder) &&
+          projectPathKey(cleaned[0]) === projectPathKey(inspection.folder)
+            ? inspection.folder
+            : "";
         const defaultName = formatDefaultProjectName(new Date(), existingNames);
         const folderName = inspection.folder.split(/[/\\]/).filter(Boolean).pop();
         const projectName = folderName
