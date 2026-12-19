@@ -17,6 +17,7 @@ import {
   CHILD_SAFE_MAX_WHITENING,
   CHILD_SAFE_MAX_WRINKLE_SCULPT,
   FACE_GEOMETRY_FIELDS,
+  isRelightEffective,
   normalizeRetouchStrengths,
 } from "./parameterRegistry";
 import {
@@ -300,7 +301,29 @@ export function neutralizeUntouchedPortraitScopes(
   currentRecipe: WorkbenchRecipe,
 ): WorkbenchRecipe {
   const neutralS = neutralRetouchStrengths();
-  const isFieldNonNeutral = (rec: WorkbenchRecipe, key: keyof RetouchStrengths): boolean => {
+  const faceGeomSet = new Set<keyof RetouchStrengths>(FACE_GEOMETRY_FIELDS);
+  const bodyWarpSet = new Set<keyof RetouchStrengths>(
+    BODY_GEOMETRY_FIELDS.filter((f) => f !== "accessory_breast_removal"),
+  );
+  const isFieldNonNeutral = (
+    rec: WorkbenchRecipe,
+    scope: PresetScope,
+    key: keyof RetouchStrengths,
+  ): boolean => {
+    if (
+      scope === "portrait.face_reshape" &&
+      faceGeomSet.has(key) &&
+      !rec.strength_overrides.allow_face_reshape
+    ) {
+      return false;
+    }
+    if (
+      scope === "portrait.body_reshape" &&
+      bodyWarpSet.has(key) &&
+      !rec.strength_overrides.allow_body_reshape
+    ) {
+      return false;
+    }
     const gateField = MAKEUP_SHADE_GATE[key];
     if (gateField) {
       const gateVal = rec.strength_overrides[gateField];
@@ -318,18 +341,20 @@ export function neutralizeUntouchedPortraitScopes(
     let baseCount = 0;
     let matchedCount = 0;
     for (const key of SCOPE_STRENGTH_FIELDS[scope]) {
-      if (isFieldNonNeutral(baseline, key)) {
+      if (isFieldNonNeutral(baseline, scope, key)) {
         baseCount += 1;
-        if (isFieldNonNeutral(currentRecipe, key)) {
+        if (isFieldNonNeutral(currentRecipe, scope, key)) {
           matchedCount += 1;
         }
       }
     }
     if (scope === "portrait.wrinkle_detail") {
       for (const fdKey of fdKeys) {
-        if (baseline.adjustments.facial_details[fdKey].enabled) {
+        const baseMod = baseline.adjustments.facial_details[fdKey];
+        const curMod = currentRecipe.adjustments.facial_details[fdKey];
+        if (baseMod.enabled && baseMod.strength > EPSILON) {
           baseCount += 1;
-          if (currentRecipe.adjustments.facial_details[fdKey].enabled) {
+          if (curMod.enabled && curMod.strength > EPSILON) {
             matchedCount += 1;
           }
         }
@@ -1878,7 +1903,7 @@ function reconcileSlotManualEdit(
       const satChanged = Math.abs(pCg[wheel].saturation - nCg[wheel].saturation) > EPSILON;
       const hueChanged = Math.abs(pCg[wheel].hue - nCg[wheel].hue) > EPSILON;
       if (satChanged || hueChanged) {
-        const wheelNeutralSat = nCg[wheel].saturation <= EPSILON && bw.saturation * s <= EPSILON;
+        const wheelNeutralSat = nCg[wheel].saturation <= EPSILON;
         if (wheelNeutralSat) {
           if (`a.color_grading.${wheel}.hue` in deltas) {
             delete deltas[`a.color_grading.${wheel}.hue`];
@@ -2361,9 +2386,27 @@ const MAKEUP_SHADE_GATE: Partial<Record<keyof RetouchStrengths, keyof RetouchStr
 export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
   const neutralS = neutralRetouchStrengths();
   const scopes: PresetScope[] = [];
+  const faceGeomSet = new Set<keyof RetouchStrengths>(FACE_GEOMETRY_FIELDS);
+  const bodyWarpSet = new Set<keyof RetouchStrengths>(
+    BODY_GEOMETRY_FIELDS.filter((f) => f !== "accessory_breast_removal"),
+  );
 
   for (const scope of PORTRAIT_SCOPES) {
     let changed = SCOPE_STRENGTH_FIELDS[scope].some((key) => {
+      if (
+        scope === "portrait.face_reshape" &&
+        faceGeomSet.has(key) &&
+        !recipe.strength_overrides.allow_face_reshape
+      ) {
+        return false;
+      }
+      if (
+        scope === "portrait.body_reshape" &&
+        bodyWarpSet.has(key) &&
+        !recipe.strength_overrides.allow_body_reshape
+      ) {
+        return false;
+      }
       const gateField = MAKEUP_SHADE_GATE[key];
       if (gateField) {
         const gateVal = recipe.strength_overrides[gateField];
@@ -2377,10 +2420,10 @@ export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
     if (!changed && scope === "portrait.wrinkle_detail") {
       const fd = recipe.adjustments.facial_details;
       changed =
-        fd.flyaway_removal.enabled ||
-        fd.outer_flyaway_removal.enabled ||
-        fd.teeth_whitening.enabled ||
-        fd.catchlight.enabled;
+        (fd.flyaway_removal.enabled && fd.flyaway_removal.strength > EPSILON) ||
+        (fd.outer_flyaway_removal.enabled && fd.outer_flyaway_removal.strength > EPSILON) ||
+        (fd.teeth_whitening.enabled && fd.teeth_whitening.strength > EPSILON) ||
+        (fd.catchlight.enabled && fd.catchlight.strength > EPSILON);
     }
     if (changed) scopes.push(scope);
   }
@@ -2396,7 +2439,6 @@ export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
     (["shadows", "midtones", "highlights"] as const).some(
       (w) => Math.abs(cg[w].saturation) > EPSILON || Math.abs(cg[w].luminance) > EPSILON,
     ) ||
-    Math.abs(cg.balance) > EPSILON ||
     Object.values(cal).some((v) => Math.abs(v) > EPSILON) ||
     def.purple_amount > EPSILON ||
     def.green_amount > EPSILON;
@@ -2416,12 +2458,7 @@ export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
   const rel = adj.relight ?? defaultRelightSettings();
   const bd = adj.backdrop ?? defaultBackdropSettings();
   if (
-    (rel.preset !== "none" && (
-      rel.strength > EPSILON ||
-      (rel.ambient_dim ?? 0) > EPSILON ||
-      rel.shadow_lift > EPSILON ||
-      Math.abs(rel.warmth) > EPSILON
-    )) ||
+    isRelightEffective(rel, EPSILON) ||
     bd.cleanup_strength > EPSILON ||
     (bd.edge_extend ?? 0) > EPSILON ||
     bd.replace_mode !== "none" ||
@@ -2444,7 +2481,7 @@ export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
     Math.abs(adj.dehaze ?? 0) > EPSILON ||
     Math.abs(adj.vignette_amount ?? 0) > EPSILON ||
     (res.mode !== "off" && res.strength > EPSILON) ||
-    Boolean(res.face_restore_enabled)
+    (Boolean(res.face_restore_enabled) && res.face_restore_strength > EPSILON)
   ) {
     scopes.push("scene.detail_effects");
   }

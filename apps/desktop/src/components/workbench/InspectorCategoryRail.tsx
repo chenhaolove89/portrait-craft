@@ -18,6 +18,7 @@ import {
   SKIN_GLOBAL_TONE_SPECS,
   SKIN_WHITENING_SPECS,
   WRINKLE_MAKEUP_SPECS,
+  isRelightEffective,
 } from "../../services/parameterRegistry";
 import {
   defaultBackdropSettings,
@@ -214,14 +215,8 @@ export function computeCategoryDirtyMap(
 
   const curRelight = { ...defaultRelightSettings(), ...(settings.relight ?? {}) };
   const defRelight = { ...defaultRelightSettings(), ...(defaultSettings.relight ?? {}) };
-  const isRelightEffective = (rel: typeof curRelight) =>
-    rel.preset !== "none" &&
-    (rel.strength > 0.5 ||
-      (rel.ambient_dim ?? 0) > 0.5 ||
-      rel.shadow_lift > 0.5 ||
-      Math.abs(rel.warmth) > 0.5);
-  const curRelightActive = isRelightEffective(curRelight);
-  const defRelightActive = isRelightEffective(defRelight);
+  const curRelightActive = isRelightEffective(curRelight, 0.5);
+  const defRelightActive = isRelightEffective(defRelight, 0.5);
   const relightDirty =
     curRelightActive !== defRelightActive ||
     (curRelightActive && (
@@ -304,12 +299,15 @@ export function computeCategoryDirtyMap(
     FACIAL_DETAILS.some(({ field }) => {
       const curMod = settings.facial_details[field];
       const defMod = defaultSettings.facial_details[field];
+      const curActive = curMod.enabled && curMod.strength > 0.0045;
+      const defActive = defMod.enabled && defMod.strength > 0.0045;
       return (
-        curMod.enabled !== defMod.enabled ||
-        (curMod.enabled && Math.abs(curMod.strength - defMod.strength) > 0.0045)
+        curActive !== defActive ||
+        (curActive && Math.abs(curMod.strength - defMod.strength) > 0.0045)
       );
     }) ||
     (settings.facial_details.catchlight.enabled &&
+      settings.facial_details.catchlight.strength > 0.0045 &&
       (settings.facial_details.catchlight_style ?? "natural") !==
         (defaultSettings.facial_details.catchlight_style ?? "natural"));
 
@@ -358,6 +356,8 @@ export function computeCategoryDirtyMap(
     Math.abs((settings.framing.lens_distortion ?? 0) - (defaultSettings.framing.lens_distortion ?? 0)) > 0.05;
   const curDenoiseActive = curRestore.mode === "denoise" && curRestore.strength > 0.5;
   const defDenoiseActive = defRestore.mode === "denoise" && defRestore.strength > 0.5;
+  const bodyWarpSpecs = BODY_RESHAPE_SPECS.filter((spec) => spec.field !== "accessory_breast_removal");
+  const bodyCleanupSpecs = BODY_RESHAPE_SPECS.filter((spec) => spec.field === "accessory_breast_removal");
 
   return {
     presets: Boolean(opts.activeSlotSummary),
@@ -365,8 +365,9 @@ export function computeCategoryDirtyMap(
       diffAny(SKIN_WHITENING_SPECS) ||
       diffAny(SKIN_GLOBAL_TONE_SPECS) ||
       diffAny(WRINKLE_MAKEUP_SPECS) ||
-      diffAny(FACE_RESHAPE_SPECS) ||
-      diffAny(BODY_RESHAPE_SPECS) ||
+      (Boolean(s.allow_face_reshape) && diffAny(FACE_RESHAPE_SPECS)) ||
+      (Boolean(s.allow_body_reshape) && diffAny(bodyWarpSpecs)) ||
+      diffAny(bodyCleanupSpecs) ||
       facialDetailsDirty ||
       portraitTogglesDirty ||
       faceEditPortraitDirty,

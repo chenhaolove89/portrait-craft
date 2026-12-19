@@ -750,7 +750,13 @@ fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'
 
     let path = target.split('?').next().unwrap_or(target);
     let mut header_lines: Vec<&str> = Vec::new();
-    let mut is_ws_upgrade = false;
+    let mut saw_upgrade_header = false;
+    let mut upgrade_is_websocket = false;
+    let mut connection_has_upgrade = false;
+    let mut has_ws_key = false;
+    let mut ws_version_13 = false;
+    let mut has_body_framing = false;
+
     for line in lines {
         if line.is_empty() {
             break;
@@ -760,18 +766,62 @@ fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'
         };
         let name_lower = name.trim().to_ascii_lowercase();
         let value_trim = value.trim();
-        if name_lower == "upgrade" && value_trim.eq_ignore_ascii_case("websocket") {
-            is_ws_upgrade = true;
-        }
-        if name_lower == "x-portrait-craft-client" {
-            // Strip any client-spoofed scope header before injecting our trusted marker.
-            continue;
-        }
-        if name_lower == "x-review-admin-token" && get_managed_session_token().is_some() {
-            continue;
+        match name_lower.as_str() {
+            "upgrade" => {
+                saw_upgrade_header = true;
+                if value_trim.eq_ignore_ascii_case("websocket") {
+                    upgrade_is_websocket = true;
+                }
+            }
+            "connection" => {
+                if value_trim
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                {
+                    connection_has_upgrade = true;
+                }
+                // Always strip client Connection headers so keep-alive can never be smuggled.
+                continue;
+            }
+            "sec-websocket-key" => {
+                if !value_trim.is_empty() {
+                    has_ws_key = true;
+                }
+            }
+            "sec-websocket-version" => {
+                if value_trim == "13" {
+                    ws_version_13 = true;
+                }
+            }
+            "content-length" | "transfer-encoding" => {
+                has_body_framing = true;
+            }
+            "x-portrait-craft-client" => {
+                // Strip any client-spoofed scope header before injecting our trusted marker.
+                continue;
+            }
+            "x-review-admin-token" if get_managed_session_token().is_some() => {
+                continue;
+            }
+            _ => {}
         }
         header_lines.push(line);
     }
+
+    let is_ws_upgrade = if saw_upgrade_header {
+        if method != "GET"
+            || !upgrade_is_websocket
+            || !connection_has_upgrade
+            || !has_ws_key
+            || !ws_version_13
+            || has_body_framing
+        {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
+        }
+        true
+    } else {
+        false
+    };
 
     if !is_allowed_mobile_p2p_route(method, path, is_ws_upgrade) {
         return Err(FORBIDDEN_ROUTE_HTTP_RESPONSE);
@@ -781,17 +831,12 @@ fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'
     out.extend_from_slice(request_line.as_bytes());
     out.extend_from_slice(b"\r\n");
     for line in header_lines {
-        if !is_ws_upgrade {
-            if let Some((name, _)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("connection") {
-                    continue;
-                }
-            }
-        }
         out.extend_from_slice(line.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if !is_ws_upgrade {
+    if is_ws_upgrade {
+        out.extend_from_slice(b"Connection: Upgrade\r\n");
+    } else {
         out.extend_from_slice(b"Connection: close\r\n");
     }
     if let Some(tok) = get_managed_session_token() {
@@ -1139,16 +1184,20 @@ mod tests {
         assert!(allowed_str.contains("X-Portrait-Craft-Client: mobile-p2p\r\n"));
 
         let ws_ok = sanitize_and_authorize_p2p_http_head(
-            b"GET /ws/tether/sess_01?admin_token=abc HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            b"GET /ws/tether/sess_01?admin_token=abc HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         )
         .expect("mobile tether websocket allowed");
-        assert!(String::from_utf8_lossy(&ws_ok).contains("Connection: Upgrade\r\n"));
+        let ws_ok_str = String::from_utf8_lossy(&ws_ok);
+        assert!(ws_ok_str.contains("Connection: Upgrade\r\n"));
+        assert!(!ws_ok_str.to_ascii_lowercase().contains("keep-alive"));
 
-        // Out-of-scope management endpoints, agent WS, pairing-info, and traversal must be rejected.
+        // Out-of-scope management endpoints, agent WS, pairing-info, traversal, and WS keep-alive smuggling must be rejected.
         for bad in [
             &b"POST /editor/open HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
             &b"GET /api/remote/pairing-info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
-            &b"GET /ws/agent HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n"[..],
+            &b"GET /ws/agent HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 2\r\n\r\n"[..],
             &b"GET /api/remote/../editor/open HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
             &b"DELETE /api/remote/tether/sessions/../../etc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
             &b"POST /batch HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],

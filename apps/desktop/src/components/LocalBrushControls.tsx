@@ -514,7 +514,13 @@ export function LocalBrushControls({
             min={0}
             max={1}
             step={0.01}
-            defaultValue={0.08}
+            defaultValue={
+              maskType === "subject" || maskType === "background"
+                ? 0
+                : maskType === "interactive_ai"
+                  ? 0.04
+                  : 0.08
+            }
             value={layer.feather ?? 0}
             onChange={(val) => update("语义蒙版羽化", (current) => ({ ...current, feather: val }))}
           />

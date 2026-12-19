@@ -64,16 +64,35 @@ export function loadReviewDraft(
     const stored = JSON.parse(storage.getItem(key(token, clientId)) || "null") as Partial<ReviewDraft> | null;
     if (!stored || typeof stored !== "object") return fallback;
     const expected = new Set(gallery.images.map((image) => image.image_id));
-    const valid = stored.selections && Object.keys(stored.selections).length === expected.size &&
-      Object.values(stored.selections).every((item) => expected.has(item.image_id) &&
-        Number.isInteger(item.rating) && item.rating >= 0 && item.rating <= 5 &&
-        ["none", "keep", "reject"].includes(item.flag) && typeof item.comment === "string" && item.comment.length <= 2000);
+    const rawSelections = stored.selections;
+    const entries =
+      rawSelections !== null &&
+      typeof rawSelections === "object" &&
+      !Array.isArray(rawSelections)
+        ? Object.entries(rawSelections)
+        : null;
+    const valid =
+      entries !== null &&
+      entries.length === expected.size &&
+      entries.every(
+        ([entryKey, item]) =>
+          item !== null &&
+          typeof item === "object" &&
+          entryKey === item.image_id &&
+          expected.has(entryKey) &&
+          Number.isInteger(item.rating) &&
+          item.rating >= 0 &&
+          item.rating <= 5 &&
+          ["none", "keep", "reject"].includes(item.flag) &&
+          typeof item.comment === "string" &&
+          item.comment.length <= 2000,
+      );
     if (!valid) return fallback;
     return {
       clientName: typeof stored.clientName === "string" ? stored.clientName.slice(0, 80) : fallback.clientName,
       baseVersion: typeof stored.baseVersion === "number" && Number.isSafeInteger(stored.baseVersion) && stored.baseVersion >= 0
         ? Math.floor(stored.baseVersion) : fallback.baseVersion,
-      selections: stored.selections as Record<string, ReviewSelection>,
+      selections: rawSelections as Record<string, ReviewSelection>,
     };
   } catch {
     return fallback;

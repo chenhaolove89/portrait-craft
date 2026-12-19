@@ -67,9 +67,9 @@ import {
   ensurePhotoVirtualCopies,
   loadVirtualCopies,
   renameVirtualCopy,
+  reconcileVirtualCopyFromHistory,
   saveVirtualCopies,
   switchVirtualCopy,
-  syncActiveVirtualCopyRecipe,
 } from "./services/virtualCopies";
 import type { VirtualCopiesStore } from "./services/virtualCopies";
 import {
@@ -271,12 +271,20 @@ export function App({
   const requestedPreview = useRef<string | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
   const roiAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => {
-    previewVersion.current += 1;
-    previewAbortRef.current?.abort();
-    previewAbortRef.current = null;
-    roiAbortRef.current?.abort();
-    roiAbortRef.current = null;
+  const syncAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewVersion.current += 1;
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      roiAbortRef.current?.abort();
+      roiAbortRef.current = null;
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
+    };
   }, []);
   const inspectionVersion = useRef(0);
   const activeInspection = useRef<number | null>(null);
@@ -374,6 +382,10 @@ export function App({
   } = useEditHistory(previewSource, fallback.path === previewSource ? fallback.recipe : recipeForNewPhoto(fallback.recipe),
     initialWorkspace?.histories ?? {}, initialWorkspace?.last_sync, activeVirtualCopyIdRef);
   fallbackRecipeRef.current = { path: previewSource, recipe: committedRecipe };
+  const historiesRef = useRef(histories);
+  historiesRef.current = histories;
+  const cullingRef = useRef(culling);
+  cullingRef.current = culling;
 
   const commitOrTrial = useCallback((
     updated: WorkbenchRecipe,
@@ -800,6 +812,8 @@ export function App({
     const path = cleanFolderPath(folder);
     if (!path) return;
     const requestId = ++inspectionVersion.current;
+    syncAbortRef.current?.abort();
+    syncAbortRef.current = null;
     activeInspection.current = requestId;
     setInspecting(true);
     setEditorFeedback(null);
@@ -841,6 +855,8 @@ export function App({
     const cleaned = Array.from(new Set(rawPaths.map((p) => cleanFolderPath(p)).filter(Boolean)));
     if (!cleaned.length) return;
     const requestId = ++inspectionVersion.current;
+    syncAbortRef.current?.abort();
+    syncAbortRef.current = null;
     activeInspection.current = requestId;
     setInspecting(true);
     setEditorFeedback(null);
@@ -1438,6 +1454,8 @@ export function App({
     }
     const { snapshot } = result;
     const requestId = ++inspectionVersion.current;
+    syncAbortRef.current?.abort();
+    syncAbortRef.current = null;
     const scope = snapshotRestoreScope(snapshot);
     restoredPreviewPending.current = true;
     restoredSnapshotScopeRef.current = true;
@@ -1511,17 +1529,33 @@ export function App({
       setEditorFeedback("当前照片或选区已变化，请重新选择要同步的照片。");
       return;
     }
+    const reqInspectionVersion = inspectionVersion.current;
     const sourceCommittedRecipe = committedRecipe;
     const wantIdentity = Boolean(options?.matchFaceByIdentity && sourceCommittedRecipe.face_edits.length > 0);
     let identityByPath: Record<string, SessionFaceIdentity[]> | undefined;
     if (wantIdentity) {
+      syncAbortRef.current?.abort();
+      const controller = new AbortController();
+      syncAbortRef.current = controller;
       setSyncBusy(true);
       try {
-        identityByPath = await inspectSessionIdentitiesForSync(sourcePath, targets);
+        identityByPath = await inspectSessionIdentitiesForSync(sourcePath, targets, {
+          signal: controller.signal,
+        });
       } catch (err) {
+        if (syncAbortRef.current === controller) syncAbortRef.current = null;
+        if (!mountedRef.current || controller.signal.aborted || inspectionVersion.current !== reqInspectionVersion) {
+          if (mountedRef.current) setSyncBusy(false);
+          return;
+        }
         setSyncBusy(false);
         setSyncScope(null);
         setEditorFeedback(`按身份匹配人脸失败：${err instanceof Error ? err.message : "请重试"}`);
+        return;
+      }
+      if (syncAbortRef.current === controller) syncAbortRef.current = null;
+      if (!mountedRef.current || controller.signal.aborted || inspectionVersion.current !== reqInspectionVersion) {
+        if (mountedRef.current) setSyncBusy(false);
         return;
       }
       setSyncBusy(false);
@@ -1548,9 +1582,11 @@ export function App({
       setDeliveryRule("selected");
       enterDelivery(new Set(allPaths));
       if (canExport) {
+        const latestHistories = historiesRef.current;
+        const latestCulling = cullingRef.current;
         const sourceFaces = identityByPath?.[sourcePath];
         const items: DeliveryItem[] = allPaths.map((path) => {
-          const hist = histories[path];
+          const hist = latestHistories[path];
           const existing = hist?.entries[hist.index]?.recipe ?? committedDefaultPhotoRecipe;
           const nextRecipe = path === sourcePath
             ? sourceCommittedRecipe
@@ -1562,7 +1598,7 @@ export function App({
                   targetFaceIdentities: identityByPath?.[path],
                 } : {}),
               });
-          const meta = getCulling(culling, path);
+          const meta = getCulling(latestCulling, path);
           return { input_path: path, recipe: nextRecipe, rating: meta.rating, flag: meta.flag };
         });
         void handleDelivery(items, nextSessionConsistency);
@@ -1572,15 +1608,19 @@ export function App({
     }
   }
 
+  const activeHistoryEntry = historyEntries[historyIndex];
+  const activeHistoryEntryId = activeHistoryEntry?.id;
+  const activeHistoryCopyId = activeHistoryEntry ? (activeHistoryEntry.virtual_copy_id ?? "master") : undefined;
+
   const activePhotoCopies = useMemo(() => {
     if (!previewSource) return null;
     return ensurePhotoVirtualCopies(virtualCopiesStore, previewSource, committedRecipe, committedPresetStack);
   }, [previewSource, committedRecipe, committedPresetStack, virtualCopiesStore]);
-  activeVirtualCopyIdRef.current = activePhotoCopies?.activeId;
 
-  const activeHistoryEntry = historyEntries[historyIndex];
-  const activeHistoryEntryId = activeHistoryEntry?.id;
-  const activeHistoryCopyId = activeHistoryEntry ? (activeHistoryEntry.virtual_copy_id ?? "master") : undefined;
+  const storedPhotoCopies = previewSource ? virtualCopiesStore[previewSource] : undefined;
+  const detachedFromStoredCopy = Boolean(!activeHistoryCopyId && storedPhotoCopies);
+  const displayedActiveCopyId = activeHistoryCopyId ?? (detachedFromStoredCopy ? "" : activePhotoCopies?.activeId);
+  activeVirtualCopyIdRef.current = activeHistoryCopyId ?? (detachedFromStoredCopy ? "master" : activePhotoCopies?.activeId);
 
   useEffect(() => {
     saveVirtualCopies(virtualCopiesStore, activeProject?.project_id);
@@ -1588,41 +1628,20 @@ export function App({
 
   useEffect(() => {
     if (!previewSource) return;
-    setVirtualCopiesStore((current) => {
-      if (!activeHistoryCopyId && current[previewSource]) {
-        return current;
-      }
-      const ensured = ensurePhotoVirtualCopies(current, previewSource, committedRecipe, committedPresetStack);
-      if (activeHistoryCopyId) {
-        const targetExists = ensured.copies.some((c) => c.id === activeHistoryCopyId);
-        if (!targetExists) {
-          return current;
-        }
-        if (activeHistoryCopyId !== ensured.activeId) {
-          const hasActiveStack = Boolean(committedPresetStack.portrait || committedPresetStack.scene);
-          const nextCopies = ensured.copies.map((copy) => {
-            if (copy.id !== activeHistoryCopyId) return copy;
-            const { presetStack: _prevStack, ...rest } = copy;
-            return {
-              ...rest,
-              recipe: structuredClone(committedRecipe),
-              updatedAt: new Date().toISOString(),
-              ...(hasActiveStack ? { presetStack: structuredClone(committedPresetStack) } : {}),
-            };
-          });
-          return {
-            ...current,
-            [previewSource]: { activeId: activeHistoryCopyId, copies: nextCopies },
-          };
-        }
-      }
-      return syncActiveVirtualCopyRecipe(current, previewSource, committedRecipe, committedPresetStack);
-    });
+    setVirtualCopiesStore((current) =>
+      reconcileVirtualCopyFromHistory(
+        current,
+        previewSource,
+        activeHistoryCopyId,
+        committedRecipe,
+        committedPresetStack,
+      ),
+    );
   }, [activeHistoryCopyId, activeHistoryEntryId, previewSource, committedRecipe, committedPresetStack]);
 
   const handleCreateVirtualCopy = useCallback(() => {
     if (!previewSource) return;
-    const prevActiveId = activePhotoCopies?.activeId ?? "master";
+    const prevActiveId = activeVirtualCopyIdRef.current ?? activePhotoCopies?.activeId ?? "master";
     const prevCount = virtualCopiesStore[previewSource]?.copies.length ?? 1;
     const { store, created } = createVirtualCopy(
       virtualCopiesStore,
@@ -1630,6 +1649,7 @@ export function App({
       committedRecipe,
       undefined,
       committedPresetStack,
+      { saveCurrent: !detachedFromStoredCopy },
     );
     const nextCount = store[previewSource]?.copies.length ?? prevCount;
     setVirtualCopiesStore(store);
@@ -1643,17 +1663,18 @@ export function App({
       });
       setEditorFeedback(`已创建虚拟副本「${created.name}」（轻量配方快照，不复制原片）。`);
     }
-  }, [activePhotoCopies?.activeId, commit, committedPresetStack, committedRecipe, previewSource, virtualCopiesStore]);
+  }, [activePhotoCopies?.activeId, commit, committedPresetStack, committedRecipe, detachedFromStoredCopy, previewSource, virtualCopiesStore]);
 
   const handleSelectVirtualCopy = useCallback((copyId: string) => {
     if (!previewSource) return;
-    const prevActiveId = activePhotoCopies?.activeId ?? "master";
+    const prevActiveId = activeVirtualCopyIdRef.current ?? activePhotoCopies?.activeId ?? "master";
     const { store, recipe: targetRecipe, presetStack: targetPresetStack, target } = switchVirtualCopy(
       virtualCopiesStore,
       previewSource,
       committedRecipe,
       copyId,
       committedPresetStack,
+      { saveCurrent: !detachedFromStoredCopy },
     );
     if (!targetRecipe || !target) return;
     activeVirtualCopyIdRef.current = target.id;
@@ -1662,7 +1683,7 @@ export function App({
       activeCopyId: target.id,
       prevCopyId: prevActiveId,
     });
-  }, [activePhotoCopies?.activeId, commit, committedPresetStack, committedRecipe, previewSource, virtualCopiesStore]);
+  }, [activePhotoCopies?.activeId, commit, committedPresetStack, committedRecipe, detachedFromStoredCopy, previewSource, virtualCopiesStore]);
 
   const handleRenameVirtualCopy = useCallback((copyId: string, name: string) => {
     if (!previewSource) return;
@@ -1716,7 +1737,10 @@ export function App({
     [images, culling, histories],
   );
   const aiRecommendedCount = useMemo(
-    () => Object.values(aiByPath).filter((item) => item.recommended_flag === "keep" && !dismissedAiPaths.has(item.path)).length,
+    () =>
+      Object.values(aiByPath).filter(
+        (item) => item.recommended_flag === "keep" && (item.manual_best || !dismissedAiPaths.has(item.path)),
+      ).length,
     [aiByPath, dismissedAiPaths],
   );
 
@@ -2197,7 +2221,7 @@ export function App({
                   recipe={recipe}
                   onChange={changeRecipe}
                   inputPath={previewSource}
-                  activeVirtualCopyId={activePhotoCopies?.activeId}
+                  activeVirtualCopyId={displayedActiveCopyId}
                   onNotice={setEditorFeedback}
                 />
               }
@@ -2300,7 +2324,7 @@ export function App({
               }}
               onOpenModelCenter={() => setAiModelCenterOpen(true)}
               virtualCopies={activePhotoCopies?.copies}
-              activeVirtualCopyId={activePhotoCopies?.activeId}
+              activeVirtualCopyId={displayedActiveCopyId}
               onCreateVirtualCopy={handleCreateVirtualCopy}
               onSelectVirtualCopy={handleSelectVirtualCopy}
               onRenameVirtualCopy={handleRenameVirtualCopy}

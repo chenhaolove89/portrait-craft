@@ -28,6 +28,7 @@ import {
 } from "./collaboration";
 import { fingerprintImages } from "./client";
 import { saveOriginalFile } from "./originalTransfer";
+import { createHistory } from "./useEditHistory";
 import { recipeForNewPhoto } from "./workflowPipeline";
 import {
   appendRemoteHistory,
@@ -114,6 +115,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
 
   const clearWorkspace = useCallback(() => {
     generationRef.current += 1;
+    setProjects([]);
     updateProject(null);
     replaceImages(EMPTY_IMAGES);
     setConnection("offline");
@@ -130,7 +132,27 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     return recipe ? localImageContent(recipe, view.culling, path) : undefined;
   }, []);
 
+  const ensureLocalBaselineHistory = useCallback((path: string, image: SharedImage) => {
+    if (!path || viewRef.current.histories[path]) return;
+    const normalizedRecipe = sharedImageContent(image).recipe;
+    const baseline = createHistory(normalizedRecipe, image.updated_at);
+    viewRef.current = {
+      ...viewRef.current,
+      histories: { ...viewRef.current.histories, [path]: baseline },
+    };
+    viewRef.current.replaceHistories((current) =>
+      current[path] ? current : { ...current, [path]: createHistory(normalizedRecipe, image.updated_at) },
+    );
+  }, []);
+
   const applyRemote = useCallback((path: string, image: SharedImage) => {
+    const nextHistories = appendRemoteHistory(viewRef.current.histories, path, image);
+    const nextCulling = applyRemoteCulling(viewRef.current.culling, path, image);
+    viewRef.current = {
+      ...viewRef.current,
+      histories: nextHistories,
+      culling: nextCulling,
+    };
     viewRef.current.replaceHistories((current) => appendRemoteHistory(current, path, image));
     viewRef.current.onCulling((current) => applyRemoteCulling(current, path, image));
     // An existing rendered preview no longer represents the newly received recipe.
@@ -352,6 +374,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       );
       if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
       if (!event.image) throw new Error("协作服务未返回共享照片。");
+      ensureLocalBaselineHistory(source.source_path, event.image);
       const existing = imagesRef.current[update.imageId] ?? {};
       updateImages(update.imageId, {
         ...existing, localPath: source.source_path, base: event.image, server: event.image,
@@ -368,7 +391,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     await matchSources(generation);
     if (generation !== generationRef.current) return;
     setNotice(`已导入 ${imported} 张照片的当前配方、局部画笔和选片；跳过 ${skipped} 张已存在的原图。`);
-  }), [fingerprintPaths, localContent, matchSources, run, updateImages, updateProject]);
+  }), [ensureLocalBaselineHistory, fingerprintPaths, localContent, matchSources, run, updateImages, updateProject]);
 
   const importOriginals = useCallback((files: readonly File[]) => run("import", async () => {
     const active = projectRef.current;
@@ -437,6 +460,9 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       const event = await client.saveImage(account.token, active.project_id, receipt.image_id, update);
       if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
       if (!event.image) throw new Error("协作服务未返回已上传的共享照片。");
+      if (source?.source_path) {
+        ensureLocalBaselineHistory(source.source_path, event.image);
+      }
       updateImages(receipt.image_id, {
         ...imagesRef.current[receipt.image_id], localPath: source?.source_path,
         base: event.image, server: event.image,
@@ -452,7 +478,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     await matchSources(generation);
     if (generation !== generationRef.current) return;
     setNotice(`已上传并导入 ${imported} 张原图，补传 ${attached} 张，跳过 ${skipped} 张已存在原图；当前配方与选片已同步。`);
-  }), [fingerprintPaths, localContent, matchSources, receiveImage, run, updateImages, updateProject]);
+  }), [ensureLocalBaselineHistory, fingerprintPaths, localContent, matchSources, receiveImage, run, updateImages, updateProject]);
 
   const downloadOriginal = useCallback((imageId: string) => run("download", async () => {
     const active = projectRef.current;
@@ -522,6 +548,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     if (!event.image) throw new Error("协作服务未返回已保存的照片。");
     // Own save succeeded: advance base to the saved revision even if local edits
     // occurred while the PUT was in flight so the user does not self-conflict.
+    ensureLocalBaselineHistory(current.localPath, event.image);
     const latestState = imagesRef.current[imageId] ?? current;
     const newestServer = latestState.server && latestState.server.revision > event.image.revision
       ? latestState.server
@@ -543,7 +570,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       });
     }
     setNotice(`已保存 ${event.image.filename} 的第 ${event.image.revision} 版。保存期间的新本地修改仍会保留。`);
-  }), [fingerprintPaths, localContent, receiveImage, run, updateImages, updateProject]);
+  }), [ensureLocalBaselineHistory, fingerprintPaths, localContent, receiveImage, run, updateImages, updateProject]);
 
   const acceptPending = useCallback((imageId: string) => {
     const current = imagesRef.current[imageId];
@@ -698,41 +725,57 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       if (cancelled) return;
       setOriginalStorage(storage);
       setError(null);
-      if (!serviceStatus.enabled) return;
-      const currentToken = session?.token;
-      const currentServer = session?.server_url;
-      if (currentToken && currentServer === client.baseUrl) {
-        const listSeq = ++projectsSeqRef.current;
-        const [identity, loaded] = await Promise.all([
-          client.me(currentToken), client.listProjects(currentToken),
-        ]);
-        if (cancelled) return;
-        const refreshed = storeCollaborationSession(
-          { user: identity.user, token: currentToken, expires_at: identity.expires_at } as CollaborationSession,
-          client.baseUrl,
-        );
-        const prev = sessionRef.current;
-        const sessionUnchanged =
-          prev !== null &&
-          prev.token === refreshed.token &&
-          prev.server_url === refreshed.server_url &&
-          prev.expires_at === refreshed.expires_at &&
-          JSON.stringify(prev.user) === JSON.stringify(refreshed.user);
-        if (!sessionUnchanged) {
-          setSession(refreshed);
-        }
-        if (projectsSeqRef.current === listSeq) {
-          setProjects(loaded);
-        }
-      }
     }).catch((reason) => {
       if (!cancelled) reportError(reason);
     });
     return () => { cancelled = true; };
-  }, [reportError, serverUrl, session?.token, session?.server_url]);
+  }, [reportError, serverUrl]);
 
+  const serviceEnabled = Boolean(status?.enabled);
   const sessionToken = session?.token ?? null;
   const sessionServerUrl = session?.server_url ?? null;
+
+  useEffect(() => {
+    if (!serviceEnabled || !sessionToken || !sessionServerUrl) return;
+    let cancelled = false;
+    let client: CollaborationClient;
+    try {
+      client = new CollaborationClient(serverUrl);
+    } catch {
+      return;
+    }
+    if (sessionServerUrl !== client.baseUrl) return;
+    const listSeq = ++projectsSeqRef.current;
+    void Promise.all([
+      client.me(sessionToken), client.listProjects(sessionToken),
+    ]).then(([identity, loaded]) => {
+      if (cancelled) return;
+      const refreshed = storeCollaborationSession(
+        { user: identity.user, token: sessionToken, expires_at: identity.expires_at } as CollaborationSession,
+        client.baseUrl,
+      );
+      const prev = sessionRef.current;
+      const sessionUnchanged =
+        prev !== null &&
+        prev.token === refreshed.token &&
+        prev.server_url === refreshed.server_url &&
+        prev.expires_at === refreshed.expires_at &&
+        JSON.stringify(prev.user) === JSON.stringify(refreshed.user);
+      if (!sessionUnchanged) {
+        sessionRef.current = refreshed;
+        setSession(refreshed);
+      }
+      if (projectsSeqRef.current === listSeq) {
+        setProjects(loaded);
+      }
+    }).catch((reason) => {
+      if (!cancelled && sessionRef.current?.token === sessionToken) {
+        reportError(reason);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [reportError, serverUrl, serviceEnabled, sessionServerUrl, sessionToken]);
+
   useEffect(() => {
     const projectId = project?.project_id;
     if (!sessionToken || !sessionServerUrl || !projectId) {
@@ -750,6 +793,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       onFatal: (message) => {
         setError(message);
         clearCollaborationSession();
+        sessionRef.current = null;
         setSession(null);
         clearWorkspace();
       },

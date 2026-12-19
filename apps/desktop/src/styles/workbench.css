@@ -4766,6 +4766,18 @@
   .shortcuts-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .workbench-notice {
+    top: 108px;
+    left: 50%;
+    max-width: calc(100vw - 24px);
+    z-index: 42;
+  }
+  .studio-workbench[data-mode="library"] .workbench-notice {
+    right: 12px;
+  }
+  .workbench-assistant {
+    top: 108px;
+  }
 }
 
 .studio-workbench .preset-library {

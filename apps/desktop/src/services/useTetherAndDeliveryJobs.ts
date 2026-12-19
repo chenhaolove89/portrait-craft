@@ -223,11 +223,19 @@ export function useTetherAndDeliveryJobs({
   }, [resolveLiveGradeRecipe]);
 
   const unmountedRef = useRef(false);
+  const verifySeqRef = useRef(0);
+  const activeJobIdRef = useRef(activeJobId);
+  activeJobIdRef.current = activeJobId;
+
+  useEffect(() => {
+    verifySeqRef.current += 1;
+  }, [activeJobId]);
 
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      verifySeqRef.current += 1;
       Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
       jobSocketsRef.current = {};
     };
@@ -492,9 +500,15 @@ export function useTetherAndDeliveryJobs({
           return;
         }
       }
+      const cleanWatchDir = cleanFolderPath(watchDir);
+      const cleanSessionDir = cleanFolderPath(sessionDir);
+      if (!cleanWatchDir || !cleanSessionDir) {
+        setEditorFeedback("请先填写有效的相机监视文件夹与拍摄导入文件夹。");
+        return;
+      }
       const session = await startTetherSession(
-        watchDir,
-        sessionDir,
+        cleanWatchDir,
+        cleanSessionDir,
         recursiveWatch,
         toTetherStartOptions(nextConfig),
       );
@@ -648,10 +662,14 @@ export function useTetherAndDeliveryJobs({
   const handleVerifyDelivery = async () => {
     const job = jobs.find((candidate) => candidate.job_id === activeJobId);
     if (!job?.delivery_manifest_path) return;
+    const jobId = job.job_id;
+    const seq = ++verifySeqRef.current;
     try {
-      const report = await verifyDelivery(job.job_id);
+      const report = await verifyDelivery(jobId);
+      if (unmountedRef.current || seq !== verifySeqRef.current || activeJobIdRef.current !== jobId) return;
       setDeliveryVerification(report);
     } catch (err) {
+      if (unmountedRef.current || seq !== verifySeqRef.current || activeJobIdRef.current !== jobId) return;
       setDeliveryVerification(null);
       setEditorFeedback(err instanceof Error ? err.message : "Delivery verification failed");
     }

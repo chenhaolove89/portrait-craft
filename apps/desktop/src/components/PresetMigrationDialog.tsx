@@ -63,7 +63,7 @@ const PIXCAKE_SCENE_TEMPLATE = [
   "色温 15",
   "色调 6",
   "自然饱和度 14",
-  "清晰度 -10",
+  "饱和度 -8",
 ].join("\n");
 
 function notifyLutLibraryChanged(): void {

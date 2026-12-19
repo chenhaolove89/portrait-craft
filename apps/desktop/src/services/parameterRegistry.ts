@@ -13,6 +13,7 @@ import type {
   LipstickFinish,
   LipstickShade,
   RelightPreset,
+  RelightSettings,
   RestoreMode,
   RetouchStrengths,
   SubjectRoleOverride,
@@ -337,6 +338,46 @@ export function presetVirtualLights(preset: RelightPreset): {
     key: { enabled: true, modifier: "octabox", x: 0.18, y: 0.28, z: 0.62, intensity: 65, cone_angle: 68, falloff: 42, softness: 55, specular: 28, warmth: 4, tint: 0, color_hex: null },
     rim: { enabled: true, modifier: "strip_rim", x: 0.84, y: 0.34, z: 0.26, intensity: 24, cone_angle: 58, falloff: 52, softness: 55, specular: 28, warmth: -8, tint: 0, color_hex: null },
   };
+}
+
+const PHYSICAL_STUDIO_RELIGHT_PRESETS = new Set<RelightPreset>([
+  "direct_flash",
+  "softbox_key",
+  "octabox_beauty",
+  "rim_contour",
+  "ring_fill",
+]);
+
+/** Mirrors backend `relight.py:relight_is_active` including dual 3D virtual light gating. */
+export function isRelightEffective(
+  rel: RelightSettings | null | undefined,
+  eps = 1e-3,
+): boolean {
+  if (!rel || rel.preset === "none") return false;
+  const usesDual =
+    rel.preset === "custom" ||
+    PHYSICAL_STUDIO_RELIGHT_PRESETS.has(rel.preset) ||
+    rel.key_light != null ||
+    rel.rim_light != null;
+  if (usesDual) {
+    const defaults = presetVirtualLights(rel.preset);
+    const key = rel.key_light ?? defaults.key;
+    const rim = rel.rim_light ?? defaults.rim;
+    const anyLightOn =
+      (key.enabled && key.intensity > eps) || (rim.enabled && rim.intensity > eps);
+    if (rel.strength > eps && anyLightOn) return true;
+    return (
+      rel.shadow_lift > eps ||
+      Math.abs(rel.warmth) > eps ||
+      (rel.ambient_dim ?? 0) > eps
+    );
+  }
+  return (
+    rel.strength > eps ||
+    rel.shadow_lift > eps ||
+    Math.abs(rel.warmth) > eps ||
+    (rel.ambient_dim ?? 0) > eps
+  );
 }
 
 export const RESTORE_MODES: ReadonlyArray<{ id: RestoreMode; label: string }> = [

@@ -99,7 +99,7 @@ function SingleColorWheel({
     if (!node) return null;
     const rect = node.getBoundingClientRect();
     const { hue, saturation } = pointerToWheelHueSat(event.clientX, event.clientY, rect);
-    return { ...value, hue, saturation };
+    return { ...value, hue: saturation === 0 ? value.hue : hue, saturation };
   };
 
   const releaseCapture = (target: HTMLDivElement, pointerId: number) => {

@@ -36,8 +36,12 @@ const DEFAULT_LIVE_CONFIG: TetherLiveConfig = {
   gradeSource: "current_recipe",
 };
 
+export function cleanTetherDirInput(value: string): string {
+  return value.trim().replace(/^"(.*)"$/, "$1").trim();
+}
+
 export function buildDefaultCapturesDir(outputDir: string): string {
-  const trimmed = outputDir.trim().replace(/[\\/]+$/, "");
+  const trimmed = cleanTetherDirInput(outputDir).replace(/[\\/]+$/, "");
   if (!trimmed) return "";
   const sep = trimmed.includes("\\") && !trimmed.includes("/") ? "\\" : "/";
   return `${trimmed}${sep}captures`;
@@ -144,7 +148,9 @@ export function TetherPanel({
         ftpPollSeqRef.current += 1;
         setFtpStatus(stopped);
       } else {
-        const effectiveWatchDir = (watching && session?.watch_dir ? session.watch_dir : watchDir).trim();
+        const effectiveWatchDir = cleanTetherDirInput(
+          watching && session?.watch_dir ? session.watch_dir : watchDir,
+        );
         const started = await startFtpTether({
           targetDir: effectiveWatchDir || undefined,
           projectId: activeProjectId ?? null,
@@ -184,6 +190,8 @@ export function TetherPanel({
         ? "连接异常"
         : "";
   const activePresetLabel = localizePresetName(currentPresetName, currentPresetName);
+  const cleanWatchDir = cleanTetherDirInput(watchDir);
+  const cleanSessionDir = cleanTetherDirInput(sessionDir);
 
   return (
     <CollapsibleDetails
@@ -294,8 +302,8 @@ export function TetherPanel({
         <button
           type="button"
           className={`btn ${watching ? "btn-danger-soft" : "btn-secondary"}`}
-          disabled={isStarting || (!watching && (!watchDir.trim() || !sessionDir.trim()))}
-          onClick={() => (watching ? onStop() : onStart(watchDir, sessionDir, recursive, liveConfig))}
+          disabled={isStarting || (!watching && (!cleanWatchDir || !cleanSessionDir))}
+          onClick={() => (watching ? onStop() : onStart(cleanWatchDir, cleanSessionDir, recursive, liveConfig))}
         >
           {watching ? <Square size={13} /> : <Camera size={13} />}
           {watching ? "停止联机" : isStarting ? "正在启动…" : "开始联机即拍"}

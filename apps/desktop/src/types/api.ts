@@ -2264,20 +2264,23 @@ export interface PanelParseResponse {
 }
 
 export interface CommercialParamRule {
+  id?: string;
+  software?: CommercialSoftwareProfile[];
   aliases: string[];
   target_domain: string;
   target_field: string;
   target_label: string;
   scope: PresetScope;
-  src_range: [number, number];
-  dst_range: [number, number];
+  source_range: [number, number];
+  target_range: [number, number];
   gamma: number;
+  child_safe_sensitive?: boolean;
   note?: string;
 }
 
 export interface CommercialParamMap {
   schema: string;
-  version: string;
+  version: number | string;
   description: string;
   rules: CommercialParamRule[];
 }

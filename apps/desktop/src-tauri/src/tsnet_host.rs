@@ -544,9 +544,8 @@ fn is_chunked_transfer_encoding(head: &str) -> bool {
     })
 }
 
-fn decode_chunked_body(raw: &str) -> Result<String, String> {
-    let bytes = raw.as_bytes();
-    let mut pos = 0;
+fn decode_chunked_body(bytes: &[u8]) -> Result<String, String> {
+    let mut pos = 0usize;
     let mut out = Vec::with_capacity(bytes.len());
     loop {
         let rest = &bytes[pos..];
@@ -562,15 +561,20 @@ fn decode_chunked_body(raw: &str) -> Result<String, String> {
         if chunk_len == 0 {
             break;
         }
-        if pos + chunk_len + 2 > bytes.len() {
+        let Some(chunk_end) = pos.checked_add(chunk_len) else {
+            return Err("tsnet 控制面 chunked 响应体被截断".to_string());
+        };
+        let Some(next_pos) = chunk_end.checked_add(2) else {
+            return Err("tsnet 控制面 chunked 响应体被截断".to_string());
+        };
+        if next_pos > bytes.len() {
             return Err("tsnet 控制面 chunked 响应体被截断".to_string());
         }
-        out.extend_from_slice(&bytes[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if &bytes[pos..pos + 2] != b"\r\n" {
+        out.extend_from_slice(&bytes[pos..chunk_end]);
+        if &bytes[chunk_end..next_pos] != b"\r\n" {
             return Err("tsnet 控制面 chunked 块结尾格式损坏".to_string());
         }
-        pos += 2;
+        pos = next_pos;
     }
     String::from_utf8(out).map_err(|_| "tsnet 控制面解码后响应不是有效 UTF-8".to_string())
 }
@@ -614,10 +618,12 @@ async fn local_control_request(
         .map_err(|_| "读取 tsnet 控制面响应超时".to_string())?
         .map_err(|e| format!("读取 tsnet 控制面响应失败：{e}"))?;
 
-    let text = String::from_utf8(raw).map_err(|_| "tsnet 控制面响应不是有效 UTF-8".to_string())?;
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("tsnet 控制面返回格式损坏".to_string());
     };
+    let head = std::str::from_utf8(&raw[..sep])
+        .map_err(|_| "tsnet 控制面响应头不是有效 UTF-8".to_string())?;
+    let body_bytes = &raw[sep + 4..];
     let status_line = head.lines().next().unwrap_or("");
     let code = status_line
         .split_whitespace()
@@ -626,9 +632,10 @@ async fn local_control_request(
         .ok_or_else(|| format!("无法解析 tsnet 控制面状态行：{status_line}"))?;
 
     let decoded_body = if is_chunked_transfer_encoding(head) {
-        decode_chunked_body(body)?
+        decode_chunked_body(body_bytes)?
     } else {
-        body.to_string()
+        String::from_utf8(body_bytes.to_vec())
+            .map_err(|_| "tsnet 控制面响应体不是有效 UTF-8".to_string())?
     };
 
     Ok((code, decoded_body))
@@ -1473,7 +1480,17 @@ mod tests {
     fn decodes_http_chunked_control_response_body() {
         let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked";
         assert!(is_chunked_transfer_encoding(head));
-        let body = "b\r\n{\"running\":\r\n5\r\ntrue}\r\n0\r\n\r\n";
+        let body = b"b\r\n{\"running\":\r\n5\r\ntrue}\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_body(body).unwrap(), "{\"running\":true}");
+
+        // Split 3-byte UTF-8 Chinese character ("影" = E5 BD B1) across two chunk boundaries.
+        let mut split_utf8 = Vec::new();
+        split_utf8.extend_from_slice(b"c\r\n{\"host\":\"\xE5\xBD\r\n");
+        split_utf8.extend_from_slice(b"3\r\n\xB1\"}\r\n0\r\n\r\n");
+        assert_eq!(decode_chunked_body(&split_utf8).unwrap(), "{\"host\":\"影\"}");
+
+        // Huge hex chunk length must fail cleanly without arithmetic overflow.
+        let overflow = b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n";
+        assert!(decode_chunked_body(overflow).is_err());
     }
 }

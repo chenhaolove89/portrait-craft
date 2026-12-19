@@ -335,7 +335,7 @@ export function useSmartCullingWorkflow({
   const handleSendAiKeptToEdit = useCallback((onFocusPhoto: (path: string) => void) => {
     const aiKept = (images ?? []).filter((img) => {
       const a = aiByPath[img.path];
-      return a && a.recommended_flag === "keep" && !dismissedAiPaths.has(img.path);
+      return a && a.recommended_flag === "keep" && (a.manual_best || !dismissedAiPaths.has(img.path));
     });
     if (!aiKept.length) return;
     setCulling((current) => batchFlagPhotos(current, aiKept.map((i) => i.path), "keep"));

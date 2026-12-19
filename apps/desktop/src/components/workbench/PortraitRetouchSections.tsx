@@ -314,12 +314,15 @@ export function PortraitRetouchSections({
     FACIAL_DETAILS.reduce((acc, { field }) => {
       const curMod = settings.facial_details[field];
       const defMod = defaultSettings.facial_details[field];
+      const curActive = curMod.enabled && curMod.strength > 0.0045;
+      const defActive = defMod.enabled && defMod.strength > 0.0045;
       const changed =
-        curMod.enabled !== defMod.enabled ||
-        (curMod.enabled && Math.abs(curMod.strength - defMod.strength) > 0.0045);
+        curActive !== defActive ||
+        (curActive && Math.abs(curMod.strength - defMod.strength) > 0.0045);
       return acc + (changed ? 1 : 0);
     }, 0) +
     (settings.facial_details.catchlight.enabled &&
+    settings.facial_details.catchlight.strength > 0.0045 &&
     (settings.facial_details.catchlight_style ?? "natural") !==
       (defaultSettings.facial_details.catchlight_style ?? "natural")
       ? 1
@@ -342,13 +345,16 @@ export function PortraitRetouchSections({
   const makeupModCount = countModified(MAKEUP_STRENGTH_SPECS) + makeupShadeModCount;
   const clothingModCount = countModified(CLOTHING_RETOUCH_SPECS);
   const faceReshapeModCount =
-    countModified(FACE_RESHAPE_SPECS) +
+    (geometryEnabled ? countModified(FACE_RESHAPE_SPECS) : 0) +
     (Boolean(recipe.strength_overrides.allow_face_reshape) !==
       Boolean(presetDefaults.strength_overrides.allow_face_reshape)
       ? 1
       : 0);
+  const bodyWarpSpecs = BODY_RESHAPE_SPECS.filter((spec) => spec.field !== "accessory_breast_removal");
+  const bodyCleanupSpecs = BODY_RESHAPE_SPECS.filter((spec) => spec.field === "accessory_breast_removal");
   const bodyReshapeModCount =
-    countModified(BODY_RESHAPE_SPECS) +
+    (bodyGeometryEnabled ? countModified(bodyWarpSpecs) : 0) +
+    countModified(bodyCleanupSpecs) +
     (Boolean(recipe.strength_overrides.allow_body_reshape) !==
       Boolean(presetDefaults.strength_overrides.allow_body_reshape)
       ? 1
