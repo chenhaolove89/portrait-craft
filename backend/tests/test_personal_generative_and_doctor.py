@@ -691,3 +691,32 @@ def test_round9_cloud_probe_syncs_model_manager_tier_and_blocks_local_cloud_slot
         assert put_fail.json()["status"] == "unreachable"
         assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "pro"
 
+        # 6. Round 11: extended-mode install_recommended_pack (commercial_only=False) must exclude hidden face_restore ONNX models
+        queued_ids.clear()
+        ext_pack = client.post(
+            "/api/models/install-recommended",
+            json={"tier": "ultra", "commercial_only": False},
+        )
+        assert ext_pack.status_code == 202, ext_pack.text
+        assert len(queued_ids) > 0
+        for mid in queued_ids:
+            spec = mgr.catalog.get(mid)
+            assert spec is not None
+            assert spec.runtime == "onnx"
+            assert spec.slot != "face_restore", f"hidden face_restore model {mid} must not be queued"
+
+        # 7. Round 11: GET /api/models/personal/doctor?probe_cloud=true syncs model_manager tier on ready and clears cache on failure
+        monkeypatch.setattr(cloud, "fetch_slot_capabilities", _ok_caps)
+        doc_ok = client.get("/api/models/personal/doctor?probe_cloud=true")
+        assert doc_ok.status_code == 200, doc_ok.text
+        assert doc_ok.json()["cloud_status"] == "ready"
+        assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "cloud_flagship"
+
+        monkeypatch.setattr(cloud, "fetch_slot_capabilities", _fail_caps)
+        doc_fail = client.get("/api/models/personal/doctor?probe_cloud=true")
+        assert doc_fail.status_code == 200, doc_fail.text
+        assert doc_fail.json()["cloud_status"] == "unreachable"
+        assert cloud.cached_capabilities is None
+        assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "pro"
+
+

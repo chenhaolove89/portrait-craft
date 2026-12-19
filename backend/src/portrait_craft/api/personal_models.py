@@ -1113,7 +1113,14 @@ def register_personal_model_routes(
             if probe_cloud or caps is None:
                 try:
                     caps = await cloud.fetch_slot_capabilities(force=True)
+                    if caps.vram_total_mb > 0:
+                        deps.local_compute.model_manager.refresh_hardware(
+                            cloud_vram_total_mb=caps.vram_total_mb
+                        )
                 except CloudProviderError as exc:
+                    cloud.clear_cached_capabilities()
+                    deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
+                    caps = None
                     cloud_status = "unreachable"
                     cloud_error = str(exc)
             if caps is not None and cloud_error is None:

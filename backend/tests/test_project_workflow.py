@@ -586,3 +586,49 @@ def test_mobile_resync_appends_history_and_blocks_cloud_slot_local_download(tmp_
         assert dl.status_code == 422, dl.text
 
 
+def test_inspect_paths_allow_missing_loads_online_and_enforces_path_guard(tmp_path: Path) -> None:
+    client, workspace, _exports, headers = _setup(tmp_path)
+    online_photo = workspace / "online_01.jpg"
+    online_photo.write_bytes(_make_jpeg_bytes((210, 180, 160)))
+    missing_photo = workspace / "moved_02.jpg"
+    outside_photo = tmp_path / "outside_secret.jpg"
+    outside_photo.write_bytes(_make_jpeg_bytes((50, 50, 50)))
+
+    with client:
+        # Strict default still returns 404 when any path is missing
+        strict_res = client.post(
+            "/inspect/paths",
+            headers=headers,
+            json={"paths": [str(online_photo), str(missing_photo)], "recursive": False},
+        )
+        assert strict_res.status_code == 404
+
+        # allow_missing=True skips missing files inside read_roots and loads remaining online photos
+        resilient_res = client.post(
+            "/inspect/paths",
+            headers=headers,
+            json={
+                "paths": [str(online_photo), str(missing_photo)],
+                "recursive": False,
+                "allow_missing": True,
+            },
+        )
+        assert resilient_res.status_code == 200, resilient_res.text
+        data = resilient_res.json()
+        assert data["supported_images"] == 1
+        assert [img["path"] for img in data["images"]] == [str(online_photo.resolve())]
+
+        # Security invariant: allow_missing=True MUST still reject paths outside read_roots with 403
+        escape_res = client.post(
+            "/inspect/paths",
+            headers=headers,
+            json={
+                "paths": [str(online_photo), str(outside_photo)],
+                "recursive": False,
+                "allow_missing": True,
+            },
+        )
+        assert escape_res.status_code == 403
+
+
+

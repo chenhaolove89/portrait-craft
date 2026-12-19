@@ -405,10 +405,18 @@ export function inspectFolder(folder: string, recursive = false): Promise<Folder
   });
 }
 
-export function inspectPaths(paths: string[], recursive = false): Promise<FolderInspection> {
+export function inspectPaths(
+  paths: string[],
+  recursive = false,
+  allowMissing = false,
+): Promise<FolderInspection> {
   return requestJson<FolderInspection>("/inspect/paths", {
     method: "POST",
-    body: JSON.stringify({ paths, recursive }),
+    body: JSON.stringify({
+      paths,
+      recursive,
+      ...(allowMissing ? { allow_missing: true } : {}),
+    }),
   });
 }
 

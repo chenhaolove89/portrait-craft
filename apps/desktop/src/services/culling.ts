@@ -621,7 +621,9 @@ export function buildEffectiveCullView(
 
   const effectiveGroups: BurstGroup[] = sourceGroups.map((group) => {
     const forced = overrides.forcedBestByGroup[group.group_id];
-    const isManualBest = Boolean(forced && group.photo_paths.includes(forced));
+    const isManualBest = Boolean(
+      group.photo_paths.length > 1 && forced && group.photo_paths.includes(forced),
+    );
     const originalBestVisible =
       group.photo_paths.includes(group.best_path) && !dismissedPaths.has(group.best_path);
     const nonDismissedPaths = group.photo_paths.filter((p) => !dismissedPaths.has(p));

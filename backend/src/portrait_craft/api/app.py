@@ -183,6 +183,7 @@ class InspectRequest(BaseModel):
 class InspectPathsRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=10000)
     recursive: bool = False
+    allow_missing: bool = False
 
 
 class OpenEditorRequest(BaseModel):
@@ -2402,6 +2403,7 @@ def create_app(
             return await deps.tools.inspect_paths(
                 paths=payload.paths,
                 recursive=payload.recursive,
+                allow_missing=payload.allow_missing,
             )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

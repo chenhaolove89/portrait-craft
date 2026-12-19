@@ -826,7 +826,10 @@ export function App({
     }
   }, [discardPreview, resetAiCullState]);
 
-  const handleInspectPaths = useCallback(async (rawPaths: string[], options?: { restoring?: boolean }) => {
+  const handleInspectPaths = useCallback(async (
+    rawPaths: string[],
+    options?: { restoring?: boolean; preservedOfflinePaths?: string[] },
+  ) => {
     const cleaned = Array.from(new Set(rawPaths.map((p) => cleanFolderPath(p)).filter(Boolean)));
     if (!cleaned.length) return;
     const requestId = ++inspectionVersion.current;
@@ -834,16 +837,39 @@ export function App({
     setInspecting(true);
     setEditorFeedback(null);
     try {
-      const res = await inspectPaths(cleaned, false);
+      const res = await inspectPaths(cleaned, false, Boolean(options?.restoring));
       if (requestId !== inspectionVersion.current) return;
       if (!res.images.length) {
         setEditorFeedback("未在传入路径中找到受支持的人像照片。");
         return;
       }
+      const singleDroppedFolder =
+        !options?.restoring &&
+        cleaned.length === 1 &&
+        Boolean(res.folder) &&
+        projectPathKey(cleaned[0]) === projectPathKey(res.folder);
       setInputDir(res.folder);
       setRecursive(false);
-      setImportScope("paths");
-      setImportedPaths(cleaned);
+      if (singleDroppedFolder) {
+        setImportScope("folder");
+        setImportedPaths([]);
+      } else {
+        setImportScope("paths");
+        const resolvedPaths: string[] = [];
+        const seenKeys = new Set<string>();
+        for (const candidate of [
+          ...res.images.map((image) => image.path),
+          ...(options?.preservedOfflinePaths ?? []),
+        ]) {
+          const normalized = cleanFolderPath(candidate);
+          if (!normalized) continue;
+          const key = projectPathKey(normalized);
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          resolvedPaths.push(normalized);
+        }
+        setImportedPaths(resolvedPaths);
+      }
       restoredSnapshotScopeRef.current = false;
       setInspection(res);
       resetAiCullState({ resetFilter: true });
@@ -908,12 +934,27 @@ export function App({
     if (action.kind === "none") return;
     restoredInputDir.current = true;
     if (action.kind === "paths") {
-      void handleInspectPaths(action.paths, { restoring: true });
+      const offlineKeySet = new Set(projectOfflinePaths.map((p) => projectPathKey(p)));
+      const onlinePaths: string[] = [];
+      const preservedOfflinePaths: string[] = [];
+      for (const path of action.paths) {
+        if (offlineKeySet.has(projectPathKey(path))) {
+          preservedOfflinePaths.push(path);
+        } else {
+          onlinePaths.push(path);
+        }
+      }
+      if (onlinePaths.length > 0) {
+        void handleInspectPaths(onlinePaths, { restoring: true, preservedOfflinePaths });
+      } else if (preservedOfflinePaths.length > 0) {
+        restoredPreviewPending.current = false;
+        setEditorFeedback("当前项目的原片路径均已离线，请先在项目设置中重新链接原片目录。");
+      }
     } else {
       setRecursive(action.recursive);
       void handleInspect(action.folder, action.recursive);
     }
-  }, [handleInspect, handleInspectPaths, initialWorkspace]);
+  }, [handleInspect, handleInspectPaths, initialWorkspace, projectOfflinePaths]);
 
   useEffect(() => {
     setFaceRegions([]);
@@ -1414,7 +1455,7 @@ export function App({
     setEditorFeedback(`已恢复第 ${snapshot.version} 版，正在刷新图库…`);
     try {
       const inspected = scope.importScope === "paths"
-        ? await inspectPaths(scope.importedPaths, false)
+        ? await inspectPaths(scope.importedPaths, false, true)
         : await inspectFolder(snapshot.input_dir, recursive);
       if (requestId !== inspectionVersion.current) return;
       const restoredInspection = inspectionFromSnapshot(snapshot, inspected);

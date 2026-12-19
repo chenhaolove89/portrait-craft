@@ -144,7 +144,10 @@ export function BurstEyeMatrixView({
             {matrix.columns.map((col) => {
               const { image, analysis, culling: entry, isBest, isManualBest, allClear } = col;
               const isCurrent = image.path === currentPath;
-              const groupIdForBest = activeGroup?.group_id ?? analysis?.burst_group_id ?? null;
+              const groupIdForBest =
+                activeGroup && activeGroup.group_id !== "ungrouped" && activeGroup.photo_paths.length > 1
+                  ? activeGroup.group_id
+                  : null;
               return (
                 <article
                   key={image.path}

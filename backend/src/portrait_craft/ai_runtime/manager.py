@@ -57,6 +57,9 @@ _PARALLEL_LARGE_THRESHOLD_BYTES = 256 * 1024 * 1024
 _META_FLUSH_INTERVAL_BYTES = 4 * 1024 * 1024
 _SLOW_SWITCH_GRACE_SECONDS_DEFAULT = 8.0
 _SLOW_SWITCH_MIN_BPS_DEFAULT = 150 * 1024
+_NON_EDITOR_PACK_SLOTS: frozenset[CapabilitySlot] = frozenset(
+    {"face_restore", "generative_retouch", "generative_edit", "generative_relight"}
+)
 
 
 class _SlowDownloadError(RuntimeError):
@@ -1584,7 +1587,9 @@ class ModelManager:
             spec = self.catalog.get(model_id)
             if spec is None:
                 continue
-            if spec.runtime != "onnx" and not allow_cloud_runtime:
+            if (
+                spec.runtime != "onnx" or spec.slot in _NON_EDITOR_PACK_SLOTS
+            ) and not allow_cloud_runtime:
                 continue
             if self.is_installed(model_id):
                 queued.append(

@@ -117,12 +117,15 @@ export function EyeLoupePanel({
 }: EyeLoupePanelProps) {
   if (!photoPath) return null;
 
-  const canSplit = Boolean(group && group.photo_paths.length > 1 && onSplitFromGroup);
+  const isMultiPhotoBurst = Boolean(
+    group && group.group_id !== "ungrouped" && group.photo_paths.length > 1,
+  );
+  const canSplit = Boolean(isMultiPhotoBurst && onSplitFromGroup);
   const canSetBest = Boolean(
-    group && group.photo_paths.length > 1 && group.best_path !== photoPath && onSetManualBest,
+    isMultiPhotoBurst && group!.best_path !== photoPath && onSetManualBest,
   );
   const showBestChip = Boolean(
-    isManualBest || (group && group.photo_paths.length > 1 && group.best_path === photoPath),
+    isManualBest || (isMultiPhotoBurst && group!.best_path === photoPath),
   );
   const matchedAnalysis = analysis && isSamePhotoPath(analysis.path, photoPath) ? analysis : undefined;
 
@@ -236,7 +239,7 @@ export function EyeLoupePanel({
 
       {/* Human takeover override controls */}
       <div className="loupe-manual-actions" role="group" aria-label="人工接管与覆盖">
-        {onSetManualBest && matchedAnalysis.burst_role !== "recommended_best" && (
+        {onSetManualBest && isMultiPhotoBurst && !isManualBest && matchedAnalysis.burst_role !== "recommended_best" && (
           <button
             type="button"
             className="btn btn-glass-accent btn-xs"

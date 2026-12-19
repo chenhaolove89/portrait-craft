@@ -32,9 +32,8 @@ interface LocalMaskCanvasProps {
 }
 
 interface Cursor {
-  x: number;
-  y: number;
-  size: number;
+  nx: number;
+  ny: number;
   isPen?: boolean;
   pressure?: number;
 }
@@ -114,7 +113,26 @@ export function LocalMaskCanvas({
   const activePointerIdRef = useRef<number | null>(null);
   const [draft, setDraft] = useState<BrushStroke | null>(null);
   const [cursor, setCursor] = useState<Cursor | null>(null);
+  const [canvasSize, setCanvasSize] = useState<[number, number]>([0, 0]);
   const samplePosition = cloneSource ? toFramedPointUnclamped(cloneSource, preview.source_size, framing) : null;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const syncSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const nw = Math.round(rect.width);
+      const nh = Math.round(rect.height);
+      if (nw > 0 && nh > 0) {
+        setCanvasSize((prev) => (prev[0] === nw && prev[1] === nh ? prev : [nw, nh]));
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -147,16 +165,19 @@ export function LocalMaskCanvas({
   const locate = (event: PointerEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const point: SourcePoint = [
-      (event.clientX - rect.left) / rect.width,
-      (event.clientY - rect.top) / rect.height,
-    ];
+    const nw = Math.round(rect.width);
+    const nh = Math.round(rect.height);
+    if (nw > 0 && nh > 0) {
+      setCanvasSize((prev) => (prev[0] === nw && prev[1] === nh ? prev : [nw, nh]));
+    }
+    const rawX = (event.clientX - rect.left) / rect.width;
+    const rawY = (event.clientY - rect.top) / rect.height;
+    const point: SourcePoint = [rawX, rawY];
     return {
       source: toSourcePoint(point, preview.source_size, framing),
       cursor: {
-        x: event.clientX - rect.left,
-        y: event.clientY - rect.top,
-        size: brushDisplaySize(brush.size, preview.source_size, framing, [rect.width, rect.height]),
+        nx: Math.max(0, Math.min(1, rawX)),
+        ny: Math.max(0, Math.min(1, rawY)),
       },
     };
   };
@@ -288,6 +309,13 @@ export function LocalMaskCanvas({
     setCursor(null);
   };
 
+  const displayDiameter = resolveLocalMaskCursorDiameter(
+    brush.size,
+    preview.source_size,
+    framing,
+    canvasSize,
+  );
+
   return (
     <>
       <canvas ref={canvasRef} className={`local-mask-canvas ${active ? "painting" : ""}`}
@@ -296,7 +324,10 @@ export function LocalMaskCanvas({
         onPointerCancel={cancelPointer} onLostPointerCapture={cancelDraftOnly}
         onPointerLeave={() => { if (!draftRef.current) setCursor(null); }} />
       {active && cursor && <div className={`brush-cursor ${brush.mode}`} aria-hidden="true" style={{
-        left: cursor.x, top: cursor.y, width: cursor.size, height: cursor.size,
+        left: `${cursor.nx * 100}%`,
+        top: `${cursor.ny * 100}%`,
+        width: `${displayDiameter}px`,
+        height: `${displayDiameter}px`,
       }} />}
       {active && onPickSource && samplePosition && samplePosition.every((value) => value >= 0 && value <= 1) && (
         <div className="clone-sample" aria-hidden="true" style={{
@@ -305,4 +336,15 @@ export function LocalMaskCanvas({
       )}
     </>
   );
+}
+
+export function resolveLocalMaskCursorDiameter(
+  brushSize: number,
+  sourceSize: [number, number],
+  framing: Framing,
+  canvasSize: [number, number],
+): number {
+  return canvasSize[0] > 0 && canvasSize[1] > 0
+    ? brushDisplaySize(brushSize, sourceSize, framing, canvasSize)
+    : Math.max(10, brushSize * 420);
 }

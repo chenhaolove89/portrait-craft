@@ -1778,7 +1778,8 @@ function reconcileSlotManualEdit(
     const lutIdChanged = prevLutId !== nextLutId;
     if (lutIdChanged) {
       changed = true;
-      if (nextLutId === baseLutId) delete deltas["a.lut.asset_id"];
+      const effBaseLutId = s > 0 ? baseLutId : null;
+      if (nextLutId === effBaseLutId) delete deltas["a.lut.asset_id"];
       else deltas["a.lut.asset_id"] = nextLutId;
     }
     const effBaseLutStr = nextLutId && nextLutId === baseLutId ? (bLut?.strength ?? 0) : 0;

@@ -4,7 +4,7 @@ import { Check, Copy, RotateCcw, Sparkles, Undo2, Upload } from "lucide-react";
 import { resolveLocalBrushToolActive } from "../services/local";
 import type { LocalBrushSyncState } from "../services/local";
 import { isRecipeUnretouched } from "../services/presetStack";
-import { localizePresetName } from "../services/recipes";
+import { createNeutralRecipe, localizePresetName } from "../services/recipes";
 import type { VirtualCopy } from "../services/virtualCopies";
 import type { EditHistoryEntry } from "../services/workspace";
 import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
@@ -403,18 +403,22 @@ export function EditWorkbench({
   ]);
 
   const settings = recipe.adjustments;
-  const defaultSettings = presetDefaults.adjustments;
-  const color = settings[scope];
-  const defaultColor = defaultSettings[scope];
-  const band = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...color.hsl[hue] };
-  const defaultBand = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...defaultColor.hsl[hue] };
-
   const filteredPresets = useMemo(
     () => presets.filter((preset) => tierFilter === "all" || classifyPresetTier(preset).id === tierFilter),
     [presets, tierFilter],
   );
   const activePresetMeta = presets.find((preset) => preset.name === recipe.preset);
   const unretouched = useMemo(() => isRecipeUnretouched(recipe), [recipe]);
+  const effectivePresetDefaults = useMemo(
+    () => (unretouched ? createNeutralRecipe(recipe) : presetDefaults),
+    [presetDefaults, recipe, unretouched],
+  );
+  const defaultSettings = effectivePresetDefaults.adjustments;
+  const color = settings[scope];
+  const defaultColor = defaultSettings[scope];
+  const band = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...color.hsl[hue] };
+  const defaultBand = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...defaultColor.hsl[hue] };
+
   const activePresetTitle = unretouched ? "原图" : getPresetTitle(activePresetMeta, recipe.preset);
   const canStepBack = canUndo ?? historyIndex > 0;
   const handleStepBack = () => {
@@ -427,8 +431,8 @@ export function EditWorkbench({
   const activeCategoryMeta = INSPECTOR_CATEGORIES.find((c) => c.key === activeCategory) ?? INSPECTOR_CATEGORIES[0];
 
   const categoryDirtyMap = useMemo(
-    () => computeCategoryDirtyMap(recipe, presetDefaults, { activeSlotSummary, showClothingMask }),
-    [activeSlotSummary, presetDefaults, recipe, showClothingMask],
+    () => computeCategoryDirtyMap(recipe, effectivePresetDefaults, { activeSlotSummary, showClothingMask }),
+    [activeSlotSummary, effectivePresetDefaults, recipe, showClothingMask],
   );
 
   const updateColor = (partial: Partial<ColorAdjustments>, label = "Color") =>
@@ -445,7 +449,7 @@ export function EditWorkbench({
 
   const sharedBrushFramingProps = {
     recipe,
-    presetDefaults,
+    presetDefaults: effectivePresetDefaults,
     previewReady,
     faceCount: faceRegions.length,
     localEditorState,
@@ -637,7 +641,7 @@ export function EditWorkbench({
                 : "none"
             }
             recipe={recipe}
-            presetDefaults={presetDefaults}
+            presetDefaults={effectivePresetDefaults}
             onSelectPreset={onSelectPreset}
             onChange={onChange}
             previewImage={previewImage}
@@ -719,7 +723,7 @@ export function EditWorkbench({
               <div hidden={colorSubTab !== "tone"}>
                 <DarkroomTonePanel
                   recipe={recipe}
-                  presetDefaults={presetDefaults}
+                  presetDefaults={effectivePresetDefaults}
                   scope={scope}
                   histogram={histogram}
                   previewReady={previewReady}

@@ -262,6 +262,13 @@ export function PersonalMaxQualityPanel({
       const next = await loadCloud(true);
       if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       setCloud(next);
+      (onCloudChanged ?? onCloudProbedRef.current)?.();
+      if (next.status === "unreachable" && next.error) {
+        setError(`云端探测失败：${next.error}`);
+      }
+      const nextCat = await loadCatalog({ commercialOnly });
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+      setCatalog(nextCat);
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "释放云端显存失败");
@@ -271,19 +278,53 @@ export function PersonalMaxQualityPanel({
   };
 
   const handleRunDoctor = async () => {
+    const probedCloud = Boolean(cloud?.configured);
+    const dataSeq = probedCloud ? ++dataSeqRef.current : dataSeqRef.current;
     const actionSeq = ++actionSeqRef.current;
     setError(null);
     setBusyAction("doctor");
     try {
       const report = await loadDoctor({
         verifySha256: doctorVerifySha,
-        probeCloud: Boolean(cloud?.configured),
+        probeCloud: probedCloud,
       });
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setDoctorReport(report);
       onNotice?.(
         `体检完成：${report.gpu_name}（${report.local_tier_code}）· ${report.recipes.filter((r) => r.ready).length}/${report.recipes.length} 配方就绪`,
       );
+      if (probedCloud || report.cloud_configured) {
+        const syncSeq = probedCloud ? dataSeq : ++dataSeqRef.current;
+        if (probedCloud && dataSeqRef.current !== syncSeq) return;
+        if (report.cloud_status === "unreachable") {
+          setCloud((prev) => ({
+            configured: true,
+            base_url: prev?.base_url ?? report.cloud_base_url ?? "",
+            has_token: prev?.has_token ?? false,
+            status: "unreachable",
+            capabilities: null,
+            error: report.cloud_error ?? prev?.error ?? null,
+          }));
+          if (report.cloud_error) {
+            setError(`云端探测失败：${report.cloud_error}`);
+          }
+        } else {
+          const [cloudRes] = await Promise.allSettled([loadCloud(false)]);
+          if (!mountedRef.current || dataSeqRef.current !== syncSeq) return;
+          if (cloudRes.status === "fulfilled") {
+            setCloud(cloudRes.value);
+            if (cloudRes.value.status === "unreachable" && cloudRes.value.error) {
+              setError(`云端探测失败：${cloudRes.value.error}`);
+            }
+          }
+        }
+        (onCloudChanged ?? onCloudProbedRef.current)?.();
+        const [catRes] = await Promise.allSettled([loadCatalog({ commercialOnly })]);
+        if (!mountedRef.current || dataSeqRef.current !== syncSeq) return;
+        if (catRes.status === "fulfilled") {
+          setCatalog(catRes.value);
+        }
+      }
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "执行环境体检失败");
