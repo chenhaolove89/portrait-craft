@@ -737,9 +737,10 @@ export function buildEffectiveCullView(
       }
 
       const finalRole = nextAiByPath[p].burst_role;
-      if (p !== bestPath) {
-        if (finalRole === "reject_candidate") rejectPaths.push(p);
-        else backupPaths.push(p);
+      if (finalRole === "reject_candidate") {
+        rejectPaths.push(p);
+      } else if (p !== bestPath) {
+        backupPaths.push(p);
       }
     });
 
@@ -750,6 +751,7 @@ export function buildEffectiveCullView(
       !isUngrouped && prunedToSingleton
         ? group.label.replace(/^手工连拍组|连拍组/, "单拍")
         : group.label;
+    const bestRole = bestPath ? nextAiByPath[bestPath]?.burst_role : undefined;
     const resolvedReason = isUngrouped
       ? group.reason
       : isManualBest
@@ -759,7 +761,11 @@ export function buildEffectiveCullView(
           : wasPruned
             ? recomputeShrunkGroupReason(group.photo_paths.length)
             : bestPath !== group.best_path || group.reason.startsWith("人工指定冠军：")
-              ? (group.photo_paths.length > 1 ? "组内自动重选最佳" : "单拍照片")
+              ? (group.photo_paths.length > 1
+                  ? (bestRole === "reject_candidate"
+                      ? "组内剩余照片存在闭眼或模糊，需人工复核"
+                      : "组内自动重选最佳")
+                  : "单拍照片")
               : group.reason;
     return {
       ...group,

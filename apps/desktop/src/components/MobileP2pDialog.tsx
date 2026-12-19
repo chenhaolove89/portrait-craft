@@ -69,6 +69,7 @@ export function MobileP2pDialog({
   loaders,
 }: MobileP2pDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const backdropPointerDownRef = useRef(false);
   const [irohStatus, setIrohStatus] = useState<DesktopP2pHostStatus | null>(initialStatus);
   const [tsnetStatus, setTsnetStatus] = useState<DesktopTsnetHostStatus | null>(initialTsnetStatus);
   const irohStatusRef = useRef<DesktopP2pHostStatus | null>(initialStatus);
@@ -532,6 +533,18 @@ export function MobileP2pDialog({
   const hasUnifiedPairing = Boolean(tsnetStatus?.unifiedPairingCode && (tsOnline || sysTsOnline));
   const onlinePeerCount = tsnetStatus?.peers?.filter((p) => p.online).length ?? 0;
 
+  const isPointerOutside = (event: React.PointerEvent<HTMLDialogElement>): boolean => {
+    const node = dialogRef.current;
+    if (!node) return false;
+    const rect = node.getBoundingClientRect();
+    return (
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom
+    );
+  };
+
   return (
     <dialog
       ref={dialogRef}
@@ -543,8 +556,21 @@ export function MobileP2pDialog({
         event.preventDefault();
         onClose();
       }}
-      onClose={() => {
+      onClose={(event) => {
+        if (event.currentTarget.open) return;
         if (open) onClose();
+      }}
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = isPointerOutside(event);
+      }}
+      onPointerUp={(event) => {
+        if (backdropPointerDownRef.current && isPointerOutside(event)) {
+          onClose();
+        }
+        backdropPointerDownRef.current = false;
+      }}
+      onPointerCancel={() => {
+        backdropPointerDownRef.current = false;
       }}
     >
       <div className="mobile-p2p-shell">

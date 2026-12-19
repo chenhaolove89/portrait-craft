@@ -166,6 +166,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     setError(errorMessage(reason));
     if (reason instanceof CollaborationRequestError && reason.status === 401) {
       clearCollaborationSession();
+      sessionRef.current = null;
       setSession(null);
       clearWorkspace();
     }
@@ -177,10 +178,18 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     setBusy(operation);
     setError(null);
     setNotice(null);
+    const startToken = sessionRef.current?.token ?? null;
+    const startGeneration = generationRef.current;
     try {
       await task();
     } catch (reason) {
-      reportError(reason);
+      const stillCurrent =
+        operation === "login"
+          ? generationRef.current === startGeneration
+          : (sessionRef.current?.token ?? null) === startToken;
+      if (stillCurrent) {
+        reportError(reason);
+      }
     } finally {
       busyRef.current = false;
       setBusy(null);
@@ -222,10 +231,17 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
   const refreshDetail = useCallback(async (projectId: string) => {
     const account = sessionRef.current;
     if (!account) return;
+    const generation = generationRef.current;
     try {
       const detail = await new CollaborationClient(account.server_url).project(account.token, projectId);
+      if (
+        generation !== generationRef.current ||
+        sessionRef.current?.token !== account.token ||
+        projectRef.current?.project_id !== projectId
+      ) return;
       updateProjectDetail(detail);
     } catch (reason) {
+      if (generation !== generationRef.current || sessionRef.current?.token !== account.token) return;
       reportError(reason);
     }
   }, [reportError, updateProjectDetail]);
@@ -239,28 +255,41 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
   const resync = useCallback(async (projectId: string, initialAfter: number) => {
     const account = sessionRef.current;
     if (!account) return;
+    const generation = generationRef.current;
     let after = initialAfter;
     try {
       for (let pages = 0; pages < 20; pages += 1) {
         const page = await new CollaborationClient(account.server_url).events(account.token, projectId, after);
-        if (projectRef.current?.project_id !== projectId || sessionRef.current?.token !== account.token) return;
+        if (
+          generation !== generationRef.current ||
+          projectRef.current?.project_id !== projectId ||
+          sessionRef.current?.token !== account.token
+        ) return;
         for (const event of page.events) receiveEvent(projectId, event);
         after = page.events.at(-1)?.revision ?? after;
         if (!page.has_more) break;
         if (!page.events.length) throw new Error("协作事件分页没有前进，请重新打开项目。");
       }
-      if (!after) await refreshDetail(projectId);
+      if (
+        !after &&
+        generation === generationRef.current &&
+        projectRef.current?.project_id === projectId &&
+        sessionRef.current?.token === account.token
+      ) {
+        await refreshDetail(projectId);
+      }
     } catch (reason) {
+      if (generation !== generationRef.current || sessionRef.current?.token !== account.token) return;
       reportError(reason);
     }
   }, [receiveEvent, refreshDetail, reportError]);
 
-  const activateProject = useCallback(async (detail: SharedProjectDetail) => {
+  const activateProject = useCallback(async (detail: SharedProjectDetail, generation?: number) => {
     updateProject(detail);
     replaceImages(Object.fromEntries(detail.images.map((image) => [image.image_id, {
       server: image, pending: { image, reason: "missing_original" as const },
     }])));
-    await matchSources();
+    await matchSources(generation);
   }, [matchSources, replaceImages, updateProject]);
 
   const openProject = useCallback((projectId: string) => run("open", async () => {
@@ -271,14 +300,28 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     replaceImages(EMPTY_IMAGES);
     const detail = await new CollaborationClient(account.server_url).project(account.token, projectId);
     if (generation !== generationRef.current || sessionRef.current?.token !== account.token) return;
-    await activateProject(detail);
+    await activateProject(detail, generation);
+    if (
+      generation !== generationRef.current ||
+      sessionRef.current?.token !== account.token ||
+      projectRef.current?.project_id !== detail.project_id
+    ) return;
     const missing = detail.images.length;
     const matched = Object.values(imagesRef.current).filter((state) => state.localPath).length;
     setNotice(`已打开“${detail.name}”：匹配 ${matched} 张本机原图${missing - matched > 0 ? `，${missing - matched} 张待匹配` : ""}。`);
   }), [activateProject, replaceImages, run, updateProject]);
 
   const matchOriginals = useCallback(() => run("match", async () => {
-    await matchSources();
+    const account = sessionRef.current;
+    const active = projectRef.current;
+    if (!account || !active) return;
+    const generation = generationRef.current;
+    await matchSources(generation);
+    if (
+      generation !== generationRef.current ||
+      sessionRef.current?.token !== account.token ||
+      projectRef.current?.project_id !== active.project_id
+    ) return;
     const matched = Object.values(imagesRef.current).filter((state) => state.localPath).length;
     const pending = Object.values(imagesRef.current).filter((state) => state.pending).length;
     setNotice(`已按原图 SHA-256 匹配 ${matched} 张照片；${pending} 项仍需处理。`);
@@ -417,10 +460,17 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     const image = imagesRef.current[imageId]?.server;
     if (!active || !account || !image) throw new Error("请先打开共享项目。");
     if (!image.original_available) throw new Error("服务器尚未收到这张照片的原图字节。");
+    const generation = generationRef.current;
     const client = new CollaborationClient(account.server_url);
-    if (await saveOriginalFile(
+    const saved = await saveOriginalFile(
       () => client.downloadOriginal(account.token, active.project_id, imageId), image.filename,
-    )) {
+    );
+    if (
+      saved &&
+      generation === generationRef.current &&
+      sessionRef.current?.token === account.token &&
+      projectRef.current?.project_id === active.project_id
+    ) {
       setNotice(`已保存 ${image.filename}。请将下载文件所在文件夹加入本机图库，再点“匹配当前图库原图”；系统会核验真实 SHA-256。`);
     }
   }), [run]);
@@ -508,10 +558,14 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
 
   const login = useCallback((input: AccountInput, bootstrap = false) => run("login", async () => {
     const url = normalizeCollaborationUrl(serverUrl);
+    const generation = generationRef.current;
     const client = new CollaborationClient(url);
     const next = bootstrap ? await client.bootstrap(input) : await client.login(input.username, input.password);
+    if (generation !== generationRef.current) return;
     clearWorkspace();
-    setSession(storeCollaborationSession(next, url));
+    const stored = storeCollaborationSession(next, url);
+    sessionRef.current = stored;
+    setSession(stored);
     setServerUrl(url);
     setNotice(`已登录 ${next.user.display_name}。`);
   }), [clearWorkspace, run, serverUrl]);
@@ -519,6 +573,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
   const changeServer = useCallback((url: string) => {
     if (url === serverUrl) return;
     clearCollaborationSession();
+    sessionRef.current = null;
     setSession(null);
     setProjects([]);
     setStatus(null);
@@ -532,10 +587,12 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
   const logout = useCallback(async () => {
     const account = sessionRef.current;
     clearCollaborationSession();
+    sessionRef.current = null;
     setSession(null);
     setProjects([]);
     setError(null);
     clearWorkspace();
+    const logoutGen = generationRef.current;
     if (account) {
       try {
         await new CollaborationClient(account.server_url).logout(account.token);
@@ -543,13 +600,17 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
         // The local bearer token is discarded even when the server is offline.
       }
     }
-    setNotice("已退出协作账号；本地修图历史和原图不受影响。");
+    if (generationRef.current === logoutGen && sessionRef.current === null) {
+      setNotice("已退出协作账号；本地修图历史和原图不受影响。");
+    }
   }, [clearWorkspace]);
 
   const createUser = useCallback((input: AccountInput) => run("account", async () => {
     const account = sessionRef.current;
     if (!account) throw new Error("请先登录管理员账号。");
+    const generation = generationRef.current;
     const created = await new CollaborationClient(account.server_url).createUser(account.token, input);
+    if (generation !== generationRef.current || sessionRef.current?.token !== account.token) return;
     setNotice(`已创建协作者 ${created.display_name}（${created.username}）。请通过安全渠道告知密码。`);
   }), [run]);
 
@@ -566,8 +627,12 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     if (projectsSeqRef.current === listSeq) {
       setProjects(listed);
     }
-    await activateProject(detail);
-    if (generation !== generationRef.current) return;
+    await activateProject(detail, generation);
+    if (
+      generation !== generationRef.current ||
+      sessionRef.current?.token !== account.token ||
+      projectRef.current?.project_id !== detail.project_id
+    ) return;
     setNotice(`已创建共享项目“${detail.name}”。接下来可导入当前图库并邀请成员。`);
   }), [activateProject, run]);
 
@@ -575,7 +640,13 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     const account = sessionRef.current;
     const active = projectRef.current;
     if (!account || !active) return;
+    const generation = generationRef.current;
     const detail = await new CollaborationClient(account.server_url).addMember(account.token, active.project_id, username, role);
+    if (
+      generation !== generationRef.current ||
+      sessionRef.current?.token !== account.token ||
+      projectRef.current?.project_id !== active.project_id
+    ) return;
     updateProjectDetail(detail);
     setNotice(`已邀请 ${username}，角色为${role === "editor" ? "编辑者" : "只读成员"}。`);
   }), [run, updateProjectDetail]);
@@ -584,7 +655,13 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     const account = sessionRef.current;
     const active = projectRef.current;
     if (!account || !active) return;
+    const generation = generationRef.current;
     const detail = await new CollaborationClient(account.server_url).changeMember(account.token, active.project_id, userId, role);
+    if (
+      generation !== generationRef.current ||
+      sessionRef.current?.token !== account.token ||
+      projectRef.current?.project_id !== active.project_id
+    ) return;
     updateProjectDetail(detail);
     setNotice("成员角色已更新；对方的实时连接会重新校验权限。");
   }), [run, updateProjectDetail]);
@@ -593,7 +670,13 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     const account = sessionRef.current;
     const active = projectRef.current;
     if (!account || !active) return;
+    const generation = generationRef.current;
     const detail = await new CollaborationClient(account.server_url).removeMember(account.token, active.project_id, userId);
+    if (
+      generation !== generationRef.current ||
+      sessionRef.current?.token !== account.token ||
+      projectRef.current?.project_id !== active.project_id
+    ) return;
     updateProjectDetail(detail);
     setNotice("成员已移除，其后续读取、保存和实时连接都会被拒绝。");
   }), [run, updateProjectDetail]);

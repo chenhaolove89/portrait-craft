@@ -686,7 +686,8 @@ describe("Strict Audit Round 13 regressions", () => {
       />,
     );
     expect(html).toContain("原图");
-    expect(html).not.toContain("category-dirty-dot");
+    expect(html).not.toContain("atelier-rail-dot");
+    expect(html).not.toContain("已调 1 项");
     expect(html).not.toContain("is-modified");
   });
 

@@ -2208,6 +2208,14 @@ export interface LutDecomposeResponse {
 
 export type PairInferMode = "both" | "portrait" | "scene";
 
+export type PairInferMetricLeaf = number | boolean | string | null;
+
+export interface PairInferMetrics {
+  portrait?: Record<string, PairInferMetricLeaf>;
+  scene?: Record<string, PairInferMetricLeaf>;
+  [key: string]: PairInferMetricLeaf | Record<string, PairInferMetricLeaf> | undefined;
+}
+
 export interface PairInferResponse {
   saved: boolean;
   face_detected_before: boolean;
@@ -2216,7 +2224,7 @@ export interface PairInferResponse {
   scene_preset: PresetV2 | null;
   portrait_draft: PresetV2CreatePayload | null;
   scene_draft: PresetV2CreatePayload | null;
-  metrics: Record<string, number | boolean | string | null>;
+  metrics: PairInferMetrics;
   warnings: string[];
 }
 
@@ -2234,12 +2242,20 @@ export interface PanelMappedRow {
   note?: string | null;
 }
 
+export interface PanelUnmatchedItem {
+  source_label?: string;
+  source_value?: number;
+  label?: string;
+  value?: number;
+  reason?: string;
+}
+
 export interface PanelParseResponse {
   software: CommercialSoftwareProfile;
   ocr_engine: string;
   extracted_text: string;
   mapped_rows: PanelMappedRow[];
-  unmatched_items: Array<{ label: string; value: number; reason?: string }>;
+  unmatched_items: PanelUnmatchedItem[];
   detected_slider_bars: number;
   warnings: string[];
   draft_preset: PresetV2CreatePayload | null;

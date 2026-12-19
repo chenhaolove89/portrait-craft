@@ -138,6 +138,7 @@ describe("Strict Audit Round 3 regression tests", () => {
     activeDefault.adjustments.relight = {
       ...defaultRelightSettings(),
       preset: "softbox_key",
+      strength: 55,
       shadow_contrast: 35,
     };
     const activeUnchanged = structuredClone(activeDefault);

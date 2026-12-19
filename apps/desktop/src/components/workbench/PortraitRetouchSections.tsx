@@ -325,11 +325,15 @@ export function PortraitRetouchSections({
       ? 1
       : 0);
 
+  const lipstickShadeActive = portraitValue("lipstick") > 1e-4 || portraitDefault("lipstick") > 1e-4;
+  const blushShadeActive = portraitValue("blush") > 1e-4 || portraitDefault("blush") > 1e-4;
+  const lensShadeActive =
+    portraitValue("contact_lens_tint") > 1e-4 || portraitDefault("contact_lens_tint") > 1e-4;
   const makeupShadeModCount =
-    (currentLipstickShade !== defaultLipstickShade ? 1 : 0) +
-    (currentLipstickFinish !== defaultLipstickFinish ? 1 : 0) +
-    (currentBlushShade !== defaultBlushShade ? 1 : 0) +
-    (currentContactLensShade !== defaultContactLensShade ? 1 : 0);
+    (lipstickShadeActive && currentLipstickShade !== defaultLipstickShade ? 1 : 0) +
+    (lipstickShadeActive && currentLipstickFinish !== defaultLipstickFinish ? 1 : 0) +
+    (blushShadeActive && currentBlushShade !== defaultBlushShade ? 1 : 0) +
+    (lensShadeActive && currentContactLensShade !== defaultContactLensShade ? 1 : 0);
 
   const skinModCount =
     countModified(SKIN_WHITENING_SPECS) +

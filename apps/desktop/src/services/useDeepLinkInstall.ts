@@ -85,6 +85,40 @@ export function resetDeepLinkColdStartCacheForTests() {
   browserColdStartUrlCleaned = false;
 }
 
+export function buildConfirmInstallPayload(
+  preview: Pick<CommunityInstallPreview, "source_type" | "source_url" | "share_code">,
+  pendingDeepLink: string | null,
+  pendingExpectedSha256?: string,
+): { code?: string; url?: string; deep_link?: string; expected_sha256?: string } | null {
+  if (pendingDeepLink && isPortraitCraftDeepLink(pendingDeepLink)) {
+    return pendingExpectedSha256
+      ? { deep_link: pendingDeepLink, expected_sha256: pendingExpectedSha256 }
+      : { deep_link: pendingDeepLink };
+  }
+  const remoteUrl =
+    preview.source_url ||
+    (pendingDeepLink && /^https?:\/\//i.test(pendingDeepLink) ? pendingDeepLink : null);
+  if (
+    remoteUrl &&
+    (preview.source_type === "remote_url" ||
+      preview.source_type === "feed_entry" ||
+      !preview.share_code)
+  ) {
+    return pendingExpectedSha256
+      ? { url: remoteUrl, expected_sha256: pendingExpectedSha256 }
+      : { url: remoteUrl };
+  }
+  if (preview.share_code) {
+    return { code: preview.share_code };
+  }
+  if (remoteUrl) {
+    return pendingExpectedSha256
+      ? { url: remoteUrl, expected_sha256: pendingExpectedSha256 }
+      : { url: remoteUrl };
+  }
+  return null;
+}
+
 export function useDeepLinkInstall({
   onInstalled,
   onNotice,
@@ -327,19 +361,8 @@ export function useDeepLinkInstall({
     setInstalling(true);
     setError("");
     try {
-      const basePayload =
-        pendingDeepLink && isPortraitCraftDeepLink(pendingDeepLink)
-          ? { deep_link: pendingDeepLink }
-          : preview.share_code
-            ? { code: preview.share_code }
-            : preview.source_url
-              ? { url: preview.source_url }
-              : null;
-
-      if (!basePayload) throw new Error("缺少安装源参数。");
-      const payload = pendingExpectedSha256
-        ? { ...basePayload, expected_sha256: pendingExpectedSha256 }
-        : basePayload;
+      const payload = buildConfirmInstallPayload(preview, pendingDeepLink, pendingExpectedSha256);
+      if (!payload) throw new Error("缺少安装源参数。");
 
       try {
         const res = await confirmCommunityInstallV2(payload);

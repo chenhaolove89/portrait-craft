@@ -94,6 +94,7 @@ export interface AppSettingsDialogProps {
   activeProjectName?: string;
   onOpenProjectSettings?: () => void;
   onNotice?: (message: string) => void;
+  initialTelemetry?: TelemetryStatusResponse | null;
 }
 
 function normalizeSection(tab: AppSettingsTab | undefined): CanonicalSettingsSection {
@@ -243,6 +244,7 @@ export function AppSettingsDialog({
   activeProjectName,
   onOpenProjectSettings,
   onNotice,
+  initialTelemetry = null,
 }: AppSettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pressedOutsideRef = useRef(false);
@@ -255,7 +257,7 @@ export function AppSettingsDialog({
   );
 
   // Telemetry / Experience Improvement state
-  const [telemetry, setTelemetry] = useState<TelemetryStatusResponse | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetryStatusResponse | null>(initialTelemetry);
   const [telLoading, setTelLoading] = useState(false);
   const [telSaving, setTelSaving] = useState(false);
   const [flushBusy, setFlushBusy] = useState(false);
@@ -1031,9 +1033,11 @@ export function AppSettingsDialog({
                   </div>
                 </section>
 
-                {telemetry && telemetry.mode === "training_flywheel" && (
+                {telemetry && telemetry.mode !== "off" && (
                   <section className="pc-settings-section">
-                    <h3 className="pc-settings-section-title">采集内容</h3>
+                    <h3 className="pc-settings-section-title">
+                      {telemetry.mode === "training_flywheel" ? "采集内容" : "同步设置"}
+                    </h3>
                     <div className="pc-settings-card">
                       <label className="pc-setting-row pc-setting-row-clickable">
                         <div className="pc-setting-copy">
@@ -1051,40 +1055,44 @@ export function AppSettingsDialog({
                           }
                         />
                       </label>
-                      <label className="pc-setting-row pc-setting-row-clickable">
-                        <div className="pc-setting-copy">
-                          <strong>脱敏参考原图（2048px）</strong>
-                          <span>通过 SHA-256 自动去重，不重复上传原图</span>
-                        </div>
-                        <input
-                          type="checkbox"
-                          className="pc-switch"
-                          {...({ switch: "" } as Record<string, unknown>)}
-                          checked={telemetry.include_downsampled_source}
-                          disabled={telBusy}
-                          onChange={(e) =>
-                            void applyTelemetryPatch({
-                              include_downsampled_source: e.target.checked,
-                            })
-                          }
-                        />
-                      </label>
-                      <label className="pc-setting-row pc-setting-row-clickable">
-                        <div className="pc-setting-copy">
-                          <strong>局部精修切片对（512×512）</strong>
-                          <span>记录皮肤微修及手工修复前后无损切片用于模型微调</span>
-                        </div>
-                        <input
-                          type="checkbox"
-                          className="pc-switch"
-                          {...({ switch: "" } as Record<string, unknown>)}
-                          checked={telemetry.include_roi_patches}
-                          disabled={telBusy}
-                          onChange={(e) =>
-                            void applyTelemetryPatch({ include_roi_patches: e.target.checked })
-                          }
-                        />
-                      </label>
+                      {telemetry.mode === "training_flywheel" && (
+                        <>
+                          <label className="pc-setting-row pc-setting-row-clickable">
+                            <div className="pc-setting-copy">
+                              <strong>脱敏参考原图（2048px）</strong>
+                              <span>通过 SHA-256 自动去重，不重复上传原图</span>
+                            </div>
+                            <input
+                              type="checkbox"
+                              className="pc-switch"
+                              {...({ switch: "" } as Record<string, unknown>)}
+                              checked={telemetry.include_downsampled_source}
+                              disabled={telBusy}
+                              onChange={(e) =>
+                                void applyTelemetryPatch({
+                                  include_downsampled_source: e.target.checked,
+                                })
+                              }
+                            />
+                          </label>
+                          <label className="pc-setting-row pc-setting-row-clickable">
+                            <div className="pc-setting-copy">
+                              <strong>局部精修切片对（512×512）</strong>
+                              <span>记录皮肤微修及手工修复前后无损切片用于模型微调</span>
+                            </div>
+                            <input
+                              type="checkbox"
+                              className="pc-switch"
+                              {...({ switch: "" } as Record<string, unknown>)}
+                              checked={telemetry.include_roi_patches}
+                              disabled={telBusy}
+                              onChange={(e) =>
+                                void applyTelemetryPatch({ include_roi_patches: e.target.checked })
+                              }
+                            />
+                          </label>
+                        </>
+                      )}
                     </div>
                   </section>
                 )}

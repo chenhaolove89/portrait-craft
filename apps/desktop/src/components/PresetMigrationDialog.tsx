@@ -101,6 +101,101 @@ function buildPreviewPresetFromDraft(draft: PresetV2CreatePayload, idPrefix: str
   };
 }
 
+function readNumericMetric(
+  source: Record<string, unknown> | null | undefined,
+  ...keys: string[]
+): number | undefined {
+  if (!source) return undefined;
+  for (const key of keys) {
+    const val = source[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+export function extractPairMetricItems(
+  metrics: PairInferResponse["metrics"] | null | undefined,
+): Array<{ label: string; value: string }> {
+  if (!metrics || typeof metrics !== "object") return [];
+  const portrait =
+    metrics.portrait && typeof metrics.portrait === "object"
+      ? (metrics.portrait as Record<string, unknown>)
+      : null;
+  const scene =
+    metrics.scene && typeof metrics.scene === "object"
+      ? (metrics.scene as Record<string, unknown>)
+      : null;
+  const flat = metrics as Record<string, unknown>;
+  const rows: Array<{ label: string; value: string }> = [];
+
+  const fineRatio = readNumericMetric(portrait, "fine_texture_ratio") ?? readNumericMetric(flat, "fine_texture_ratio");
+  const hfAttenuation =
+    fineRatio !== undefined
+      ? Math.max(0, 1 - fineRatio)
+      : readNumericMetric(portrait, "skin_hf_attenuation") ?? readNumericMetric(flat, "skin_hf_attenuation");
+  if (hfAttenuation !== undefined) {
+    rows.push({ label: "皮肤高频平滑比", value: `${Math.round(hfAttenuation * 100)}%` });
+  }
+
+  const skinDeltaL =
+    readNumericMetric(portrait, "skin_delta_l_rel", "skin_delta_l") ??
+    readNumericMetric(flat, "skin_delta_l_rel", "skin_delta_l");
+  if (skinDeltaL !== undefined) {
+    rows.push({ label: "肤色明度 ΔL*", value: `${skinDeltaL >= 0 ? "+" : ""}${skinDeltaL}` });
+  }
+
+  const skinDeltaIta =
+    readNumericMetric(portrait, "delta_ita_deg", "skin_delta_ita_deg") ??
+    readNumericMetric(flat, "delta_ita_deg", "skin_delta_ita_deg");
+  if (skinDeltaIta !== undefined) {
+    rows.push({ label: "肤色通透 ΔITA°", value: `${skinDeltaIta >= 0 ? "+" : ""}${skinDeltaIta}°` });
+  }
+
+  const jawShrink =
+    readNumericMetric(portrait, "jaw_shrink_ratio") ?? readNumericMetric(flat, "jaw_shrink_ratio");
+  if (jawShrink !== undefined) {
+    rows.push({ label: "下颌宽度变化", value: `${(jawShrink * 100).toFixed(1)}%` });
+  }
+
+  const eyeDelta =
+    readNumericMetric(portrait, "eye_open_delta", "eye_height_gain") ??
+    readNumericMetric(flat, "eye_open_delta", "eye_height_gain");
+  if (eyeDelta !== undefined) {
+    rows.push({ label: "眼裂高度变化", value: `${(eyeDelta * 100).toFixed(1)}%` });
+  }
+
+  const sceneDeltaL =
+    readNumericMetric(scene, "global_delta_l", "scene_delta_l") ??
+    readNumericMetric(flat, "global_delta_l", "scene_delta_l");
+  if (sceneDeltaL !== undefined) {
+    rows.push({ label: "画面明度 ΔL*", value: `${sceneDeltaL >= 0 ? "+" : ""}${sceneDeltaL}` });
+  }
+
+  const sceneDeltaB =
+    readNumericMetric(scene, "global_delta_b", "scene_delta_b") ??
+    readNumericMetric(flat, "global_delta_b", "scene_delta_b");
+  if (sceneDeltaB !== undefined) {
+    rows.push({ label: "全局色温倾向 Δb*", value: `${sceneDeltaB >= 0 ? "+" : ""}${sceneDeltaB}` });
+  }
+
+  return rows;
+}
+
+export function formatPanelUnmatchedItems(
+  items: PanelParseResponse["unmatched_items"] | null | undefined,
+): string {
+  if (!items?.length) return "";
+  return items
+    .map((u) => {
+      const label = u.source_label ?? u.label ?? "未知参数";
+      const val = u.source_value ?? u.value;
+      return val !== undefined ? `${label}=${val}` : label;
+    })
+    .join("、");
+}
+
 interface PresetMigrationDialogProps {
   open: boolean;
   onClose: () => void;
@@ -252,33 +347,10 @@ export function PresetMigrationDialog({
     return () => URL.revokeObjectURL(url);
   }, [afterFile]);
 
-  const pairMetricItems = useMemo(() => {
-    if (!pairResult) return [];
-    const m = pairResult.metrics;
-    const rows: Array<{ label: string; value: string }> = [];
-    if (typeof m.skin_hf_attenuation === "number") {
-      rows.push({ label: "皮肤高频平滑比", value: `${Math.round(m.skin_hf_attenuation * 100)}%` });
-    }
-    if (typeof m.skin_delta_l === "number") {
-      rows.push({ label: "肤色明度 ΔL*", value: `${m.skin_delta_l >= 0 ? "+" : ""}${m.skin_delta_l}` });
-    }
-    if (typeof m.skin_delta_ita_deg === "number") {
-      rows.push({ label: "肤色通透 ΔITA°", value: `${m.skin_delta_ita_deg >= 0 ? "+" : ""}${m.skin_delta_ita_deg}°` });
-    }
-    if (typeof m.jaw_shrink_ratio === "number") {
-      rows.push({ label: "下颌宽度变化", value: `${(m.jaw_shrink_ratio * 100).toFixed(1)}%` });
-    }
-    if (typeof m.eye_height_gain === "number") {
-      rows.push({ label: "眼裂高度变化", value: `${(m.eye_height_gain * 100).toFixed(1)}%` });
-    }
-    if (typeof m.scene_delta_l === "number") {
-      rows.push({ label: "画面明度 ΔL*", value: `${m.scene_delta_l >= 0 ? "+" : ""}${m.scene_delta_l}` });
-    }
-    if (typeof m.scene_delta_b === "number") {
-      rows.push({ label: "全局色温倾向 Δb*", value: `${m.scene_delta_b >= 0 ? "+" : ""}${m.scene_delta_b}` });
-    }
-    return rows;
-  }, [pairResult]);
+  const pairMetricItems = useMemo(
+    () => extractPairMetricItems(pairResult?.metrics),
+    [pairResult],
+  );
 
   const { resolvedPortraitDraft, resolvedSceneDraft } = useMemo(() => {
     if (!pairResult) {
@@ -1306,7 +1378,7 @@ export function PresetMigrationDialog({
                   {panelResult.unmatched_items.length > 0 && (
                     <div className="migration-muted">
                       未匹配项（已跳过）：
-                      {panelResult.unmatched_items.map((u) => `${u.label}=${u.value}`).join("、")}
+                      {formatPanelUnmatchedItems(panelResult.unmatched_items)}
                     </div>
                   )}
 

@@ -115,7 +115,16 @@ export async function extractDroppedFiles(
       if (collected.length >= maxFiles) break;
       await walkEntry(entry, collected, 0, maxFiles);
     }
-    if (collected.length > 0) return collected;
+    const hasDirectoryOrIgnoredMetadata = entries.some(
+      (entry) =>
+        entry.isDirectory ||
+        entry.name === "__MACOSX" ||
+        entry.name.startsWith("._") ||
+        entry.name === ".DS_Store",
+    );
+    if (collected.length > 0 || hasDirectoryOrIgnoredMetadata) {
+      return collected;
+    }
   }
 
   return fallbackFiles.slice(0, maxFiles);

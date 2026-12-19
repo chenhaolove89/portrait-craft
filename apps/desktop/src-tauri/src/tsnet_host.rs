@@ -858,7 +858,7 @@ impl DesktopTsnetHostManager {
         Ok((control_addr, secret))
     }
 
-    pub async fn status(
+    async fn status_locked(
         &self,
         resource_dir: Option<&Path>,
         triple: &str,
@@ -992,6 +992,27 @@ impl DesktopTsnetHostManager {
         })
     }
 
+    pub async fn status(
+        &self,
+        resource_dir: Option<&Path>,
+        triple: &str,
+        state_dir: &Path,
+        p2p_config_path: &Path,
+        backend_addr: SocketAddr,
+        iroh_status: Option<&DesktopP2pHostStatus>,
+    ) -> Result<DesktopTsnetHostStatus, String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.status_locked(
+            resource_dir,
+            triple,
+            state_dir,
+            p2p_config_path,
+            backend_addr,
+            iroh_status,
+        )
+        .await
+    }
+
     async fn start_locked(
         &self,
         resource_dir: Option<&Path>,
@@ -1067,7 +1088,7 @@ impl DesktopTsnetHostManager {
             return Err(detail);
         }
 
-        self.status(
+        self.status_locked(
             resource_dir,
             triple,
             state_dir,
@@ -1151,7 +1172,7 @@ impl DesktopTsnetHostManager {
                 }
             }
         }
-        self.status(
+        self.status_locked(
             resource_dir,
             triple,
             state_dir,
@@ -1173,24 +1194,42 @@ impl DesktopTsnetHostManager {
     ) -> Result<DesktopTsnetHostStatus, String> {
         let _lifecycle = self.lifecycle.lock().await;
         let active_ctrl = {
-            let guard = self.inner.lock().await;
-            guard
-                .as_ref()
-                .map(|p| (p.control_addr, p.control_secret.clone()))
+            let mut guard = self.inner.lock().await;
+            if let Some(proc_ref) = guard.as_mut() {
+                if proc_ref.child.try_wait().ok().flatten().is_none() {
+                    Some((proc_ref.control_addr, proc_ref.control_secret.clone()))
+                } else {
+                    *guard = None;
+                    None
+                }
+            } else {
+                None
+            }
         };
+        let mut logged_out_via_control = false;
         if let Some((ctrl_addr, ctrl_secret)) = active_ctrl {
-            let _ = local_control_request(
+            if let Ok((status_code, _)) = local_control_request(
                 ctrl_addr,
                 &ctrl_secret,
                 "POST",
                 "/control/logout",
                 Some("{}"),
             )
-            .await;
-        } else {
-            let _ = std::fs::remove_dir_all(state_dir.join("tailscale-state"));
+            .await
+            {
+                logged_out_via_control = (200..300).contains(&status_code);
+            }
         }
-        self.status(
+        if !logged_out_via_control {
+            self.shutdown_locked().await;
+            let ts_state_dir = state_dir.join("tailscale-state");
+            if let Err(err) = std::fs::remove_dir_all(&ts_state_dir) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("清理本地 Tailscale 登录凭证失败：{err}"));
+                }
+            }
+        }
+        self.status_locked(
             resource_dir,
             triple,
             state_dir,
@@ -1213,6 +1252,37 @@ impl DesktopTsnetHostManager {
         p2p_manager: &p2p_host::DesktopP2pHostManager,
     ) -> Result<DesktopTsnetHostStatus, String> {
         let _lifecycle = self.lifecycle.lock().await;
+        // Observe live running state BEFORE rotating the on-disk token.
+        let active_ctrl = {
+            let mut guard = self.inner.lock().await;
+            if let Some(proc_ref) = guard.as_mut() {
+                if proc_ref.child.try_wait().ok().flatten().is_none() {
+                    Some((proc_ref.control_addr, proc_ref.control_secret.clone()))
+                } else {
+                    *guard = None;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let was_running_tsnet = if let Some((ctrl_addr, ctrl_secret)) = active_ctrl {
+            local_control_request(ctrl_addr, &ctrl_secret, "GET", "/control/status", None)
+                .await
+                .ok()
+                .and_then(|(code, body)| {
+                    if (200..300).contains(&code) {
+                        serde_json::from_str::<SidecarHostStatus>(&body).ok()
+                    } else {
+                        None
+                    }
+                })
+                .map(|st| st.running)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
         // Rotate iroh's persisted config & live host if running.
         let iroh_after = p2p_manager.rotate_token(p2p_config_path, backend_addr).await?;
         let mut p2p_cfg = load_or_create_config(p2p_config_path)?;
@@ -1223,24 +1293,6 @@ impl DesktopTsnetHostManager {
         let (shared_token, _) = effective_token_for(&p2p_cfg);
         let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");
         sync_shared_token_to_tsnet_config(&tsnet_cfg_path, &shared_token);
-
-        // Copy control handle without holding `inner` across network I/O.
-        let active_ctrl = {
-            let guard = self.inner.lock().await;
-            guard
-                .as_ref()
-                .map(|p| (p.control_addr, p.control_secret.clone()))
-        };
-        let was_running_tsnet = if let Some((ctrl_addr, ctrl_secret)) = active_ctrl {
-            local_control_request(ctrl_addr, &ctrl_secret, "GET", "/control/status", None)
-                .await
-                .ok()
-                .and_then(|(_, body)| serde_json::from_str::<SidecarHostStatus>(&body).ok())
-                .map(|st| st.running)
-                .unwrap_or(false)
-        } else {
-            false
-        };
 
         self.shutdown_locked().await;
         if was_running_tsnet {
@@ -1257,7 +1309,7 @@ impl DesktopTsnetHostManager {
                 .await;
         }
 
-        self.status(
+        self.status_locked(
             resource_dir,
             triple,
             state_dir,

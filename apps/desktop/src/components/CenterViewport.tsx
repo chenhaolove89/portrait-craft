@@ -241,7 +241,8 @@ export function CenterViewport({
   const [paneSize, setPaneSize] = useState<ViewportSize>({ width: 900, height: 640 });
   const [pixelReadout, setPixelReadout] = useState<PixelReadout | null>(null);
   const [clippingStats, setClippingStats] = useState<ClippingStats | null>(null);
-  const [softProofStats, setSoftProofStats] = useState<SoftProofStats | null>(null);
+  const [fullSoftProofStats, setFullSoftProofStats] = useState<SoftProofStats | null>(null);
+  const [roiSoftProofStats, setRoiSoftProofStats] = useState<SoftProofStats | null>(null);
   const [roiSoftProofReady, setRoiSoftProofReady] = useState(false);
   const [sampleVersion, setSampleVersion] = useState(0);
   const [gpuLiveActive, setGpuLiveActive] = useState(false);
@@ -434,7 +435,7 @@ export function CenterViewport({
     setSampleVersion((v) => v + 1);
     if (!inspectedSrc || typeof document === "undefined") {
       setClippingStats(null);
-      setSoftProofStats(null);
+      setFullSoftProofStats(null);
       return;
     }
     let cancelled = false;
@@ -447,7 +448,7 @@ export function CenterViewport({
       if (nw <= 0 || nh <= 0) {
         sampleImageDataRef.current = null;
         setClippingStats(null);
-        setSoftProofStats(null);
+        setFullSoftProofStats(null);
         setSampleVersion((v) => v + 1);
         return;
       }
@@ -463,7 +464,7 @@ export function CenterViewport({
       if (!ctx) {
         sampleImageDataRef.current = null;
         setClippingStats(null);
-        setSoftProofStats(null);
+        setFullSoftProofStats(null);
         setSampleVersion((v) => v + 1);
         return;
       }
@@ -474,7 +475,7 @@ export function CenterViewport({
       } catch {
         sampleImageDataRef.current = null;
         setClippingStats(null);
-        setSoftProofStats(null);
+        setFullSoftProofStats(null);
         setSampleVersion((v) => v + 1);
       }
     };
@@ -482,7 +483,7 @@ export function CenterViewport({
       if (!cancelled) {
         sampleImageDataRef.current = null;
         setClippingStats(null);
-        setSoftProofStats(null);
+        setFullSoftProofStats(null);
         setSampleVersion((v) => v + 1);
       }
     };
@@ -562,6 +563,11 @@ export function CenterViewport({
     !showingBefore,
   );
   const roiSoftProofSrc = useRoiSoftProof ? (editPreview?.after ?? null) : null;
+  const softProofStats = softProofActive
+    ? (useRoiSoftProof && roiSoftProofReady
+        ? (roiSoftProofStats ?? fullSoftProofStats)
+        : fullSoftProofStats)
+    : null;
 
   // Paint full-frame ICC Soft Proofing simulation and/or Out-of-Gamut fluorescent warning canvas.
   useEffect(() => {
@@ -571,7 +577,7 @@ export function CenterViewport({
         const ctx = overlay.getContext("2d");
         ctx?.clearRect(0, 0, overlay.width, overlay.height);
       }
-      if (!softProofActive) setSoftProofStats(null);
+      if (!softProofActive) setFullSoftProofStats(null);
       return;
     }
 
@@ -579,7 +585,7 @@ export function CenterViewport({
     if (!srcData) {
       const ctx = overlay.getContext("2d");
       ctx?.clearRect(0, 0, overlay.width, overlay.height);
-      setSoftProofStats(null);
+      setFullSoftProofStats(null);
       return;
     }
     overlay.width = srcData.width;
@@ -592,12 +598,13 @@ export function CenterViewport({
       gamutWarning,
     });
     ctx.putImageData(out, 0, 0);
-    setSoftProofStats(stats);
+    setFullSoftProofStats(stats);
   }, [effectiveView, gamutWarning, sampleVersion, softProofActive, softProofMode, splitting, useRoiSoftProof]);
 
   // Paint optional high-resolution ROI ICC Soft Proofing overlay on top of the full-frame canvas.
   useEffect(() => {
     setRoiSoftProofReady(false);
+    setRoiSoftProofStats(null);
     const target = roiSoftProofCanvasRef.current;
     if (target) {
       const tctx = target.getContext("2d");
@@ -616,7 +623,11 @@ export function CenterViewport({
       if (!canvas) return;
       const nw = img.naturalWidth;
       const nh = img.naturalHeight;
-      if (nw <= 0 || nh <= 0) return;
+      if (nw <= 0 || nh <= 0) {
+        setRoiSoftProofReady(false);
+        setRoiSoftProofStats(null);
+        return;
+      }
       const maxDim = 1600;
       const scale = Math.min(1, maxDim / Math.max(nw, nh));
       const sw = Math.max(1, Math.round(nw * scale));
@@ -625,14 +636,22 @@ export function CenterViewport({
       scratch.width = sw;
       scratch.height = sh;
       const sctx = scratch.getContext("2d", { willReadFrequently: true });
-      if (!sctx) return;
+      if (!sctx) {
+        setRoiSoftProofReady(false);
+        setRoiSoftProofStats(null);
+        return;
+      }
       sctx.drawImage(img, 0, 0, sw, sh);
       try {
         const roiData = sctx.getImageData(0, 0, sw, sh);
         canvas.width = sw;
         canvas.height = sh;
         const cctx = canvas.getContext("2d");
-        if (!cctx) return;
+        if (!cctx) {
+          setRoiSoftProofReady(false);
+          setRoiSoftProofStats(null);
+          return;
+        }
         const out = cctx.createImageData(sw, sh);
         const stats = renderSoftProofPixels(roiData.data, out.data, {
           mode: softProofMode,
@@ -640,13 +659,17 @@ export function CenterViewport({
         });
         cctx.putImageData(out, 0, 0);
         setRoiSoftProofReady(true);
-        setSoftProofStats(stats);
+        setRoiSoftProofStats(stats);
       } catch {
         setRoiSoftProofReady(false);
+        setRoiSoftProofStats(null);
       }
     };
     img.onerror = () => {
-      if (!cancelled) setRoiSoftProofReady(false);
+      if (!cancelled) {
+        setRoiSoftProofReady(false);
+        setRoiSoftProofStats(null);
+      }
     };
     img.src = roiSoftProofSrc;
     return () => {
