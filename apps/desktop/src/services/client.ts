@@ -1599,11 +1599,26 @@ export function downloadAIModel(modelId: string, force = false): Promise<Downloa
 export function installRecommendedPack(
   tier?: HardwareTier,
   commercialOnly?: boolean,
+  options?: { includeHeavyGenerative?: boolean },
 ): Promise<{ tasks: DownloadProgress[] }> {
   const body: Record<string, unknown> = {};
   if (tier) body.tier = tier;
   if (commercialOnly !== undefined) body.commercial_only = commercialOnly;
+  if (options?.includeHeavyGenerative !== undefined) {
+    body.include_heavy_generative = options.includeHeavyGenerative;
+  }
   return requestJson<{ tasks: DownloadProgress[] }>("/api/models/install-recommended", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function cancelAIModelDownloads(
+  modelId?: string,
+): Promise<{ cancelled: string[]; tasks: DownloadProgress[] }> {
+  const body: Record<string, unknown> = {};
+  if (modelId) body.model_id = modelId;
+  return requestJson<{ cancelled: string[]; tasks: DownloadProgress[] }>("/api/models/cancel", {
     method: "POST",
     body: JSON.stringify(body),
   });

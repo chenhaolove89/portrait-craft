@@ -270,6 +270,13 @@ class InstallRecommendedPackRequest(BaseModel):
 
     tier: HardwareTier | None = None
     commercial_only: bool | None = None
+    include_heavy_generative: bool = False
+
+
+class CancelDownloadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str | None = Field(default=None, min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
 
 
 class UnloadModelRequest(BaseModel):
@@ -1346,9 +1353,29 @@ def create_app(
             tasks = deps.local_compute.model_manager.install_recommended_pack(
                 payload.tier if payload else None,
                 commercial_only=payload.commercial_only if payload else None,
+                include_heavy_generative=payload.include_heavy_generative if payload else False,
                 on_installed=deps.pipeline.clear_preview_cache,
             )
             return {"tasks": [item.model_dump(mode="json") for item in tasks]}
+        except ModelSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/models/cancel")
+    @api.post("/api/models/cancel")
+    async def cancel_ai_model_downloads(
+        payload: CancelDownloadRequest | None = None,
+    ) -> dict[str, Any]:
+        mgr = deps.local_compute.model_manager
+        try:
+            if payload and payload.model_id:
+                res = mgr.cancel_download(payload.model_id)
+                tasks = [res] if res is not None else []
+            else:
+                tasks = mgr.cancel_all_downloads()
+            return {
+                "cancelled": [item.model_id for item in tasks if item.status == "cancelled"],
+                "tasks": [item.model_dump(mode="json") for item in tasks],
+            }
         except ModelSecurityError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

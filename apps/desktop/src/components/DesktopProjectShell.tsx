@@ -2,11 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import App from "../App";
 import {
+  cancelAIModelDownloads,
+  fetchAIModels,
   fetchPresetsV2,
   getNativeBackendStatus,
   inspectPaths,
+  installRecommendedPack,
+  updateAccelerationConfig,
   waitForNativeBackendReady,
 } from "../services/client";
+import { resolveRecommendedPackStats } from "../services/aiModelStatus";
 import { FALLBACK_PRESETS_V2 } from "../services/fallbackPresetsV2";
 import {
   fetchMobileP2pStatus,
@@ -32,7 +37,12 @@ import { recipeForNewPhoto } from "../services/workflowPipeline";
 import { WorkspaceWriter } from "../services/workspaceWriter";
 import type { CullingState } from "../services/culling";
 import type { PersistedWorkspace } from "../services/workspace";
-import type { PresetV2 } from "../types/api";
+import type {
+  AccelerationStatus,
+  AIModelSpec,
+  DownloadMirrorMode,
+  PresetV2,
+} from "../types/api";
 import type {
   ProjectCreateRequest,
   ProjectRelinkRequest,
@@ -45,6 +55,7 @@ import type {
 import { AIModelCenterDialog } from "./AIModelCenterDialog";
 import { AppSettingsDialog } from "./AppSettingsDialog";
 import { CreateProjectDialog, type CreateProjectSeed } from "./CreateProjectDialog";
+import { FirstRunModelSetupDialog } from "./FirstRunModelSetupDialog";
 import { MobileP2pDialog } from "./MobileP2pDialog";
 import { ProjectHubView } from "./ProjectHubView";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
@@ -88,6 +99,13 @@ export function DesktopProjectShell({
   const [mobileP2pActive, setMobileP2pActive] = useState(false);
   const [aiToolboxOpen, setAiToolboxOpen] = useState(false);
   const [hubSettingsOpen, setHubSettingsOpen] = useState(false);
+  const [aiModels, setAiModels] = useState<AIModelSpec[]>([]);
+  const [aiAcceleration, setAiAcceleration] = useState<AccelerationStatus | null>(null);
+  const [modelSetupOpen, setModelSetupOpen] = useState(false);
+  const [modelSetupBusy, setModelSetupBusy] = useState(false);
+  const [modelSetupError, setModelSetupError] = useState<string | null>(null);
+  const [selectedMirror, setSelectedMirror] = useState<DownloadMirrorMode>("auto");
+  const modelInitCheckedRef = useRef(false);
   const dropInProgress = useRef(false);
 
   const saveTimerRef = useRef<number | null>(null);
@@ -129,6 +147,45 @@ export function DesktopProjectShell({
         setMobileP2pActive(tsOn || irohOn);
       })
       .catch(() => {});
+  }, []);
+
+  const refreshAiModelsState = useCallback(async (isInitialCheck = false) => {
+    try {
+      const res = await fetchAIModels();
+      setAiModels(res.models);
+      setAiAcceleration(res.acceleration);
+      const effectiveTier = res.acceleration.hardware.effective_tier;
+      const pack = resolveRecommendedPackStats(res.models, effectiveTier);
+      if (isInitialCheck && !modelInitCheckedRef.current) {
+        modelInitCheckedRef.current = true;
+        const currentPrefs = loadProjectHubPreferences();
+        const configuredMirror: DownloadMirrorMode =
+          res.acceleration.runtime_config.download_mirror ?? "auto";
+        const isZhLocale =
+          typeof navigator !== "undefined" &&
+          typeof navigator.language === "string" &&
+          navigator.language.toLowerCase().startsWith("zh");
+        setSelectedMirror(
+          configuredMirror === "auto" && isZhLocale && !currentPrefs.modelSetupPromptHandled
+            ? "hf_mirror"
+            : configuredMirror,
+        );
+        if (pack.allInstalled) {
+          if (!currentPrefs.modelSetupPromptHandled) {
+            setPrefs(saveProjectHubPreferences({ modelSetupPromptHandled: true }));
+          }
+        } else if (
+          !currentPrefs.modelSetupPromptHandled &&
+          pack.pendingModels.length > 0 &&
+          pack.activeCount === 0
+        ) {
+          setModelSetupOpen(true);
+        }
+      }
+      return res;
+    } catch {
+      return null;
+    }
   }, []);
 
   useEffect(() => {
@@ -345,10 +402,135 @@ export function DesktopProjectShell({
         const match = effectiveList.find((p) => p.project_id === currentPrefs.lastProjectId);
         if (match) {
           await openProjectByRecord(match);
+          return;
         }
       }
+      void refreshAiModelsState(true);
     })();
-  }, [legacyWorkspace, legacyWorkspaceError, loadMobileP2pStatus, loadPresetsV2, openProjectByRecord, refreshProjects]);
+  }, [
+    legacyWorkspace,
+    legacyWorkspaceError,
+    loadMobileP2pStatus,
+    loadPresetsV2,
+    openProjectByRecord,
+    refreshAiModelsState,
+    refreshProjects,
+  ]);
+
+  const modelPackStats = useMemo(
+    () =>
+      resolveRecommendedPackStats(
+        aiModels,
+        aiAcceleration?.hardware.effective_tier,
+      ),
+    [aiModels, aiAcceleration?.hardware.effective_tier],
+  );
+
+  // Poll model download progress while setup dialog is open or downloads run in background on Hub.
+  useEffect(() => {
+    if (activeSession || quickDraftMode.open || engineStarting) return;
+    if (!modelSetupOpen && modelPackStats.activeCount === 0) return;
+    const timer = window.setInterval(() => {
+      void refreshAiModelsState(false);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [
+    activeSession,
+    engineStarting,
+    modelPackStats.activeCount,
+    modelSetupOpen,
+    quickDraftMode.open,
+    refreshAiModelsState,
+  ]);
+
+  const handleChangeSetupMirror = useCallback(
+    async (mirror: DownloadMirrorMode) => {
+      setSelectedMirror(mirror);
+      setModelSetupError(null);
+      if (modelPackStats.activeCount > 0) {
+        try {
+          const nextAcc = await updateAccelerationConfig({ download_mirror: mirror });
+          setAiAcceleration(nextAcc);
+        } catch (err) {
+          setModelSetupError(err instanceof Error ? err.message : "切换下载线路失败");
+        }
+      }
+    },
+    [modelPackStats.activeCount],
+  );
+
+  const handleStartRecommendedDownload = useCallback(
+    async (overrideMirror?: DownloadMirrorMode) => {
+      setModelSetupBusy(true);
+      setModelSetupError(null);
+      try {
+        const targetMirror = overrideMirror ?? selectedMirror;
+        if (overrideMirror) {
+          setSelectedMirror(overrideMirror);
+        }
+        if (
+          aiAcceleration &&
+          targetMirror !== aiAcceleration.runtime_config.download_mirror
+        ) {
+          const nextAcc = await updateAccelerationConfig({
+            download_mirror: targetMirror,
+          });
+          setAiAcceleration(nextAcc);
+        }
+        await installRecommendedPack(
+          aiAcceleration?.hardware.effective_tier,
+          undefined,
+          { includeHeavyGenerative: false },
+        );
+        setPrefs(saveProjectHubPreferences({ modelSetupPromptHandled: true }));
+        await refreshAiModelsState(false);
+      } catch (err) {
+        setModelSetupError(
+          err instanceof Error ? err.message : "启动模型下载失败，请稍后重试",
+        );
+      } finally {
+        setModelSetupBusy(false);
+      }
+    },
+    [aiAcceleration, refreshAiModelsState, selectedMirror],
+  );
+
+  const handlePauseRecommendedDownload = useCallback(async () => {
+    setModelSetupBusy(true);
+    setModelSetupError(null);
+    try {
+      await cancelAIModelDownloads();
+      await refreshAiModelsState(false);
+    } catch (err) {
+      setModelSetupError(err instanceof Error ? err.message : "暂停下载失败");
+    } finally {
+      setModelSetupBusy(false);
+    }
+  }, [refreshAiModelsState]);
+
+  const handleSkipModelSetup = useCallback(() => {
+    setPrefs(saveProjectHubPreferences({ modelSetupPromptHandled: true }));
+    setModelSetupError(null);
+    setModelSetupOpen(false);
+  }, []);
+
+  const handleContinueModelSetupInBackground = useCallback(() => {
+    setPrefs(saveProjectHubPreferences({ modelSetupPromptHandled: true }));
+    setModelSetupError(null);
+    setModelSetupOpen(false);
+  }, []);
+
+  const handleCompleteModelSetup = useCallback(() => {
+    setPrefs(saveProjectHubPreferences({ modelSetupPromptHandled: true }));
+    setModelSetupError(null);
+    setModelSetupOpen(false);
+  }, []);
+
+  const handleOpenModelSetup = useCallback(() => {
+    setModelSetupError(null);
+    void refreshAiModelsState(false);
+    setModelSetupOpen(true);
+  }, [refreshAiModelsState]);
 
   // Periodically refresh hub every 6s while visible so newly created mobile projects appear live.
   useEffect(() => {
@@ -451,7 +633,8 @@ export function DesktopProjectShell({
     setActiveSession(null);
     setQuickDraftMode({ open: false });
     void refreshProjects(true);
-  }, [flushPendingWorkspaceSave, refreshProjects]);
+    void refreshAiModelsState(false);
+  }, [flushPendingWorkspaceSave, refreshAiModelsState, refreshProjects]);
 
   const handleOpenCreate = useCallback((seed?: CreateProjectSeed | null) => {
     setCreateSeed(seed ?? null);
@@ -599,10 +782,23 @@ export function DesktopProjectShell({
         onDeleteProject={handleDeleteProject}
         onOpenMobileP2p={() => setMobileP2pOpen(true)}
         onOpenAiToolbox={() => setAiToolboxOpen(true)}
+        onOpenModelSetup={handleOpenModelSetup}
         onOpenAppSettings={() => setHubSettingsOpen(true)}
         onOpenAiAssistant={handleOpenAiAssistant}
         onQuickDropImport={handleQuickDropImport}
         onOpenQuickDraft={() => setQuickDraftMode({ open: true })}
+        modelPackProgress={
+          aiModels.length > 0
+            ? {
+                activeCount: modelPackStats.activeCount,
+                failedCount: modelPackStats.failedModels.length,
+                overallProgress: modelPackStats.overallProgress,
+                installedCount: modelPackStats.installedModels.length,
+                totalCount: modelPackStats.models.length,
+                speedBytesPerSec: modelPackStats.totalSpeedBytesPerSec,
+              }
+            : null
+        }
       />
 
       <CreateProjectDialog
@@ -635,7 +831,32 @@ export function DesktopProjectShell({
       <AIModelCenterDialog
         open={aiToolboxOpen}
         engineStarting={engineStarting}
+        acceleration={aiAcceleration}
+        onAccelerationChange={setAiAcceleration}
+        onModelsSync={setAiModels}
         onClose={() => setAiToolboxOpen(false)}
+      />
+
+      <FirstRunModelSetupDialog
+        open={modelSetupOpen}
+        models={aiModels}
+        acceleration={aiAcceleration}
+        selectedMirror={selectedMirror}
+        busy={modelSetupBusy}
+        error={modelSetupError}
+        onChangeMirror={(mirror) => void handleChangeSetupMirror(mirror)}
+        onStartDownload={() => void handleStartRecommendedDownload()}
+        onPauseDownload={() => void handlePauseRecommendedDownload()}
+        onRetryFailed={(switchToMirror) =>
+          void handleStartRecommendedDownload(switchToMirror ? "hf_mirror" : undefined)
+        }
+        onContinueInBackground={handleContinueModelSetupInBackground}
+        onSkip={handleSkipModelSetup}
+        onCompleteClose={handleCompleteModelSetup}
+        onOpenModelCenter={() => {
+          setModelSetupOpen(false);
+          setAiToolboxOpen(true);
+        }}
       />
 
       <AppSettingsDialog

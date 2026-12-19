@@ -1457,6 +1457,8 @@ export interface AccelerationStatus {
   hardware: HardwareSnapshot;
   runtime_config: RuntimeAccelerationConfig;
   models_dir: string;
+  disk_free_bytes?: number | null;
+  disk_total_bytes?: number | null;
   slots: Record<CapabilitySlot, SlotStatus>;
   pool: PoolStats;
   compliance?: ComplianceAudit;

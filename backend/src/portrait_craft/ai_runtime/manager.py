@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -1532,6 +1533,21 @@ class ModelManager:
             with self._download_lock:
                 self._downloads[model_id] = done
             return done
+        except asyncio.CancelledError:
+            partial_bytes = _read_part_progress(part_path)
+            cancelled = DownloadProgress(
+                model_id=model_id,
+                status="cancelled",
+                downloaded_bytes=partial_bytes,
+                total_bytes=total_expected,
+                progress=round(min(0.99, partial_bytes / max(1, total_expected)), 4),
+                speed_bytes_per_sec=0.0,
+                eta_seconds=None,
+                error=None,
+            )
+            with self._download_lock:
+                self._downloads[model_id] = cancelled
+            raise
         except Exception as exc:
             partial_bytes = _read_part_progress(part_path)
             failed = DownloadProgress(
@@ -1594,16 +1610,101 @@ class ModelManager:
             sem = self._get_download_semaphore()
 
             async def _runner() -> None:
-                with contextlib.suppress(Exception):
+                try:
                     # Limit concurrent streams so smaller weights finish quickly and become active right away.
                     async with sem:
                         # Error state is already recorded on self._downloads[model_id]
                         await self.download_model(model_id, force=force)
                         if on_installed is not None:
                             on_installed()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return
 
             self._download_tasks[model_id] = asyncio.create_task(_runner())
             return initial
+
+    def _mark_download_cancelled(self, model_id: str) -> DownloadProgress:
+        spec = self.catalog.get(model_id)
+        existing = self._downloads.get(model_id)
+        total_expected = (
+            spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
+            if spec is not None
+            else (existing.total_bytes if existing is not None else 0)
+        )
+        partial_bytes = existing.downloaded_bytes if existing is not None else 0
+        if spec is not None:
+            part_path = self.resolve_model_path(spec).with_suffix(
+                self.resolve_model_path(spec).suffix + ".part"
+            )
+            partial_bytes = max(partial_bytes, _read_part_progress(part_path))
+        cancelled = DownloadProgress(
+            model_id=model_id,
+            status="cancelled",
+            downloaded_bytes=partial_bytes,
+            total_bytes=total_expected,
+            progress=round(min(0.99, partial_bytes / max(1, total_expected)), 4)
+            if total_expected > 0
+            else 0.0,
+            speed_bytes_per_sec=0.0,
+            eta_seconds=None,
+            error=None,
+        )
+        self._downloads[model_id] = cancelled
+        return cancelled
+
+    def cancel_download(self, model_id: str) -> DownloadProgress | None:
+        """Cancel a queued or active download while preserving `.part` files for resume."""
+        self._validate_model_id(model_id)
+        with self._download_lock:
+            task = self._download_tasks.pop(model_id, None)
+            existing = self._downloads.get(model_id)
+            active_task = task is not None and not task.done()
+            active_state = existing is not None and existing.status in (
+                "queued",
+                "downloading",
+                "verifying",
+            )
+            if not active_task and not active_state:
+                return existing
+            if task is not None and not task.done():
+                task.cancel()
+            return self._mark_download_cancelled(model_id)
+
+    def cancel_all_downloads(self) -> list[DownloadProgress]:
+        """Cancel every queued or active download task while keeping partial files for resume."""
+        cancelled: list[DownloadProgress] = []
+        with self._download_lock:
+            target_ids: set[str] = {
+                mid for mid, task in self._download_tasks.items() if not task.done()
+            }
+            target_ids.update(
+                mid
+                for mid, prog in self._downloads.items()
+                if prog.status in ("queued", "downloading", "verifying")
+            )
+            for mid in sorted(target_ids):
+                task = self._download_tasks.pop(mid, None)
+                if task is not None and not task.done():
+                    task.cancel()
+                cancelled.append(self._mark_download_cancelled(mid))
+        return cancelled
+
+    def disk_space_info(self) -> dict[str, int | None]:
+        """Return total and free bytes on the filesystem hosting `models_dir`."""
+        try:
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            usage = shutil.disk_usage(self.models_dir)
+            return {
+                "disk_total_bytes": int(usage.total),
+                "disk_free_bytes": int(usage.free),
+            }
+        except OSError:
+            return {
+                "disk_total_bytes": None,
+                "disk_free_bytes": None,
+            }
 
     def install_recommended_pack(
         self,
@@ -1611,9 +1712,14 @@ class ModelManager:
         *,
         commercial_only: bool | None = None,
         include_cloud_slots: bool = False,
+        include_heavy_generative: bool = False,
         on_installed: Callable[[], None] | None = None,
     ) -> list[DownloadProgress]:
-        """Queue downloads for all uninstalled models recommended for the target tier."""
+        """Queue downloads for all uninstalled models recommended for the target tier.
+
+        By default excludes `cloud_slot` (unless cloud tier / `include_cloud_slots`) and
+        multi-GB `sdcpp_gguf` generative models (unless `include_heavy_generative=True`).
+        """
         if self._strict_commercial_edition and commercial_only is False:
             raise ModelSecurityError(
                 "Commercial edition locks commercial_only=True; cannot install non-commercial pack."
@@ -1636,6 +1742,8 @@ class ModelManager:
             if spec is None:
                 continue
             if spec.runtime == "cloud_slot" and not allow_cloud_runtime:
+                continue
+            if spec.runtime == "sdcpp_gguf" and not include_heavy_generative:
                 continue
             if self.is_installed(model_id):
                 queued.append(
@@ -1694,10 +1802,13 @@ class ModelManager:
 
     def acceleration_status(self) -> dict[str, Any]:
         snap = self.snapshot
+        disk = self.disk_space_info()
         return {
             "hardware": snap.model_dump(mode="json"),
             "runtime_config": self._config.model_dump(mode="json"),
             "models_dir": str(self.models_dir),
+            "disk_free_bytes": disk["disk_free_bytes"],
+            "disk_total_bytes": disk["disk_total_bytes"],
             "slots": self.active_slot_states(),
             "pool": self.pool.status().model_dump(mode="json"),
             "map_cache": self.map_cache.stats(),

@@ -163,10 +163,19 @@ export interface ProjectHubViewProps {
   onDeleteProject: (project: ProjectSummary) => Promise<void>;
   onOpenMobileP2p: () => void;
   onOpenAiToolbox?: () => void;
+  onOpenModelSetup?: () => void;
   onOpenAppSettings?: () => void;
   onOpenAiAssistant?: () => void;
   onQuickDropImport?: (paths: string[]) => Promise<void>;
   onOpenQuickDraft?: () => void;
+  modelPackProgress?: {
+    activeCount: number;
+    failedCount: number;
+    overallProgress: number;
+    installedCount: number;
+    totalCount: number;
+    speedBytesPerSec: number;
+  } | null;
 }
 
 function formatUpdatedTimestamp(iso: string): string {
@@ -227,10 +236,12 @@ export function ProjectHubView({
   onDeleteProject,
   onOpenMobileP2p,
   onOpenAiToolbox,
+  onOpenModelSetup,
   onOpenAppSettings,
   onOpenAiAssistant,
   onQuickDropImport,
   onOpenQuickDraft,
+  modelPackProgress = null,
 }: ProjectHubViewProps) {
   const [sidebarSection, setSidebarSection] = useState<HubSidebarSection>("home");
   const [statusFilter, setStatusFilter] = useState<"all" | ProjectStatus>("all");
@@ -539,6 +550,34 @@ export function ProjectHubView({
           </div>
 
           <div className="hub-topbar-right">
+            {modelPackProgress && modelPackProgress.activeCount > 0 && (
+              <button
+                type="button"
+                className="hub-model-progress-pill tnum"
+                onClick={onOpenModelSetup ?? onOpenAiToolbox}
+                title={`AI 模型后台下载中（已就绪 ${modelPackProgress.installedCount}/${modelPackProgress.totalCount} 项），点击查看进度或暂停`}
+                aria-label={`AI 模型下载进度 ${Math.round(modelPackProgress.overallProgress * 100)}%`}
+              >
+                <Loader2 size={12} className="spin" aria-hidden="true" />
+                <span>AI {Math.round(modelPackProgress.overallProgress * 100)}%</span>
+                <span className="hub-model-progress-bar" aria-hidden="true">
+                  <span style={{ width: `${Math.max(4, Math.round(modelPackProgress.overallProgress * 100))}%` }} />
+                </span>
+              </button>
+            )}
+
+            {modelPackProgress && modelPackProgress.activeCount === 0 && modelPackProgress.failedCount > 0 && (
+              <button
+                type="button"
+                className="hub-model-progress-pill is-failed"
+                onClick={onOpenModelSetup ?? onOpenAiToolbox}
+                title={`有 ${modelPackProgress.failedCount} 个 AI 模型下载中断，点击重试`}
+                aria-label={`AI 模型有 ${modelPackProgress.failedCount} 项下载中断，点击重试`}
+              >
+                <span>AI 下载中断</span>
+              </button>
+            )}
+
             <button
               type="button"
               className={`hub-icon-btn ${mobileP2pActive ? "is-online" : ""}`}
