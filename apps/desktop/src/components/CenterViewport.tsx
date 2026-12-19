@@ -245,12 +245,14 @@ export function CenterViewport({
   const [roiSoftProofStats, setRoiSoftProofStats] = useState<SoftProofStats | null>(null);
   const [roiSoftProofReady, setRoiSoftProofReady] = useState(false);
   const [sampleVersion, setSampleVersion] = useState(0);
+  const [beforeSampleVersion, setBeforeSampleVersion] = useState(0);
   const [gpuLiveActive, setGpuLiveActive] = useState(false);
 
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleImageDataRef = useRef<ImageData | null>(null);
   const beforeSampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const beforeSampleImageDataRef = useRef<ImageData | null>(null);
+  const hoverNormRef = useRef<[number, number] | null>(null);
   const clippingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const softProofCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const roiSoftProofCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -292,6 +294,8 @@ export function CenterViewport({
     setWipePercent(50);
     setPan({ x: 0, y: 0 });
     lastRoiRequestKey.current = "";
+    hoverNormRef.current = null;
+    setPixelReadout(null);
   }, [sourcePath]);
 
   useEffect(() => {
@@ -496,6 +500,7 @@ export function CenterViewport({
   // Keep a lightweight offscreen sample of the before image while split-curtain is active so hover RGB/Lab matches each side.
   useEffect(() => {
     beforeSampleImageDataRef.current = null;
+    setBeforeSampleVersion((v) => v + 1);
     if (!splitting || !baseBeforeSrc || typeof document === "undefined") return;
     let cancelled = false;
     const img = new Image();
@@ -504,7 +509,11 @@ export function CenterViewport({
       if (cancelled) return;
       const nw = img.naturalWidth;
       const nh = img.naturalHeight;
-      if (nw <= 0 || nh <= 0) return;
+      if (nw <= 0 || nh <= 0) {
+        beforeSampleImageDataRef.current = null;
+        setBeforeSampleVersion((v) => v + 1);
+        return;
+      }
       const maxDim = 960;
       const scale = Math.min(1, maxDim / Math.max(nw, nh));
       const sw = Math.max(1, Math.round(nw * scale));
@@ -514,16 +523,24 @@ export function CenterViewport({
       canvas.width = sw;
       canvas.height = sh;
       const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) return;
+      if (!ctx) {
+        beforeSampleImageDataRef.current = null;
+        setBeforeSampleVersion((v) => v + 1);
+        return;
+      }
       ctx.drawImage(img, 0, 0, sw, sh);
       try {
         beforeSampleImageDataRef.current = ctx.getImageData(0, 0, sw, sh);
       } catch {
         beforeSampleImageDataRef.current = null;
       }
+      setBeforeSampleVersion((v) => v + 1);
     };
     img.onerror = () => {
-      if (!cancelled) beforeSampleImageDataRef.current = null;
+      if (!cancelled) {
+        beforeSampleImageDataRef.current = null;
+        setBeforeSampleVersion((v) => v + 1);
+      }
     };
     img.src = baseBeforeSrc;
     return () => {
@@ -702,12 +719,24 @@ export function CenterViewport({
     const nx = (event.clientX - rect.left) / rect.width;
     const ny = (event.clientY - rect.top) / rect.height;
     if (nx < 0 || nx > 1 || ny < 0 || ny > 1) {
+      hoverNormRef.current = null;
       setPixelReadout(null);
       return;
     }
+    hoverNormRef.current = [nx, ny];
     const useBeforeSide = splitting && nx * 100 < wipePercent;
     setPixelReadout(samplePixelAtNormalized(nx, ny, useBeforeSide));
   }, [samplePixelAtNormalized, splitting, wipePercent]);
+
+  useEffect(() => {
+    const hovered = hoverNormRef.current;
+    if (!hovered || !sampleImageDataRef.current) {
+      setPixelReadout(null);
+      return;
+    }
+    const [nx, ny] = hovered;
+    setPixelReadout(samplePixelAtNormalized(nx, ny, splitting && nx * 100 < wipePercent));
+  }, [sampleVersion, beforeSampleVersion, splitting, wipePercent, samplePixelAtNormalized]);
 
   const assignReferencePath = useCallback((rawPath: string) => {
     const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1");
@@ -1494,7 +1523,10 @@ export function CenterViewport({
                 onPointerUp={handleSplitPointerUp}
                 onPointerCancel={handleSplitPointerUp}
                 onLostPointerCapture={(event) => endSplitDrag(event.pointerId)}
-                onPointerLeave={() => setPixelReadout(null)}
+                onPointerLeave={() => {
+                  hoverNormRef.current = null;
+                  setPixelReadout(null);
+                }}
               >
                 {renderLayerStack("after")}
                 {(softProofActive || clippingWarning) && (
@@ -1613,7 +1645,10 @@ export function CenterViewport({
                 className="preview-image-wrap viewport-canvas-stage"
                 style={stageTransformStyle}
                 onPointerMove={handleStageHoverMove}
-                onPointerLeave={() => setPixelReadout(null)}
+                onPointerLeave={() => {
+                  hoverNormRef.current = null;
+                  setPixelReadout(null);
+                }}
               >
                 {holdingBefore && <span className="viewer-image-label">原图对比 · 松开恢复精修</span>}
                 {renderLayerStack(showingBefore ? "before" : "after")}

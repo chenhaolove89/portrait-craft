@@ -5,6 +5,7 @@ import { FALLBACK_PRESETS } from "./fallbackPresets";
 import { enforceChildSafeOnRecipe } from "./presetStack";
 import { projectPathKey } from "./projectSnapshots";
 import { fromPreset, normalizeRecipe } from "./recipes";
+import { parseRecipeSyncBatch, type RecipeSyncBatch } from "./recipeSync";
 import { isHistoryEdited } from "./workflowPipeline";
 import type { ImageEditHistory, PersistedWorkspace } from "./workspace";
 import type { ComputeMode, FolderInspection, WorkbenchRecipe } from "../types/api";
@@ -276,6 +277,8 @@ export function projectWorkspaceToAppInitialState(
       ? ensureChildSafeIfStacked(coercePhotoRecipe(ws.active_recipe, fallback), selectedPhoto?.preset_stack)
       : fallback;
 
+  const lastSync = parseRecipeSyncBatch(ws.last_sync);
+
   return {
     workspace: {
       version: 1,
@@ -288,6 +291,7 @@ export function projectWorkspaceToAppInitialState(
       ...(useExplicitPaths ? { imported_paths: importedPaths } : {}),
       active_recipe: activeRecipe,
       histories,
+      ...(lastSync ? { last_sync: lastSync } : {}),
     },
     culling,
     offlinePaths: ws.offline_paths ?? [],
@@ -307,6 +311,7 @@ export function buildProjectWorkspaceUpdatePayload(params: {
   activeRecipe: WorkbenchRecipe;
   histories: Record<string, ImageEditHistory>;
   culling: CullingState;
+  lastSync?: RecipeSyncBatch | null;
   existingPhotos?: Record<string, ProjectWorkspacePhoto>;
 }): ProjectWorkspaceUpdateRequest {
   const photos: Record<string, ProjectWorkspacePhoto> = {};
@@ -383,5 +388,8 @@ export function buildProjectWorkspaceUpdatePayload(params: {
     imported_paths: params.importScope === "paths" ? params.importedPaths : null,
     active_recipe: params.activeRecipe as unknown as Record<string, unknown>,
     photos,
+    last_sync: params.lastSync
+      ? (params.lastSync as unknown as Record<string, unknown>)
+      : null,
   };
 }

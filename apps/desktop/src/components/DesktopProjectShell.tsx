@@ -416,6 +416,9 @@ export function DesktopProjectShell({
             imported_paths: legacyWorkspace.imported_paths,
             active_recipe: legacyWorkspace.active_recipe as unknown as Record<string, unknown>,
             photos,
+            last_sync: legacyWorkspace.last_sync
+              ? (legacyWorkspace.last_sync as unknown as Record<string, unknown>)
+              : null,
           });
           saveProjectHubPreferences({ legacyWorkspaceMigrated: true });
           const refreshed = await refreshProjects(true);

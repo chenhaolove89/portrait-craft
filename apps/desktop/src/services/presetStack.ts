@@ -864,9 +864,17 @@ export function materializeSlotIntoRecipe(
     const baseRelightPreset = baseRelight.preset ?? "none";
     const dPreset = deltas["a.relight.preset"];
     const dRelightStr = typeof deltas["a.relight.strength"] === "number" ? (deltas["a.relight.strength"] as number) : 0;
+    const dWarmth = typeof deltas["a.relight.warmth"] === "number" ? (deltas["a.relight.warmth"] as number) : 0;
+    const dShadowLift = typeof deltas["a.relight.shadow_lift"] === "number" ? (deltas["a.relight.shadow_lift"] as number) : 0;
+    const dAmbientDim = typeof deltas["a.relight.ambient_dim"] === "number" ? (deltas["a.relight.ambient_dim"] as number) : 0;
+    const hasManualRelightEffect =
+      dRelightStr > EPSILON ||
+      Math.abs(dWarmth) > EPSILON ||
+      dShadowLift > EPSILON ||
+      dAmbientDim > EPSILON;
     const presetMode = typeof dPreset === "string"
       ? (dPreset as typeof defRelight.preset)
-      : (s > 0 || dRelightStr > EPSILON ? baseRelightPreset : "none");
+      : (s > 0 || hasManualRelightEffect ? baseRelightPreset : "none");
     const sameRelightPreset = presetMode === baseRelightPreset;
     const effBaseRelight = sameRelightPreset ? baseRelight : defRelight;
     const effRelightStrength = scaleScalar(
@@ -887,7 +895,7 @@ export function materializeSlotIntoRecipe(
           return structuredClone(dLight as VirtualLightSource);
         }
       }
-      if (sameRelightPreset && s > 0 && baseRelight[lightKey]) {
+      if (sameRelightPreset && baseRelight[lightKey]) {
         return structuredClone(baseRelight[lightKey]!);
       }
       return undefined;
@@ -1898,10 +1906,15 @@ function reconcileSlotManualEdit(
     const pCg = prevRecipe.adjustments.color_grading ?? defaultColorGrading();
     const nCg = nextRecipe.adjustments.color_grading ?? defaultColorGrading();
     const bCg = baseAdj.color_grading ?? defaultColorGrading();
+    const normalizeHueDeg = (h: number) => ((round4(h) % 360) + 360) % 360;
+    const hueAngleDiff = (a: number, b: number) => {
+      const d = Math.abs(normalizeHueDeg(a) - normalizeHueDeg(b));
+      return Math.min(d, 360 - d);
+    };
     for (const wheel of ["shadows", "midtones", "highlights"] as const) {
       const bw = { ...defaultColorGrading()[wheel], ...(bCg[wheel] ?? {}) };
       const satChanged = Math.abs(pCg[wheel].saturation - nCg[wheel].saturation) > EPSILON;
-      const hueChanged = Math.abs(pCg[wheel].hue - nCg[wheel].hue) > EPSILON;
+      const hueChanged = hueAngleDiff(pCg[wheel].hue, nCg[wheel].hue) > EPSILON;
       if (satChanged || hueChanged) {
         const wheelNeutralSat = nCg[wheel].saturation <= EPSILON;
         if (wheelNeutralSat) {
@@ -1910,8 +1923,8 @@ function reconcileSlotManualEdit(
             changed = true;
           }
         } else {
-          const nextHue = round4(nCg[wheel].hue);
-          if (Math.abs(nextHue - bw.hue) <= EPSILON) {
+          const nextHue = normalizeHueDeg(nCg[wheel].hue);
+          if (hueAngleDiff(nextHue, bw.hue) <= EPSILON) {
             if (`a.color_grading.${wheel}.hue` in deltas) {
               delete deltas[`a.color_grading.${wheel}.hue`];
               changed = true;
@@ -2068,7 +2081,7 @@ function reconcileSlotManualEdit(
         for (const lightKey of ["key_light", "rim_light"] as const) {
           const prevLight = pRel[lightKey] ?? null;
           const nextLight = nRel[lightKey] ?? null;
-          const effBaseLight = sameRelPreset && s > 0 ? (bRel[lightKey] ?? null) : null;
+          const effBaseLight = sameRelPreset && nRel.preset !== "none" ? (bRel[lightKey] ?? null) : null;
           if (presetChanged || JSON.stringify(prevLight) !== JSON.stringify(nextLight)) {
             changed = true;
             if (JSON.stringify(nextLight) === JSON.stringify(effBaseLight)) {

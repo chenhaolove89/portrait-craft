@@ -736,15 +736,34 @@ fn is_allowed_mobile_p2p_route(method: &str, path: &str, is_ws_upgrade: bool) ->
 /// Rewrites non-WebSocket connections to `Connection: close` so a single authenticated
 /// stream cannot smuggle a second out-of-scope management request over keep-alive, and
 /// stamps `X-Portrait-Craft-Client: mobile-p2p` for defense-in-depth on the backend.
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
 fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
     let head_str = std::str::from_utf8(head_bytes).map_err(|_| BAD_REQUEST_HTTP_RESPONSE)?;
-    let mut lines = head_str.split("\r\n");
+    let trimmed_head = head_str
+        .strip_suffix("\r\n\r\n")
+        .ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
+    let mut lines = trimmed_head.split("\r\n");
     let request_line = lines.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
-    let mut parts = request_line.split_whitespace();
+    if request_line.is_empty()
+        || request_line
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(BAD_REQUEST_HTTP_RESPONSE);
+    }
+    let mut parts = request_line.split(' ');
     let method = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
     let target = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
     let version = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+    if parts.next().is_some()
+        || method.is_empty()
+        || !method.bytes().all(is_http_tchar)
+        || target.is_empty()
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
         return Err(BAD_REQUEST_HTTP_RESPONSE);
     }
 
@@ -759,12 +778,21 @@ fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'
 
     for line in lines {
         if line.is_empty() {
-            break;
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
         }
         let Some((name, value)) = line.split_once(':') else {
             return Err(BAD_REQUEST_HTTP_RESPONSE);
         };
-        let name_lower = name.trim().to_ascii_lowercase();
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
+        }
+        if value
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
+        }
+        let name_lower = name.to_ascii_lowercase();
         let value_trim = value.trim();
         match name_lower.as_str() {
             "upgrade" => {
@@ -1201,6 +1229,11 @@ mod tests {
             &b"GET /api/remote/../editor/open HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
             &b"DELETE /api/remote/tether/sessions/../../etc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
             &b"POST /batch HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: 1\n\nDELETE /projects/p1 HTTP/1.1\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Foo\nConnection: keep-alive\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: 1\rConnection: keep-alive\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection : keep-alive\r\n\r\n"[..],
+            &b"GET\t/health\tHTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
         ] {
             assert!(
                 sanitize_and_authorize_p2p_http_head(bad).is_err(),

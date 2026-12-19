@@ -78,6 +78,7 @@ export function useWorkbenchPersistence(params: {
           activeRecipe: recipe,
           histories,
           culling,
+          lastSync,
           existingPhotos: savedPhotos.current,
         }),
       );

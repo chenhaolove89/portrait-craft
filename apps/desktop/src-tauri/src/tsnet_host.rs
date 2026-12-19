@@ -1163,6 +1163,9 @@ impl DesktopTsnetHostManager {
             {
                 stopped_via_control = (200..300).contains(&status_code);
             }
+            if !stopped_via_control {
+                self.shutdown_locked().await;
+            }
         }
         if disable_auto_start == Some(true) && !stopped_via_control {
             let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");

@@ -258,9 +258,9 @@ function SingleColorWheel({
             step={1}
             scale={1}
             suffix="°"
-            defaultValue={defaultValue.hue}
-            value={value.hue}
-            onChange={(hue) => onChange({ ...value, hue: Math.round(hue) })}
+            defaultValue={normalizeWheelHue(defaultValue.hue)}
+            value={normalizeWheelHue(value.hue)}
+            onChange={(hue) => onChange({ ...value, hue: normalizeWheelHue(hue) })}
           />
           <OpticalSlider
             label="饱和度"

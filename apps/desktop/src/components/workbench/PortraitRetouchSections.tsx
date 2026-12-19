@@ -717,6 +717,7 @@ export function PortraitRetouchSections({
                 </div>
               </div>
             )}
+            {renderPortraitSpecs(bodyCleanupSpecs)}
             <label className="geometry-toggle atelier-switch-row" title="常规预设可用，幼童柔护预设默认锁定。">
               <span>开启全身美型</span>
               <input
@@ -731,7 +732,7 @@ export function PortraitRetouchSections({
             </label>
             {bodyGeometryEnabled && (
               <div className="slider-stack">
-                {renderPortraitSpecs(BODY_RESHAPE_SPECS)}
+                {renderPortraitSpecs(bodyWarpSpecs)}
               </div>
             )}
           </div>

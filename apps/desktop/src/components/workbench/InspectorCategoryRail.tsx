@@ -239,7 +239,8 @@ export function computeCategoryDirtyMap(
     curBackdrop.replace_mode !== defBackdrop.replace_mode ||
     (curBackdrop.replace_mode !== "none" && (
       curBackdrop.replace_color.toUpperCase() !== defBackdrop.replace_color.toUpperCase() ||
-      Math.abs(curBackdrop.gradient_edge_darken - defBackdrop.gradient_edge_darken) > 0.005 ||
+      (curBackdrop.replace_mode === "studio_gradient" &&
+        Math.abs(curBackdrop.gradient_edge_darken - defBackdrop.gradient_edge_darken) > 0.005) ||
       Math.abs(curBackdrop.decontaminate_edges - defBackdrop.decontaminate_edges) > 0.005 ||
       Math.abs(curBackdrop.edge_match_strength - defBackdrop.edge_match_strength) > 0.005
     ));
@@ -277,12 +278,19 @@ export function computeCategoryDirtyMap(
 
   const blurActive =
     (settings.background_blur ?? 0) > 0.005 || (defaultSettings.background_blur ?? 0) > 0.005;
+  const curBlurMode = settings.background_blur_mode ?? "depth_3d";
+  const defBlurMode = defaultSettings.background_blur_mode ?? "depth_3d";
+  const curAutoFocus = settings.depth_auto_focus ?? true;
+  const defAutoFocus = defaultSettings.depth_auto_focus ?? true;
   const depthBlurDirty =
     blurActive && (
-      (settings.background_blur_mode ?? "depth_3d") !== (defaultSettings.background_blur_mode ?? "depth_3d") ||
-      (settings.depth_auto_focus ?? true) !== (defaultSettings.depth_auto_focus ?? true) ||
-      Math.abs((settings.depth_focal_plane ?? 0.78) - (defaultSettings.depth_focal_plane ?? 0.78)) > 0.005 ||
-      Math.abs((settings.depth_aperture ?? 0.65) - (defaultSettings.depth_aperture ?? 0.65)) > 0.005
+      curBlurMode !== defBlurMode ||
+      (curBlurMode === "depth_3d" && (
+        curAutoFocus !== defAutoFocus ||
+        (!curAutoFocus &&
+          Math.abs((settings.depth_focal_plane ?? 0.78) - (defaultSettings.depth_focal_plane ?? 0.78)) > 0.005) ||
+        Math.abs((settings.depth_aperture ?? 0.65) - (defaultSettings.depth_aperture ?? 0.65)) > 0.005
+      ))
     );
 
   const vignetteActive =

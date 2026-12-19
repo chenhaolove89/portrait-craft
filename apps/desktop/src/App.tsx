@@ -1170,6 +1170,7 @@ export function App({
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") return;
       if (requestId === previewVersion.current) {
+        requestedPreview.current = null;
         setPreviewError(err instanceof Error ? err.message : "无法生成预览。");
       }
     } finally {

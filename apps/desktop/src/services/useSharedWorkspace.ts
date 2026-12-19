@@ -374,15 +374,30 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       );
       if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
       if (!event.image) throw new Error("协作服务未返回共享照片。");
-      ensureLocalBaselineHistory(source.source_path, event.image);
       const existing = imagesRef.current[update.imageId] ?? {};
+      const newestBase =
+        existing.base && existing.base.revision > event.image.revision
+          ? existing.base
+          : event.image;
+      const newestServer =
+        existing.server && existing.server.revision > event.image.revision
+          ? existing.server
+          : event.image;
+      const nextPending =
+        newestServer.revision > newestBase.revision ? existing.pending : undefined;
+      ensureLocalBaselineHistory(source.source_path, newestBase);
       updateImages(update.imageId, {
-        ...existing, localPath: source.source_path, base: event.image, server: event.image,
+        ...existing,
+        localPath: source.source_path,
+        base: newestBase,
+        server: newestServer,
+        pending: nextPending,
       });
       const currentProject = projectRef.current;
-      if (currentProject) updateProject({
-        ...currentProject, revision: Math.max(currentProject.revision, event.revision),
-        images: [...currentProject.images.filter((image) => image.image_id !== update.imageId), event.image],
+      if (currentProject?.project_id === active.project_id) updateProject({
+        ...currentProject,
+        revision: Math.max(currentProject.revision, event.revision),
+        images: [...currentProject.images.filter((image) => image.image_id !== update.imageId), newestServer],
       });
       importedHashes.add(source.source_sha256);
       imported += 1;
@@ -460,17 +475,32 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       const event = await client.saveImage(account.token, active.project_id, receipt.image_id, update);
       if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
       if (!event.image) throw new Error("协作服务未返回已上传的共享照片。");
+      const existing = imagesRef.current[receipt.image_id] ?? {};
+      const newestBase =
+        existing.base && existing.base.revision > event.image.revision
+          ? existing.base
+          : event.image;
+      const newestServer =
+        existing.server && existing.server.revision > event.image.revision
+          ? existing.server
+          : event.image;
+      const nextPending =
+        newestServer.revision > newestBase.revision ? existing.pending : undefined;
       if (source?.source_path) {
-        ensureLocalBaselineHistory(source.source_path, event.image);
+        ensureLocalBaselineHistory(source.source_path, newestBase);
       }
       updateImages(receipt.image_id, {
-        ...imagesRef.current[receipt.image_id], localPath: source?.source_path,
-        base: event.image, server: event.image,
+        ...existing,
+        localPath: source?.source_path ?? existing.localPath,
+        base: newestBase,
+        server: newestServer,
+        pending: nextPending,
       });
       const currentProject = projectRef.current;
-      if (currentProject) updateProject({
-        ...currentProject, revision: Math.max(currentProject.revision, event.revision),
-        images: [...currentProject.images.filter((image) => image.image_id !== receipt.image_id), event.image],
+      if (currentProject?.project_id === active.project_id) updateProject({
+        ...currentProject,
+        revision: Math.max(currentProject.revision, event.revision),
+        images: [...currentProject.images.filter((image) => image.image_id !== receipt.image_id), newestServer],
       });
       imported += 1;
     }
@@ -548,15 +578,19 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     if (!event.image) throw new Error("协作服务未返回已保存的照片。");
     // Own save succeeded: advance base to the saved revision even if local edits
     // occurred while the PUT was in flight so the user does not self-conflict.
-    ensureLocalBaselineHistory(current.localPath, event.image);
     const latestState = imagesRef.current[imageId] ?? current;
+    const newestBase =
+      latestState.base && latestState.base.revision > event.image.revision
+        ? latestState.base
+        : event.image;
     const newestServer = latestState.server && latestState.server.revision > event.image.revision
       ? latestState.server
       : event.image;
-    const nextPending = newestServer.revision > event.image.revision ? latestState.pending : undefined;
+    const nextPending = newestServer.revision > newestBase.revision ? latestState.pending : undefined;
+    ensureLocalBaselineHistory(current.localPath, newestBase);
     updateImages(imageId, {
       ...latestState,
-      base: event.image,
+      base: newestBase,
       server: newestServer,
       pending: nextPending,
     });
@@ -593,6 +627,11 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     const stored = storeCollaborationSession(next, url);
     sessionRef.current = stored;
     setSession(stored);
+    setStatus((current) =>
+      current
+        ? { ...current, enabled: true, needs_bootstrap: false }
+        : { enabled: true, needs_bootstrap: false },
+    );
     setServerUrl(url);
     setNotice(`已登录 ${next.user.display_name}。`);
   }), [clearWorkspace, run, serverUrl]);
