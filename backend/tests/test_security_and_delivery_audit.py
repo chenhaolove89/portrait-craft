@@ -342,9 +342,12 @@ def test_model_manager_defaults_to_commercial_safe_recommendations_and_allows_un
         profiler=profiler,
         extra_catalog=nc_overlay,
     )
-    # Commercial compliance track defaults strictly to commercial_only=True and serial orchestration.
-    assert mgr.config.commercial_only is True
+    # Personal edition defaults to extended weights unlocked (`commercial_only=False`) and serial orchestration.
+    assert mgr.config.commercial_only is False
     assert mgr.config.execution_mode == "serial"
+    # Enabling commercial_only enforces strict commercial-safe recommendations and blocks non-commercial overrides.
+    mgr.set_runtime_config(commercial_only=True)
+    assert mgr.config.commercial_only is True
     assert mgr.snapshot.effective_tier == "ultra"
     assert mgr.snapshot.ultra_memory_class == "24gb_plus"
 

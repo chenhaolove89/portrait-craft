@@ -687,7 +687,11 @@ def test_graceful_t0_fallback_without_any_onnx_weights(tmp_path: Path) -> None:
 def test_api_models_and_acceleration_expose_all_seven_v42_slots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PORTRAIT_CRAFT_MODELS_DIR", str(tmp_path / "models"))
     out_dir = tmp_path / "exports"
-    container = create_container(read_roots=[tmp_path], write_roots=[out_dir])
+    container = create_container(
+        read_roots=[tmp_path],
+        write_roots=[out_dir],
+        edition="commercial",
+    )
     app = create_app(container)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         resp = client.get("/api/models")
