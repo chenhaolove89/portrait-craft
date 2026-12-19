@@ -18,7 +18,7 @@ import (
 	"github.com/chenhaolove89/portrait-craft/native/tsnet-bridge/internal/policy"
 )
 
-const sidecarVersion = "0.4.1-beta.3"
+const sidecarVersion = "0.4.1-beta.4"
 
 type readyHandshake struct {
 	ControlURL string `json:"controlUrl"`
