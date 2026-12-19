@@ -94,7 +94,7 @@ function makeAcceleration(overrides?: Partial<AccelerationStatus>): Acceleration
       slot_overrides: {},
       idle_unload_seconds: 180,
       download_mirror: "auto",
-      commercial_only: true,
+      commercial_only: false,
     },
     models_dir: "C:\\Users\\demo\\AppData\\Local\\PortraitCraft\\models",
     disk_free_bytes: 50 * 1024 * 1024 * 1024,
@@ -214,6 +214,7 @@ describe("First-run GPU-matched model setup", () => {
     );
     expect(confirmHtml).toContain("NVIDIA GeForce RTX 4090");
     expect(confirmHtml).toContain("T4 · 旗舰满血档");
+    expect(confirmHtml).toContain("完整扩展权重");
     expect(confirmHtml).toContain("一键下载整套推荐模型");
     expect(confirmHtml).toContain("暂不下载，先体验");
     expect(confirmHtml).toContain("已默认跳过");

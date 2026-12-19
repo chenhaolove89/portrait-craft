@@ -147,6 +147,7 @@ export function FirstRunModelSetupDialog({
   onOpenModelCenter,
 }: FirstRunModelSetupDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const primaryBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     const node = dialogRef.current;
@@ -155,6 +156,9 @@ export function FirstRunModelSetupDialog({
       if (!node.open && typeof node.showModal === "function") {
         try {
           node.showModal();
+          if (primaryBtnRef.current && !primaryBtnRef.current.disabled) {
+            primaryBtnRef.current.focus();
+          }
         } catch {
           node.setAttribute("open", "");
         }
@@ -224,7 +228,7 @@ export function FirstRunModelSetupDialog({
     })
     .slice(0, 2);
 
-  const capabilityChips = pack.models.slice(0, 12).map((model) => ({
+  const capabilityChips = pack.models.map((model) => ({
     id: model.id,
     label: SLOT_SHORT_LABELS[model.slot] ?? model.name,
     installed: model.installed,
@@ -294,6 +298,11 @@ export function FirstRunModelSetupDialog({
             <div className="first-run-hw-badges">
               <span className="first-run-tier-pill">{tierLabel}</span>
               <span className="first-run-backend-pill">{backendLabel}</span>
+              {acceleration && (
+                <span className="first-run-backend-pill">
+                  {acceleration.runtime_config.commercial_only ? "仅商用权重" : "完整扩展权重"}
+                </span>
+              )}
             </div>
           </div>
 
@@ -500,6 +509,7 @@ export function FirstRunModelSetupDialog({
           <div className="first-run-footer-right">
             {isCompleted ? (
               <button
+                ref={primaryBtnRef}
                 type="button"
                 className="btn btn-glass-accent btn-sm"
                 onClick={onCompleteClose}
@@ -508,6 +518,7 @@ export function FirstRunModelSetupDialog({
               </button>
             ) : isDownloading ? (
               <button
+                ref={primaryBtnRef}
                 type="button"
                 className="btn btn-glass-accent btn-sm"
                 onClick={onContinueInBackground}
@@ -534,6 +545,7 @@ export function FirstRunModelSetupDialog({
                   </button>
                 )}
                 <button
+                  ref={primaryBtnRef}
                   type="button"
                   className="btn btn-glass-accent btn-sm"
                   disabled={busy || diskInsufficient}
@@ -553,6 +565,7 @@ export function FirstRunModelSetupDialog({
                   暂不下载，先体验
                 </button>
                 <button
+                  ref={primaryBtnRef}
                   type="button"
                   className="btn btn-glass-accent btn-sm"
                   disabled={busy || diskInsufficient || pack.pendingModels.length === 0}

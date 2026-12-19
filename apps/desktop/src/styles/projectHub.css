@@ -1412,6 +1412,21 @@
   place-items: center;
 }
 
+.first-run-close-btn:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.first-run-close-btn:focus-visible,
+.first-run-model-dialog .btn:focus-visible {
+  outline: none;
+  border-color: rgba(216, 188, 147, 0.52);
+  box-shadow: 0 0 0 2px rgba(216, 188, 147, 0.22);
+}
+
+.first-run-model-dialog .btn:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .first-run-hw-card {
   display: grid;
   gap: 10px;
@@ -1514,6 +1529,11 @@
   font-size: 11px;
   color: rgba(168, 174, 186, 0.56);
   overflow: hidden;
+}
+
+.first-run-dir-line > span {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .first-run-dir-line code {

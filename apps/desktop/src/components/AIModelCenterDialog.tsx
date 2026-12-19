@@ -669,7 +669,7 @@ export function AIModelCenterDialog({
   const executionMode = activeAccel?.runtime_config.execution_mode ?? "serial";
   const commercialOnlyLocked =
     isCommercialEditionActive() || Boolean(activeAccel?.compliance?.commercial_only_locked);
-  const commercialOnly = commercialOnlyLocked || (activeAccel?.runtime_config.commercial_only ?? true);
+  const commercialOnly = commercialOnlyLocked || (activeAccel?.runtime_config.commercial_only ?? false);
   const showPersonalTracks = allowPersonalUiFeatures() && !commercialOnlyLocked;
   const downloadMirror = activeAccel?.runtime_config.download_mirror ?? "auto";
 

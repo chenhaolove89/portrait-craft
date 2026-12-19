@@ -134,3 +134,14 @@ def test_api_cancel_and_install_recommended_routes(tmp_path: Path) -> None:
     assert cancel_resp.status_code == 200
     body = cancel_resp.json()
     assert "cancelled" in body and "tasks" in body
+
+
+def test_personal_edition_defaults_to_extended_weights(tmp_path: Path) -> None:
+    mgr = ModelManager(
+        models_dir=tmp_path / "models",
+        cache_dir=tmp_path / "cache",
+    )
+    assert mgr.config.commercial_only is False
+    assert mgr.catalog.get("segformer-b5-face-parsing-fp16") is not None
+    assert mgr.catalog.get("codeformer-fp16") is not None
+    assert mgr.catalog.get("insightface-antelopev2-glintr100") is not None

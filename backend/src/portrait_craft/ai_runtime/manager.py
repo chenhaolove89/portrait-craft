@@ -286,7 +286,7 @@ class RuntimeConfig(BaseModel):
     slot_overrides: dict[CapabilitySlot, str | None] = Field(default_factory=dict)
     idle_unload_seconds: float = Field(default=180.0, ge=15.0, le=3600.0)
     download_mirror: DownloadMirrorMode = "auto"
-    commercial_only: bool = True
+    commercial_only: bool = False
 
 
 class DownloadProgress(BaseModel):
@@ -476,7 +476,7 @@ class ModelManager:
                 return config
             except (OSError, ValueError):
                 pass
-        return RuntimeConfig(commercial_only=True)
+        return RuntimeConfig(commercial_only=self._strict_commercial_edition)
 
     def _save_config(self) -> None:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
