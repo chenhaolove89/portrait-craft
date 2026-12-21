@@ -158,7 +158,8 @@ export async function startMobileTsnetHost(
     options: options
       ? {
           hostname: options.hostname?.trim() || null,
-          controlUrl: options.controlUrl?.trim() || null,
+          controlUrl:
+            options.controlUrl !== undefined ? options.controlUrl.trim() : null,
           authKey: options.authKey?.trim() || null,
           autoStart: options.autoStart ?? null,
         }

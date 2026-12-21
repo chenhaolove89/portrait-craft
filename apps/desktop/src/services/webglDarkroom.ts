@@ -15,6 +15,7 @@ import {
   GAUSS5_BILINEAR_WEIGHTS,
   resolveLocalSpatialSigmas,
 } from "./localSpatialMath";
+import { BODY_GEOMETRY_FIELDS, FACE_GEOMETRY_FIELDS } from "./parameterRegistry";
 import { defaultColorGrading } from "./recipes";
 
 const IDENTITY_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
@@ -74,7 +75,8 @@ export interface LocalLayerGpuDelta {
   dContrast: number;
   dTemp: number;
   dTint: number;
-  dSaturation: number;
+  /** Multiplicative HLS saturation ratio `(1 + newSat) / (1 + oldSat)` matching backend local_masks.py. */
+  satScale: number;
 }
 
 export interface RetouchGpuDelta {
@@ -608,6 +610,14 @@ function resolveSingleLocalLayerGpuDelta(
     const dTemp = ca.temperature - ra.temperature;
     const dTint = ca.tint - ra.tint;
     const dSaturation = ca.saturation - ra.saturation;
+    // Deeply desaturated 8-bit base pixels (<= -0.85) have lost chroma; let the 16-bit backend re-render.
+    if (Math.abs(dSaturation) > FLOAT_EPS && ra.saturation <= -0.85) {
+      return { ok: false, delta: null };
+    }
+    const satScale =
+      Math.abs(dSaturation) > FLOAT_EPS
+        ? Math.max(0, 1 + ca.saturation) / Math.max(0.15, 1 + ra.saturation)
+        : 1;
     const hasAnyGpuDelta =
       Math.abs(dClarity) > FLOAT_EPS ||
       Math.abs(dSharpness) > FLOAT_EPS ||
@@ -630,7 +640,7 @@ function resolveSingleLocalLayerGpuDelta(
       dContrast,
       dTemp,
       dTint,
-      dSaturation,
+      satScale,
     };
   }
   return { ok: true, delta: targetDelta };
@@ -889,6 +899,115 @@ function nonGpuFieldsMatch(current: WorkbenchRecipe, rendered: WorkbenchRecipe):
   return true;
 }
 
+function isNonNeutralColorAdjustments(c?: ColorAdjustments | null): boolean {
+  if (!c) return false;
+  if (
+    Math.abs(c.exposure) > FLOAT_EPS ||
+    Math.abs(c.contrast) > FLOAT_EPS ||
+    Math.abs(c.highlights) > FLOAT_EPS ||
+    Math.abs(c.shadows) > FLOAT_EPS ||
+    Math.abs(c.whites) > FLOAT_EPS ||
+    Math.abs(c.blacks) > FLOAT_EPS ||
+    Math.abs(c.temperature) > FLOAT_EPS ||
+    Math.abs(c.tint) > FLOAT_EPS ||
+    Math.abs(c.vibrance) > FLOAT_EPS ||
+    Math.abs(c.saturation) > FLOAT_EPS ||
+    Math.abs(c.black_point) > FLOAT_EPS ||
+    Math.abs(c.white_point - 1) > FLOAT_EPS ||
+    Math.abs(c.gamma - 1) > FLOAT_EPS ||
+    !curvesEqual(c.curve, IDENTITY_CURVE) ||
+    !curvesEqual(c.curve_red, IDENTITY_CURVE) ||
+    !curvesEqual(c.curve_green, IDENTITY_CURVE) ||
+    !curvesEqual(c.curve_blue, IDENTITY_CURVE)
+  ) {
+    return true;
+  }
+  const hsl = c.hsl ?? {};
+  for (const h of HUE_ORDER) {
+    const band = hsl[h];
+    if (
+      band &&
+      (Math.abs(band.hue ?? 0) > FLOAT_EPS ||
+        Math.abs(band.saturation ?? 0) > FLOAT_EPS ||
+        Math.abs(band.lightness ?? 0) > FLOAT_EPS)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasNonNeutralBakedBackgroundColor(rendered: WorkbenchRecipe): boolean {
+  const ra = rendered.adjustments;
+  const bd = ra.backdrop;
+  if (
+    bd &&
+    (bd.replace_mode !== "none" ||
+      (bd.cleanup_strength ?? 0) > FLOAT_EPS ||
+      (bd.edge_extend ?? 0) > FLOAT_EPS)
+  ) {
+    return true;
+  }
+  if (isNonNeutralColorAdjustments(ra.color) || isNonNeutralColorAdjustments(ra.background)) {
+    return true;
+  }
+  if (!colorGradingEqual(ra.color_grading, undefined)) return true;
+  const cal = ra.camera_calibration;
+  if (
+    cal &&
+    (Math.abs(cal.shadow_tint ?? 0) > FLOAT_EPS ||
+      Math.abs(cal.red_hue ?? 0) > FLOAT_EPS ||
+      Math.abs(cal.red_saturation ?? 0) > FLOAT_EPS ||
+      Math.abs(cal.green_hue ?? 0) > FLOAT_EPS ||
+      Math.abs(cal.green_saturation ?? 0) > FLOAT_EPS ||
+      Math.abs(cal.blue_hue ?? 0) > FLOAT_EPS ||
+      Math.abs(cal.blue_saturation ?? 0) > FLOAT_EPS)
+  ) {
+    return true;
+  }
+  if (ra.lut?.asset_id && (ra.lut.strength ?? 0) > FLOAT_EPS) return true;
+  if (rendered.color_match?.reference_path?.trim() && (rendered.color_match.strength ?? 0) > FLOAT_EPS) {
+    return true;
+  }
+  if (Math.abs(ra.dehaze ?? 0) > FLOAT_EPS) return true;
+  if (ra.relight && ra.relight.preset !== "none" && (ra.relight.strength ?? 0) > FLOAT_EPS) {
+    return true;
+  }
+  if ((ra.ai_color?.strength ?? 0) > FLOAT_EPS) return true;
+  if (Math.abs(ra.vignette_amount ?? 0) > VIGNETTE_EPS) return true;
+  if (ra.local_adjustments?.some((l) => l.visible && l.opacity > FLOAT_EPS)) return true;
+  return false;
+}
+
+function hasBakedGeometricWarp(recipe: WorkbenchRecipe): boolean {
+  if ((recipe.adjustments.liquify_strokes?.length ?? 0) > 0) {
+    return true;
+  }
+  const s = recipe.strength_overrides as unknown as Record<string, unknown>;
+  const faceEnabled = Boolean(s.allow_face_reshape || s.allow_liquify);
+  if (faceEnabled) {
+    for (const field of FACE_GEOMETRY_FIELDS) {
+      const val = s[field];
+      if (typeof val === "number" && Math.abs(val) > FLOAT_EPS) return true;
+    }
+    for (const edit of recipe.face_edits ?? []) {
+      const ov = (edit.overrides ?? {}) as unknown as Record<string, unknown>;
+      for (const field of FACE_GEOMETRY_FIELDS) {
+        const val = ov[field];
+        if (typeof val === "number" && Math.abs(val) > FLOAT_EPS) return true;
+      }
+    }
+  }
+  const bodyEnabled = Boolean(s.allow_body_reshape || s.allow_liquify);
+  if (bodyEnabled) {
+    for (const field of BODY_GEOMETRY_FIELDS) {
+      const val = s[field];
+      if (typeof val === "number" && Math.abs(val) > FLOAT_EPS) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Compute GPU shader delta between the live `current` recipe and the recipe baked into
  * the most recently returned backend preview frame (`rendered`).
@@ -997,6 +1116,13 @@ export function computeDarkroomGpuDelta(
   ];
 
   // 5) Global Dehaze, Detail & Background Blur deltas
+  // Disallow u_beforeTex blending whenever cleanup_id or geometric face/body/liquify warps
+  // make raw framed_before spatially mismatched with the baked preview frame.
+  const effectiveHasBeforeImage =
+    Boolean(options?.hasBeforeImage) &&
+    !rendered.adjustments.cleanup_id &&
+    !hasBakedGeometricWarp(rendered);
+
   const dGlobalDehaze = ((ca.dehaze ?? 0) - (ra.dehaze ?? 0)) / 100;
   const dClarity = (ca.detail?.clarity ?? 0) - (ra.detail?.clarity ?? 0);
   const dSharpening = (ca.detail?.sharpening ?? 0) - (ra.detail?.sharpening ?? 0);
@@ -1006,7 +1132,10 @@ export function computeDarkroomGpuDelta(
   if (Math.abs(dBackgroundBlur) > FLOAT_EPS && !options?.hasSemanticMask) {
     return null;
   }
-  if (dBackgroundBlur < -FLOAT_EPS && !options?.hasBeforeImage) {
+  if (
+    dBackgroundBlur < -FLOAT_EPS &&
+    (!effectiveHasBeforeImage || hasNonNeutralBakedBackgroundColor(rendered))
+  ) {
     return null;
   }
   const hasGlobalSpatialDelta =
@@ -1021,15 +1150,13 @@ export function computeDarkroomGpuDelta(
     current.strength_overrides,
     rendered.strength_overrides,
     {
-      hasBeforeImage: options?.hasBeforeImage,
+      hasBeforeImage: effectiveHasBeforeImage,
       hasSemanticMask: options?.hasSemanticMask,
     },
   );
   if (!retouchCheck.ok) return null;
   const retouchDelta = retouchCheck.delta;
   const needsBeforeImage = retouchCheck.needsBeforeImage || dBackgroundBlur < -FLOAT_EPS;
-  // Original comparison pixels still contain the removed subject.
-  if (needsBeforeImage && current.adjustments.cleanup_id) return null;
 
   const localCheck = resolveSingleLocalLayerGpuDelta(
     current.adjustments.local_adjustments,
@@ -1605,13 +1732,13 @@ vec3 applyLocalLayerDelta(vec3 rgb, vec2 uv, vec2 fullUv) {
     lab.z += 20.0 * u_localToneParams.z * w;
     adj = labToSrgb(lab);
   }
-  // 2) Local saturation & hue_shift
-  if (abs(u_localSatOpacity.x) > 1e-4 || abs(u_localTexParams.w) > 1e-4) {
+  // 2) Local saturation & hue_shift (multiplicative scale matching backend HLS s * (1 + sat))
+  if (abs(u_localSatOpacity.x - 1.0) > 1e-4 || abs(u_localTexParams.w) > 1e-4) {
     vec3 hls = rgbToHls(adj);
     float chroma = smoothstep(0.025, 0.14, hls.z);
     hls.x = mod(hls.x * 360.0 + u_localTexParams.w * chroma, 360.0) / 360.0;
     if (hls.x < 0.0) hls.x += 1.0;
-    hls.z = clamp(hls.z * max(0.0, 1.0 + u_localSatOpacity.x), 0.0, 1.0);
+    hls.z = clamp(hls.z * max(0.0, u_localSatOpacity.x), 0.0, 1.0);
     adj = hlsToRgb(hls);
   }
   // 3) Scale-normalized local dehaze
@@ -2478,11 +2605,11 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
         const ld = delta.localDelta;
         gl.uniform4f(uniforms.localTexParams, ld.dClarity, ld.dSharpness, ld.dDehaze, ld.dHueShift);
         gl.uniform4f(uniforms.localToneParams, ld.dExposure, ld.dContrast, ld.dTemp, ld.dTint);
-        gl.uniform2f(uniforms.localSatOpacity, ld.dSaturation, 1);
+        gl.uniform2f(uniforms.localSatOpacity, ld.satScale, 1);
       } else {
         gl.uniform4f(uniforms.localTexParams, 0, 0, 0, 0);
         gl.uniform4f(uniforms.localToneParams, 0, 0, 0, 0);
-        gl.uniform2f(uniforms.localSatOpacity, 0, 0);
+        gl.uniform2f(uniforms.localSatOpacity, 1, 0);
       }
       gl.uniform2f(uniforms.wbDelta, delta.dTemp, delta.dTint);
       gl.uniform4f(

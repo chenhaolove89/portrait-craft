@@ -102,6 +102,7 @@ export function MobileP2pDialog({
 
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   busyRef.current = Boolean(busyLabel);
+  const [hydrating, setHydrating] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<"pcm3" | "pcm2" | "id" | "auth" | null>(null);
@@ -177,42 +178,50 @@ export function MobileP2pDialog({
   const refreshAll = useCallback(async () => {
     if (busyRef.current) return;
     const seq = ++statusSeqRef.current;
-    const [tsRes, irohRes] = await Promise.allSettled([
-      doFetchTsnetStatus(),
-      doFetchIrohStatus(),
-    ]);
-    if (!openRef.current || statusSeqRef.current !== seq || busyRef.current) return;
-    let nextTs = tsnetStatusRef.current;
-    let nextIroh = irohStatusRef.current;
-    let anyFulfilled = false;
-    if (tsRes.status === "fulfilled") {
-      anyFulfilled = true;
-      nextTs = tsRes.value;
-      tsnetStatusRef.current = nextTs;
-      setTsnetStatus(nextTs);
-      if (!tsControlUrlDirtyRef.current && nextTs.controlUrl !== undefined) {
-        setTsControlUrl(nextTs.controlUrl ?? "");
+    const needsInitialHydration = !tsnetStatusRef.current || !irohStatusRef.current;
+    if (needsInitialHydration) setHydrating(true);
+    try {
+      const [tsRes, irohRes] = await Promise.allSettled([
+        doFetchTsnetStatus(),
+        doFetchIrohStatus(),
+      ]);
+      if (!openRef.current || statusSeqRef.current !== seq || busyRef.current) return;
+      let nextTs = tsnetStatusRef.current;
+      let nextIroh = irohStatusRef.current;
+      let anyFulfilled = false;
+      if (tsRes.status === "fulfilled") {
+        anyFulfilled = true;
+        nextTs = tsRes.value;
+        tsnetStatusRef.current = nextTs;
+        setTsnetStatus(nextTs);
+        if (!tsControlUrlDirtyRef.current && nextTs.controlUrl !== undefined) {
+          setTsControlUrl(nextTs.controlUrl ?? "");
+        }
+        if (!tsHostnameDirtyRef.current && nextTs.hostname) {
+          setTsHostname(nextTs.hostname);
+        }
       }
-      if (!tsHostnameDirtyRef.current && nextTs.hostname) {
-        setTsHostname(nextTs.hostname);
+      if (irohRes.status === "fulfilled") {
+        anyFulfilled = true;
+        nextIroh = irohRes.value;
+        irohStatusRef.current = nextIroh;
+        setIrohStatus(nextIroh);
+        onStatusChange?.(nextIroh);
+        if (!customRelayUrlDirtyRef.current && nextIroh.customRelayUrl !== undefined) {
+          setCustomRelayUrl(nextIroh.customRelayUrl ?? "");
+        }
       }
-    }
-    if (irohRes.status === "fulfilled") {
-      anyFulfilled = true;
-      nextIroh = irohRes.value;
-      irohStatusRef.current = nextIroh;
-      setIrohStatus(nextIroh);
-      onStatusChange?.(nextIroh);
-      if (!customRelayUrlDirtyRef.current && nextIroh.customRelayUrl !== undefined) {
-        setCustomRelayUrl(nextIroh.customRelayUrl ?? "");
+      if (anyFulfilled) {
+        setErrorText(null);
+        notifyOnline(nextTs, nextIroh);
+      } else if (tsRes.status === "rejected" && irohRes.status === "rejected") {
+        const err = tsRes.reason ?? irohRes.reason;
+        setErrorText(err instanceof Error ? err.message : String(err));
       }
-    }
-    if (anyFulfilled) {
-      setErrorText(null);
-      notifyOnline(nextTs, nextIroh);
-    } else if (tsRes.status === "rejected" && irohRes.status === "rejected") {
-      const err = tsRes.reason ?? irohRes.reason;
-      setErrorText(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (statusSeqRef.current === seq) {
+        setHydrating(false);
+      }
     }
   }, [
     doFetchTsnetStatus,
@@ -236,11 +245,19 @@ export function MobileP2pDialog({
   }, [open]);
 
   useEffect(() => {
-    if (!open || !supported) return;
+    setTsAuthKey("");
+    if (!open) {
+      setHydrating(false);
+      return;
+    }
+    if (!supported) return;
     let cancelled = false;
     tsControlUrlDirtyRef.current = false;
     tsHostnameDirtyRef.current = false;
     customRelayUrlDirtyRef.current = false;
+    setTsControlUrl(tsnetStatusRef.current?.controlUrl ?? "");
+    setTsHostname(tsnetStatusRef.current?.hostname ?? "");
+    setCustomRelayUrl(irohStatusRef.current?.customRelayUrl ?? "");
     setErrorText(null);
     setInlineNotice(null);
     void refreshAll().catch((err) => {
@@ -280,24 +297,28 @@ export function MobileP2pDialog({
     };
   }, [open, supported, tsnetStatus?.running, tsnetStatus?.needsLogin, irohStatus?.running, refreshAll]);
 
-  const handleStartTsnet = async (overrideAutoStart?: boolean) => {
-    if (busyRef.current) return;
+  const handleStartTsnet = async (opts?: { overrideAutoStart?: boolean; includeAuthKey?: boolean }) => {
+    const currentTsnet = tsnetStatusRef.current;
+    if (busyRef.current || !currentTsnet) return;
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在启动内嵌 Tailscale (tsnet) 联机节点…");
     try {
+      const includeAuthKey = opts?.includeAuthKey !== false;
       const next = await doStartTsnetHost({
         hostname: tsHostname.trim() || undefined,
-        controlUrl: tsControlUrl.trim() || undefined,
-        authKey: tsAuthKey.trim() || undefined,
-        autoStart: overrideAutoStart ?? tsnetStatus?.autoStart ?? false,
+        controlUrl: tsControlUrl.trim(),
+        authKey: includeAuthKey ? tsAuthKey.trim() || undefined : undefined,
+        autoStart: opts?.overrideAutoStart ?? currentTsnet.autoStart,
       });
       statusSeqRef.current += 1;
       tsControlUrlDirtyRef.current = false;
       tsHostnameDirtyRef.current = false;
       applyTsnetStatus(next);
-      setTsAuthKey("");
+      if (includeAuthKey) {
+        setTsAuthKey("");
+      }
       if (next.needsLogin && next.authUrl) {
         emitNotice("内嵌 Tailscale 已就绪，请点击「前往浏览器授权登录」完成账号绑定。");
       } else if (next.backendState === "Running") {
@@ -373,13 +394,14 @@ export function MobileP2pDialog({
   };
 
   const handleToggleTsnetAutoStart = async (checked: boolean) => {
-    if (!tsnetStatus || busyRef.current) return;
-    if (tsnetStatus.running) {
-      await handleStartTsnet(checked);
+    const currentTsnet = tsnetStatusRef.current;
+    if (!currentTsnet || busyRef.current) return;
+    if (currentTsnet.running) {
+      await handleStartTsnet({ overrideAutoStart: checked, includeAuthKey: false });
       return;
     }
     if (checked) {
-      await handleStartTsnet(true);
+      await handleStartTsnet({ overrideAutoStart: true, includeAuthKey: false });
       return;
     }
     statusSeqRef.current += 1;
@@ -405,7 +427,8 @@ export function MobileP2pDialog({
 
   // Backup iroh handlers
   const handleStartIroh = async (overrideAutoStart?: boolean) => {
-    if (busyRef.current) return;
+    const currentIroh = irohStatusRef.current;
+    if (busyRef.current || !currentIroh) return;
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
@@ -413,7 +436,7 @@ export function MobileP2pDialog({
     try {
       const next = await doStartIrohHost({
         customRelayUrl: customRelayUrl.trim(),
-        autoStart: overrideAutoStart ?? irohStatus?.autoStart ?? false,
+        autoStart: overrideAutoStart ?? currentIroh.autoStart,
       });
       statusSeqRef.current += 1;
       customRelayUrlDirtyRef.current = false;
@@ -838,12 +861,31 @@ export function MobileP2pDialog({
                   <button
                     type="button"
                     className="btn btn-glass-accent"
-                    disabled={Boolean(busyLabel) || tsnetStatus?.sidecarAvailable === false}
+                    disabled={Boolean(busyLabel) || !tsnetStatus || tsnetStatus.sidecarAvailable === false}
                     onClick={() => void handleStartTsnet()}
                   >
-                    {busyLabel ? <Loader2 size={15} className="spin" /> : <ShieldCheck size={15} />}
-                    <span>一键开启内嵌 Tailscale 异地联机</span>
+                    {busyLabel || (hydrating && !tsnetStatus) ? (
+                      <Loader2 size={15} className="spin" />
+                    ) : (
+                      <ShieldCheck size={15} />
+                    )}
+                    <span>
+                      {hydrating && !tsnetStatus
+                        ? "正在读取本机联机状态…"
+                        : "一键开启内嵌 Tailscale 异地联机"}
+                    </span>
                   </button>
+                  {!tsnetStatus && !hydrating && (
+                    <button
+                      type="button"
+                      className="btn btn-glass btn-xs"
+                      disabled={Boolean(busyLabel)}
+                      onClick={() => void refreshAll()}
+                    >
+                      <RefreshCw size={13} />
+                      <span>重试读取状态</span>
+                    </button>
+                  )}
                   {tsnetStatus?.sidecarAvailable === false && (
                     <span className="mobile-p2p-hint-warn">
                       当前开发包未附带 portrait-craft-tsnet 侧车，可展开下方启用备用 iroh 通道。
@@ -859,7 +901,7 @@ export function MobileP2pDialog({
                 <input
                   type="checkbox"
                   checked={Boolean(tsnetStatus?.autoStart)}
-                  disabled={Boolean(busyLabel) || tsnetStatus?.sidecarAvailable === false}
+                  disabled={Boolean(busyLabel) || !tsnetStatus || tsnetStatus.sidecarAvailable === false}
                   onChange={(e) => void handleToggleTsnetAutoStart(e.target.checked)}
                 />
                 <span>随桌面版启动自动上线内嵌 Tailscale 节点（开机即连）</span>
@@ -908,7 +950,7 @@ export function MobileP2pDialog({
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
-                      disabled={Boolean(busyLabel) || tsnetStatus?.sidecarAvailable === false}
+                      disabled={Boolean(busyLabel) || !tsnetStatus || tsnetStatus.sidecarAvailable === false}
                       onClick={() => void handleStartTsnet()}
                     >
                       <RefreshCw size={12} />
@@ -1047,11 +1089,15 @@ export function MobileP2pDialog({
                       <button
                         type="button"
                         className="btn btn-glass btn-xs"
-                        disabled={Boolean(busyLabel)}
+                        disabled={Boolean(busyLabel) || !irohStatus}
                         onClick={() => void handleStartIroh()}
                       >
                         <ShieldCheck size={13} />
-                        <span>开启备用 iroh P2P 通道</span>
+                        <span>
+                          {hydrating && !irohStatus
+                            ? "正在读取备用通道状态…"
+                            : "开启备用 iroh P2P 通道"}
+                        </span>
                       </button>
                     </div>
                   )}
@@ -1061,7 +1107,7 @@ export function MobileP2pDialog({
                       <input
                         type="checkbox"
                         checked={Boolean(irohStatus?.autoStart)}
-                        disabled={Boolean(busyLabel)}
+                        disabled={Boolean(busyLabel) || !irohStatus}
                         onChange={(e) => void handleToggleIrohAutoStart(e.target.checked)}
                       />
                       <span>随桌面版启动自动开启备用 iroh 通道</span>
@@ -1089,7 +1135,7 @@ export function MobileP2pDialog({
                         <button
                           type="button"
                           className="btn btn-glass btn-xs"
-                          disabled={Boolean(busyLabel)}
+                          disabled={Boolean(busyLabel) || !irohStatus}
                           onClick={() => void handleStartIroh()}
                         >
                           <RefreshCw size={12} />

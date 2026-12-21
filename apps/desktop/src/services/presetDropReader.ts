@@ -68,36 +68,66 @@ function readAllDirectoryEntries(entry: EntryLike): Promise<EntryLike[]> {
   });
 }
 
+const MAX_TRUNCATION_SCAN = 10_000;
+
+export interface DroppedPresetFilesResult {
+  files: File[];
+  truncatedCount: number;
+}
+
+export function isIgnoredPresetMetadataFile(
+  file: Pick<File, "name"> & { webkitRelativePath?: string },
+): boolean {
+  const raw = (file.webkitRelativePath || file.name || "").replace(/\\/g, "/");
+  return raw
+    .split("/")
+    .some((segment) => segment === "__MACOSX" || segment === ".DS_Store" || segment.startsWith("._"));
+}
+
 async function walkEntry(
   entry: EntryLike,
   out: File[],
   depth: number,
   maxFiles: number,
+  state: { truncatedCount: number },
 ): Promise<void> {
-  if (out.length >= maxFiles || depth > MAX_FOLDER_DEPTH) return;
+  if (depth > MAX_FOLDER_DEPTH) return;
   if (entry.name === "__MACOSX" || entry.name.startsWith("._") || entry.name === ".DS_Store") {
     return;
   }
   if (entry.isFile) {
+    if (out.length >= maxFiles) {
+      if (state.truncatedCount < MAX_TRUNCATION_SCAN) {
+        state.truncatedCount += 1;
+      }
+      return;
+    }
     const file = await readEntryAsFile(entry);
-    if (file && out.length < maxFiles) {
-      out.push(file);
+    if (file && !isIgnoredPresetMetadataFile(file)) {
+      if (out.length < maxFiles) {
+        out.push(file);
+      } else if (state.truncatedCount < MAX_TRUNCATION_SCAN) {
+        state.truncatedCount += 1;
+      }
     }
     return;
   }
   if (entry.isDirectory) {
+    if (out.length >= maxFiles && state.truncatedCount >= MAX_TRUNCATION_SCAN) {
+      return;
+    }
     const children = await readAllDirectoryEntries(entry);
     for (const child of children) {
-      if (out.length >= maxFiles) break;
-      await walkEntry(child, out, depth + 1, maxFiles);
+      if (out.length >= maxFiles && state.truncatedCount >= MAX_TRUNCATION_SCAN) break;
+      await walkEntry(child, out, depth + 1, maxFiles, state);
     }
   }
 }
 
-export async function extractDroppedFiles(
+export async function extractDroppedFilesWithMeta(
   dataTransfer: DataTransfer,
   maxFiles = MAX_DROPPED_PRESET_FILES,
-): Promise<File[]> {
+): Promise<DroppedPresetFilesResult> {
   const fallbackFiles = Array.from(dataTransfer.files || []);
   const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
   const entries: EntryLike[] = [];
@@ -111,9 +141,10 @@ export async function extractDroppedFiles(
 
   if (entries.length > 0) {
     const collected: File[] = [];
+    const state = { truncatedCount: 0 };
     for (const entry of entries) {
-      if (collected.length >= maxFiles) break;
-      await walkEntry(entry, collected, 0, maxFiles);
+      if (collected.length >= maxFiles && state.truncatedCount >= MAX_TRUNCATION_SCAN) break;
+      await walkEntry(entry, collected, 0, maxFiles, state);
     }
     const hasDirectoryOrIgnoredMetadata = entries.some(
       (entry) =>
@@ -122,10 +153,22 @@ export async function extractDroppedFiles(
         entry.name.startsWith("._") ||
         entry.name === ".DS_Store",
     );
-    if (collected.length > 0 || hasDirectoryOrIgnoredMetadata) {
-      return collected;
+    if (collected.length > 0 || state.truncatedCount > 0 || hasDirectoryOrIgnoredMetadata) {
+      return { files: collected, truncatedCount: state.truncatedCount };
     }
   }
 
-  return fallbackFiles.slice(0, maxFiles);
+  const filteredFallback = fallbackFiles.filter((file) => !isIgnoredPresetMetadataFile(file));
+  return {
+    files: filteredFallback.slice(0, maxFiles),
+    truncatedCount: Math.max(0, filteredFallback.length - maxFiles),
+  };
+}
+
+export async function extractDroppedFiles(
+  dataTransfer: DataTransfer,
+  maxFiles = MAX_DROPPED_PRESET_FILES,
+): Promise<File[]> {
+  const { files } = await extractDroppedFilesWithMeta(dataTransfer, maxFiles);
+  return files;
 }

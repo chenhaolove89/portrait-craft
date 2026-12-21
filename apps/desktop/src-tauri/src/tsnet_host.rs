@@ -1152,6 +1152,7 @@ impl DesktopTsnetHostManager {
                     .unwrap_or_default(),
                 opts.control_url
                     .map(|s| s.trim().to_string())
+                    .or(persisted.control_url)
                     .unwrap_or_default(),
                 opts.auth_key.unwrap_or_default(),
                 opts.auto_start,

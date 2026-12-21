@@ -459,7 +459,9 @@ export function usePresetV2Thumbnails({
   const [classicByPath, setClassicByPath] = useState<Record<string, Record<string, string>>>({});
   const [classicLoading, setClassicLoading] = useState(false);
   const classicAbortRef = useRef<AbortController | null>(null);
-  const [thumbsByPath, setThumbsByPath] = useState<Record<string, Record<string, string>>>({});
+  const [thumbsByPath, setThumbsByPath] = useState<
+    Record<string, Record<string, { url: string; updatedAt: string }>>
+  >({});
   const attemptedKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -527,7 +529,8 @@ export function usePresetV2Thumbnails({
     const existing = thumbsByPath[previewSource] ?? {};
     const targetIds = presetsV2
       .filter((item) => {
-        if (item.kind !== activeTab || existing[item.id] || item.thumbnail) return false;
+        if (item.kind !== activeTab || item.thumbnail) return false;
+        if (existing[item.id]?.updatedAt === item.updated_at) return false;
         return !attemptedKeysRef.current.has(`${previewSource}::${item.id}@${item.updated_at}`);
       })
       .map((item) => item.id)
@@ -545,8 +548,12 @@ export function usePresetV2Thumbnails({
       void fetchPresetV2Thumbnails(targetPath, targetIds, 160)
         .then((res) => {
           if (!mountedRef.current) return;
+          const stamped: Record<string, { url: string; updatedAt: string }> = {};
+          for (const [id, url] of Object.entries(res.thumbnails)) {
+            stamped[id] = { url, updatedAt: targetStamp.get(id) ?? "" };
+          }
           setThumbsByPath((prev) => {
-            const merged = { ...(prev[targetPath] ?? {}), ...res.thumbnails };
+            const merged = { ...(prev[targetPath] ?? {}), ...stamped };
             const restEntries = Object.entries(prev).filter(([path]) => path !== targetPath);
             const evicted = restEntries.slice(0, Math.max(0, restEntries.length - 11));
             for (const [evictedPath] of evicted) {
@@ -568,9 +575,19 @@ export function usePresetV2Thumbnails({
     };
   }, [activeTab, enabled, health, healthError, mode, presetsV2, previewBusy, previewCurrent, previewSource, thumbsByPath]);
 
+  const rawV2Thumbs = thumbsByPath[previewSource];
+  const v2Thumbs = useMemo(() => {
+    if (!rawV2Thumbs) return undefined;
+    const projected: Record<string, string> = {};
+    for (const [id, entry] of Object.entries(rawV2Thumbs)) {
+      projected[id] = entry.url;
+    }
+    return projected;
+  }, [rawV2Thumbs]);
+
   return {
     classicThumbs: classicByPath[previewSource],
     classicLoading,
-    v2Thumbs: thumbsByPath[previewSource],
+    v2Thumbs,
   };
 }

@@ -34,7 +34,11 @@ import {
   updatePresetV2,
   validateRecipe,
 } from "../services/client";
-import { extractDroppedFiles, MAX_DROPPED_PRESET_FILES } from "../services/presetDropReader";
+import {
+  extractDroppedFilesWithMeta,
+  isIgnoredPresetMetadataFile,
+  MAX_DROPPED_PRESET_FILES,
+} from "../services/presetDropReader";
 import {
   PORTRAIT_SCOPES,
   PRESET_SCOPE_META,
@@ -598,15 +602,25 @@ export function PresetStackPanel({
     }
   }
 
-  async function importFiles(files: File[]) {
+  async function importFiles(files: File[], extraTruncatedCount = 0) {
     if (!acquireBusy(setImporting)) return;
     setError("");
     setStatus("");
     setLastImportResult(null);
 
-    const trimmedFiles = files.slice(0, MAX_DROPPED_PRESET_FILES);
+    const filteredFiles = files.filter((file) => !isIgnoredPresetMetadataFile(file));
+    const localTruncated = Math.max(0, filteredFiles.length - MAX_DROPPED_PRESET_FILES);
+    const totalTruncated = localTruncated + Math.max(0, extraTruncatedCount);
+    const trimmedFiles = filteredFiles.slice(0, MAX_DROPPED_PRESET_FILES);
     const validFiles: File[] = [];
     const preErrors: Array<{ filename: string; error: string }> = [];
+
+    if (totalTruncated > 0) {
+      preErrors.push({
+        filename: `超出单次导入上限 (${totalTruncated} 个文件未导入)`,
+        error: `单次最多导入 ${MAX_DROPPED_PRESET_FILES} 个文件，已跳过其余 ${totalTruncated} 个文件，请分批导入。`,
+      });
+    }
 
     for (const file of trimmedFiles) {
       if (file.size > MAX_IMPORT_BYTES) {
@@ -812,10 +826,14 @@ export function PresetStackPanel({
         if (finalResult.presets.length === 1) {
           onApplyPresetV2(finalResult.presets[0]);
         }
+        const truncationNote =
+          totalTruncated > 0
+            ? `（单次最多导入 ${MAX_DROPPED_PRESET_FILES} 个文件，已跳过其余 ${totalTruncated} 个，请分批导入）`
+            : "";
         setStatus(
           `已导入 ${finalResult.presets.length} 个开放预设${
             finalResult.imported_luts > 0 ? `（含 ${finalResult.imported_luts} 个 3D LUT）` : ""
-          }。` +
+          }${truncationNote}。` +
             (finalResult.presets.length === 1
               ? `已叠加应用「${finalResult.presets[0].name}」，右侧真实滑块可直接手工微调。`
               : "点击下方诊断报告可查看逐项映射详情或一键套用。"),
@@ -1158,8 +1176,10 @@ export function PresetStackPanel({
         event.preventDefault();
         setDraggingOver(false);
         if (busyRef.current) return;
-        void extractDroppedFiles(event.dataTransfer).then((dropped) => {
-          if (dropped.length && !busyRef.current) void importFiles(dropped);
+        void extractDroppedFilesWithMeta(event.dataTransfer).then(({ files: dropped, truncatedCount }) => {
+          if ((dropped.length || truncatedCount > 0) && !busyRef.current) {
+            void importFiles(dropped, truncatedCount);
+          }
         });
       }}
     >

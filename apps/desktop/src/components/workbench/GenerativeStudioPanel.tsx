@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { Brush, Eraser, Eye, Lasso, MousePointer2, Undo2, Users, X } from "lucide-react";
 import { applyCleanup, loadCleanupBase, remapCleanupFaces, runPersonalGenerativeEdit, selectCleanupRegion } from "../../services/client";
@@ -23,11 +23,14 @@ export function GenerativeStudioPanel({ inputPath, cleanupId, disabled, faceEdit
   const pending = useRef<AbortController | null>(null);
   const onApplyRef = useRef(onApply);
   onApplyRef.current = onApply;
+  const faceEditsRef = useRef(faceEdits);
+  faceEditsRef.current = faceEdits;
+  const faceEditsKey = useMemo(() => JSON.stringify(faceEdits), [faceEdits]);
   useEffect(() => () => {
     pending.current?.abort();
     pending.current = null;
     setRemoving(false);
-  }, [inputPath, cleanupId, faceEdits, disabled]);
+  }, [inputPath, cleanupId, faceEditsKey, disabled]);
 
   async function clearLayer() {
     if (!inputPath || disabled || removing) return;
@@ -37,7 +40,7 @@ export function GenerativeStudioPanel({ inputPath, cleanupId, disabled, faceEdit
     setRemoving(true);
     setError("");
     try {
-      const edits = await remapCleanupFaces({ input_path: inputPath, cleanup_id: cleanupId }, null, faceEdits, controller.signal);
+      const edits = await remapCleanupFaces({ input_path: inputPath, cleanup_id: cleanupId }, null, faceEditsRef.current, controller.signal);
       if (!controller.signal.aborted) onApplyRef.current(null, edits);
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
