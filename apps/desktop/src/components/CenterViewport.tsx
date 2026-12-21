@@ -834,10 +834,11 @@ export function CenterViewport({
   const creativeLutAssetId = basePreview?.active_lut_asset_id ?? fitPreview?.active_lut_asset_id ?? null;
   const cmLutB64 = basePreview?.active_color_match_lut_b64 ?? fitPreview?.active_color_match_lut_b64 ?? null;
   const cmLutKey = basePreview?.active_color_match_key ?? fitPreview?.active_color_match_key ?? null;
+  const hasStagedPreview = stagedPreviewActive ?? (previewCurrent && !previewBusy && !previewReady);
   const desiredGpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {
-        disabled: cropActive || (freqSepState?.soloView ?? "composite") !== "composite",
+        disabled: hasStagedPreview || cropActive || (freqSepState?.soloView ?? "composite") !== "composite",
         hasSemanticMask: Boolean(semanticMaskSrc) || canRequestSemanticMask,
         hasLocalMask: Boolean(activeLocalMaskSrc),
         hasBeforeImage: Boolean(baseBeforeSrc),
@@ -858,6 +859,7 @@ export function CenterViewport({
       creativeLutB64,
       cropActive,
       freqSepState?.soloView,
+      hasStagedPreview,
       recipe,
       renderedRecipe,
       semanticMaskSrc,
@@ -1189,7 +1191,6 @@ export function CenterViewport({
   }
 
   const zoomPercent = Math.round(effectiveScale * 100);
-  const hasStagedPreview = stagedPreviewActive ?? (previewCurrent && !previewBusy && !previewReady);
   const showOverlayControls = !comparing && !showingBefore && !!basePreview && !hasStagedPreview;
   const hasBackendLocalMask = Boolean(
     basePreview?.local_mask && localLayer && basePreview.local_mask_layer_id === localLayer.id,

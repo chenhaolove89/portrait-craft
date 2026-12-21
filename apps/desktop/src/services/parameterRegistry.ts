@@ -46,19 +46,19 @@ export const FACE_GEOMETRY_FIELDS = [
   "cheekbone_slim", "smooth_face_contour", "chin_length", "face_scale",
   "smile_lift", "hairline_height", "hair_volume", "double_chin_removal",
   "eye_distance", "eye_symmetry", "brow_symmetry", "head_tilt_correct",
-] as const satisfies readonly PortraitField[];
+] as const satisfies readonly NumericFaceField[];
 
 /** 12 body warp fields matching backend `portrait_craft.core.models.BODY_GEOMETRY_FIELDS`. */
 export const BODY_GEOMETRY_FIELDS = [
   "head_scale", "shoulder_width", "waist_slim", "arm_slim",
   "hip_width", "leg_slim", "leg_length",
   "swan_neck", "trapezius_slim", "accessory_breast_removal", "shoulder_balance", "full_body_height",
-] as const satisfies readonly PortraitField[];
+] as const satisfies readonly NumericFaceField[];
 
 export const ALL_GEOMETRY_STRENGTH_FIELDS = [
   ...FACE_GEOMETRY_FIELDS,
   ...BODY_GEOMETRY_FIELDS,
-] as const satisfies readonly PortraitField[];
+] as const satisfies readonly NumericFaceField[];
 
 export const BODY_DEPENDENT_PORTRAIT_FIELDS: ReadonlySet<PortraitField> = new Set<PortraitField>([
   "body_skin_smoothing",
@@ -71,12 +71,60 @@ export const BODY_DEPENDENT_PORTRAIT_FIELDS: ReadonlySet<PortraitField> = new Se
 export const CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35;
 export const CHILD_SAFE_MAX_WRINKLE_SCULPT = 0.45;
 export const CHILD_SAFE_MAX_WHITENING = 0.25;
+export const CHILD_SAFE_MAX_SKIN_TONE_UNIFY = 0.35;
+export const CHILD_SAFE_MAX_TEETH_NEATNESS = 0.35;
+export const CHILD_SAFE_MAX_NECK_WRINKLE = 0.25;
+export const CHILD_SAFE_MAX_HAIR_SHINE = 0.2;
+export const CHILD_SAFE_MAX_LIP_WRINKLE = 0.25;
+export const CHILD_SAFE_MAX_IRIS_CLARITY = 0.25;
+export const CHILD_SAFE_MAX_OUTER_FLYAWAY = 0.45;
+
+/** Non-geometry strength fields unconditionally zeroed by backend `engine.py`/`skin.py`/`makeup.py` when `child_safe=True`. */
+export const CHILD_SAFE_ZEROED_NON_GEOMETRY_FIELDS = [
+  "mole_removal",
+  "gummy_smile_reduce",
+  "hair_part_fill",
+  "hairline_fluff_fill",
+  "white_hair_darken",
+  "hair_root_touchup",
+  "aegyo_sal",
+  "eyebrow_fill",
+  "contact_lens_tint",
+  "dewy_skin_highlight",
+] as const satisfies readonly NumericFaceField[];
+
+/** All strength fields (geometry + non-geometry) locked to 0 when `child_safe=True`. */
+export const CHILD_SAFE_LOCKED_FIELDS = [
+  ...ALL_GEOMETRY_STRENGTH_FIELDS,
+  ...CHILD_SAFE_ZEROED_NON_GEOMETRY_FIELDS,
+] as const satisfies readonly NumericFaceField[];
+
+export const CHILD_SAFE_LOCKED_FIELD_SET: ReadonlySet<string> = new Set(CHILD_SAFE_LOCKED_FIELDS);
+
+export const CHILD_SAFE_CAPPED_FIELDS = [
+  "skin_smoothing",
+  "fine_wrinkle_removal",
+  "smile_line_sculpt",
+  "skin_whitening",
+  "skin_tone_unify",
+  "teeth_neatness",
+  "neck_wrinkle_removal",
+  "hair_shine",
+  "lip_wrinkle_smooth",
+  "iris_clarity",
+] as const satisfies readonly NumericFaceField[];
 
 export const CHILD_SAFE_MAX_BY_FIELD: Readonly<Partial<Record<PortraitField, number>>> = {
   skin_smoothing: CHILD_SAFE_MAX_SKIN_SMOOTHING,
   fine_wrinkle_removal: CHILD_SAFE_MAX_WRINKLE_SCULPT,
   smile_line_sculpt: CHILD_SAFE_MAX_WRINKLE_SCULPT,
   skin_whitening: CHILD_SAFE_MAX_WHITENING,
+  skin_tone_unify: CHILD_SAFE_MAX_SKIN_TONE_UNIFY,
+  teeth_neatness: CHILD_SAFE_MAX_TEETH_NEATNESS,
+  neck_wrinkle_removal: CHILD_SAFE_MAX_NECK_WRINKLE,
+  hair_shine: CHILD_SAFE_MAX_HAIR_SHINE,
+  lip_wrinkle_smooth: CHILD_SAFE_MAX_LIP_WRINKLE,
+  iris_clarity: CHILD_SAFE_MAX_IRIS_CLARITY,
 };
 
 export const SKIN_WHITENING_SPECS: PortraitRangeSpec<PortraitField>[] = [
@@ -350,17 +398,24 @@ const PHYSICAL_STUDIO_RELIGHT_PRESETS = new Set<RelightPreset>([
   "ring_fill",
 ]);
 
+/** Mirrors backend `relight.py:_uses_dual_3d_lights`. */
+export function isRelightDual3DMode(rel: RelightSettings | null | undefined): boolean {
+  if (!rel || rel.preset === "none") return false;
+  return (
+    rel.preset === "custom" ||
+    PHYSICAL_STUDIO_RELIGHT_PRESETS.has(rel.preset) ||
+    rel.key_light != null ||
+    rel.rim_light != null
+  );
+}
+
 /** Mirrors backend `relight.py:relight_is_active` including dual 3D virtual light gating. */
 export function isRelightEffective(
   rel: RelightSettings | null | undefined,
   eps = 1e-3,
 ): boolean {
   if (!rel || rel.preset === "none") return false;
-  const usesDual =
-    rel.preset === "custom" ||
-    PHYSICAL_STUDIO_RELIGHT_PRESETS.has(rel.preset) ||
-    rel.key_light != null ||
-    rel.rim_light != null;
+  const usesDual = isRelightDual3DMode(rel);
   if (usesDual) {
     const defaults = presetVirtualLights(rel.preset);
     const key = rel.key_light ?? defaults.key;
@@ -674,7 +729,6 @@ const FACE_WARP_ONLY_FIELD_SET: ReadonlySet<string> = new Set(
 const BODY_WARP_ONLY_FIELD_SET: ReadonlySet<string> = new Set(
   BODY_GEOMETRY_FIELDS.filter((field) => field !== "accessory_breast_removal"),
 );
-const ALL_GEOMETRY_FIELD_SET: ReadonlySet<string> = new Set(ALL_GEOMETRY_STRENGTH_FIELDS);
 
 /**
  * Returns true iff a per-face override field actually alters rendering under the recipe's
@@ -690,7 +744,7 @@ export function isFaceOverrideEffective(
   if (val === undefined) return false;
   const s = recipe.strength_overrides;
 
-  if (recipe.preset === "child_safe" && ALL_GEOMETRY_FIELD_SET.has(field)) {
+  if (recipe.preset === "child_safe" && CHILD_SAFE_LOCKED_FIELD_SET.has(field)) {
     return false;
   }
   if (FACE_WARP_ONLY_FIELD_SET.has(field) && !s.allow_face_reshape) {
@@ -714,6 +768,7 @@ export function isFaceOverrideEffective(
     return val !== (s.blush_shade ?? "peach");
   }
   if (field === "contact_lens_shade") {
+    if (recipe.preset === "child_safe") return false;
     const effLens = edit.overrides.contact_lens_tint ?? s.contact_lens_tint ?? 0;
     if (effLens <= 1e-4) return false;
     return val !== (s.contact_lens_shade ?? "natural");

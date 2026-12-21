@@ -11,6 +11,9 @@ import {
 } from "lucide-react";
 import {
   BODY_RESHAPE_SPECS,
+  CHILD_SAFE_LOCKED_FIELD_SET,
+  CHILD_SAFE_MAX_BY_FIELD,
+  CHILD_SAFE_MAX_OUTER_FLYAWAY,
   CLOTHING_RETOUCH_SPECS,
   FACE_RESHAPE_SPECS,
   FACIAL_DETAILS,
@@ -19,8 +22,10 @@ import {
   SKIN_WHITENING_SPECS,
   WRINKLE_MAKEUP_SPECS,
   isFaceOverrideEffective,
+  isRelightDual3DMode,
   isRelightEffective,
 } from "../../services/parameterRegistry";
+import type { PortraitField } from "../../services/parameterRegistry";
 import {
   defaultBackdropSettings,
   defaultCameraCalibration,
@@ -107,10 +112,15 @@ export function computeCategoryDirtyMap(
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
 
+  const isChildSafe = recipe.preset === "child_safe";
   const diffAny = (specs: ReadonlyArray<{ field: keyof typeof s; step?: number }>) =>
     specs.some(({ field, step }) => {
-      const a = Number(s[field] ?? 0);
-      const b = Number(ds[field] ?? 0);
+      if (isChildSafe && CHILD_SAFE_LOCKED_FIELD_SET.has(field)) return false;
+      const cap = isChildSafe ? CHILD_SAFE_MAX_BY_FIELD[field as PortraitField] : undefined;
+      const rawA = Number(s[field] ?? 0);
+      const rawB = Number(ds[field] ?? 0);
+      const a = cap !== undefined ? Math.min(rawA, cap) : rawA;
+      const b = cap !== undefined ? Math.min(rawB, cap) : rawB;
       return Math.abs(a - b) > (step ?? 0.01) * 0.45;
     });
 
@@ -227,7 +237,8 @@ export function computeCategoryDirtyMap(
       Math.abs(curRelight.shadow_lift - defRelight.shadow_lift) > 0.5 ||
       Math.abs(curRelight.preserve_background - defRelight.preserve_background) > 0.5 ||
       Math.abs((curRelight.ambient_dim ?? 0) - (defRelight.ambient_dim ?? 0)) > 0.5 ||
-      Math.abs((curRelight.shadow_contrast ?? 35) - (defRelight.shadow_contrast ?? 35)) > 0.5 ||
+      (isRelightDual3DMode(curRelight) &&
+        Math.abs((curRelight.shadow_contrast ?? 35) - (defRelight.shadow_contrast ?? 35)) > 0.5) ||
       JSON.stringify(curRelight.key_light ?? null) !== JSON.stringify(defRelight.key_light ?? null) ||
       JSON.stringify(curRelight.rim_light ?? null) !== JSON.stringify(defRelight.rim_light ?? null)
     ));
@@ -235,9 +246,11 @@ export function computeCategoryDirtyMap(
   const curBackdrop = { ...defaultBackdropSettings(), ...(settings.backdrop ?? {}) };
   const defBackdrop = { ...defaultBackdropSettings(), ...(defaultSettings.backdrop ?? {}) };
   const backdropDirty =
-    Math.abs(curBackdrop.cleanup_strength - defBackdrop.cleanup_strength) > 0.005 ||
-    Math.abs((curBackdrop.edge_extend ?? 0) - (defBackdrop.edge_extend ?? 0)) > 0.005 ||
     curBackdrop.replace_mode !== defBackdrop.replace_mode ||
+    (curBackdrop.replace_mode === "none" && (
+      Math.abs(curBackdrop.cleanup_strength - defBackdrop.cleanup_strength) > 0.005 ||
+      Math.abs((curBackdrop.edge_extend ?? 0) - (defBackdrop.edge_extend ?? 0)) > 0.005
+    )) ||
     (curBackdrop.replace_mode !== "none" && (
       curBackdrop.replace_color.toUpperCase() !== defBackdrop.replace_color.toUpperCase() ||
       (curBackdrop.replace_mode === "studio_gradient" &&
@@ -309,11 +322,14 @@ export function computeCategoryDirtyMap(
     FACIAL_DETAILS.some(({ field }) => {
       const curMod = settings.facial_details[field];
       const defMod = defaultSettings.facial_details[field];
-      const curActive = curMod.enabled && curMod.strength > 0.0045;
-      const defActive = defMod.enabled && defMod.strength > 0.0045;
+      const cap = isChildSafe && field === "outer_flyaway_removal" ? CHILD_SAFE_MAX_OUTER_FLYAWAY : 1;
+      const curStr = Math.min(curMod.strength, cap);
+      const defStr = Math.min(defMod.strength, cap);
+      const curActive = curMod.enabled && curStr > 0.0045;
+      const defActive = defMod.enabled && defStr > 0.0045;
       return (
         curActive !== defActive ||
-        (curActive && Math.abs(curMod.strength - defMod.strength) > 0.0045)
+        (curActive && Math.abs(curStr - defStr) > 0.0045)
       );
     }) ||
     (settings.facial_details.catchlight.enabled &&
@@ -329,7 +345,7 @@ export function computeCategoryDirtyMap(
 
   const lipstickActive = (s.lipstick ?? 0) > 1e-4 || (ds.lipstick ?? 0) > 1e-4;
   const blushActive = (s.blush ?? 0) > 1e-4 || (ds.blush ?? 0) > 1e-4;
-  const lensActive = (s.contact_lens_tint ?? 0) > 1e-4 || (ds.contact_lens_tint ?? 0) > 1e-4;
+  const lensActive = !isChildSafe && ((s.contact_lens_tint ?? 0) > 1e-4 || (ds.contact_lens_tint ?? 0) > 1e-4);
   const makeupShadesDirty =
     (lipstickActive &&
       ((s.lipstick_shade ?? "bean_paste") !== (ds.lipstick_shade ?? "bean_paste") ||

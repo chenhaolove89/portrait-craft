@@ -319,13 +319,13 @@ export function LocalBrushControls({
                 key={spec.id}
                 type="button"
                 className="btn btn-glass btn-xs local-semantic-btn"
-                title={spec.hint}
+                title={`${spec.label}：${spec.hint}`}
                 aria-label={`新增${spec.label}AI语义蒙版`}
                 disabled={layers.length >= 8}
                 onClick={() => addLayer(spec.id)}
               >
                 {semanticIcon(spec.id)}
-                <span>{spec.label}</span>
+                <span>{spec.shortLabel}</span>
               </button>
             ))}
           </div>

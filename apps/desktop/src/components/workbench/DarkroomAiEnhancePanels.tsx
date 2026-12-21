@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Sun, Sparkles } from "lucide-react";
 import {
+  isRelightDual3DMode,
   presetVirtualLights,
   RELIGHT_GEL_SWATCHES,
   RELIGHT_MODIFIERS,
@@ -325,9 +326,9 @@ export function DarkroomAiEnhancePanels({
               step={1}
               scale={1}
               defaultValue={defaultRelight.shadow_contrast ?? 35}
-              disabled={relight.preset === "none"}
+              disabled={!isRelightDual3DMode(relight)}
               value={relight.shadow_contrast ?? 35}
-              hint="基于 3D 深度射线步进计算面颊与背景方向性微阴影，硬光更锐利、柔光箱更柔和"
+              hint="仅 3D 物理灯/双灯追光模式生效：基于 3D 深度射线步进计算面颊与背景方向性微阴影"
               onChange={(value) =>
                 updateRelight(
                   { shadow_contrast: Math.round(value) },

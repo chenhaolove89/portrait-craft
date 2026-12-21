@@ -71,7 +71,13 @@ export function PresetLibrary({
     if (busy) return;
     const title = name.trim();
     if (!title || editorId === null) return;
-    const existing = savedRef.current.find((item) => item.id === editorId);
+    const isRename = editorId !== "";
+    const existing = isRename ? savedRef.current.find((item) => item.id === editorId) : undefined;
+    if (isRename && !existing) {
+      setEditorId(null);
+      setError("该预设已被删除，无法重命名。");
+      return;
+    }
     if (savedRef.current.some((item) => item.id !== editorId && item.name.toLocaleLowerCase() === title.toLocaleLowerCase())) {
       setError("已存在同名预设，请更换名称。");
       return;
@@ -81,7 +87,7 @@ export function PresetLibrary({
     try {
       let thumbnail: string | undefined;
       let thumbnailFailed = false;
-      if (!existing && previewImage) {
+      if (!isRename && previewImage) {
         try {
           thumbnail = await createPresetThumbnail(previewImage);
         } catch {
@@ -90,6 +96,11 @@ export function PresetLibrary({
       }
       const latest = savedRef.current;
       const latestExisting = existing ? latest.find((item) => item.id === existing.id) : undefined;
+      if (isRename && !latestExisting) {
+        setEditorId(null);
+        setError("该预设已被删除，无法重命名。");
+        return;
+      }
       const item = latestExisting ? {
         ...latestExisting, name: title, category: category.trim() || "未分类",
         updated_at: new Date().toISOString(),
@@ -375,6 +386,7 @@ export function PresetLibrary({
                       if (busy) return;
                       if (!commit(savedRef.current.filter((entry) => entry.id !== item.id))) return;
                       if (selected === item.id) setSelected("");
+                      if (editorId === item.id) setEditorId(null);
                       setDeleteId("");
                       setStatus(`已删除预设“${item.name}”，原图不受影响。`);
                     }}>确认删除</button>

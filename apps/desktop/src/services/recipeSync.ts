@@ -1,8 +1,8 @@
 import {
-  ALL_GEOMETRY_STRENGTH_FIELDS,
-  CHILD_SAFE_MAX_SKIN_SMOOTHING,
-  CHILD_SAFE_MAX_WHITENING,
-  CHILD_SAFE_MAX_WRINKLE_SCULPT,
+  CHILD_SAFE_CAPPED_FIELDS,
+  CHILD_SAFE_LOCKED_FIELDS,
+  CHILD_SAFE_MAX_BY_FIELD,
+  CHILD_SAFE_MAX_OUTER_FLYAWAY,
   PORTRAIT_KEYS,
   RESHAPE_GROUP_KEYS,
   SKIN_KEYS,
@@ -22,18 +22,12 @@ const CHILD_SAFE_STRENGTH_KEYS = [
   "allow_liquify",
   "allow_face_reshape",
   "allow_body_reshape",
-  ...ALL_GEOMETRY_STRENGTH_FIELDS,
-  "skin_smoothing",
-  "fine_wrinkle_removal",
-  "smile_line_sculpt",
-  "skin_whitening",
+  ...CHILD_SAFE_LOCKED_FIELDS,
+  ...CHILD_SAFE_CAPPED_FIELDS,
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const CHILD_SAFE_FACE_OVERRIDE_KEYS = [
-  "skin_smoothing",
-  "fine_wrinkle_removal",
-  "smile_line_sculpt",
-  "skin_whitening",
-  ...ALL_GEOMETRY_STRENGTH_FIELDS,
+  ...CHILD_SAFE_LOCKED_FIELDS,
+  ...CHILD_SAFE_CAPPED_FIELDS,
 ] as const satisfies readonly (keyof FaceRetouchOverrides)[];
 const DEFAULT_CHILD_SAFE_PRESETS = new Set(["child_safe"]);
 
@@ -77,44 +71,45 @@ function enforceChildSafeConstraints(
   strengthOverrides: RetouchStrengths,
   faceEdits: FaceEdit[],
   childSafePresets?: ReadonlySet<string>,
-): { strengthOverrides: RetouchStrengths; faceEdits: FaceEdit[] } {
+): { strengthOverrides: RetouchStrengths; faceEdits: FaceEdit[]; isChildSafe: boolean } {
   const isChildSafe = childSafePresets
     ? childSafePresets.has(presetName)
     : DEFAULT_CHILD_SAFE_PRESETS.has(presetName);
   if (!isChildSafe) {
-    return { strengthOverrides, faceEdits };
+    return { strengthOverrides, faceEdits, isChildSafe: false };
   }
 
   let nextStrengths = strengthOverrides;
-  const clampedSmoothing = Math.min(strengthOverrides.skin_smoothing, CHILD_SAFE_MAX_SKIN_SMOOTHING);
-  const clampedWrinkle = Math.min(strengthOverrides.fine_wrinkle_removal, CHILD_SAFE_MAX_WRINKLE_SCULPT);
-  const clampedSmile = Math.min(strengthOverrides.smile_line_sculpt, CHILD_SAFE_MAX_WRINKLE_SCULPT);
-  const clampedWhitening = Math.min(strengthOverrides.skin_whitening, CHILD_SAFE_MAX_WHITENING);
-  const hasNonZeroGeometry = ALL_GEOMETRY_STRENGTH_FIELDS.some(
+  const hasNonZeroLocked = CHILD_SAFE_LOCKED_FIELDS.some(
     (field) => (strengthOverrides[field] ?? 0) !== 0,
   );
+  const hasUncappedField = CHILD_SAFE_CAPPED_FIELDS.some((field) => {
+    const cap = CHILD_SAFE_MAX_BY_FIELD[field];
+    return cap !== undefined && (strengthOverrides[field] ?? 0) > cap;
+  });
   if (
     strengthOverrides.allow_liquify ||
     strengthOverrides.allow_face_reshape ||
     strengthOverrides.allow_body_reshape ||
-    hasNonZeroGeometry ||
-    clampedSmoothing !== strengthOverrides.skin_smoothing ||
-    clampedWrinkle !== strengthOverrides.fine_wrinkle_removal ||
-    clampedSmile !== strengthOverrides.smile_line_sculpt ||
-    clampedWhitening !== strengthOverrides.skin_whitening
+    hasNonZeroLocked ||
+    hasUncappedField
   ) {
     nextStrengths = {
       ...strengthOverrides,
       allow_liquify: false,
       allow_face_reshape: false,
       allow_body_reshape: false,
-      skin_smoothing: clampedSmoothing,
-      fine_wrinkle_removal: clampedWrinkle,
-      smile_line_sculpt: clampedSmile,
-      skin_whitening: clampedWhitening,
     };
-    for (const field of ALL_GEOMETRY_STRENGTH_FIELDS) {
-      nextStrengths[field] = 0;
+    const nextRec = nextStrengths as unknown as Record<string, unknown>;
+    for (const field of CHILD_SAFE_LOCKED_FIELDS) {
+      nextRec[field] = 0;
+    }
+    for (const field of CHILD_SAFE_CAPPED_FIELDS) {
+      const cap = CHILD_SAFE_MAX_BY_FIELD[field];
+      const cur = nextRec[field];
+      if (cap !== undefined && typeof cur === "number" && cur > cap) {
+        nextRec[field] = cap;
+      }
     }
   }
 
@@ -122,27 +117,20 @@ function enforceChildSafeConstraints(
   const nextFaceEdits = faceEdits.map((edit) => {
     const o = edit.overrides;
     const nextOverrides: FaceRetouchOverrides = { ...o };
+    const nextRec = nextOverrides as unknown as Record<string, unknown>;
     let changed = false;
-    if (o.skin_smoothing !== undefined && o.skin_smoothing > CHILD_SAFE_MAX_SKIN_SMOOTHING) {
-      nextOverrides.skin_smoothing = CHILD_SAFE_MAX_SKIN_SMOOTHING;
-      changed = true;
+    for (const field of CHILD_SAFE_CAPPED_FIELDS) {
+      const cap = CHILD_SAFE_MAX_BY_FIELD[field];
+      const value = (o as unknown as Record<string, unknown>)[field];
+      if (cap !== undefined && typeof value === "number" && value > cap) {
+        nextRec[field] = cap;
+        changed = true;
+      }
     }
-    if (o.fine_wrinkle_removal !== undefined && o.fine_wrinkle_removal > CHILD_SAFE_MAX_WRINKLE_SCULPT) {
-      nextOverrides.fine_wrinkle_removal = CHILD_SAFE_MAX_WRINKLE_SCULPT;
-      changed = true;
-    }
-    if (o.smile_line_sculpt !== undefined && o.smile_line_sculpt > CHILD_SAFE_MAX_WRINKLE_SCULPT) {
-      nextOverrides.smile_line_sculpt = CHILD_SAFE_MAX_WRINKLE_SCULPT;
-      changed = true;
-    }
-    if (o.skin_whitening !== undefined && o.skin_whitening > CHILD_SAFE_MAX_WHITENING) {
-      nextOverrides.skin_whitening = CHILD_SAFE_MAX_WHITENING;
-      changed = true;
-    }
-    for (const field of ALL_GEOMETRY_STRENGTH_FIELDS) {
-      const value = o[field];
+    for (const field of CHILD_SAFE_LOCKED_FIELDS) {
+      const value = (o as unknown as Record<string, unknown>)[field];
       if (value !== undefined && value !== 0) {
-        nextOverrides[field] = 0;
+        nextRec[field] = 0;
         changed = true;
       }
     }
@@ -154,8 +142,11 @@ function enforceChildSafeConstraints(
   return {
     strengthOverrides: nextStrengths,
     faceEdits: faceEditsChanged ? nextFaceEdits : faceEdits,
+    isChildSafe: true,
   };
 }
+
+export { CHILD_SAFE_MAX_OUTER_FLYAWAY };
 
 export const SYNC_FIELDS = [
   ["presetBase", "预设基底"],
@@ -483,6 +474,19 @@ export function syncRecipeFields(
   for (const key of deletions) {
     delete (adjustments as Record<string, unknown>)[key];
   }
+  if (
+    reconciled.isChildSafe &&
+    adjustments.facial_details?.outer_flyaway_removal &&
+    adjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
+  ) {
+    adjustments.facial_details = {
+      ...adjustments.facial_details,
+      outer_flyaway_removal: {
+        ...adjustments.facial_details.outer_flyaway_removal,
+        strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+      },
+    };
+  }
   return (
     presetName === target.preset &&
     equalValue(colorMatch, target.color_match) &&
@@ -551,6 +555,29 @@ export function undoSelectiveRecipeSync(
     }
   }
 
+  let nextAdjustments = restored.adjustments;
+  const beforeOuter = before.adjustments.facial_details?.outer_flyaway_removal?.strength;
+  const appliedOuter = applied.adjustments.facial_details?.outer_flyaway_removal?.strength;
+  const activeOuter = active.adjustments.facial_details?.outer_flyaway_removal?.strength;
+  const restoredOuter = nextAdjustments.facial_details?.outer_flyaway_removal?.strength;
+  if (
+    beforeOuter !== undefined &&
+    beforeOuter !== appliedOuter &&
+    activeOuter === appliedOuter &&
+    restoredOuter !== beforeOuter
+  ) {
+    nextAdjustments = {
+      ...nextAdjustments,
+      facial_details: {
+        ...nextAdjustments.facial_details,
+        outer_flyaway_removal: {
+          ...nextAdjustments.facial_details.outer_flyaway_removal,
+          strength: beforeOuter,
+        },
+      },
+    };
+  }
+
   const reconciled = enforceChildSafeConstraints(
     restored.preset,
     nextStrengths,
@@ -559,14 +586,36 @@ export function undoSelectiveRecipeSync(
   );
   nextStrengths = reconciled.strengthOverrides;
   nextFaceEdits = reconciled.faceEdits;
+  if (
+    reconciled.isChildSafe &&
+    nextAdjustments.facial_details?.outer_flyaway_removal &&
+    nextAdjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
+  ) {
+    nextAdjustments = {
+      ...nextAdjustments,
+      facial_details: {
+        ...nextAdjustments.facial_details,
+        outer_flyaway_removal: {
+          ...nextAdjustments.facial_details.outer_flyaway_removal,
+          strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+        },
+      },
+    };
+  }
 
   if (
     equalValue(nextStrengths, restored.strength_overrides) &&
-    equalValue(nextFaceEdits, restored.face_edits)
+    equalValue(nextFaceEdits, restored.face_edits) &&
+    equalValue(nextAdjustments, restored.adjustments)
   ) {
     return restored;
   }
-  restored = { ...restored, strength_overrides: nextStrengths, face_edits: nextFaceEdits };
+  restored = {
+    ...restored,
+    strength_overrides: nextStrengths,
+    face_edits: nextFaceEdits,
+    adjustments: nextAdjustments,
+  };
   return (
     restored.preset === active.preset &&
     equalValue(restored.color_match, active.color_match) &&

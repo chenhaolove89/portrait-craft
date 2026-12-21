@@ -10,12 +10,11 @@
  */
 
 import {
-  ALL_GEOMETRY_STRENGTH_FIELDS,
   BODY_GEOMETRY_FIELDS,
+  CHILD_SAFE_LOCKED_FIELDS,
+  CHILD_SAFE_LOCKED_FIELD_SET,
   CHILD_SAFE_MAX_BY_FIELD,
-  CHILD_SAFE_MAX_SKIN_SMOOTHING,
-  CHILD_SAFE_MAX_WHITENING,
-  CHILD_SAFE_MAX_WRINKLE_SCULPT,
+  CHILD_SAFE_MAX_OUTER_FLYAWAY,
   FACE_GEOMETRY_FIELDS,
   hasAnyEffectiveFaceEdits,
   isRelightEffective,
@@ -311,6 +310,17 @@ export function neutralizeUntouchedPortraitScopes(
     scope: PresetScope,
     key: keyof RetouchStrengths,
   ): boolean => {
+    const isChildSafe = rec.preset === "child_safe";
+    if (
+      isChildSafe &&
+      (CHILD_SAFE_LOCKED_FIELD_SET.has(key) ||
+        key === "contact_lens_shade" ||
+        key === "allow_face_reshape" ||
+        key === "allow_body_reshape" ||
+        key === "allow_liquify")
+    ) {
+      return false;
+    }
     if (
       scope === "portrait.face_reshape" &&
       faceGeomSet.has(key) &&
@@ -332,7 +342,12 @@ export function neutralizeUntouchedPortraitScopes(
     }
     const cur = rec.strength_overrides[key];
     const def = neutralS[key];
-    if (typeof cur === "number" && typeof def === "number") return Math.abs(cur - def) > EPSILON;
+    if (typeof cur === "number" && typeof def === "number") {
+      const maxCap = isChildSafe ? CHILD_SAFE_MAX_BY_FIELD[key as keyof typeof CHILD_SAFE_MAX_BY_FIELD] : undefined;
+      const effCur = maxCap !== undefined ? Math.min(cur, maxCap) : cur;
+      const effDef = maxCap !== undefined ? Math.min(def, maxCap) : def;
+      return Math.abs(effCur - effDef) > EPSILON;
+    }
     return cur !== def;
   };
   const fdKeys = ["flyaway_removal", "outer_flyaway_removal", "teeth_whitening", "catchlight"] as const;
@@ -353,9 +368,17 @@ export function neutralizeUntouchedPortraitScopes(
       for (const fdKey of fdKeys) {
         const baseMod = baseline.adjustments.facial_details[fdKey];
         const curMod = currentRecipe.adjustments.facial_details[fdKey];
-        if (baseMod.enabled && baseMod.strength > EPSILON) {
+        const baseStr =
+          fdKey === "outer_flyaway_removal" && baseline.preset === "child_safe"
+            ? Math.min(baseMod.strength, CHILD_SAFE_MAX_OUTER_FLYAWAY)
+            : baseMod.strength;
+        const curStr =
+          fdKey === "outer_flyaway_removal" && currentRecipe.preset === "child_safe"
+            ? Math.min(curMod.strength, CHILD_SAFE_MAX_OUTER_FLYAWAY)
+            : curMod.strength;
+        if (baseMod.enabled && baseStr > EPSILON) {
           baseCount += 1;
-          if (curMod.enabled && curMod.strength > EPSILON) {
+          if (curMod.enabled && curStr > EPSILON) {
             matchedCount += 1;
           }
         }
@@ -525,49 +548,55 @@ export function enforceChildSafeOnRecipe(recipe: WorkbenchRecipe, childSafe: boo
     allow_liquify: false,
     allow_face_reshape: false,
     allow_body_reshape: false,
-    smooth_face_contour: 0,
-    skin_smoothing: Math.min(s.skin_smoothing, CHILD_SAFE_MAX_SKIN_SMOOTHING),
-    fine_wrinkle_removal: Math.min(s.fine_wrinkle_removal, CHILD_SAFE_MAX_WRINKLE_SCULPT),
-    smile_line_sculpt: Math.min(s.smile_line_sculpt, CHILD_SAFE_MAX_WRINKLE_SCULPT),
-    skin_whitening: Math.min(s.skin_whitening, CHILD_SAFE_MAX_WHITENING),
   };
   const clampedRec = clamped as unknown as Record<string, unknown>;
-  for (const field of FACE_GEOMETRY_FIELDS) {
+  for (const field of CHILD_SAFE_LOCKED_FIELDS) {
     clampedRec[field] = 0;
   }
-  for (const field of BODY_GEOMETRY_FIELDS) {
-    clampedRec[field] = 0;
+  for (const [field, cap] of Object.entries(CHILD_SAFE_MAX_BY_FIELD)) {
+    const cur = clampedRec[field];
+    if (typeof cap === "number" && typeof cur === "number" && cur > cap) {
+      clampedRec[field] = cap;
+    }
   }
   const clampedFaceEdits = recipe.face_edits.map((edit) => {
     const nextOverrides = { ...edit.overrides };
-    if (typeof nextOverrides.skin_smoothing === "number") {
-      nextOverrides.skin_smoothing = Math.min(nextOverrides.skin_smoothing, CHILD_SAFE_MAX_SKIN_SMOOTHING);
-    }
-    if (typeof nextOverrides.fine_wrinkle_removal === "number") {
-      nextOverrides.fine_wrinkle_removal = Math.min(nextOverrides.fine_wrinkle_removal, CHILD_SAFE_MAX_WRINKLE_SCULPT);
-    }
-    if (typeof nextOverrides.smile_line_sculpt === "number") {
-      nextOverrides.smile_line_sculpt = Math.min(nextOverrides.smile_line_sculpt, CHILD_SAFE_MAX_WRINKLE_SCULPT);
-    }
-    if (typeof nextOverrides.skin_whitening === "number") {
-      nextOverrides.skin_whitening = Math.min(nextOverrides.skin_whitening, CHILD_SAFE_MAX_WHITENING);
-    }
-    if (typeof nextOverrides.smooth_face_contour === "number") {
-      nextOverrides.smooth_face_contour = 0;
-    }
-    for (const field of FACE_GEOMETRY_FIELDS) {
-      if (field in nextOverrides) {
-        (nextOverrides as unknown as Record<string, unknown>)[field] = 0;
+    const nextRec = nextOverrides as unknown as Record<string, unknown>;
+    for (const [field, cap] of Object.entries(CHILD_SAFE_MAX_BY_FIELD)) {
+      const cur = nextRec[field];
+      if (typeof cap === "number" && typeof cur === "number" && cur > cap) {
+        nextRec[field] = cap;
       }
     }
-    for (const field of BODY_GEOMETRY_FIELDS) {
+    for (const field of CHILD_SAFE_LOCKED_FIELDS) {
       if (field in nextOverrides) {
-        (nextOverrides as unknown as Record<string, unknown>)[field] = 0;
+        nextRec[field] = 0;
       }
     }
     return { ...edit, overrides: nextOverrides };
   });
-  return { ...recipe, strength_overrides: clamped, face_edits: clampedFaceEdits };
+  let nextAdjustments = recipe.adjustments;
+  if (
+    nextAdjustments.facial_details?.outer_flyaway_removal &&
+    nextAdjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
+  ) {
+    nextAdjustments = {
+      ...nextAdjustments,
+      facial_details: {
+        ...nextAdjustments.facial_details,
+        outer_flyaway_removal: {
+          ...nextAdjustments.facial_details.outer_flyaway_removal,
+          strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+        },
+      },
+    };
+  }
+  return {
+    ...recipe,
+    strength_overrides: clamped,
+    face_edits: clampedFaceEdits,
+    adjustments: nextAdjustments,
+  };
 }
 
 /** Reset only the fields owned by `scopes` to neutral values (leaving all other scopes untouched). */
@@ -678,21 +707,25 @@ export function materializeSlotIntoRecipe(
             typeof baseVal === "string" ? baseVal : neutralVal;
         }
       } else {
-        const { min, max, neutral } = strengthBounds(field);
-        const childSafeCap = slotChildSafe
-          ? CHILD_SAFE_MAX_BY_FIELD[field as keyof typeof CHILD_SAFE_MAX_BY_FIELD]
-          : undefined;
-        const effMax = childSafeCap !== undefined ? Math.min(max, childSafeCap) : max;
-        const bNum = typeof baseVal === "number" ? baseVal : neutral;
-        const dNum = typeof deltas[deltaKey] === "number" ? (deltas[deltaKey] as number) : 0;
-        (nextStrengths as unknown as Record<string, unknown>)[field] = scaleScalar(
-          neutral,
-          bNum,
-          s,
-          dNum,
-          min,
-          effMax,
-        );
+        if (slotChildSafe && CHILD_SAFE_LOCKED_FIELD_SET.has(field)) {
+          (nextStrengths as unknown as Record<string, unknown>)[field] = 0;
+        } else {
+          const { min, max, neutral } = strengthBounds(field);
+          const childSafeCap = slotChildSafe
+            ? CHILD_SAFE_MAX_BY_FIELD[field as keyof typeof CHILD_SAFE_MAX_BY_FIELD]
+            : undefined;
+          const effMax = childSafeCap !== undefined ? Math.min(max, childSafeCap) : max;
+          const bNum = typeof baseVal === "number" ? baseVal : neutral;
+          const dNum = typeof deltas[deltaKey] === "number" ? (deltas[deltaKey] as number) : 0;
+          (nextStrengths as unknown as Record<string, unknown>)[field] = scaleScalar(
+            neutral,
+            bNum,
+            s,
+            dNum,
+            min,
+            effMax,
+          );
+        }
       }
     }
   }
@@ -708,7 +741,8 @@ export function materializeSlotIntoRecipe(
         ? (deltas[`a.facial_details.${key}.strength`] as number)
         : 0;
       const baseStr = mod.enabled ? mod.strength : 0;
-      const effStr = scaleScalar(0, baseStr, s, dStr, 0, 1);
+      const effMax = slotChildSafe && key === "outer_flyaway_removal" ? CHILD_SAFE_MAX_OUTER_FLYAWAY : 1;
+      const effStr = scaleScalar(0, baseStr, s, dStr, 0, effMax);
       const effEn = typeof dEn === "boolean" ? dEn : (mod.enabled && s > 0) || effStr > EPSILON;
       nextFd[key] = { enabled: effEn, strength: effStr };
     }
@@ -1345,6 +1379,49 @@ export function applyPresetV2ToRecipe(
   const effectiveChildSafe = Boolean(
     preset.child_safe || stack.portrait?.childSafe || recipe.preset === "child_safe",
   );
+  const isPlain = (v: unknown): v is Record<string, unknown> =>
+    Boolean(v && typeof v === "object" && !Array.isArray(v));
+
+  const pa = (preset.payload.adjustments ?? {}) as Record<string, unknown>;
+  const seededBaseline = structuredClone(preset.payload);
+  const seededAdj = ((seededBaseline.adjustments ?? {}) as Record<string, unknown>);
+  if (isPlain(pa.restore)) {
+    const seededRestore = { ...pa.restore };
+    if ("strength" in pa.restore && !("mode" in pa.restore) && recipe.adjustments.restore?.mode) {
+      seededRestore.mode = recipe.adjustments.restore.mode;
+    }
+    if ("face_restore_strength" in pa.restore && !("face_restore_enabled" in pa.restore)) {
+      seededRestore.face_restore_enabled = true;
+    }
+    seededAdj.restore = seededRestore;
+    seededBaseline.adjustments = seededAdj as PresetPayload["adjustments"];
+  }
+  if (isPlain(pa.facial_details)) {
+    const seededFd = { ...pa.facial_details };
+    for (const modKey of ["flyaway_removal", "outer_flyaway_removal", "teeth_whitening", "catchlight"] as const) {
+      const pMod = pa.facial_details[modKey];
+      if (!isPlain(pMod)) continue;
+      const targetMod = recipe.adjustments.facial_details?.[modKey] ?? { enabled: false, strength: 0 };
+      seededFd[modKey] = {
+        ...pMod,
+        ...(!("enabled" in pMod)
+          ? { enabled: "strength" in pMod ? true : targetMod.enabled }
+          : {}),
+        ...(!("strength" in pMod) ? { strength: targetMod.strength } : {}),
+      };
+    }
+    seededAdj.facial_details = seededFd;
+    seededBaseline.adjustments = seededAdj as PresetPayload["adjustments"];
+  }
+  if (isPlain(pa.relight) && !("preset" in pa.relight)) {
+    const targetPreset = recipe.adjustments.relight?.preset;
+    seededAdj.relight = {
+      ...pa.relight,
+      preset: targetPreset && targetPreset !== "none" ? targetPreset : "custom",
+    };
+    seededBaseline.adjustments = seededAdj as PresetPayload["adjustments"];
+  }
+
   const tempSlot: ActivePresetSlot = {
     presetId: preset.id,
     name: preset.name,
@@ -1353,7 +1430,7 @@ export function applyPresetV2ToRecipe(
     strength: clamp(preset.default_strength ?? 1.0, 0, 1.5),
     enabled: true,
     childSafe: effectiveChildSafe,
-    baseline: structuredClone(preset.payload),
+    baseline: seededBaseline,
     manualDelta: {},
     modified: false,
   };
@@ -1369,12 +1446,8 @@ export function applyPresetV2ToRecipe(
   }
 
   const mergedAdj: EditSettings = structuredClone(recipe.adjustments);
-  const pa = (preset.payload.adjustments ?? {}) as Record<string, unknown>;
   const candAdj = candidate.adjustments as unknown as Record<string, unknown>;
   const mergedAdjRec = mergedAdj as unknown as Record<string, unknown>;
-
-  const isPlain = (v: unknown): v is Record<string, unknown> =>
-    Boolean(v && typeof v === "object" && !Array.isArray(v));
 
   for (const colorBlock of ["color", "subject", "background", "clothing"] as const) {
     const patchBlock = pa[colorBlock];
@@ -1385,12 +1458,39 @@ export function applyPresetV2ToRecipe(
     for (const k of Object.keys(patchBlock)) {
       if (patchBlock[k] === undefined) continue;
       if (k === "hsl" && isPlain(patchBlock.hsl)) {
-        const nextHsl = { ...(mergedAdj[colorBlock].hsl ?? {}) } as Record<string, unknown>;
-        const candHsl = (candBlock.hsl ?? {}) as Record<string, unknown>;
+        const nextHsl = { ...(mergedAdj[colorBlock].hsl ?? {}) } as Record<string, HueBand>;
         for (const hueKey of Object.keys(patchBlock.hsl)) {
-          if (patchBlock.hsl[hueKey] !== undefined) {
-            if (candHsl[hueKey] !== undefined) nextHsl[hueKey] = structuredClone(candHsl[hueKey]);
-            else delete nextHsl[hueKey];
+          const patchBand = patchBlock.hsl[hueKey];
+          if (!isPlain(patchBand)) continue;
+          const prevBand = nextHsl[hueKey] ?? { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1 };
+          const nextBand: HueBand = {
+            hue: prevBand.hue ?? 0,
+            saturation: prevBand.saturation ?? 0,
+            lightness: prevBand.lightness ?? 0,
+            saturation_limit: prevBand.saturation_limit ?? 1,
+          };
+          const s = tempSlot.strength;
+          if (typeof patchBand.hue === "number") {
+            nextBand.hue = scaleScalar(0, patchBand.hue, s, 0, -180, 180);
+          }
+          if (typeof patchBand.saturation === "number") {
+            nextBand.saturation = scaleScalar(0, patchBand.saturation, s, 0, -1, 1);
+          }
+          if (typeof patchBand.lightness === "number") {
+            nextBand.lightness = scaleScalar(0, patchBand.lightness, s, 0, -1, 1);
+          }
+          if (typeof patchBand.saturation_limit === "number") {
+            nextBand.saturation_limit = scaleScalar(1, patchBand.saturation_limit, s, 0, 0, 1);
+          }
+          if (
+            Math.abs(nextBand.hue) <= EPSILON &&
+            Math.abs(nextBand.saturation) <= EPSILON &&
+            Math.abs(nextBand.lightness) <= EPSILON &&
+            Math.abs((nextBand.saturation_limit ?? 1) - 1) <= EPSILON
+          ) {
+            delete nextHsl[hueKey];
+          } else {
+            nextHsl[hueKey] = nextBand;
           }
         }
         targetBlock.hsl = nextHsl;
@@ -1420,7 +1520,12 @@ export function applyPresetV2ToRecipe(
       : {};
     for (const k of Object.keys(patchBlock)) {
       if (patchBlock[k] === undefined) continue;
-      if (nestedBlock === "color_grading" && (k === "shadows" || k === "midtones" || k === "highlights") && isPlain(patchBlock[k]) && isPlain(candBlock[k])) {
+      if (
+        nestedBlock === "color_grading" &&
+        (k === "shadows" || k === "midtones" || k === "highlights") &&
+        isPlain(patchBlock[k]) &&
+        isPlain(candBlock[k])
+      ) {
         const targetWheel = isPlain(targetBlock[k]) ? { ...(targetBlock[k] as Record<string, unknown>) } : {};
         for (const wk of Object.keys(patchBlock[k] as Record<string, unknown>)) {
           if ((patchBlock[k] as Record<string, unknown>)[wk] !== undefined) {
@@ -1428,6 +1533,21 @@ export function applyPresetV2ToRecipe(
           }
         }
         targetBlock[k] = targetWheel;
+      } else if (
+        nestedBlock === "facial_details" &&
+        (k === "flyaway_removal" || k === "outer_flyaway_removal" || k === "teeth_whitening" || k === "catchlight") &&
+        isPlain(patchBlock[k]) &&
+        isPlain(candBlock[k])
+      ) {
+        const targetMod: Record<string, unknown> = isPlain(targetBlock[k])
+          ? { ...(targetBlock[k] as Record<string, unknown>) }
+          : { enabled: false, strength: 0 };
+        for (const mk of Object.keys(patchBlock[k] as Record<string, unknown>)) {
+          if ((patchBlock[k] as Record<string, unknown>)[mk] !== undefined) {
+            targetMod[mk] = (candBlock[k] as Record<string, unknown>)[mk];
+          }
+        }
+        targetBlock[k] = targetMod;
       } else if (candBlock[k] !== undefined) {
         targetBlock[k] = structuredClone(candBlock[k]);
       }
@@ -1761,9 +1881,6 @@ function reconcileSlotManualEdit(
   let changed = false;
 
   const childSafeActive = Boolean(slot.childSafe || nextRecipe.preset === "child_safe");
-  const childSafeLockedGeometry = childSafeActive
-    ? new Set<string>(ALL_GEOMETRY_STRENGTH_FIELDS)
-    : null;
 
   const syncScalarWithReset = (
     key: string,
@@ -1800,7 +1917,7 @@ function reconcileSlotManualEdit(
         (field === "allow_liquify" ||
           field === "allow_face_reshape" ||
           field === "allow_body_reshape" ||
-          childSafeLockedGeometry?.has(field))
+          CHILD_SAFE_LOCKED_FIELD_SET.has(field))
       ) {
         if (deltaKey in deltas) {
           delete deltas[deltaKey];
@@ -1847,12 +1964,15 @@ function reconcileSlotManualEdit(
     const nFd = nextRecipe.adjustments.facial_details;
     const bFd = baseAdj.facial_details ?? neutralFacialDetailsBlock();
     for (const key of ["flyaway_removal", "outer_flyaway_removal", "teeth_whitening", "catchlight"] as const) {
+      const effMax = childSafeActive && key === "outer_flyaway_removal" ? CHILD_SAFE_MAX_OUTER_FLYAWAY : 1;
       const bMod = bFd[key] ?? { enabled: false, strength: 0 };
       const bStr = bMod.enabled ? bMod.strength : 0;
       const strKey = `a.facial_details.${key}.strength`;
       const enKey = `a.facial_details.${key}.enabled`;
+      const prevStr = Math.min(pFd[key].strength, effMax);
+      const nextStr = Math.min(nFd[key].strength, effMax);
       const enChanged = pFd[key].enabled !== nFd[key].enabled;
-      const strDiff = Math.abs(pFd[key].strength - nFd[key].strength) > EPSILON;
+      const strDiff = Math.abs(prevStr - nextStr) > EPSILON;
       if (!enChanged && !strDiff) continue;
       changed = true;
       if (!nFd[key].enabled && !(bMod.enabled && s > 0)) {
@@ -1860,11 +1980,11 @@ function reconcileSlotManualEdit(
         delete deltas[enKey];
         continue;
       }
-      const nextDeltaStr = round4(nFd[key].strength - clamp(bStr * s, 0, 1));
+      const nextDeltaStr = round4(nextStr - clamp(bStr * s, 0, effMax));
       if (Math.abs(nextDeltaStr) <= EPSILON) delete deltas[strKey];
       else deltas[strKey] = nextDeltaStr;
       const nextDStr = typeof deltas[strKey] === "number" ? (deltas[strKey] as number) : 0;
-      const nextEffStr = scaleScalar(0, bStr, s, nextDStr, 0, 1);
+      const nextEffStr = scaleScalar(0, bStr, s, nextDStr, 0, effMax);
       const autoEn = (bMod.enabled && s > 0) || nextEffStr > EPSILON;
       if (nFd[key].enabled === autoEn) delete deltas[enKey];
       else deltas[enKey] = nFd[key].enabled;
@@ -2416,8 +2536,19 @@ export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
     BODY_GEOMETRY_FIELDS.filter((f) => f !== "accessory_breast_removal"),
   );
 
+  const isChildSafe = recipe.preset === "child_safe";
   for (const scope of PORTRAIT_SCOPES) {
     let changed = SCOPE_STRENGTH_FIELDS[scope].some((key) => {
+      if (
+        isChildSafe &&
+        (CHILD_SAFE_LOCKED_FIELD_SET.has(key) ||
+          key === "contact_lens_shade" ||
+          key === "allow_face_reshape" ||
+          key === "allow_body_reshape" ||
+          key === "allow_liquify")
+      ) {
+        return false;
+      }
       if (
         scope === "portrait.face_reshape" &&
         faceGeomSet.has(key) &&
@@ -2439,14 +2570,22 @@ export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
       }
       const cur = recipe.strength_overrides[key];
       const def = neutralS[key];
-      if (typeof cur === "number" && typeof def === "number") return Math.abs(cur - def) > EPSILON;
+      if (typeof cur === "number" && typeof def === "number") {
+        const maxCap = isChildSafe ? CHILD_SAFE_MAX_BY_FIELD[key as keyof typeof CHILD_SAFE_MAX_BY_FIELD] : undefined;
+        const effCur = maxCap !== undefined ? Math.min(cur, maxCap) : cur;
+        const effDef = maxCap !== undefined ? Math.min(def, maxCap) : def;
+        return Math.abs(effCur - effDef) > EPSILON;
+      }
       return cur !== def;
     });
     if (!changed && scope === "portrait.wrinkle_detail") {
       const fd = recipe.adjustments.facial_details;
+      const outerFlyawayStrength = isChildSafe
+        ? Math.min(fd.outer_flyaway_removal.strength, CHILD_SAFE_MAX_OUTER_FLYAWAY)
+        : fd.outer_flyaway_removal.strength;
       changed =
         (fd.flyaway_removal.enabled && fd.flyaway_removal.strength > EPSILON) ||
-        (fd.outer_flyaway_removal.enabled && fd.outer_flyaway_removal.strength > EPSILON) ||
+        (fd.outer_flyaway_removal.enabled && outerFlyawayStrength > EPSILON) ||
         (fd.teeth_whitening.enabled && fd.teeth_whitening.strength > EPSILON) ||
         (fd.catchlight.enabled && fd.catchlight.strength > EPSILON);
     }

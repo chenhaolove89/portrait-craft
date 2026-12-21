@@ -437,8 +437,9 @@ export function DarkroomTonePanel({
                 max={1}
                 step={0.01}
                 defaultValue={defaultBackdrop.cleanup_strength}
+                disabled={backdrop.replace_mode !== "none"}
                 value={backdrop.cleanup_strength}
-                hint="自动清理纯色背景布脚印、褶皱与局部暗斑"
+                hint="仅「保持原背」模式生效：自动清理纯色背景布脚印、褶皱与局部暗斑"
                 onChange={(value) => updateBackdrop({ cleanup_strength: value }, "背景祛瑕疵匀净")}
               />
               <OpticalSlider
@@ -447,8 +448,9 @@ export function DarkroomTonePanel({
                 max={1}
                 step={0.01}
                 defaultValue={defaultBackdrop.edge_extend ?? 0}
+                disabled={backdrop.replace_mode !== "none"}
                 value={backdrop.edge_extend ?? 0}
-                hint="保留现场自然布光，沿原背景延展补全边缘穿帮与杂物"
+                hint="仅「保持原背」模式生效：保留现场自然布光，沿原背景延展补全边缘穿帮与杂物"
                 onChange={(value) => updateBackdrop({ edge_extend: value }, "背景穿帮自动延展")}
               />
               <div className="edit-tabs" role="group" aria-label="背景替换模式">

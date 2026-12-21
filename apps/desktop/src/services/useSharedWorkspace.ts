@@ -124,9 +124,16 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
   const localContent = useCallback((path: string, fallback = false): LocalImageContent | undefined => {
     const view = viewRef.current;
     const history = view.histories[path];
+    const cull = view.culling[path];
+    const hasLocalCulling = Boolean(
+      cull &&
+      ((cull.rating ?? 0) > 0 ||
+        (cull.flag && cull.flag !== "none") ||
+        (typeof cull.comment === "string" && cull.comment.trim().length > 0)),
+    );
     const recipe =
       history?.entries[history.index]?.recipe ??
-      (fallback
+      (fallback || hasLocalCulling
         ? (path === view.previewPath ? view.fallbackRecipe : recipeForNewPhoto(view.fallbackRecipe))
         : undefined);
     return recipe ? localImageContent(recipe, view.culling, path) : undefined;
