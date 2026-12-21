@@ -130,7 +130,8 @@ export function DarkroomAiEnhancePanels({
     );
 
   const isDualInteractive =
-    relight.preset === "custom" || relight.key_light != null || relight.rim_light != null;
+    relight.preset !== "none" &&
+    (relight.preset === "custom" || relight.key_light != null || relight.rim_light != null);
 
   return (
     <>

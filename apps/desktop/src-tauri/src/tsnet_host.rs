@@ -199,6 +199,7 @@ struct SidecarProcess {
     binary_path: PathBuf,
     access_token: String,
     backend_addr: SocketAddr,
+    upstream_admin_token: Option<String>,
 }
 
 #[derive(Default)]
@@ -742,6 +743,7 @@ impl DesktopTsnetHostManager {
         tsnet_config_path: &Path,
         backend_addr: SocketAddr,
         shared_token: &str,
+        upstream_admin_token: Option<&str>,
     ) -> Result<(SocketAddr, String), String> {
         let mut guard = self.inner.lock().await;
         if let Some(proc_ref) = guard.as_mut() {
@@ -749,6 +751,7 @@ impl DesktopTsnetHostManager {
             if still_alive
                 && proc_ref.access_token == shared_token
                 && proc_ref.backend_addr == backend_addr
+                && proc_ref.upstream_admin_token.as_deref() == upstream_admin_token
             {
                 return Ok((proc_ref.control_addr, proc_ref.control_secret.clone()));
             }
@@ -774,6 +777,11 @@ impl DesktopTsnetHostManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(tok) = upstream_admin_token {
+            cmd.env("PORTRAIT_CRAFT_UPSTREAM_ADMIN_TOKEN", tok);
+        } else {
+            cmd.env_remove("PORTRAIT_CRAFT_UPSTREAM_ADMIN_TOKEN");
+        }
         #[cfg(target_os = "windows")]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
@@ -860,12 +868,13 @@ impl DesktopTsnetHostManager {
             binary_path: binary_path.to_path_buf(),
             access_token: shared_token.to_string(),
             backend_addr,
+            upstream_admin_token: upstream_admin_token.map(ToOwned::to_owned),
         });
 
         Ok((control_addr, secret))
     }
 
-    async fn status_locked(
+    async fn read_status_locked(
         &self,
         resource_dir: Option<&Path>,
         triple: &str,
@@ -876,6 +885,7 @@ impl DesktopTsnetHostManager {
     ) -> Result<DesktopTsnetHostStatus, String> {
         let p2p_cfg = load_or_create_config(p2p_config_path)?;
         let (shared_token, using_env_token) = effective_token_for(&p2p_cfg);
+        let upstream_admin_token = crate::p2p_host::get_managed_session_token();
         let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");
         sync_shared_token_to_tsnet_config(&tsnet_cfg_path, &shared_token);
 
@@ -890,6 +900,7 @@ impl DesktopTsnetHostManager {
                 if still_alive
                     && proc_ref.access_token == shared_token
                     && proc_ref.backend_addr == backend_addr
+                    && proc_ref.upstream_admin_token == upstream_admin_token
                 {
                     Some((
                         proc_ref.control_addr,
@@ -999,6 +1010,86 @@ impl DesktopTsnetHostManager {
         })
     }
 
+    async fn status_locked(
+        &self,
+        resource_dir: Option<&Path>,
+        triple: &str,
+        state_dir: &Path,
+        p2p_config_path: &Path,
+        backend_addr: SocketAddr,
+        iroh_status: Option<&DesktopP2pHostStatus>,
+    ) -> Result<DesktopTsnetHostStatus, String> {
+        let p2p_cfg = load_or_create_config(p2p_config_path)?;
+        let (shared_token, _) = effective_token_for(&p2p_cfg);
+        let upstream_admin_token = crate::p2p_host::get_managed_session_token();
+
+        let drifted_ctrl = {
+            let mut guard = self.inner.lock().await;
+            if let Some(proc_ref) = guard.as_mut() {
+                let still_alive = proc_ref.child.try_wait().ok().flatten().is_none();
+                let binding_matches = proc_ref.access_token == shared_token
+                    && proc_ref.backend_addr == backend_addr
+                    && proc_ref.upstream_admin_token == upstream_admin_token;
+                if still_alive && !binding_matches {
+                    Some((proc_ref.control_addr, proc_ref.control_secret.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((ctrl_addr, ctrl_secret)) = drifted_ctrl {
+            let was_running = local_control_request(
+                ctrl_addr,
+                &ctrl_secret,
+                "GET",
+                "/control/status",
+                None,
+            )
+            .await
+            .ok()
+            .and_then(|(code, body)| {
+                if code == 200 {
+                    serde_json::from_str::<SidecarHostStatus>(&body).ok()
+                } else {
+                    None
+                }
+            })
+            .map(|st| st.running)
+            .unwrap_or(false);
+
+            self.shutdown_locked().await;
+            if was_running && discover_tsnet_sidecar_binary(resource_dir, triple).is_some() {
+                if let Ok(rebound) = self
+                    .start_locked(
+                        resource_dir,
+                        triple,
+                        state_dir,
+                        p2p_config_path,
+                        backend_addr,
+                        None,
+                        iroh_status,
+                    )
+                    .await
+                {
+                    return Ok(rebound);
+                }
+            }
+        }
+
+        self.read_status_locked(
+            resource_dir,
+            triple,
+            state_dir,
+            p2p_config_path,
+            backend_addr,
+            iroh_status,
+        )
+        .await
+    }
+
     pub async fn status(
         &self,
         resource_dir: Option<&Path>,
@@ -1035,6 +1126,7 @@ impl DesktopTsnetHostManager {
         })?;
         let p2p_cfg = load_or_create_config(p2p_config_path)?;
         let (shared_token, _) = effective_token_for(&p2p_cfg);
+        let upstream_admin_token = crate::p2p_host::get_managed_session_token();
         let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");
         sync_shared_token_to_tsnet_config(&tsnet_cfg_path, &shared_token);
 
@@ -1045,6 +1137,7 @@ impl DesktopTsnetHostManager {
                 &tsnet_cfg_path,
                 backend_addr,
                 &shared_token,
+                upstream_admin_token.as_deref(),
             )
             .await?;
 
@@ -1095,7 +1188,7 @@ impl DesktopTsnetHostManager {
             return Err(detail);
         }
 
-        self.status_locked(
+        self.read_status_locked(
             resource_dir,
             triple,
             state_dir,

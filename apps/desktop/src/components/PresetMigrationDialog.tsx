@@ -481,7 +481,7 @@ export function PresetMigrationDialog({
   }
 
   async function handleRunPairInfer() {
-    if (!beforeFile || !afterFile || pairBusy) return;
+    if (!beforeFile || !afterFile || pairBusy || isSavingRef.current) return;
     const seq = ++pairSeqRef.current;
     setPairBusy(true);
     setPairError("");
@@ -507,7 +507,7 @@ export function PresetMigrationDialog({
   }
 
   function handleTrialPairDraft(draft: PresetV2CreatePayload, key: string) {
-    if (!onTrialPreset) return;
+    if (!onTrialPreset || isSavingRef.current || pairBusy || panelBusy) return;
     const previewPreset = buildPreviewPresetFromDraft(draft, `migration_${key}`);
     onTrialPreset(previewPreset.id, previewPreset);
     setPeekingTrial({ name: draft.name });
@@ -515,7 +515,7 @@ export function PresetMigrationDialog({
   }
 
   async function handleSavePairDrafts(applyImmediately: boolean) {
-    if (!pairResult || isSavingRef.current) return;
+    if (!pairResult || pairBusy || isSavingRef.current) return;
     const drafts = [resolvedPortraitDraft, resolvedSceneDraft].filter(
       (item): item is PresetV2CreatePayload => Boolean(item),
     );
@@ -553,7 +553,7 @@ export function PresetMigrationDialog({
   }
 
   async function handleParsePanel() {
-    if ((!panelScreenshot && !panelRecipeText.trim()) || panelBusy) return;
+    if ((!panelScreenshot && !panelRecipeText.trim()) || panelBusy || isSavingRef.current) return;
     const seq = ++panelSeqRef.current;
     setPanelBusy(true);
     setPanelError("");
@@ -581,7 +581,7 @@ export function PresetMigrationDialog({
   }
 
   async function handleSavePanelDraft(applyImmediately: boolean) {
-    if (!panelResult?.draft_preset || isSavingRef.current) return;
+    if (!panelResult?.draft_preset || panelBusy || isSavingRef.current) return;
     isSavingRef.current = true;
     setPanelSaving(true);
     setPanelError("");
@@ -941,6 +941,7 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp"
                       hidden
                       onChange={(event) => {
+                        if (pairBusy || isSavingRef.current) return;
                         const file = event.target.files?.[0] || null;
                         event.currentTarget.value = "";
                         pairSeqRef.current += 1;
@@ -952,7 +953,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="migration-pair-drop"
-                      disabled={pairBusy}
+                      disabled={pairBusy || isSaving}
                       onClick={() => beforeInputRef.current?.click()}
                     >
                       {beforePreviewUrl ? (
@@ -971,6 +972,7 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp"
                       hidden
                       onChange={(event) => {
+                        if (pairBusy || isSavingRef.current) return;
                         const file = event.target.files?.[0] || null;
                         event.currentTarget.value = "";
                         pairSeqRef.current += 1;
@@ -982,7 +984,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="migration-pair-drop"
-                      disabled={pairBusy}
+                      disabled={pairBusy || isSaving}
                       onClick={() => afterInputRef.current?.click()}
                     >
                       {afterPreviewUrl ? (
@@ -1003,7 +1005,7 @@ export function PresetMigrationDialog({
                         aria-label="双图反推预设名称前缀"
                         value={pairNamePrefix}
                         maxLength={40}
-                        disabled={pairBusy}
+                        disabled={pairBusy || isSaving}
                         onChange={(event) => setPairNamePrefix(event.target.value)}
                       />
                     </label>
@@ -1012,7 +1014,7 @@ export function PresetMigrationDialog({
                       <select
                         aria-label="双图反推目标模式"
                         value={pairMode}
-                        disabled={pairBusy}
+                        disabled={pairBusy || isSaving}
                         onChange={(event) => {
                           pairSeqRef.current += 1;
                           setPairMode(event.target.value as PairInferMode);
@@ -1030,7 +1032,7 @@ export function PresetMigrationDialog({
                     <input
                       type="checkbox"
                       checked={pairChildSafe}
-                      disabled={pairBusy}
+                      disabled={pairBusy || isSaving}
                       onChange={(event) => {
                         pairSeqRef.current += 1;
                         setPairChildSafe(event.target.checked);
@@ -1045,7 +1047,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      disabled={!beforeFile || !afterFile || pairBusy}
+                      disabled={!beforeFile || !afterFile || pairBusy || isSaving}
                       onClick={() => void handleRunPairInfer()}
                     >
                       <ArrowRightLeft size={12} aria-hidden="true" />
@@ -1096,6 +1098,7 @@ export function PresetMigrationDialog({
                           <button
                             type="button"
                             className="btn btn-glass btn-xs"
+                            disabled={pairBusy || isSaving}
                             onClick={() => handleTrialPairDraft(resolvedPortraitDraft, "portrait")}
                           >
                             <Eye size={11} aria-hidden="true" /> 画布试看
@@ -1119,6 +1122,7 @@ export function PresetMigrationDialog({
                           <button
                             type="button"
                             className="btn btn-glass btn-xs"
+                            disabled={pairBusy || isSaving}
                             onClick={() => handleTrialPairDraft(resolvedSceneDraft, "scene")}
                           >
                             <Eye size={11} aria-hidden="true" /> 画布试看
@@ -1138,7 +1142,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      disabled={isSaving}
+                      disabled={pairBusy || isSaving}
                       onClick={() => void handleSavePairDrafts(true)}
                     >
                       <Check size={12} aria-hidden="true" />
@@ -1147,7 +1151,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
-                      disabled={isSaving}
+                      disabled={pairBusy || isSaving}
                       onClick={() => void handleSavePairDrafts(false)}
                     >
                       仅保存到预设库
@@ -1185,7 +1189,7 @@ export function PresetMigrationDialog({
                       <select
                         aria-label="源软件参数体系"
                         value={panelSoftware}
-                        disabled={panelBusy}
+                        disabled={panelBusy || isSaving}
                         onChange={(event) => {
                           panelSeqRef.current += 1;
                           setPanelSoftware(event.target.value as CommercialSoftwareProfile);
@@ -1204,7 +1208,7 @@ export function PresetMigrationDialog({
                         aria-label="参数映射预设名称"
                         value={panelPresetName}
                         maxLength={60}
-                        disabled={panelBusy}
+                        disabled={panelBusy || isSaving}
                         onChange={(event) => {
                           panelSeqRef.current += 1;
                           setPanelPresetName(event.target.value);
@@ -1219,7 +1223,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="link-btn"
-                      disabled={panelBusy}
+                      disabled={panelBusy || isSaving}
                       onClick={() => {
                         panelSeqRef.current += 1;
                         setPanelRecipeText(PIXCAKE_PORTRAIT_TEMPLATE);
@@ -1232,7 +1236,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="link-btn"
-                      disabled={panelBusy}
+                      disabled={panelBusy || isSaving}
                       onClick={() => {
                         panelSeqRef.current += 1;
                         setPanelRecipeText(PIXCAKE_SCENE_TEMPLATE);
@@ -1250,7 +1254,7 @@ export function PresetMigrationDialog({
                       aria-label="商业软件参数配方文本"
                       rows={5}
                       value={panelRecipeText}
-                      disabled={panelBusy}
+                      disabled={panelBusy || isSaving}
                       onChange={(event) => {
                         panelSeqRef.current += 1;
                         setPanelRecipeText(event.target.value);
@@ -1267,6 +1271,7 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp"
                       hidden
                       onChange={(event) => {
+                        if (panelBusy || isSavingRef.current) return;
                         const file = event.target.files?.[0] || null;
                         event.currentTarget.value = "";
                         panelSeqRef.current += 1;
@@ -1278,7 +1283,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
-                      disabled={panelBusy}
+                      disabled={panelBusy || isSaving}
                       onClick={() => panelInputRef.current?.click()}
                     >
                       <Upload size={12} aria-hidden="true" />
@@ -1288,7 +1293,7 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="link-btn"
-                        disabled={panelBusy}
+                        disabled={panelBusy || isSaving}
                         onClick={() => {
                           if (panelInputRef.current) panelInputRef.current.value = "";
                           panelSeqRef.current += 1;
@@ -1305,7 +1310,7 @@ export function PresetMigrationDialog({
                     <input
                       type="checkbox"
                       checked={panelChildSafe}
-                      disabled={panelBusy}
+                      disabled={panelBusy || isSaving}
                       onChange={(event) => {
                         panelSeqRef.current += 1;
                         setPanelChildSafe(event.target.checked);
@@ -1320,7 +1325,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      disabled={(!panelScreenshot && !panelRecipeText.trim()) || panelBusy}
+                      disabled={(!panelScreenshot && !panelRecipeText.trim()) || panelBusy || isSaving}
                       onClick={() => void handleParsePanel()}
                     >
                       <FileSliders size={12} aria-hidden="true" />
@@ -1394,6 +1399,7 @@ export function PresetMigrationDialog({
                         <button
                           type="button"
                           className="btn btn-glass btn-xs"
+                          disabled={panelBusy || isSaving}
                           onClick={() => handleTrialPairDraft(panelResult.draft_preset!, "panel")}
                         >
                           <Eye size={12} aria-hidden="true" /> 画布试看
@@ -1402,7 +1408,7 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="btn btn-primary btn-xs"
-                        disabled={isSaving}
+                        disabled={panelBusy || isSaving}
                         onClick={() => void handleSavePanelDraft(true)}
                       >
                         <Check size={12} aria-hidden="true" />
@@ -1411,7 +1417,7 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="btn btn-glass btn-xs"
-                        disabled={isSaving}
+                        disabled={panelBusy || isSaving}
                         onClick={() => void handleSavePanelDraft(false)}
                       >
                         仅保存到预设库

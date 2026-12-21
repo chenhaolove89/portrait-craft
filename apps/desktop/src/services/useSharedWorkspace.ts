@@ -247,10 +247,14 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     const paths = matchSharedSources(serverImages, sources);
     for (const image of serverImages) {
       const path = paths[image.image_id];
+      const prev = imagesRef.current[image.image_id] ?? {};
+      const latest = prev.server ?? image;
+      const pathChanged = Boolean(path && prev.localPath && prev.localPath !== path);
       // Re-matching is authoritative: a moved or missing original must not keep
-      // using a stale path merely because it was matched earlier in this session.
-      const current = { ...(imagesRef.current[image.image_id] ?? {}), localPath: undefined };
-      const latest = current.server ?? image;
+      // using a stale path or carry the previous path's base onto a new local path.
+      const current: SharedImageState = pathChanged
+        ? { server: latest, pending: { image: latest, reason: "missing_original" } }
+        : { ...prev, localPath: undefined };
       const plan = planSharedImage(current, latest, path, path ? localContent(path) : undefined);
       if (plan.apply && plan.state.localPath) applyRemote(plan.state.localPath, plan.state.server!);
       updateImages(image.image_id, plan.state);
@@ -538,7 +542,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     }
   }), [run]);
 
-  const saveImage = useCallback((requestedId?: string, force = false) => run("save", async () => {
+  const saveImage = useCallback((requestedId?: string, force = false, expectedForceRevision?: number) => run("save", async () => {
     const active = projectRef.current;
     const account = sessionRef.current;
     if (!active || !account) throw new Error("请先打开共享项目。");
@@ -561,11 +565,23 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       setNotice("协作者已更新这张照片。本地修改已保留，请在待接收列表中选择接收或明确覆盖。");
       return;
     }
+    if (
+      force &&
+      expectedForceRevision !== undefined &&
+      current.server &&
+      current.server.revision !== expectedForceRevision
+    ) {
+      receiveImage(active.project_id, current.server);
+      setNotice("协作者刚刚推送了更新版本，请先查看最新改动后再确认是否覆盖。");
+      return;
+    }
     const fingerprint = (await fingerprintPaths([current.localPath]))[0];
     if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
     const update = createSharedImageUpdate({
       imageId, base: current.server, fingerprint, local,
-      forceRevision: force ? current.server?.revision ?? 0 : base?.revision ?? 0,
+      forceRevision: force
+        ? (expectedForceRevision ?? current.server?.revision ?? 0)
+        : (base?.revision ?? 0),
     });
     let event: ProjectEvent;
     try {

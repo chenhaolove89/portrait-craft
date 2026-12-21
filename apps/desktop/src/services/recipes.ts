@@ -292,7 +292,9 @@ function normalizeWatermark(value: unknown): WatermarkSettings {
     (VALID_WATERMARK_POSITIONS as readonly string[]).includes(rec.position)
     ? (rec.position as WatermarkPosition)
     : base.position;
-  const rawLogo = typeof rec.logo_path === "string" ? rec.logo_path.trim() : "";
+  const rawLogo = typeof rec.logo_path === "string"
+    ? rec.logo_path.trim().replace(/^"(.*)"$/, "$1").trim()
+    : "";
   const logo_path = rawLogo && !isNetworkOrDevicePath(rawLogo) ? rawLogo.slice(0, 4096) : null;
   return {
     enabled: rec.enabled === true,
@@ -768,7 +770,7 @@ function normalizeRelight(value: unknown): RelightSettings {
     normalized.shadow_contrast = clampPct(rec.shadow_contrast, 35, 0, 100);
   }
   const defaults = presetVirtualLights(preset);
-  if (preset === "custom" || rec.key_light != null || rec.rim_light != null) {
+  if (preset !== "none" && (preset === "custom" || rec.key_light != null || rec.rim_light != null)) {
     normalized.key_light = normalizeVirtualLight(rec.key_light, defaults.key);
     normalized.rim_light = normalizeVirtualLight(rec.rim_light, defaults.rim);
   }

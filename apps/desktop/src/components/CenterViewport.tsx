@@ -389,12 +389,14 @@ export function CenterViewport({
       isCropContainedInRoi(visibleCropRect, framedSize, editPreview.roi_box),
   );
 
-  useEffect(() => {
-    lastRoiRequestKey.current = "";
-  }, [basePreview?.after, previewCurrent]);
+  const hasStagedPreview = stagedPreviewActive ?? (previewCurrent && !previewBusy && !previewReady);
 
   useEffect(() => {
-    if (!sourcePath || !highResActive || !basePreview || !previewCurrent) return;
+    lastRoiRequestKey.current = "";
+  }, [basePreview?.after, cropActive, hasStagedPreview, previewCurrent]);
+
+  useEffect(() => {
+    if (!sourcePath || !highResActive || !basePreview || !previewCurrent || hasStagedPreview || cropActive) return;
     if (roiReady) return;
     const reqKey = JSON.stringify([
       sourcePath,
@@ -411,7 +413,7 @@ export function CenterViewport({
       onRequestRoiRef.current(visibleCropRect);
     }, 110);
     return () => window.clearTimeout(timer);
-  }, [basePreview, highResActive, previewCurrent, roiReady, sourcePath, visibleCropRect, zoomMode]);
+  }, [basePreview, cropActive, hasStagedPreview, highResActive, previewCurrent, roiReady, sourcePath, visibleCropRect, zoomMode]);
 
   const effectiveView = holdingBefore && basePreview ? "before" : view;
   const showingBefore = !basePreview || effectiveView === "before";
@@ -834,7 +836,6 @@ export function CenterViewport({
   const creativeLutAssetId = basePreview?.active_lut_asset_id ?? fitPreview?.active_lut_asset_id ?? null;
   const cmLutB64 = basePreview?.active_color_match_lut_b64 ?? fitPreview?.active_color_match_lut_b64 ?? null;
   const cmLutKey = basePreview?.active_color_match_key ?? fitPreview?.active_color_match_key ?? null;
-  const hasStagedPreview = stagedPreviewActive ?? (previewCurrent && !previewBusy && !previewReady);
   const desiredGpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {

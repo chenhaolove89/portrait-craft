@@ -244,9 +244,10 @@ func IsAllowedMobileRoute(method, path, rawPath string, isWSUpgrade bool) bool {
 
 // GatewayConfig configures the mobile-scoped reverse proxy handler.
 type GatewayConfig struct {
-	BackendAddr string
-	TokenSource func() string
-	Metrics     *Metrics
+	BackendAddr         string
+	TokenSource         func() string
+	UpstreamTokenSource func() string
+	Metrics             *Metrics
 }
 
 // MobileGateway is an http.Handler that authenticates requests with an
@@ -254,10 +255,11 @@ type GatewayConfig struct {
 // allowlist, stamps `X-Portrait-Craft-Client: mobile-p2p`, and forwards HTTP
 // and WebSocket traffic to the loopback Python backend.
 type MobileGateway struct {
-	backendAddr string
-	tokenSource func() string
-	metrics     *Metrics
-	proxy       *httputil.ReverseProxy
+	backendAddr         string
+	tokenSource         func() string
+	upstreamTokenSource func() string
+	metrics             *Metrics
+	proxy               *httputil.ReverseProxy
 }
 
 // NewMobileGateway constructs a hardened mobile reverse proxy targeting
@@ -280,13 +282,27 @@ func NewMobileGateway(cfg GatewayConfig) (*MobileGateway, error) {
 		metrics = &Metrics{}
 	}
 
-	proxy := &httputil.ReverseProxy{
+	gw := &MobileGateway{
+		backendAddr:         targetURL.Host,
+		tokenSource:         cfg.TokenSource,
+		upstreamTokenSource: cfg.UpstreamTokenSource,
+		metrics:             metrics,
+	}
+
+	gw.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
 			pr.Out.Host = targetURL.Host
 			// Strip any client-spoofed scope header before stamping our trusted value.
 			pr.Out.Header.Del(ClientScopeHeader)
 			pr.Out.Header.Set(ClientScopeHeader, ClientScopeValue)
+			// Mirror iroh p2p_host.rs: when desktop manages an ephemeral backend
+			// session token, forward that token upstream after authenticating the
+			// phone against the mobile pairing token.
+			if upstreamTok := gw.upstreamToken(); upstreamTok != "" {
+				pr.Out.Header.Del("X-Review-Admin-Token")
+				pr.Out.Header.Set("X-Review-Admin-Token", upstreamTok)
+			}
 		},
 		Transport: &http.Transport{
 			Proxy: nil,
@@ -303,12 +319,7 @@ func NewMobileGateway(cfg GatewayConfig) (*MobileGateway, error) {
 		},
 	}
 
-	return &MobileGateway{
-		backendAddr: targetURL.Host,
-		tokenSource: cfg.TokenSource,
-		metrics:     metrics,
-		proxy:       proxy,
-	}, nil
+	return gw, nil
 }
 
 func writeJSONError(w http.ResponseWriter, status int, detail string) {
@@ -323,6 +334,13 @@ func (g *MobileGateway) expectedToken() string {
 		return ""
 	}
 	return strings.TrimSpace(g.tokenSource())
+}
+
+func (g *MobileGateway) upstreamToken() string {
+	if g.upstreamTokenSource == nil {
+		return ""
+	}
+	return strings.TrimSpace(g.upstreamTokenSource())
 }
 
 // ServeHTTP enforces route allowlist and session token verification before
@@ -393,11 +411,16 @@ func (g *MobileGateway) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer clientConn.Close()
 
-	// Clone request headers, strip spoofed scope header, inject mobile-p2p.
+	// Clone request headers, strip spoofed scope header, inject mobile-p2p and
+	// upstream managed backend session token when configured.
 	outReq := r.Clone(r.Context())
 	outReq.Host = g.backendAddr
 	outReq.Header.Del(ClientScopeHeader)
 	outReq.Header.Set(ClientScopeHeader, ClientScopeValue)
+	if upstreamTok := g.upstreamToken(); upstreamTok != "" {
+		outReq.Header.Del("X-Review-Admin-Token")
+		outReq.Header.Set("X-Review-Admin-Token", upstreamTok)
+	}
 
 	if err := outReq.Write(backendConn); err != nil {
 		return

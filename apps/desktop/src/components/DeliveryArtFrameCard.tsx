@@ -80,12 +80,14 @@ export function DeliveryArtFrameCard({
     }, label);
   };
 
+  const cleanOutputDir = outputDir.trim().replace(/^"(.*)"$/, "$1").trim();
+
   async function runSocialCard(mode: "art_frame" | "before_after", exportToDisk: boolean) {
     if (!currentPhotoPath) {
       onNotice?.("请先在图库或精修台选中一张照片。");
       return;
     }
-    if (exportToDisk && !outputDir.trim()) {
+    if (exportToDisk && !cleanOutputDir) {
       onNotice?.("请先设置导出文件夹路径后再一键直出宣传图。");
       return;
     }
@@ -99,22 +101,35 @@ export function DeliveryArtFrameCard({
             seq_start: Math.max(0, Math.min(999999, Math.floor(Number(recipe.filename_template.seq_start) || 0))),
           }
         : recipe.filename_template;
+      const safeWatermark = recipe.watermark
+        ? {
+            ...recipe.watermark,
+            logo_path: typeof recipe.watermark.logo_path === "string"
+              ? (recipe.watermark.logo_path.trim().replace(/^"(.*)"$/, "$1").trim() || null)
+              : recipe.watermark.logo_path,
+          }
+        : recipe.watermark;
       const effectiveRecipe: WorkbenchRecipe = mode === "art_frame"
         ? {
             ...recipe,
             ...(safeFilenameTemplate ? { filename_template: safeFilenameTemplate } : {}),
+            ...(safeWatermark ? { watermark: safeWatermark } : {}),
             art_frame: {
               ...frame,
               enabled: true,
               style: frame.style === "none" ? "gallery_white" : frame.style,
             },
           }
-        : (safeFilenameTemplate ? { ...recipe, filename_template: safeFilenameTemplate } : recipe);
+        : {
+            ...recipe,
+            ...(safeFilenameTemplate ? { filename_template: safeFilenameTemplate } : {}),
+            ...(safeWatermark ? { watermark: safeWatermark } : {}),
+          };
       const res = await exportSocialCard({
         input_path: currentPhotoPath,
         recipe: effectiveRecipe,
         mode,
-        output_dir: exportToDisk ? outputDir : null,
+        output_dir: exportToDisk ? cleanOutputDir : null,
         preview_only: !exportToDisk,
         preview_max_edge: 1080,
       });
@@ -314,7 +329,7 @@ export function DeliveryArtFrameCard({
           <button
             type="button"
             className="btn btn-secondary btn-xs"
-            disabled={!currentPhotoPath || !outputDir.trim() || previewBusy}
+            disabled={!currentPhotoPath || !cleanOutputDir || previewBusy}
             onClick={() => void runSocialCard(exportBeforeAfter && !frame.enabled ? "before_after" : "art_frame", true)}
           >
             <Download size={12} aria-hidden="true" /> 一键直出单张

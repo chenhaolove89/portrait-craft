@@ -365,7 +365,10 @@ func (h *HostNode) Start(ctx context.Context, req StartRequest) (HostStatus, err
 	gw, err := policy.NewMobileGateway(policy.GatewayConfig{
 		BackendAddr: h.backendAddr,
 		TokenSource: h.currentToken,
-		Metrics:     metrics,
+		UpstreamTokenSource: func() string {
+			return strings.TrimSpace(os.Getenv("PORTRAIT_CRAFT_UPSTREAM_ADMIN_TOKEN"))
+		},
+		Metrics: metrics,
 	})
 	if err != nil {
 		_ = srv.Close()

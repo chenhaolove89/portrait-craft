@@ -338,9 +338,10 @@ export function computeCategoryDirtyMap(
         (defaultSettings.facial_details.catchlight_style ?? "natural"));
 
   const portraitTogglesDirty =
-    Boolean(s.allow_liquify) !== Boolean(ds.allow_liquify) ||
-    Boolean(s.allow_face_reshape) !== Boolean(ds.allow_face_reshape) ||
-    Boolean(s.allow_body_reshape) !== Boolean(ds.allow_body_reshape) ||
+    (!isChildSafe &&
+      (Boolean(s.allow_liquify) !== Boolean(ds.allow_liquify) ||
+        Boolean(s.allow_face_reshape) !== Boolean(ds.allow_face_reshape) ||
+        Boolean(s.allow_body_reshape) !== Boolean(ds.allow_body_reshape))) ||
     Boolean(s.auto_subject_adaptation) !== Boolean(ds.auto_subject_adaptation);
 
   const lipstickActive = (s.lipstick ?? 0) > 1e-4 || (ds.lipstick ?? 0) > 1e-4;

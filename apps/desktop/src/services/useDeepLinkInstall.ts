@@ -154,17 +154,29 @@ export function useDeepLinkInstall({
   }, []);
 
   useEffect(() => {
-    if (!enabled && !installingRef.current) {
-      previewSeqRef.current += 1;
-      if (activeColdStartRef.current && !pendingColdStartRequest) {
-        pendingColdStartRequest = activeColdStartRef.current;
-        activeColdStartRef.current = null;
+    if (!enabled) {
+      if (!installingRef.current) {
+        previewSeqRef.current += 1;
+        if (activeColdStartRef.current && !pendingColdStartRequest) {
+          pendingColdStartRequest = activeColdStartRef.current;
+          activeColdStartRef.current = null;
+        }
+        setPreview(null);
+        setPendingDeepLink(null);
+        setPendingExpectedSha256(undefined);
+        setError("");
       }
-      setPreview(null);
-      setPendingDeepLink(null);
-      setPendingExpectedSha256(undefined);
-      setError("");
+      return;
     }
+    return () => {
+      if (!installingRef.current) {
+        previewSeqRef.current += 1;
+        if (activeColdStartRef.current && !pendingColdStartRequest) {
+          pendingColdStartRequest = activeColdStartRef.current;
+          activeColdStartRef.current = null;
+        }
+      }
+    };
   }, [enabled]);
 
   const openInstallPreview = useCallback(

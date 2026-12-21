@@ -88,7 +88,7 @@ export function buildDeliveryPlan(
     recipe.create_psd = fallback.create_psd;
     recipe.create_proof = fallback.create_proof;
     if (fallback.watermark) {
-      recipe.watermark = structuredClone(fallback.watermark);
+      recipe.watermark = sanitizeWatermark(fallback.watermark);
     }
     if (fallback.filename_template) {
       recipe.filename_template = sanitizeFilenameTemplate(fallback.filename_template);
@@ -108,6 +108,17 @@ export function buildDeliveryPlan(
     return { input_path: image.path, recipe, rating: entry.rating, flag: entry.flag };
   });
   return { items, savedRecipes, defaultRecipes: items.length - savedRecipes };
+}
+
+export function sanitizeWatermark(
+  wm: NonNullable<WorkbenchRecipe["watermark"]>,
+): NonNullable<WorkbenchRecipe["watermark"]> {
+  const cloned = structuredClone(wm);
+  if (typeof cloned.logo_path === "string") {
+    const cleaned = cloned.logo_path.trim().replace(/^"(.*)"$/, "$1").trim();
+    cloned.logo_path = cleaned || null;
+  }
+  return cloned;
 }
 
 export function sanitizeFilenameTemplate(
@@ -219,6 +230,9 @@ export function buildBatchPayload(params: {
     sessionExposureWbSync, sessionExposureWbStrength,
   } = params;
   const sanitizedRecipe = recipeForNewPhoto(recipe);
+  if (sanitizedRecipe.watermark) {
+    sanitizedRecipe.watermark = sanitizeWatermark(sanitizedRecipe.watermark);
+  }
   if (sanitizedRecipe.filename_template) {
     sanitizedRecipe.filename_template = sanitizeFilenameTemplate(sanitizedRecipe.filename_template);
   }

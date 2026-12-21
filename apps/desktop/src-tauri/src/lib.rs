@@ -92,6 +92,9 @@ fn take_pending_deep_links(state: tauri::State<'_, PendingDeepLinks>) -> Vec<Str
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -124,6 +127,7 @@ struct ManagedBackend {
     auto_started: Mutex<bool>,
     starting: AtomicBool,
     exiting: AtomicBool,
+    startup_notify: tokio::sync::Notify,
     launch_mode: Mutex<&'static str>,
     port: AtomicU16,
     session_token: Mutex<Option<String>>,
@@ -136,6 +140,7 @@ impl ManagedBackend {
             auto_started: Mutex::new(false),
             starting: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
+            startup_notify: tokio::sync::Notify::new(),
             launch_mode: Mutex::new("none"),
             port: AtomicU16::new(LOCAL_BACKEND_PORT),
             session_token: Mutex::new(None),
@@ -172,6 +177,9 @@ impl ManagedBackend {
 
     fn set_starting(&self, value: bool) {
         self.starting.store(value, Ordering::SeqCst);
+        if !value {
+            self.startup_notify.notify_waiters();
+        }
     }
 
     fn is_starting(&self) -> bool {
@@ -180,6 +188,24 @@ impl ManagedBackend {
 
     fn is_exiting(&self) -> bool {
         self.exiting.load(Ordering::SeqCst)
+    }
+
+    async fn wait_until_startup_settled(&self, max_wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if self.is_exiting() {
+                return false;
+            }
+            let notified = self.startup_notify.notified();
+            if !self.is_starting() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return !self.is_starting() && !self.is_exiting();
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
     }
 
     fn shutdown(&self) {
@@ -204,6 +230,32 @@ fn terminate_process_tree(child: &mut Child) {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
         let _ = cmd.status();
+    }
+    #[cfg(unix)]
+    {
+        // Signal the child's isolated process group (-pgid) with SIGTERM first so
+        // uvicorn and PyInstaller's onefile bootloader can clean up /tmp/_MEI* dirs
+        // and shut down child workers without orphaning them.
+        let pgid_arg = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args(["-TERM", &pgid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &pgid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -553,6 +605,10 @@ fn spawn_backend_process(
         {
             command.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+        }
         if let Ok(child) = command.spawn() {
             return Some((child, "sidecar"));
         }
@@ -583,6 +639,10 @@ fn spawn_backend_process(
         #[cfg(target_os = "windows")]
         {
             command.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            command.process_group(0);
         }
         if let Ok(child) = command.spawn() {
             return Some((child, "uv_dev"));
@@ -1124,16 +1184,11 @@ pub fn run() {
                 if p2p_host::should_autostart_from_disk(&cfg_path) {
                     let handle = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        for _ in 0..120 {
-                            if handle.state::<ManagedBackend>().is_exiting() {
-                                return;
-                            }
-                            if !handle.state::<ManagedBackend>().is_starting() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        if handle.state::<ManagedBackend>().is_exiting() {
+                        if !handle
+                            .state::<ManagedBackend>()
+                            .wait_until_startup_settled(Duration::from_secs(15))
+                            .await
+                        {
                             return;
                         }
                         let backend_addr = p2p_host::resolve_local_backend_addr();
@@ -1151,16 +1206,11 @@ pub fn run() {
                     let handle = app.handle().clone();
                     let res_dir = app.path().resource_dir().ok();
                     tauri::async_runtime::spawn(async move {
-                        for _ in 0..120 {
-                            if handle.state::<ManagedBackend>().is_exiting() {
-                                return;
-                            }
-                            if !handle.state::<ManagedBackend>().is_starting() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        if handle.state::<ManagedBackend>().is_exiting() {
+                        if !handle
+                            .state::<ManagedBackend>()
+                            .wait_until_startup_settled(Duration::from_secs(15))
+                            .await
+                        {
                             return;
                         }
                         let backend_addr = p2p_host::resolve_local_backend_addr();

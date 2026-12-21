@@ -43,6 +43,7 @@ import type {
   PresetScope,
   PresetStackState,
   PresetV2,
+  RelightSettings,
   RetouchStrengths,
   ToneCurve,
   VirtualLightSource,
@@ -1448,6 +1449,7 @@ export function applyPresetV2ToRecipe(
   const mergedAdj: EditSettings = structuredClone(recipe.adjustments);
   const candAdj = candidate.adjustments as unknown as Record<string, unknown>;
   const mergedAdjRec = mergedAdj as unknown as Record<string, unknown>;
+  const scopeSet = new Set(preset.scopes);
 
   for (const colorBlock of ["color", "subject", "background", "clothing"] as const) {
     const patchBlock = pa[colorBlock];
@@ -1455,9 +1457,11 @@ export function applyPresetV2ToRecipe(
     const targetBlock = (mergedAdj[colorBlock] ? { ...mergedAdj[colorBlock] } : {}) as unknown as Record<string, unknown>;
     const candBlock = candAdj[colorBlock] as Record<string, unknown> | undefined;
     if (!candBlock) continue;
+    const hslAllowed = colorBlock === "color" ? scopeSet.has("scene.hsl_grading") : scopeSet.has("scene.regions");
     for (const k of Object.keys(patchBlock)) {
       if (patchBlock[k] === undefined) continue;
       if (k === "hsl" && isPlain(patchBlock.hsl)) {
+        if (!hslAllowed) continue;
         const nextHsl = { ...(mergedAdj[colorBlock].hsl ?? {}) } as Record<string, HueBand>;
         for (const hueKey of Object.keys(patchBlock.hsl)) {
           const patchBand = patchBlock.hsl[hueKey];
@@ -1471,7 +1475,7 @@ export function applyPresetV2ToRecipe(
           };
           const s = tempSlot.strength;
           if (typeof patchBand.hue === "number") {
-            nextBand.hue = scaleScalar(0, patchBand.hue, s, 0, -180, 180);
+            nextBand.hue = scaleScalar(0, patchBand.hue, s, 0, -45, 45);
           }
           if (typeof patchBand.saturation === "number") {
             nextBand.saturation = scaleScalar(0, patchBand.saturation, s, 0, -1, 1);
@@ -1539,13 +1543,23 @@ export function applyPresetV2ToRecipe(
         isPlain(patchBlock[k]) &&
         isPlain(candBlock[k])
       ) {
+        const pMod = patchBlock[k] as Record<string, unknown>;
+        const cMod = candBlock[k] as Record<string, unknown>;
         const targetMod: Record<string, unknown> = isPlain(targetBlock[k])
           ? { ...(targetBlock[k] as Record<string, unknown>) }
           : { enabled: false, strength: 0 };
-        for (const mk of Object.keys(patchBlock[k] as Record<string, unknown>)) {
-          if ((patchBlock[k] as Record<string, unknown>)[mk] !== undefined) {
-            targetMod[mk] = (candBlock[k] as Record<string, unknown>)[mk];
+        for (const mk of Object.keys(pMod)) {
+          if (pMod[mk] !== undefined) {
+            targetMod[mk] = cMod[mk];
           }
+        }
+        if (
+          !("enabled" in pMod) &&
+          "strength" in pMod &&
+          scopeSet.has("portrait.wrinkle_detail") &&
+          Number(cMod.strength ?? 0) > EPSILON
+        ) {
+          targetMod.enabled = Boolean(cMod.enabled);
         }
         targetBlock[k] = targetMod;
       } else if (candBlock[k] !== undefined) {
@@ -1553,15 +1567,29 @@ export function applyPresetV2ToRecipe(
       }
     }
     if (
-      nestedBlock === "relight" &&
-      "preset" in patchBlock &&
-      patchBlock.preset !== "custom"
+      nestedBlock === "restore" &&
+      !("face_restore_enabled" in patchBlock) &&
+      "face_restore_strength" in patchBlock &&
+      scopeSet.has("scene.detail_effects") &&
+      Number(candBlock.face_restore_strength ?? 0) > EPSILON
     ) {
-      if (!("key_light" in patchBlock)) {
-        delete targetBlock.key_light;
+      targetBlock.face_restore_enabled = Boolean(candBlock.face_restore_enabled);
+    }
+    if (nestedBlock === "relight" && scopeSet.has("scene.lighting_backdrop")) {
+      if (
+        !("preset" in patchBlock) &&
+        (!targetBlock.preset || targetBlock.preset === "none") &&
+        isRelightEffective(candBlock as unknown as RelightSettings, EPSILON)
+      ) {
+        targetBlock.preset = candBlock.preset;
       }
-      if (!("rim_light" in patchBlock)) {
-        delete targetBlock.rim_light;
+      if ("preset" in patchBlock && candBlock.preset !== "custom") {
+        if (!("key_light" in patchBlock)) {
+          delete targetBlock.key_light;
+        }
+        if (!("rim_light" in patchBlock)) {
+          delete targetBlock.rim_light;
+        }
       }
     }
     mergedAdjRec[nestedBlock] = targetBlock;
@@ -1917,6 +1945,7 @@ function reconcileSlotManualEdit(
         (field === "allow_liquify" ||
           field === "allow_face_reshape" ||
           field === "allow_body_reshape" ||
+          field === "contact_lens_shade" ||
           CHILD_SAFE_LOCKED_FIELD_SET.has(field))
       ) {
         if (deltaKey in deltas) {

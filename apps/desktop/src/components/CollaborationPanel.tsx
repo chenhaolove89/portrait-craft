@@ -25,7 +25,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
   const [selectedId, setSelectedId] = useState("");
   const [inviteName, setInviteName] = useState("");
   const [inviteRole, setInviteRole] = useState<"editor" | "viewer">("editor");
-  const [confirmOverwriteId, setConfirmOverwriteId] = useState<string | null>(null);
+  const [confirmOverwrite, setConfirmOverwrite] = useState<{ imageId: string; revision: number } | null>(null);
   const [confirmRemoveMemberId, setConfirmRemoveMemberId] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const disabled = !!workspace.busy;
@@ -35,6 +35,11 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
   useEffect(() => {
     setServerInput(workspace.serverUrl);
   }, [workspace.serverUrl]);
+
+  useEffect(() => {
+    setConfirmOverwrite(null);
+    setConfirmRemoveMemberId(null);
+  }, [active?.project_id, workspace.session?.token]);
 
   const signIn = (bootstrap: boolean) => {
     const canBootstrap = Boolean(workspace.status?.needs_bootstrap);
@@ -219,17 +224,20 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
                     onClick={workspace.matchOriginals}>重新匹配</button>
                 </>
                 : <button type="button" className="btn btn-secondary" disabled={disabled || !localPath}
-                  onClick={() => workspace.acceptPending(image.image_id)}><Check size={12} />接收更新</button>}
+                  onClick={() => {
+                    if (confirmOverwrite?.imageId === image.image_id) setConfirmOverwrite(null);
+                    workspace.acceptPending(image.image_id);
+                  }}><Check size={12} />接收更新</button>}
               {reason === "local_changes" && canEdit && (
-                confirmOverwriteId === image.image_id ? (
+                confirmOverwrite?.imageId === image.image_id && confirmOverwrite.revision === image.revision ? (
                   <>
                     <button
                       type="button"
                       className="collaboration-overwrite"
                       disabled={disabled || !localPath}
                       onClick={() => {
-                        setConfirmOverwriteId(null);
-                        workspace.saveImage(image.image_id, true);
+                        setConfirmOverwrite(null);
+                        workspace.saveImage(image.image_id, true, image.revision);
                       }}
                     >
                       确认覆盖第 {image.revision} 版
@@ -238,7 +246,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
                       type="button"
                       className="btn btn-secondary"
                       disabled={disabled}
-                      onClick={() => setConfirmOverwriteId(null)}
+                      onClick={() => setConfirmOverwrite(null)}
                     >
                       取消
                     </button>
@@ -249,7 +257,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
                     className="collaboration-overwrite"
                     disabled={disabled || !localPath}
                     title={`保留本地修改并覆盖 ${image.filename} 的服务器第 ${image.revision} 版（本地与服务器历史均会保留）`}
-                    onClick={() => setConfirmOverwriteId(image.image_id)}
+                    onClick={() => setConfirmOverwrite({ imageId: image.image_id, revision: image.revision })}
                   >
                     保留本地并覆盖
                   </button>

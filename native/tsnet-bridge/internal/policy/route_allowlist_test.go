@@ -274,3 +274,94 @@ func TestMobileGatewayWebSocketPassthroughAndDenyAgentWS(t *testing.T) {
 		t.Fatalf("expected 403 on /ws/agent, got %d", badStatus)
 	}
 }
+
+func TestMobileGatewayUpstreamAdminTokenRewrite(t *testing.T) {
+	const phoneEnvToken = "phone_env_pairing_token_0123456789abcdef"
+	const managedSessionToken = "managed_ephemeral_backend_session_token_9876543210"
+
+	// 1. HTTP upstream rewrite check: phone authenticates with phoneEnvToken,
+	// backend must receive managedSessionToken in X-Review-Admin-Token.
+	httpBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Upstream-Token", r.Header.Get("X-Review-Admin-Token"))
+		w.Header().Set("X-Upstream-Scope", r.Header.Get(ClientScopeHeader))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpBackend.Close()
+
+	httpGw, err := NewMobileGateway(GatewayConfig{
+		BackendAddr:         httpBackend.Listener.Addr().String(),
+		TokenSource:         func() string { return phoneEnvToken },
+		UpstreamTokenSource: func() string { return managedSessionToken },
+	})
+	if err != nil {
+		t.Fatalf("NewMobileGateway http: %v", err)
+	}
+	httpSrv := httptest.NewServer(httpGw)
+	defer httpSrv.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/health", nil)
+	req.Header.Set("X-Review-Admin-Token", phoneEnvToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("http request through gateway failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Upstream-Token"); got != managedSessionToken {
+		t.Fatalf("expected upstream X-Review-Admin-Token=%q, got %q", managedSessionToken, got)
+	}
+	if got := resp.Header.Get("X-Upstream-Scope"); got != ClientScopeValue {
+		t.Fatalf("expected upstream scope=%q, got %q", ClientScopeValue, got)
+	}
+
+	// 2. WebSocket upstream rewrite check.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ws backend: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		r, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Upstream-Token: "+r.Header.Get("X-Review-Admin-Token")+"\r\n\r\n")
+	}()
+
+	wsGw, err := NewMobileGateway(GatewayConfig{
+		BackendAddr:         ln.Addr().String(),
+		TokenSource:         func() string { return phoneEnvToken },
+		UpstreamTokenSource: func() string { return managedSessionToken },
+	})
+	if err != nil {
+		t.Fatalf("NewMobileGateway ws: %v", err)
+	}
+	wsSrv := httptest.NewServer(wsGw)
+	defer wsSrv.Close()
+
+	conn, err := net.Dial("tcp", wsSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial ws gateway: %v", err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET /ws/tether/live_02?admin_token="+phoneEnvToken+" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	wsResp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read ws response: %v", err)
+	}
+	if wsResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101, got %d", wsResp.StatusCode)
+	}
+	if got := wsResp.Header.Get("X-Upstream-Token"); got != managedSessionToken {
+		t.Fatalf("expected ws upstream X-Review-Admin-Token=%q, got %q", managedSessionToken, got)
+	}
+}
+

@@ -124,8 +124,11 @@ export function DeliveryWatermarkNamingCard({
     updateTemplate({ enabled: true, pattern: next.slice(0, 160) }, `添加命名标签 ${token}`);
   };
 
+  const cleanLogoPath = typeof watermark.logo_path === "string"
+    ? watermark.logo_path.trim().replace(/^"(.*)"$/, "$1").trim()
+    : "";
   const previewLabel = watermark.kind === "logo"
-    ? (watermark.logo_path ? watermark.logo_path.split(/[\\/]/).pop() || "LOGO.PNG" : "LOGO.PNG")
+    ? (cleanLogoPath ? cleanLogoPath.split(/[\\/]/).pop() || "LOGO.PNG" : "LOGO.PNG")
     : (watermark.text.trim() || "© PortraitCraft Studio");
 
   return (
@@ -211,7 +214,11 @@ export function DeliveryWatermarkNamingCard({
                       type="text"
                       value={watermark.logo_path ?? ""}
                       placeholder="D:\Brand\studio-logo.png"
-                      onChange={(event) => updateWatermark({ logo_path: event.target.value || null })}
+                      onChange={(event) => {
+                        const raw = event.target.value;
+                        const cleaned = raw.trim().replace(/^"(.*)"$/, "$1").trim();
+                        updateWatermark({ logo_path: cleaned || null });
+                      }}
                     />
                   </label>
                   {isTauri() && (

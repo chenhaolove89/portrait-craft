@@ -297,7 +297,9 @@ export function IdPhotoPanel({
     [activeSheet, activeSpec],
   );
 
-  const effectiveOutputDir = (localOutputDir.trim() || (outputDir ?? "").trim());
+  const cleanLocalOutputDir = localOutputDir.trim().replace(/^"(.*)"$/, "$1").trim();
+  const cleanFallbackOutputDir = (outputDir ?? "").trim().replace(/^"(.*)"$/, "$1").trim();
+  const effectiveOutputDir = cleanLocalOutputDir || cleanFallbackOutputDir;
 
   function handleSelectBackdrop(hex: string, label: string) {
     setBackdropHex(hex.toUpperCase());

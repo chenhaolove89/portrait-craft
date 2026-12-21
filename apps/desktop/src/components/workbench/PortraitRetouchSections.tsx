@@ -372,8 +372,7 @@ export function PortraitRetouchSections({
   const clothingModCount = countModified(CLOTHING_RETOUCH_SPECS);
   const faceReshapeModCount =
     (geometryEnabled ? countModified(FACE_RESHAPE_SPECS) : 0) +
-    (Boolean(recipe.strength_overrides.allow_face_reshape) !==
-      Boolean(presetDefaults.strength_overrides.allow_face_reshape)
+    (geometryEnabled !== (geometryAvailable && Boolean(presetDefaults.strength_overrides.allow_face_reshape))
       ? 1
       : 0);
   const bodyWarpSpecs = BODY_RESHAPE_SPECS.filter((spec) => spec.field !== "accessory_breast_removal");
@@ -381,8 +380,7 @@ export function PortraitRetouchSections({
   const bodyReshapeModCount =
     (bodyGeometryEnabled ? countModified(bodyWarpSpecs) : 0) +
     countModified(bodyCleanupSpecs) +
-    (Boolean(recipe.strength_overrides.allow_body_reshape) !==
-      Boolean(presetDefaults.strength_overrides.allow_body_reshape)
+    (bodyGeometryEnabled !== (geometryAvailable && Boolean(presetDefaults.strength_overrides.allow_body_reshape))
       ? 1
       : 0);
 
