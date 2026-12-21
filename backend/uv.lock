@@ -848,7 +848,7 @@ wheels = [
 
 [[package]]
 name = "portrait-craft"
-version = "0.4.1b4"
+version = "0.4.1b5"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
