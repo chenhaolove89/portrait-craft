@@ -1,4 +1,4 @@
-import { Download, QrCode } from "lucide-react";
+import { Download, FlaskConical, QrCode } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import { FAQ_ITEMS, HIGHLIGHTS, RELEASES_STATIC } from "../data/showcase";
 import { RELEASES_URL, REPO_URL, type GitHubSyncState } from "../hooks/useGitHubSync";
@@ -74,6 +74,7 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
                 <span className="download-aux-links">
                   <a href={gh.shaUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
                     {t.dlSha}
+                    <span className="visually-hidden"> ({gh.latestTag})</span>
                   </a>
                 </span>
               </div>
@@ -118,6 +119,65 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
                 </span>
               </div>
             </div>
+
+            {gh.beta && (
+              <div className="download-row download-row--beta" id="download-beta">
+                <div className="download-info">
+                  <div className="download-platform">
+                    <FlaskConical size={15} className="beta-icon" aria-hidden="true" />
+                    <span>{t.dlBetaName}</span>
+                    <span className="beta-badge" translate="no">
+                      {t.dlBetaBadge}
+                    </span>
+                    <span className="version-tag" translate="no">
+                      {gh.beta.tag}
+                    </span>
+                  </div>
+                  <p className="download-sub">{t.dlBetaMeta}</p>
+                </div>
+
+                <div className="download-controls">
+                  {gh.beta.winUrl && (
+                    <a
+                      href={gh.beta.winUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn--surface btn--sm"
+                    >
+                      <Download size={14} aria-hidden="true" />
+                      <span>
+                        {gh.beta.winSize
+                          ? `${gh.beta.winExt === ".msi" ? t.dlBetaWinMsi : t.dlBetaWinExe} (${gh.beta.winSize})`
+                          : gh.beta.winExt === ".msi"
+                            ? t.dlBetaWinMsi
+                            : t.dlBetaWinExe}
+                      </span>
+                    </a>
+                  )}
+                  {gh.beta.apkUrl && (
+                    <a
+                      href={gh.beta.apkUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn--ghost btn--sm"
+                    >
+                      <Download size={14} aria-hidden="true" />
+                      <span>{gh.beta.apkSize ? `${t.dlBetaApk} (${gh.beta.apkSize})` : t.dlBetaApk}</span>
+                    </a>
+                  )}
+                  <span className="download-aux-links">
+                    <a href={gh.beta.shaUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
+                      {t.dlSha}
+                      <span className="visually-hidden"> ({gh.beta.tag})</span>
+                    </a>
+                    <a href={gh.beta.releaseUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
+                      {t.dlBetaNotes}
+                      <span className="visually-hidden"> ({gh.beta.tag})</span>
+                    </a>
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="disclosure-group" aria-label={isEn ? "FAQ and Release Notes" : "常见问题与更新日志"}>
