@@ -2,6 +2,7 @@ package policy
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -122,15 +123,66 @@ func hasForbiddenPathBytes(raw string) bool {
 	return false
 }
 
-// IsWebSocketUpgrade reports whether the request asks for a WebSocket upgrade.
-func IsWebSocketUpgrade(r *http.Request) bool {
-	upgrade := strings.TrimSpace(r.Header.Get("Upgrade"))
-	if !strings.EqualFold(upgrade, "websocket") {
-		return false
+func hasHeaderToken(values []string, target string) bool {
+	for _, raw := range values {
+		for _, tok := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), target) {
+				return true
+			}
+		}
 	}
-	// Accept either standard "Connection: Upgrade" or missing Connection header
-	// (matching Rust p2p_host.rs strictness while remaining robust for tests).
-	return true
+	return false
+}
+
+// validateWebSocketUpgrade inspects whether a request attempts an HTTP Upgrade
+// and verifies strict RFC 6455 framing to prevent HTTP request smuggling.
+func validateWebSocketUpgrade(r *http.Request) (isUpgrade bool, malformed bool) {
+	rawUpgrades := r.Header.Values("Upgrade")
+	var upgradeTokens []string
+	for _, raw := range rawUpgrades {
+		for _, tok := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed != "" {
+				upgradeTokens = append(upgradeTokens, trimmed)
+			}
+		}
+	}
+	if len(upgradeTokens) == 0 {
+		return false, false
+	}
+	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
+		return true, true
+	}
+	if r.Method != http.MethodGet {
+		return true, true
+	}
+	if len(upgradeTokens) != 1 || !strings.EqualFold(upgradeTokens[0], "websocket") {
+		return true, true
+	}
+	if !hasHeaderToken(r.Header.Values("Connection"), "upgrade") {
+		return true, true
+	}
+	wsKeys := r.Header.Values("Sec-WebSocket-Key")
+	if len(wsKeys) != 1 || strings.TrimSpace(wsKeys[0]) == "" {
+		return true, true
+	}
+	wsVersions := r.Header.Values("Sec-WebSocket-Version")
+	if len(wsVersions) != 1 || strings.TrimSpace(wsVersions[0]) != "13" {
+		return true, true
+	}
+	if len(r.Header.Values("Content-Length")) > 0 ||
+		len(r.Header.Values("Transfer-Encoding")) > 0 ||
+		r.ContentLength > 0 ||
+		len(r.TransferEncoding) > 0 {
+		return true, true
+	}
+	return true, false
+}
+
+// IsWebSocketUpgrade reports whether the request is a valid RFC 6455 WebSocket upgrade.
+func IsWebSocketUpgrade(r *http.Request) bool {
+	isWS, malformed := validateWebSocketUpgrade(r)
+	return isWS && !malformed
 }
 
 func isAllowedUploadChunkPath(path string) bool {
@@ -343,6 +395,50 @@ func (g *MobileGateway) upstreamToken() string {
 	return strings.TrimSpace(g.upstreamTokenSource())
 }
 
+const maxHTTPHeaderBytes = 64 * 1024
+
+func isHTTP101ResponseHead(head []byte) bool {
+	idx := bytes.Index(head, []byte("\r\n"))
+	if idx < 0 {
+		return false
+	}
+	parts := strings.Split(string(head[:idx]), " ")
+	return len(parts) >= 2 && strings.EqualFold(parts[0], "HTTP/1.1") && parts[1] == "101"
+}
+
+func readHTTPHeadFromConn(conn net.Conn) (head []byte, trailing []byte, err error) {
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+
+	buf := make([]byte, 0, 512)
+	chunk := make([]byte, 2048)
+	for {
+		if idx := bytes.Index(buf, []byte("\r\n\r\n")); idx >= 0 {
+			end := idx + 4
+			return buf[:end], buf[end:], nil
+		}
+		if len(buf) >= maxHTTPHeaderBytes {
+			return nil, nil, errors.New("backend response header exceeds limit")
+		}
+		n, readErr := conn.Read(chunk)
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+			if idx := bytes.Index(buf, []byte("\r\n\r\n")); idx >= 0 {
+				end := idx + 4
+				return buf[:end], buf[end:], nil
+			}
+			if len(buf) >= maxHTTPHeaderBytes {
+				return nil, nil, errors.New("backend response header exceeds limit")
+			}
+		}
+		if readErr != nil {
+			return nil, nil, readErr
+		}
+	}
+}
+
 // ServeHTTP enforces route allowlist and session token verification before
 // proxying to the local workstation backend.
 func (g *MobileGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -354,7 +450,12 @@ func (g *MobileGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if idx := strings.IndexByte(rawPathOnly, '?'); idx >= 0 {
 		rawPathOnly = rawPathOnly[:idx]
 	}
-	isWS := IsWebSocketUpgrade(r)
+	isWS, malformedWS := validateWebSocketUpgrade(r)
+	if malformedWS {
+		g.metrics.RejectedAttempts.Add(1)
+		writeJSONError(w, http.StatusBadRequest, "Malformed WebSocket upgrade request")
+		return
+	}
 
 	// 1. Validate raw request target & route allowlist BEFORE anything else.
 	if !IsAllowedMobileRoute(r.Method, r.URL.Path, rawPathOnly, isWS) || hasForbiddenPathBytes(r.URL.RawPath) {
@@ -398,23 +499,40 @@ func (g *MobileGateway) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	backendConn, err := net.DialTimeout("tcp", g.backendAddr, 5*time.Second)
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "Local workstation backend is unreachable")
-		return
-	}
-	defer backendConn.Close()
-
 	clientConn, clientBuf, err := hj.Hijack()
 	if err != nil {
 		return
 	}
 	defer clientConn.Close()
 
-	// Clone request headers, strip spoofed scope header, inject mobile-p2p and
-	// upstream managed backend session token when configured.
+	// Reject any client-pipelined bytes queued before backend confirms HTTP/1.1 101
+	// Switching Protocols (blocks WebSocket-upgrade HTTP request smuggling).
+	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
+		_, _ = io.WriteString(
+			clientConn,
+			"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"detail\":\"Pipelined bytes before WebSocket 101 handshake are forbidden\"}\n",
+		)
+		return
+	}
+
+	backendConn, err := net.DialTimeout("tcp", g.backendAddr, 5*time.Second)
+	if err != nil {
+		_, _ = io.WriteString(
+			clientConn,
+			"HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"detail\":\"Local workstation backend is unreachable\"}\n",
+		)
+		return
+	}
+	defer backendConn.Close()
+
+	// Clone request headers, canonicalize Upgrade/Connection, strip spoofed scope
+	// header, inject mobile-p2p and upstream managed backend session token.
 	outReq := r.Clone(r.Context())
 	outReq.Host = g.backendAddr
+	outReq.Header.Del("Upgrade")
+	outReq.Header.Set("Upgrade", "websocket")
+	outReq.Header.Del("Connection")
+	outReq.Header.Set("Connection", "Upgrade")
 	outReq.Header.Del(ClientScopeHeader)
 	outReq.Header.Set(ClientScopeHeader, ClientScopeValue)
 	if upstreamTok := g.upstreamToken(); upstreamTok != "" {
@@ -426,14 +544,30 @@ func (g *MobileGateway) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Flush any bytes already buffered by http.Server's bufio.Reader.
-	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
-		buffered := make([]byte, clientBuf.Reader.Buffered())
-		if n, _ := io.ReadFull(clientBuf.Reader, buffered); n > 0 {
-			if _, err := backendConn.Write(buffered[:n]); err != nil {
-				return
-			}
+	// Verify backend actually upgraded (HTTP/1.1 101 Switching Protocols) before
+	// forwarding any client bytes to the loopback backend connection.
+	respHead, respTrailing, err := readHTTPHeadFromConn(backendConn)
+	if err != nil {
+		_, _ = io.WriteString(
+			clientConn,
+			"HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"detail\":\"Backend failed WebSocket upgrade handshake\"}\n",
+		)
+		return
+	}
+	if _, err := clientConn.Write(respHead); err != nil {
+		return
+	}
+	if len(respTrailing) > 0 {
+		if _, err := clientConn.Write(respTrailing); err != nil {
+			return
 		}
+	}
+	if !isHTTP101ResponseHead(respHead) {
+		if tc, ok := backendConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		_, _ = io.Copy(clientConn, backendConn)
+		return
 	}
 
 	var wg sync.WaitGroup

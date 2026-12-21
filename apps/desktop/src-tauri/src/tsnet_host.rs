@@ -1547,7 +1547,14 @@ mod tests {
 
         let mgr = DesktopTsnetHostManager::default();
         let (ctrl_addr, ctrl_secret) = mgr
-            .ensure_sidecar_spawned(&bin, &temp_dir, &tsnet_cfg, backend_addr, &shared_token)
+            .ensure_sidecar_spawned(
+                &bin,
+                &temp_dir,
+                &tsnet_cfg,
+                backend_addr,
+                &shared_token,
+                None,
+            )
             .await
             .expect("spawn real tsnet sidecar");
         assert!(ctrl_addr.ip().is_loopback());

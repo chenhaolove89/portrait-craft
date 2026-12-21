@@ -26,6 +26,9 @@ export function buildBatchItemsFromImages(
   recipe: WorkbenchRecipe,
 ): DeliveryItem[] {
   const sharedRecipe = structuredClone(recipeForNewPhoto(recipe));
+  if (sharedRecipe.watermark) {
+    sharedRecipe.watermark = sanitizeWatermark(sharedRecipe.watermark);
+  }
   if (sharedRecipe.filename_template) {
     sharedRecipe.filename_template = sanitizeFilenameTemplate(sharedRecipe.filename_template);
   }

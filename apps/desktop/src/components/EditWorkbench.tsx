@@ -430,7 +430,9 @@ export function EditWorkbench({
   const band = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...color.hsl[hue] };
   const defaultBand = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...defaultColor.hsl[hue] };
 
-  const activePresetTitle = unretouched ? "原图" : getPresetTitle(activePresetMeta, recipe.preset);
+  const isChildSafePreset = recipe.preset === "child_safe";
+  const activePresetTitle =
+    unretouched && !isChildSafePreset ? "原图" : getPresetTitle(activePresetMeta, recipe.preset);
   const canStepBack = canUndo ?? historyIndex > 0;
   const handleStepBack = () => {
     if (onUndo) {
@@ -523,7 +525,7 @@ export function EditWorkbench({
       <div className="preset-text-list" role="group" aria-label="内置人像预设">
         {filteredPresets.map((preset) => {
           const tier = classifyPresetTier(preset);
-          const isCurrent = !unretouched && recipe.preset === preset.name;
+          const isCurrent = (!unretouched || isChildSafePreset) && recipe.preset === preset.name;
           const title = getPresetTitle(preset);
           return (
             <div key={preset.name} className={`preset-list-row ${isCurrent ? "is-active" : ""}`}>
@@ -592,7 +594,7 @@ export function EditWorkbench({
               <button
                 type="button"
                 className="btn btn-glass btn-xs atelier-history-btn"
-                disabled={unretouched}
+                disabled={unretouched && !activeSlotSummary && !isChildSafePreset}
                 onClick={onReset}
                 title="取消全部修图效果，恢复原图"
                 aria-label="重置全部参数"

@@ -767,6 +767,7 @@ export function PresetMigrationDialog({
                       aria-label="色卡克隆预设名称"
                       value={haldName}
                       maxLength={60}
+                      disabled={isSaving}
                       onChange={(event) => setHaldName(event.target.value)}
                       placeholder="例如：像素蛋糕清透日系暖调"
                     />
@@ -779,6 +780,7 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp,image/tiff"
                       hidden
                       onChange={(event) => {
+                        if (isSavingRef.current) return;
                         const file = event.target.files?.[0] || null;
                         event.currentTarget.value = "";
                         setHaldFile(file);
@@ -789,6 +791,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
+                      disabled={isSaving}
                       onClick={() => haldInputRef.current?.click()}
                     >
                       <Upload size={12} aria-hidden="true" />
@@ -801,6 +804,7 @@ export function PresetMigrationDialog({
                       <input
                         type="checkbox"
                         checked={decomposeWhitebox}
+                        disabled={isSaving}
                         onChange={(event) => setDecomposeWhitebox(event.target.checked)}
                       />
                       <span>白盒拆解为可调滑块（影调 + 白平衡 + 曲线 + 三向色轮 + 8色 HSL）</span>
@@ -810,6 +814,7 @@ export function PresetMigrationDialog({
                         <input
                           type="checkbox"
                           checked={keepResidualLut}
+                          disabled={isSaving}
                           onChange={(event) => setKeepResidualLut(event.target.checked)}
                         />
                         <span>保留轻量残差 LUT（锁死 ΔE2000 &lt; 1.0 级电影胶片还原度）</span>
@@ -871,7 +876,12 @@ export function PresetMigrationDialog({
                         <select
                           aria-label="选择要拆解的 3D LUT 资产"
                           value={selectedLutId}
-                          onChange={(event) => setSelectedLutId(event.target.value)}
+                          disabled={isSaving}
+                          onChange={(event) => {
+                            setSelectedLutId(event.target.value);
+                            setLutDecomposeResult(null);
+                            setHaldError("");
+                          }}
                         >
                           {lutAssets.map((asset) => (
                             <option key={asset.id} value={asset.id}>
@@ -883,6 +893,7 @@ export function PresetMigrationDialog({
                           aria-label="拆解后场景预设名称"
                           value={lutDecomposeName}
                           maxLength={60}
+                          disabled={isSaving}
                           onChange={(event) => setLutDecomposeName(event.target.value)}
                           placeholder="预设名称（留空自动命名）"
                         />

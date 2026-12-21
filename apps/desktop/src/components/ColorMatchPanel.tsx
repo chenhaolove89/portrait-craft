@@ -133,7 +133,7 @@ export function ColorMatchPanel({
 
   const applyPath = (rawPath: string) => {
     const latest = latestRef.current;
-    const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1");
+    const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1").trim();
     if (!cleaned) {
       setDraftPath("");
       setPathError(null);

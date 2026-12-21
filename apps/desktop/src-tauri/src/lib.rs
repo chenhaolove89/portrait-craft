@@ -193,10 +193,12 @@ impl ManagedBackend {
     async fn wait_until_startup_settled(&self, max_wait: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + max_wait;
         loop {
+            let notified = self.startup_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_exiting() {
                 return false;
             }
-            let notified = self.startup_notify.notified();
             if !self.is_starting() {
                 return true;
             }
@@ -233,29 +235,30 @@ fn terminate_process_tree(child: &mut Child) {
     }
     #[cfg(unix)]
     {
-        // Signal the child's isolated process group (-pgid) with SIGTERM first so
-        // uvicorn and PyInstaller's onefile bootloader can clean up /tmp/_MEI* dirs
-        // and shut down child workers without orphaning them.
-        let pgid_arg = format!("-{}", child.id());
-        let _ = Command::new("kill")
-            .args(["-TERM", &pgid_arg])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
         }
-        let _ = Command::new("kill")
-            .args(["-KILL", &pgid_arg])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Signal the child's isolated process group (-pgid) directly via POSIX
+        // kill(2) so uvicorn and PyInstaller's onefile bootloader can clean up
+        // /tmp/_MEI* dirs and child workers without relying on external `kill`
+        // CLI flag parsing (procps-ng truncates `-<pid>` without `--`).
+        let pid = child.id();
+        if pid > 1 && pid <= i32::MAX as u32 {
+            let pgid = -(pid as libc::pid_t);
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGKILL);
+            }
+        }
     }
     let _ = child.kill();
     let _ = child.wait();

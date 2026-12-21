@@ -1148,7 +1148,7 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
     color_match: (() => {
       const cm = record(recipe.color_match);
       if (!cm || typeof cm.reference_path !== "string") return null;
-      const refPath = cm.reference_path.trim();
+      const refPath = cm.reference_path.trim().replace(/^"(.*)"$/, "$1").trim();
       if (!refPath || isNetworkOrDevicePath(refPath)) return null;
       return {
         reference_path: refPath,
@@ -1211,7 +1211,7 @@ export function clearFaceStrengthField(
 }
 
 export function isNetworkOrDevicePath(rawPath: string): boolean {
-  const text = rawPath.trim();
+  const text = rawPath.trim().replace(/^"(.*)"$/, "$1").trim();
   if (!text) return false;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(text)) return true;
   const normalized = text.replace(/\//g, "\\");

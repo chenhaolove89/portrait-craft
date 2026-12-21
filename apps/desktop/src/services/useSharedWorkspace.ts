@@ -249,9 +249,10 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       const path = paths[image.image_id];
       const prev = imagesRef.current[image.image_id] ?? {};
       const latest = prev.server ?? image;
-      const pathChanged = Boolean(path && prev.localPath && prev.localPath !== path);
-      // Re-matching is authoritative: a moved or missing original must not keep
-      // using a stale path or carry the previous path's base onto a new local path.
+      const pathChanged = path !== prev.localPath;
+      // Re-matching is authoritative: whenever a matched path changes or disappears,
+      // drop the previous path's base so an intermediate missing-original match cannot
+      // carry stale base onto a newly rebound local path.
       const current: SharedImageState = pathChanged
         ? { server: latest, pending: { image: latest, reason: "missing_original" } }
         : { ...prev, localPath: undefined };
@@ -560,7 +561,12 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       setNotice("当前照片没有需要保存的修改。");
       return;
     }
-    if (!force && current.server && current.server.revision !== (base?.revision ?? 0)) {
+    if (
+      !force &&
+      current.server &&
+      (current.pending?.reason === "local_changes" ||
+        current.server.revision !== (base?.revision ?? 0))
+    ) {
       receiveImage(active.project_id, current.server);
       setNotice("协作者已更新这张照片。本地修改已保留，请在待接收列表中选择接收或明确覆盖。");
       return;

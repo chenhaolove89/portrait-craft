@@ -216,8 +216,16 @@ export function DeliveryWatermarkNamingCard({
                       placeholder="D:\Brand\studio-logo.png"
                       onChange={(event) => {
                         const raw = event.target.value;
-                        const cleaned = raw.trim().replace(/^"(.*)"$/, "$1").trim();
-                        updateWatermark({ logo_path: cleaned || null });
+                        const quoted = /^\s*"(.*)"\s*$/.exec(raw);
+                        const next = quoted ? quoted[1] : raw;
+                        updateWatermark({ logo_path: next || null });
+                      }}
+                      onBlur={(event) => {
+                        const raw = event.target.value;
+                        const cleaned = raw.trim().replace(/^"(.*)"$/, "$1").trim() || null;
+                        if (cleaned !== (watermark.logo_path ?? null)) {
+                          updateWatermark({ logo_path: cleaned });
+                        }
                       }}
                     />
                   </label>
