@@ -1589,7 +1589,7 @@ mod tests {
 
         // Split 3-byte UTF-8 Chinese character ("影" = E5 BD B1) across two chunk boundaries.
         let mut split_utf8 = Vec::new();
-        split_utf8.extend_from_slice(b"c\r\n{\"host\":\"\xE5\xBD\r\n");
+        split_utf8.extend_from_slice(b"b\r\n{\"host\":\"\xE5\xBD\r\n");
         split_utf8.extend_from_slice(b"3\r\n\xB1\"}\r\n0\r\n\r\n");
         assert_eq!(decode_chunked_body(&split_utf8).unwrap(), "{\"host\":\"影\"}");
 
