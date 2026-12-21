@@ -29,7 +29,6 @@ from portrait_craft.ai_runtime.hardware import (
     HardwareSnapshot,
     HardwareTier,
     TierMode,
-    is_cloud_tier,
 )
 from portrait_craft.ai_runtime.manifest import (
     ALLOWED_DOWNLOAD_HOSTS,
@@ -1748,11 +1747,14 @@ class ModelManager:
             spec = self.catalog.get(model_id)
             if spec is None:
                 continue
-            if (
+            if spec.runtime == "cloud_slot" and not allow_cloud_runtime:
+                continue
+            if spec.runtime == "sdcpp_gguf":
+                if not include_heavy_generative:
+                    continue
+            elif (
                 spec.runtime != "onnx" or spec.slot in _NON_EDITOR_PACK_SLOTS
             ) and not allow_cloud_runtime:
-                continue
-            if spec.runtime == "sdcpp_gguf" and not include_heavy_generative:
                 continue
             if self.is_installed(model_id):
                 queued.append(
@@ -1772,13 +1774,21 @@ class ModelManager:
             key=lambda s: s.size_bytes + sum(aux.size_bytes for aux in s.auxiliary_files)
         )
         for spec in pending_specs:
-            queued.append(
-                self.start_download_task(
-                    spec.id,
-                    on_installed=on_installed,
-                    _allow_cloud_slot=allow_cloud_runtime,
+            if allow_cloud_runtime:
+                queued.append(
+                    self.start_download_task(
+                        spec.id,
+                        on_installed=on_installed,
+                        _allow_cloud_slot=True,
+                    )
                 )
-            )
+            else:
+                queued.append(
+                    self.start_download_task(
+                        spec.id,
+                        on_installed=on_installed,
+                    )
+                )
         return queued
 
     def list_models_status(self) -> list[dict[str, Any]]:
