@@ -21,6 +21,7 @@ import type {
   DeliveryItem,
   DeliveryVerification,
   EditPreview,
+  EditionInfoResponse,
   ExportColorMatchLutResponse,
   FolderInspection,
   FreqSepSoloView,
@@ -102,10 +103,144 @@ import type {
   BurstEyeSwapResponse,
 } from "../types/api";
 import type { SourceFingerprint } from "../types/collaboration";
+import {
+  getBuildLockedCloudUrl,
+  getLockedBackendMode,
+  syncEditionPolicyFromBackend,
+} from "./edition";
+import type { BuildBackendMode } from "./edition";
+import {
+  clearRemoteAssetCache,
+  inspectFolderLocallyForRemoteMode,
+  isRemoteBackendMode,
+  resolveRemoteAssetForPath,
+} from "./remoteMediaBridge";
+import { isNativeLocalMediaAvailable } from "./localMedia";
 
 const DEFAULT_API_BASE = "http://127.0.0.1:8765";
+const REMOTE_BACKEND_STORAGE_KEY = "portrait-craft.backend-connection.v1";
+
+export type BackendConnectionMode = BuildBackendMode;
+
+export interface BackendConnectionProfile {
+  mode: BackendConnectionMode;
+  baseUrl: string;
+  token?: string;
+}
+
 let nativeApiBase: string | undefined;
 let nativeSessionToken: string | undefined;
+let remoteBackendProfile: BackendConnectionProfile | null = null;
+
+function loadStoredRemoteBackendProfile(): BackendConnectionProfile | null {
+  const lockedMode = getLockedBackendMode();
+  if (lockedMode === "local_sidecar") {
+    // Local builds never honor remote URL overrides from storage.
+    return null;
+  }
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(REMOTE_BACKEND_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<BackendConnectionProfile>;
+    const token = typeof parsed.token === "string" && parsed.token.trim() ? parsed.token.trim() : undefined;
+    if (lockedMode === "cloud_saas") {
+      const lockedCloudUrl = getBuildLockedCloudUrl();
+      const baseUrl = lockedCloudUrl || (typeof parsed.baseUrl === "string" ? parsed.baseUrl.trim().replace(/\/$/, "") : "");
+      if (baseUrl && /^https?:\/\//i.test(baseUrl)) {
+        return { mode: "cloud_saas", baseUrl, token };
+      }
+      return null;
+    }
+    if (
+      parsed.mode === "lan_server" &&
+      typeof parsed.baseUrl === "string" &&
+      /^https?:\/\//i.test(parsed.baseUrl.trim())
+    ) {
+      return {
+        mode: "lan_server",
+        baseUrl: parsed.baseUrl.trim().replace(/\/$/, ""),
+        token,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function getBackendConnectionProfile(): BackendConnectionProfile {
+  const lockedMode = getLockedBackendMode();
+  if (lockedMode === "local_sidecar") {
+    return {
+      mode: "local_sidecar",
+      baseUrl: getApiBaseUrl(),
+    };
+  }
+  if (remoteBackendProfile && remoteBackendProfile.mode === lockedMode) {
+    return { ...remoteBackendProfile };
+  }
+  const stored = loadStoredRemoteBackendProfile();
+  if (stored && stored.mode === lockedMode) {
+    remoteBackendProfile = stored;
+    return { ...stored };
+  }
+  if (lockedMode === "cloud_saas") {
+    const lockedUrl = getBuildLockedCloudUrl();
+    return {
+      mode: "cloud_saas",
+      baseUrl: lockedUrl,
+    };
+  }
+  return {
+    mode: "lan_server",
+    baseUrl: getBuildLockedCloudUrl() || "http://192.168.1.50:8765",
+  };
+}
+
+/**
+ * Update endpoint/token within the build-locked backend topology.
+ * Mode switching across topologies is intentionally disallowed at runtime.
+ */
+export function configureBackendConnection(
+  profile: Omit<BackendConnectionProfile, "mode"> & { mode?: BackendConnectionMode } | null,
+): void {
+  clearRemoteAssetCache();
+  const lockedMode = getLockedBackendMode();
+  if (!profile || lockedMode === "local_sidecar") {
+    remoteBackendProfile = null;
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        window.localStorage.removeItem(REMOTE_BACKEND_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return;
+  }
+  if (profile.mode && profile.mode !== lockedMode) {
+    throw new Error(`当前安装包已构建期锁定为 ${lockedMode} 模式，不允许运行时切换模式。`);
+  }
+  const effectiveUrl =
+    lockedMode === "cloud_saas" && getBuildLockedCloudUrl()
+      ? getBuildLockedCloudUrl()
+      : profile.baseUrl.trim().replace(/\/$/, "");
+  if (!/^https?:\/\//i.test(effectiveUrl)) {
+    throw new Error("远端后端地址必须以 http:// 或 https:// 开头。");
+  }
+  remoteBackendProfile = {
+    mode: lockedMode,
+    baseUrl: effectiveUrl,
+    token: profile.token?.trim() || undefined,
+  };
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(REMOTE_BACKEND_STORAGE_KEY, JSON.stringify(remoteBackendProfile));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export interface NativeBackendStatus {
   auto_started: boolean;
@@ -136,19 +271,29 @@ export function getNativeSessionInfo(): { baseUrl: string; port: number; tokenPr
 }
 
 export function getSessionAuthHeaders(): Record<string, string> {
+  const activeRemote = remoteBackendProfile ?? loadStoredRemoteBackendProfile();
+  if (activeRemote?.token) {
+    return {
+      Authorization: `Bearer ${activeRemote.token}`,
+      "X-Review-Admin-Token": activeRemote.token,
+    };
+  }
   return nativeSessionToken ? { "X-Review-Admin-Token": nativeSessionToken } : {};
 }
 
 export function appendSessionTokenQuery(url: string): string {
-  if (!nativeSessionToken) return url;
+  const activeRemote = remoteBackendProfile ?? loadStoredRemoteBackendProfile();
+  const token = activeRemote?.token || nativeSessionToken;
+  if (!token) return url;
   const sep = url.includes("?") ? "&" : "?";
-  return `${url}${sep}admin_token=${encodeURIComponent(nativeSessionToken)}`;
+  return `${url}${sep}admin_token=${encodeURIComponent(token)}`;
 }
 
 /** Test-only / diagnostic hook to configure or reset native session token in unit tests. */
 export function __setNativeSessionBindingForTests(baseUrl?: string, sessionToken?: string): void {
   nativeApiBase = baseUrl;
   nativeSessionToken = sessionToken;
+  remoteBackendProfile = null;
 }
 
 function syncNativeBindingFromStatus(status: NativeBackendStatus | null): void {
@@ -205,18 +350,138 @@ export async function waitForNativeBackendReady(options?: {
 }
 
 export async function initializeNativeBackend(): Promise<void> {
+  const remote = remoteBackendProfile ?? loadStoredRemoteBackendProfile();
+  if (remote?.baseUrl) {
+    void fetchEditionInfo();
+    return;
+  }
   if (!isTauri()) return;
   const configured = await invoke<string | null>("get_backend_url").catch(() => null);
   const url = configured?.trim();
   if (url && /^https?:\/\//i.test(url)) nativeApiBase = url;
   // Give fast/dev engines a brief head start without stalling initial window paint on a blank screen.
   // DesktopProjectShell continues waiting silently if the bundled sidecar is still unpacking.
-  await waitForNativeBackendReady({ timeoutMs: 1200 });
+  const ready = await waitForNativeBackendReady({ timeoutMs: 1200 });
+  if (ready) {
+    void fetchEditionInfo();
+  }
 }
 
 export function getApiBaseUrl(): string {
+  const lockedMode = getLockedBackendMode();
+  if (lockedMode === "cloud_saas") {
+    const lockedCloud = getBuildLockedCloudUrl();
+    if (lockedCloud) return lockedCloud;
+  }
+  if (lockedMode !== "local_sidecar") {
+    const activeRemote = remoteBackendProfile ?? loadStoredRemoteBackendProfile();
+    if (activeRemote?.baseUrl) {
+      return activeRemote.baseUrl.replace(/\/$/, "");
+    }
+  }
   const configured = import.meta.env.VITE_API_BASE_URL as string | undefined;
   return (nativeApiBase || configured || DEFAULT_API_BASE).replace(/\/$/, "");
+}
+
+export async function fetchEditionInfo(): Promise<EditionInfoResponse | null> {
+  try {
+    const info = await requestJson<EditionInfoResponse>("/api/edition");
+    syncEditionPolicyFromBackend(info);
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+export interface RemoteServerProbeResult {
+  reachable: boolean;
+  baseUrl: string;
+  editionInfo: EditionInfoResponse | null;
+  license: {
+    enforced: boolean;
+    valid: boolean;
+    reason: string;
+    customer?: string | null;
+    edition?: string | null;
+    max_concurrent_seats?: number | null;
+    active_seats?: number;
+    days_remaining?: number | null;
+  } | null;
+  nasMounts: Array<{ name: string; available: boolean; read_only: boolean }>;
+  scheduler: {
+    max_concurrent: number;
+    active_count: number;
+    queued_total: number;
+    p0_preemptions: number;
+  } | null;
+  error?: string;
+}
+
+export async function probeBackendServer(
+  baseUrl: string,
+  token?: string,
+): Promise<RemoteServerProbeResult> {
+  const cleanBase = baseUrl.trim().replace(/\/$/, "");
+  if (!/^https?:\/\//i.test(cleanBase)) {
+    return {
+      reachable: false,
+      baseUrl: cleanBase,
+      editionInfo: null,
+      license: null,
+      nasMounts: [],
+      scheduler: null,
+      error: "服务器地址必须以 http:// 或 https:// 开头。",
+    };
+  }
+  const headers: Record<string, string> = {};
+  const cleanToken = token?.trim();
+  if (cleanToken) {
+    headers.Authorization = `Bearer ${cleanToken}`;
+    headers["X-Review-Admin-Token"] = cleanToken;
+  }
+
+  const fetchOptional = async <T,>(path: string): Promise<{ ok: boolean; status: number; data: T | null }> => {
+    try {
+      const resp = await fetch(`${cleanBase}${path}`, { headers });
+      if (!resp.ok) return { ok: false, status: resp.status, data: null };
+      return { ok: true, status: resp.status, data: (await resp.json()) as T };
+    } catch {
+      return { ok: false, status: 0, data: null };
+    }
+  };
+
+  const ed = await fetchOptional<EditionInfoResponse>("/api/edition");
+  if (!ed.ok || !ed.data) {
+    return {
+      reachable: false,
+      baseUrl: cleanBase,
+      editionInfo: null,
+      license: null,
+      nasMounts: [],
+      scheduler: null,
+      error:
+        ed.status === 403
+          ? "服务器拒绝访问（HTTP 403），请检查访问令牌 Token。"
+          : ed.status > 0
+            ? `无法读取服务端版本信息（HTTP ${ed.status}）。`
+            : "无法连接到目标服务器，请确认地址、端口与防火墙设置。",
+    };
+  }
+
+  const [lic, mounts, sched] = await Promise.all([
+    fetchOptional<RemoteServerProbeResult["license"]>("/api/license/status"),
+    fetchOptional<{ mounts?: RemoteServerProbeResult["nasMounts"] }>("/api/assets/mounts"),
+    fetchOptional<RemoteServerProbeResult["scheduler"]>("/api/system/scheduler"),
+  ]);
+
+  return {
+    reachable: true,
+    baseUrl: cleanBase,
+    editionInfo: ed.data,
+    license: lic.data,
+    nasMounts: mounts.data?.mounts ?? [],
+    scheduler: sched.data,
+  };
 }
 
 function toWsBaseUrl(httpBase: string): string {
@@ -398,7 +663,10 @@ export async function inspectSessionIdentitiesForSync(
   return byPath;
 }
 
-export function inspectFolder(folder: string, recursive = false): Promise<FolderInspection> {
+export async function inspectFolder(folder: string, recursive = false): Promise<FolderInspection> {
+  if (isRemoteBackendMode() && isNativeLocalMediaAvailable()) {
+    return inspectFolderLocallyForRemoteMode(folder, recursive);
+  }
   return requestJson<FolderInspection>("/inspect", {
     method: "POST",
     body: JSON.stringify({ folder, recursive }),
@@ -497,12 +765,17 @@ export async function previewEdits(
   }
   const qs = params.toString();
   const endpoint = qs ? `/edit/preview?${qs}` : "/edit/preview";
+  const remoteAsset = await resolveRemoteAssetForPath(
+    inputPath,
+    opts.fullResolutionRoi ? "original" : "proxy_2k",
+  );
   const res = await requestJson<EditPreview>(endpoint, {
     method: "POST",
     signal: opts.signal,
     body: JSON.stringify({
       ...recipe,
-      input_path: inputPath,
+      input_path: remoteAsset ? "" : inputPath,
+      ...(remoteAsset ? { asset: remoteAsset } : {}),
       portrait_mask: opts.portraitMask,
       local_mask_layer_id: opts.localMaskLayerId,
       crop_rect: opts.cropRect,
@@ -1342,11 +1615,26 @@ export function downloadAIModel(modelId: string, force = false): Promise<Downloa
 export function installRecommendedPack(
   tier?: HardwareTier,
   commercialOnly?: boolean,
+  options?: { includeHeavyGenerative?: boolean },
 ): Promise<{ tasks: DownloadProgress[] }> {
   const body: Record<string, unknown> = {};
   if (tier) body.tier = tier;
   if (commercialOnly !== undefined) body.commercial_only = commercialOnly;
+  if (options?.includeHeavyGenerative !== undefined) {
+    body.include_heavy_generative = options.includeHeavyGenerative;
+  }
   return requestJson<{ tasks: DownloadProgress[] }>("/api/models/install-recommended", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function cancelAIModelDownloads(
+  modelId?: string,
+): Promise<{ cancelled: string[]; tasks: DownloadProgress[] }> {
+  const body: Record<string, unknown> = {};
+  if (modelId) body.model_id = modelId;
+  return requestJson<{ cancelled: string[]; tasks: DownloadProgress[] }>("/api/models/cancel", {
     method: "POST",
     body: JSON.stringify(body),
   });
@@ -1373,10 +1661,13 @@ export function deleteAIModel(modelId: string): Promise<{ model_id: string; dele
   );
 }
 
-export function precomputeEditMaps(inputPath: string): Promise<PrecomputeResponse> {
+export async function precomputeEditMaps(inputPath: string): Promise<PrecomputeResponse> {
+  const remoteAsset = await resolveRemoteAssetForPath(inputPath, "proxy_2k");
   return requestJson<PrecomputeResponse>("/api/edit/precompute", {
     method: "POST",
-    body: JSON.stringify({ input_path: inputPath }),
+    body: JSON.stringify(
+      remoteAsset ? { input_path: "", asset: remoteAsset } : { input_path: inputPath },
+    ),
   });
 }
 

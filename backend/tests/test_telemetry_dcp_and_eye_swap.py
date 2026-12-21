@@ -797,6 +797,8 @@ def test_tier1_neural_flyaways_backdrop_ppocr_siglip2_iqa_and_commercial_vitpose
         session_factory=lambda p, _provs: _FakePoseAndDinoSession(str(p)),
     )
     mgr = ModelManager(models_dir=m_dir, cache_dir=tmp_path / "c", pool=pool)
+    assert mgr.config.commercial_only is False
+    mgr.set_runtime_config(commercial_only=True)
     assert mgr.config.commercial_only is True
     for sp, payload in ((vitpose_spec, b"fake_vitpose_onnx"), (dinov2_spec, b"fake_dinov2_onnx")):
         dest = mgr.resolve_model_path(sp)

@@ -23,11 +23,17 @@ from portrait_craft.core.models import (
     RetouchStrengths,
     SessionToneTarget,
 )
-from portrait_craft.retouch.beautygrpo import (
-    BeautyGuide,
-    fuse_generative_portrait_guide,
-    repair_residual_blemishes,
-)
+
+try:
+    from portrait_craft.retouch.beautygrpo import (
+        BeautyGuide,
+        fuse_generative_portrait_guide,
+        repair_residual_blemishes,
+    )
+except ModuleNotFoundError:
+    BeautyGuide = Any  # type: ignore[misc, assignment]
+    fuse_generative_portrait_guide = None  # type: ignore[assignment]
+    repair_residual_blemishes = None  # type: ignore[assignment]
 from portrait_craft.retouch.body import (
     BodyRetouchResult,
     apply_body_retouch,

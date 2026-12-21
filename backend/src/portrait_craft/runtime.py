@@ -16,16 +16,20 @@ from portrait_craft.agent.tools import PortraitTools
 from portrait_craft.compute.base import ComputeRegistry
 from portrait_craft.compute.cloud_provider import CloudComputeProvider
 from portrait_craft.compute.local_provider import LocalComputeProvider
+from portrait_craft.core.asset_gateway import AssetGateway
 from portrait_craft.core.collaboration import CollaborationStore
 from portrait_craft.core.community import CommunityPresetService
+from portrait_craft.core.edition import Edition, EditionPolicy, ServerMode, get_edition_policy
 from portrait_craft.core.ftp_tether import FtpTetherReceiver
 from portrait_craft.core.jobs import JobManager
+from portrait_craft.core.licensing import LicenseEnforcer
 from portrait_craft.core.luts import LutLibrary
 from portrait_craft.core.original_storage import OriginalStorage
 from portrait_craft.core.pipeline import RetouchPipeline
 from portrait_craft.core.preset_library import PresetV2Library
 from portrait_craft.core.projects import ProjectImportRequest, ProjectStore
 from portrait_craft.core.review_shares import ReviewShareStore
+from portrait_craft.core.scheduler import GpuPriorityScheduler
 from portrait_craft.core.security import PathGuard
 from portrait_craft.core.telemetry import TelemetryService
 from portrait_craft.core.tether import TetherManager
@@ -59,6 +63,10 @@ class AppContainer:
     collaboration: CollaborationStore | None = None
     raw_decoder: RawpyAdapter = field(default_factory=RawpyAdapter)
     data_dir: Path | None = None
+    edition_policy: EditionPolicy = field(default_factory=get_edition_policy)
+    asset_gateway: AssetGateway | None = None
+    gpu_scheduler: GpuPriorityScheduler = field(default_factory=GpuPriorityScheduler)
+    license_enforcer: LicenseEnforcer = field(default_factory=LicenseEnforcer)
 
 
 def create_container(
@@ -80,17 +88,55 @@ def create_container(
     collaboration_db: str | Path | None = None,
     original_store: OriginalStorage | None = None,
     max_original_bytes: int = 1024 * 1024 * 1024,
+    edition: Edition | None = None,
+    server_mode: ServerMode | None = None,
+    nas_mounts: dict[str, Path] | None = None,
+    allow_local_asset_paths: bool = True,
+    gpu_concurrency: int = 1,
+    license_enforcer: LicenseEnforcer | None = None,
 ) -> AppContainer:
     """Build a wired Portrait Craft application container."""
-    guard = PathGuard(read_roots=read_roots, write_roots=write_roots)
-    local_provider = local_compute or LocalComputeProvider()
+    edition_policy = get_edition_policy(edition, server_mode=server_mode)
+    env_data_dir = os.getenv("PORTRAIT_CRAFT_DATA_DIR", "").strip()
+    default_base = (
+        Path(data_dir)
+        if data_dir is not None
+        else (Path(env_data_dir) if env_data_dir else (Path.cwd() / ".portrait-craft"))
+    )
+    asset_gateway_root = default_base / "asset_gateway"
+    effective_read_roots: list[str | Path] | None = None
+    if read_roots is not None:
+        effective_read_roots = list(read_roots)
+        effective_read_roots.append(asset_gateway_root)
+        if nas_mounts:
+            effective_read_roots.extend(nas_mounts.values())
+    guard = PathGuard(read_roots=effective_read_roots, write_roots=write_roots)
+    asset_gateway = AssetGateway(
+        asset_gateway_root,
+        path_guard=guard,
+        storage=original_store,
+        nas_mounts=nas_mounts,
+        allow_local_paths=allow_local_asset_paths,
+    )
+    gpu_scheduler = GpuPriorityScheduler(max_concurrent=max(1, int(gpu_concurrency)))
+    resolved_license = license_enforcer or LicenseEnforcer.from_env(data_dir=default_base)
+    local_provider = local_compute or LocalComputeProvider(
+        strict_commercial_edition=edition_policy.commercial_only_locked,
+    )
+    if edition_policy.commercial_only_locked:
+        local_provider.model_manager.enforce_commercial_edition_lock()
     cloud_provider = cloud_compute or CloudComputeProvider(
         config_path=local_provider.model_manager.models_dir / "cloud_compute_config.json",
     )
     if local_provider.vision_suite.cloud_bridge is None:
         from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
 
-        local_provider.vision_suite.cloud_bridge = CloudSlotBridge(cloud_provider)
+        local_provider.vision_suite.cloud_bridge = CloudSlotBridge(
+            cloud_provider,
+            require_commercial_only=edition_policy.require_commercial_cloud_worker,
+        )
+    elif edition_policy.require_commercial_cloud_worker:
+        local_provider.vision_suite.cloud_bridge.require_commercial_only = True
     registry = ComputeRegistry(
         local_provider=local_provider,
         cloud_provider=cloud_provider,
@@ -100,12 +146,6 @@ def create_container(
     lc_adapter = lightcraft or LightCraftAdapter()
     raw_adapter = raw_decoder or RawpyAdapter()
 
-    env_data_dir = os.getenv("PORTRAIT_CRAFT_DATA_DIR", "").strip()
-    default_base = (
-        Path(data_dir)
-        if data_dir is not None
-        else (Path(env_data_dir) if env_data_dir else (Path.cwd() / ".portrait-craft"))
-    )
     lut_library = LutLibrary(Path(asset_dir) if asset_dir else default_base / "luts")
     resolved_preset_dir = (
         Path(preset_dir)
@@ -211,4 +251,8 @@ def create_container(
         ) if collaboration_db else None,
         raw_decoder=raw_adapter,
         data_dir=default_base,
+        edition_policy=edition_policy,
+        asset_gateway=asset_gateway,
+        gpu_scheduler=gpu_scheduler,
+        license_enforcer=resolved_license,
     )

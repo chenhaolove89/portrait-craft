@@ -28,6 +28,7 @@ import type { DarkroomColorScope } from "./workbench/DarkroomTonePanel";
 import { ExportSettings } from "./workbench/ExportSettings";
 import { AiAdjustmentPanel } from "./workbench/AiAdjustmentPanel";
 import { GenerativeStudioPanel } from "./workbench/GenerativeStudioPanel";
+import { allowExperimentalGenerativeUi } from "../services/edition";
 import {
   computeCategoryDirtyMap,
   INSPECTOR_CATEGORIES,
@@ -848,21 +849,23 @@ export function EditWorkbench({
                     key={keys.quick}
                     inputPath={inputPath} recipe={recipe} disabled={cleanupDisabled} onChange={onChange}
                   />
-                  <GenerativeStudioPanel
-                    key={keys.cleanup}
-                    inputPath={inputPath}
-                    cleanupId={settings.cleanup_id}
-                    disabled={cleanupDisabled}
-                    onOpenModelCenter={onOpenModelCenter}
-                    faceEdits={recipe.face_edits}
-                    onApply={(id, edits) => {
-                      onSelectFace(null);
-                      onChange(
-                        { ...recipe, face_edits: edits, adjustments: { ...settings, cleanup_id: id ?? undefined } },
-                        id ? "AI 局部消除" : "移除 AI 消除图层",
-                      );
-                    }}
-                  />
+                  {allowExperimentalGenerativeUi() && (
+                    <GenerativeStudioPanel
+                      key={keys.cleanup}
+                      inputPath={inputPath}
+                      cleanupId={settings.cleanup_id}
+                      disabled={cleanupDisabled}
+                      onOpenModelCenter={onOpenModelCenter}
+                      faceEdits={recipe.face_edits}
+                      onApply={(id, edits) => {
+                        onSelectFace(null);
+                        onChange(
+                          { ...recipe, face_edits: edits, adjustments: { ...settings, cleanup_id: id ?? undefined } },
+                          id ? "AI 局部消除" : "移除 AI 消除图层",
+                        );
+                      }}
+                    />
+                  )}
                 </>
               );
             })()}

@@ -1417,8 +1417,34 @@ export interface RuntimeAccelerationConfig {
   commercial_only?: boolean;
 }
 
+export type EditionKind = "commercial" | "personal";
+export type BackendServerMode = "local" | "all-in-one" | "api" | "worker";
+
+export interface EditionPolicy {
+  edition: EditionKind;
+  locked_by_build: boolean;
+  server_mode: BackendServerMode;
+  commercial_only_locked: boolean;
+  allow_personal_routes: boolean;
+  allow_personal_manifests: boolean;
+  allow_fivek_micro_models: boolean;
+  allow_experimental_generative: boolean;
+  require_commercial_cloud_worker: boolean;
+  data_provenance_strict: boolean;
+}
+
+export interface EditionInfoResponse {
+  edition: EditionKind;
+  locked_by_build: boolean;
+  server_mode: BackendServerMode;
+  version: string;
+  policy: EditionPolicy;
+}
+
 export interface ComplianceAudit {
+  edition?: EditionKind;
   commercial_only: boolean;
+  commercial_only_locked?: boolean;
   catalog_commercial_compliant: boolean;
   active_policy_compliant: boolean;
   catalog_model_count: number;
@@ -1431,6 +1457,8 @@ export interface AccelerationStatus {
   hardware: HardwareSnapshot;
   runtime_config: RuntimeAccelerationConfig;
   models_dir: string;
+  disk_free_bytes?: number | null;
+  disk_total_bytes?: number | null;
   slots: Record<CapabilitySlot, SlotStatus>;
   pool: PoolStats;
   compliance?: ComplianceAudit;

@@ -178,6 +178,125 @@ export function getDownloadableRecommendedModels(
   );
 }
 
+/**
+ * First-run recommended local models matching the detected GPU tier.
+ * Excludes remote `cloud_slot` entries and multi-GB `sdcpp_gguf` generative models
+ * (e.g. Qwen-Image-Edit 12.2 GB on T4), which users can opt into later in AI Model Center.
+ */
+export function getFirstRunRecommendedModels(
+  models: readonly AIModelSpec[],
+  tier?: HardwareTier | null,
+): AIModelSpec[] {
+  return models.filter(
+    (m) =>
+      m.recommended_for_current_tier &&
+      m.runtime !== "sdcpp_gguf" &&
+      isModelDownloadableForTier(m, tier),
+  );
+}
+
+export function getExcludedHeavyRecommendedModels(
+  models: readonly AIModelSpec[],
+): AIModelSpec[] {
+  return models.filter(
+    (m) => m.recommended_for_current_tier && m.runtime === "sdcpp_gguf",
+  );
+}
+
+export interface RecommendedPackStats {
+  models: AIModelSpec[];
+  installedModels: AIModelSpec[];
+  pendingModels: AIModelSpec[];
+  totalBytes: number;
+  installedBytes: number;
+  pendingBytes: number;
+  downloadedBytes: number;
+  overallProgress: number;
+  totalSpeedBytesPerSec: number;
+  etaSeconds: number | null;
+  activeCount: number;
+  failedModels: AIModelSpec[];
+  cancelledModels: AIModelSpec[];
+  allInstalled: boolean;
+}
+
+export function resolveRecommendedPackStats(
+  models: readonly AIModelSpec[],
+  tier?: HardwareTier | null,
+): RecommendedPackStats {
+  const packModels = getFirstRunRecommendedModels(models, tier);
+  const installedModels: AIModelSpec[] = [];
+  const pendingModels: AIModelSpec[] = [];
+  const failedModels: AIModelSpec[] = [];
+  const cancelledModels: AIModelSpec[] = [];
+
+  let totalBytes = 0;
+  let installedBytes = 0;
+  let downloadedBytes = 0;
+  let totalSpeedBytesPerSec = 0;
+  let activeCount = 0;
+
+  for (const model of packModels) {
+    const modelBytes = modelTotalBytes(model);
+    totalBytes += modelBytes;
+    const dl = model.download;
+    if (model.installed) {
+      installedModels.push(model);
+      installedBytes += modelBytes;
+      downloadedBytes += modelBytes;
+      continue;
+    }
+    pendingModels.push(model);
+    if (dl && ACTIVE_DOWNLOAD_STATUSES.has(dl.status)) {
+      activeCount += 1;
+      const written =
+        dl.status === "verifying"
+          ? modelBytes
+          : Math.min(modelBytes, Math.max(0, dl.downloaded_bytes || 0));
+      downloadedBytes += written;
+      if (dl.status === "downloading" && (dl.speed_bytes_per_sec ?? 0) > 0) {
+        totalSpeedBytesPerSec += dl.speed_bytes_per_sec ?? 0;
+      }
+    } else if (dl && dl.status === "failed") {
+      downloadedBytes += Math.min(modelBytes, Math.max(0, dl.downloaded_bytes || 0));
+      failedModels.push(model);
+    } else if (dl && dl.status === "cancelled") {
+      downloadedBytes += Math.min(modelBytes, Math.max(0, dl.downloaded_bytes || 0));
+      cancelledModels.push(model);
+    }
+  }
+
+  const pendingBytes = Math.max(0, totalBytes - installedBytes);
+  const allInstalled = packModels.length > 0 && pendingModels.length === 0;
+  const overallProgress = allInstalled
+    ? 1
+    : totalBytes > 0
+      ? Math.min(0.99, downloadedBytes / totalBytes)
+      : 0;
+  const remainingBytes = Math.max(0, totalBytes - downloadedBytes);
+  const etaSeconds =
+    totalSpeedBytesPerSec > 1024
+      ? Math.max(1, Math.round(remainingBytes / totalSpeedBytesPerSec))
+      : null;
+
+  return {
+    models: packModels,
+    installedModels,
+    pendingModels,
+    totalBytes,
+    installedBytes,
+    pendingBytes,
+    downloadedBytes,
+    overallProgress,
+    totalSpeedBytesPerSec,
+    etaSeconds,
+    activeCount,
+    failedModels,
+    cancelledModels,
+    allInstalled,
+  };
+}
+
 export function summarizeSlotReadiness(
   slotOrder: readonly CapabilitySlot[],
   slots: Record<CapabilitySlot, SlotStatus> | undefined,

@@ -498,6 +498,7 @@ async def test_auxiliary_files_download_verify_delete_and_nc_download_guard(tmp_
     )
 
     # Commercial-only mode blocks downloading non-commercial overlay models
+    mgr.set_runtime_config(commercial_only=True)
     with pytest.raises(ModelSecurityError, match="commercial_only"):
         await mgr.download_model("personal-only-nc")
 
@@ -540,6 +541,7 @@ def _setup_commercial_suite(tmp_path: Path, model_ids: list[str], *, include_aux
         profiler=_make_profiler(16384, gpu_name="RTX 4080"),
         catalog=catalog,
         pool=pool,
+        strict_commercial_edition=True,
     )
     for mid in model_ids:
         spec = catalog.get(mid)
@@ -839,7 +841,11 @@ def test_api_system_compliance_endpoint_reports_clean_commercial_audit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("PORTRAIT_CRAFT_MODELS_DIR", str(tmp_path / "models"))
-    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path / "out"])
+    container = create_container(
+        read_roots=[tmp_path],
+        write_roots=[tmp_path / "out"],
+        edition="commercial",
+    )
     app = create_app(container, require_admin_token=False)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         resp = client.get("/api/system/compliance")
@@ -862,7 +868,11 @@ def test_extended_onnx_overlay_unlocks_face_parsing_and_face_restore_when_commer
         cache_dir=tmp_path / "cache",
         profiler=_make_profiler(12288, gpu_name="RTX 4070 12GB"),
     )
-    # 1) Commercial mode starts with strictly permissive catalog
+    # 1) Personal edition starts with extended weights unlocked; switching to commercial_only=True strips them
+    assert mgr.config.commercial_only is False
+    assert mgr.catalog.get("segformer-b5-face-parsing-fp16") is not None
+    assert mgr.catalog.get("codeformer-fp16") is not None
+    mgr.set_runtime_config(commercial_only=True)
     assert mgr.config.commercial_only is True
     assert mgr.catalog.get("segformer-b5-face-parsing-fp16") is None
     assert mgr.catalog.get("codeformer-fp16") is None

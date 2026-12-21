@@ -165,14 +165,25 @@ def test_foundation_and_builtin_micro_models_and_dual_track_compliance(tmp_path:
     _ = hand_an.available
 
     mgr = ModelManager(models_dir=tmp_path / "models", cache_dir=tmp_path / "cache")
-    assert mgr.config.commercial_only is True
+    # Personal edition defaults to full extended weights unlocked (`commercial_only=False`).
+    assert mgr.config.commercial_only is False
+    for ext_id in (
+        "sface-int8-face-embed",
+        "insightface-antelopev2-glintr100",
+        "realesr-general-x4v3",
+        "rtmpose-m-wholebody",
+    ):
+        assert mgr.catalog.get(ext_id) is not None
+
+    # Switching to strict commercial mode strips non-commercial extended weights.
+    mgr.set_runtime_config(commercial_only=True)
     audit = mgr.compliance_audit()
     assert audit["catalog_commercial_compliant"] is True
     assert audit["violations"] == []
     assert mgr.catalog.get("realesr-general-x4v3") is None
     assert mgr.catalog.get("insightface-antelopev2-glintr100") is None
 
-    # Switching to extended track unlocks face_embed, realesr-general-x4v3, and rtmpose-m-wholebody
+    # Re-enabling extended track restores those weights immediately.
     mgr.set_runtime_config(commercial_only=False)
     for ext_id in (
         "sface-int8-face-embed",

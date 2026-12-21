@@ -7,7 +7,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from portrait_craft.retouch.beautygrpo import BeautyGuide
 
 import cv2
 import mediapipe as mp
@@ -28,7 +31,6 @@ from portrait_craft.core.models import (
     has_active_body_geometry,
 )
 from portrait_craft.core.precision import WorkingImage
-from portrait_craft.retouch.beautygrpo import BeautyGuide
 from portrait_craft.retouch.body import BodyRetouchResult
 from portrait_craft.retouch.brush import exclude_protect_mask
 from portrait_craft.retouch.clothing import ClothingSegmenter, MediaPipeClothingSegmenter
@@ -182,11 +184,16 @@ class LocalComputeProvider(ComputeProvider):
         body_analyzer: BodyAnalyzer | None = None,
         clothing_segmenter: ClothingSegmenter | None = None,
         beautygrpo_guide: BeautyGuide | None = None,
+        strict_commercial_edition: bool | None = None,
     ) -> None:
         self.model_hooks = model_hooks or LocalModelHooks.from_env()
         self.model_manager = model_manager or ModelManager(
             models_dir=self.model_hooks.models_dir,
+            strict_commercial_edition=strict_commercial_edition,
         )
+        if strict_commercial_edition is True:
+            self.model_manager.enforce_commercial_edition_lock()
+        effective_beautygrpo = None if self.model_manager.strict_commercial_edition else beautygrpo_guide
         self.vision_suite = HeavyAIVisionSuite(self.model_manager)
         self.inpainter = OptionalOnnxLamaInpainter(
             self.model_hooks.manifest_path("inpaint"),
@@ -197,7 +204,7 @@ class LocalComputeProvider(ComputeProvider):
             body_analyzer=body_analyzer,
             inpainter=self.inpainter,
             vision_suite=self.vision_suite,
-            beautygrpo_guide=beautygrpo_guide,
+            beautygrpo_guide=effective_beautygrpo,
         )
         self.subject_masker = MediaPipeSubjectMasker(
             onnx_manifest=self.model_hooks.manifest_path("matting"),

@@ -1,0 +1,46 @@
+# Portrait Craft Commercial Server — Studio LAN RTX 5090 (32GB) All-in-One Template
+# Usage:
+#   1. Copy `.env.example` or export PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN & license key
+#   2. Place studio `license.lic` in `./license/license.lic`
+#   3. Run: docker compose -f docker-compose.5090.yml up -d
+
+services:
+  portrait-craft-commercial:
+    image: portrait-craft-commercial-server:latest
+    build:
+      context: ../..
+      dockerfile: deploy/commercial-server/Dockerfile.cuda128
+    container_name: portrait-craft-5090
+    restart: unless-stopped
+    ports:
+      - "${PORTRAIT_CRAFT_PORT:-8765}:8765"
+    environment:
+      PORTRAIT_CRAFT_SERVER_MODE: "all-in-one"
+      PORTRAIT_CRAFT_HOST: "0.0.0.0"
+      PORTRAIT_CRAFT_PORT: "8765"
+      PORTRAIT_CRAFT_DATA_DIR: "/data/portrait-craft"
+      # Required (>= 16 chars) when binding non-loopback LAN addresses
+      PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN: "${PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN:?Set a >=16-char admin token}"
+      # GPU priority scheduler concurrency (1 recommended for 32GB 5090 full-res + P0 preview preemption)
+      PORTRAIT_CRAFT_GPU_CONCURRENCY: "${PORTRAIT_CRAFT_GPU_CONCURRENCY:-1}"
+      # Read-only studio NAS mounts exposed via AssetRef(kind="nas_path")
+      PORTRAIT_CRAFT_NAS_MOUNTS: "studio_raw=/mnt/nas_raw"
+      # Offline Ed25519 commercial licensing (set to 1 in production customer deployments)
+      PORTRAIT_CRAFT_LICENSE_REQUIRED: "${PORTRAIT_CRAFT_LICENSE_REQUIRED:-0}"
+      PORTRAIT_CRAFT_LICENSE_FILE: "/etc/portrait-craft/license.lic"
+      PORTRAIT_CRAFT_LICENSE_PUBLIC_KEY: "${PORTRAIT_CRAFT_LICENSE_PUBLIC_KEY:-}"
+    volumes:
+      - pc_commercial_data:/data/portrait-craft
+      - ./license:/etc/portrait-craft:ro
+      # Map your studio NAS / RAW directory read-only for zero-copy 5090 rendering:
+      - "${STUDIO_RAW_HOST_DIR:-./sample_raw}:/mnt/nas_raw:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  pc_commercial_data:

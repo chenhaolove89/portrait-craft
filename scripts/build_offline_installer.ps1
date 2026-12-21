@@ -2,6 +2,13 @@
 param(
     [switch]$SidecarOnly,
     [switch]$SkipSelfTest,
+    [ValidateSet("personal", "commercial")]
+    [string]$Edition = "personal",
+    [switch]$ThinClient,
+    [ValidateSet("local_sidecar", "lan_server", "cloud_saas")]
+    [string]$BackendMode = "local_sidecar",
+    [string]$BackendUrl = "",
+    [switch]$BuildAllCommercialThin,
     [string]$TargetTriple = "",
     [ValidateSet("auto", "cuda", "directml")]
     [string]$GpuBackend = "auto"
@@ -18,6 +25,80 @@ $TauriNvidiaResourcesDir = Join-Path $TauriResourcesDir "nvidia"
 $TauriCudaArchivePath = Join-Path $TauriResourcesDir "cuda-runtime.zip"
 $TauriCudaManifestPath = Join-Path $TauriResourcesDir "cuda-runtime.zip.manifest.json"
 $SpecPath = Join-Path $BackendDir "portrait_craft_sidecar.spec"
+$BuildEditionLockPath = Join-Path $BackendDir "src\portrait_craft\_build_edition.py"
+
+function Resolve-EditionConfigFile {
+    param([string]$Ed, [string]$Mode)
+    if ($Ed -ne "commercial") {
+        return "src-tauri/tauri.edition.personal.conf.json"
+    }
+    if ($Mode -eq "lan_server") {
+        return "src-tauri/tauri.edition.commercial-lan.conf.json"
+    }
+    if ($Mode -eq "cloud_saas") {
+        return "src-tauri/tauri.edition.commercial-cloud.conf.json"
+    }
+    return "src-tauri/tauri.edition.commercial.conf.json"
+}
+
+function Invoke-ThinClientBuild {
+    param(
+        [string]$Ed,
+        [string]$Mode,
+        [string]$ApiUrl,
+        [string]$StageOutDir = ""
+    )
+    $CfgFile = Resolve-EditionConfigFile -Ed $Ed -Mode $Mode
+    Write-Host "==> Building lightweight thin client | Edition=$Ed | BackendMode=$Mode | Config=$CfgFile" -ForegroundColor Cyan
+    Push-Location $DesktopDir
+    try {
+        $env:VITE_EDITION = $Ed
+        $env:VITE_BACKEND_MODE = $Mode
+        if ($ApiUrl) {
+            $env:VITE_API_BASE_URL = $ApiUrl
+        } else {
+            Remove-Item Env:VITE_API_BASE_URL -ErrorAction SilentlyContinue
+        }
+        & npx tauri build --config $CfgFile
+        if ($LASTEXITCODE -ne 0) {
+            throw "Thin client Tauri build failed ($Ed / $Mode) with exit code $LASTEXITCODE."
+        }
+    }
+    finally {
+        Remove-Item Env:VITE_EDITION -ErrorAction SilentlyContinue
+        Remove-Item Env:VITE_BACKEND_MODE -ErrorAction SilentlyContinue
+        Remove-Item Env:VITE_API_BASE_URL -ErrorAction SilentlyContinue
+        Pop-Location
+    }
+    if ($StageOutDir) {
+        New-Item -ItemType Directory -Force -Path $StageOutDir | Out-Null
+        $BundleDir = Join-Path $DesktopDir "src-tauri\target\release\bundle"
+        $Files = Get-ChildItem -Path $BundleDir -Recurse -File -Include *.msi, *.exe
+        foreach ($f in $Files) {
+            Copy-Item -Path $f.FullName -Destination (Join-Path $StageOutDir $f.Name) -Force
+        }
+    }
+}
+
+if ($BuildAllCommercialThin) {
+    $StageDir = Join-Path $RepoRoot "release-commercial-thin"
+    Write-Host "==> Building ALL commercial thin client packages (LAN 5090 + Cloud SaaS)..." -ForegroundColor Cyan
+    Invoke-ThinClientBuild -Ed "commercial" -Mode "lan_server" -ApiUrl "" -StageOutDir $StageDir
+    Invoke-ThinClientBuild -Ed "commercial" -Mode "cloud_saas" -ApiUrl $BackendUrl -StageOutDir $StageDir
+    Write-Host "==> All commercial thin client packages staged in: $StageDir" -ForegroundColor Green
+    Get-ChildItem $StageDir
+    exit 0
+}
+
+$EditionConfigFile = Resolve-EditionConfigFile -Ed $Edition -Mode $BackendMode
+Write-Host "==> Edition: $Edition | BackendMode: $BackendMode | ThinClient: $ThinClient" -ForegroundColor Cyan
+
+if ($ThinClient) {
+    $ResolvedThinMode = if ($BackendMode -eq "local_sidecar") { "lan_server" } else { $BackendMode }
+    Invoke-ThinClientBuild -Ed $Edition -Mode $ResolvedThinMode -ApiUrl $BackendUrl
+    Write-Host "==> Lightweight $Edition ($ResolvedThinMode) thin client installer build completed!" -ForegroundColor Green
+    exit 0
+}
 
 if (-not $TargetTriple) {
     $rustcInfo = & rustc -vV
@@ -127,6 +208,10 @@ try {
         $TelemetryInjectedByBuild = (Test-Path $TelemetryDefaultsPath)
     }
     $env:PORTRAIT_CRAFT_SIDECAR_NAME = $BinaryBaseName
+    $env:PORTRAIT_CRAFT_EDITION = $Edition
+    if ($Edition -eq "commercial") {
+        Set-Content -Path $BuildEditionLockPath -Value 'LOCKED_EDITION = "commercial"' -Encoding UTF8
+    }
     if ($ResolvedGpu -eq "cuda") {
         $env:PORTRAIT_CRAFT_EXTERNAL_CUDA = "1"
     }
@@ -145,6 +230,8 @@ finally {
     }
     Remove-Item Env:PORTRAIT_CRAFT_SIDECAR_NAME -ErrorAction SilentlyContinue
     Remove-Item Env:PORTRAIT_CRAFT_EXTERNAL_CUDA -ErrorAction SilentlyContinue
+    Remove-Item Env:PORTRAIT_CRAFT_EDITION -ErrorAction SilentlyContinue
+    Remove-Item -Force $BuildEditionLockPath -ErrorAction SilentlyContinue
     Pop-Location
 }
 
@@ -349,12 +436,14 @@ if ($SidecarOnly) {
 Write-Host "==> Building Tauri offline desktop installer with bundled externalBin sidecar..." -ForegroundColor Cyan
 Push-Location $DesktopDir
 try {
+    $env:VITE_EDITION = $Edition
+    $env:VITE_BACKEND_MODE = "local_sidecar"
     $TauriConfPath = Join-Path $DesktopDir "src-tauri\tauri.conf.json"
     $TauriConf = Get-Content -Raw -Encoding UTF8 $TauriConfPath | ConvertFrom-Json
     $AppVersion = [string]$TauriConf.version
     $HasNonNumericPreRelease = ($AppVersion -match '-(.+)$') -and ($Matches[1] -notmatch '^\d+$')
 
-    $TauriArgs = @("tauri", "build", "--config", "src-tauri/tauri.sidecar.conf.json")
+    $TauriArgs = @("tauri", "build", "--config", $EditionConfigFile, "--config", "src-tauri/tauri.sidecar.conf.json")
     if ($ResolvedGpu -eq "cuda") {
         $TauriArgs += @("--config", "src-tauri/tauri.cuda-resources.conf.json")
     }
@@ -368,6 +457,8 @@ try {
     }
 }
 finally {
+    Remove-Item Env:VITE_EDITION -ErrorAction SilentlyContinue
+    Remove-Item Env:VITE_BACKEND_MODE -ErrorAction SilentlyContinue
     Pop-Location
 }
 

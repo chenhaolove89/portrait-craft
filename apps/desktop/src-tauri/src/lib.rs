@@ -1,5 +1,11 @@
+pub mod local_media;
 pub mod p2p_host;
 pub mod tsnet_host;
+
+use local_media::{
+    compute_local_file_sha256, extract_local_raw_preview, scan_local_media_folder,
+    upload_local_asset_chunked,
+};
 
 use p2p_host::{DesktopP2pHostManager, DesktopP2pHostStatus, DesktopP2pStartOptions};
 use tsnet_host::{DesktopTsnetHostManager, DesktopTsnetHostStatus, DesktopTsnetStartOptions};
@@ -1246,6 +1252,10 @@ pub fn run() {
             save_editor_workspace,
             open_external_url,
             take_pending_deep_links,
+            scan_local_media_folder,
+            extract_local_raw_preview,
+            compute_local_file_sha256,
+            upload_local_asset_chunked,
             mobile_p2p_status,
             mobile_p2p_start,
             mobile_p2p_stop,

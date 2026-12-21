@@ -115,7 +115,7 @@ def test_model_manager_rtx2080_8gb_serial_budget_and_execution_modes(tmp_path: P
         cache_dir=tmp_path / "cache",
         profiler=_rtx2080_profiler(),
     )
-    assert mgr.config.commercial_only is True
+    assert mgr.config.commercial_only is False
     assert mgr.config.execution_mode == "serial"
     assert mgr.pool.serial_mode is True
     assert mgr.pool.vram_budget_mb >= 6400
@@ -351,15 +351,15 @@ def test_api_system_acceleration_updates_execution_mode_and_default_quality_poli
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 41000)) as client:
         initial: dict[str, Any] = client.get("/api/system/acceleration").json()
         assert initial["runtime_config"]["execution_mode"] == "serial"
-        assert initial["runtime_config"]["commercial_only"] is True
+        assert initial["runtime_config"]["commercial_only"] is False
         assert initial["pool"]["serial_mode"] is True
 
         updated = client.post(
             "/api/system/acceleration",
-            json={"execution_mode": "auto", "commercial_only": False},
+            json={"execution_mode": "auto", "commercial_only": True},
         )
         assert updated.status_code == 200
         body = updated.json()
         assert body["runtime_config"]["execution_mode"] == "auto"
-        assert body["runtime_config"]["commercial_only"] is False
+        assert body["runtime_config"]["commercial_only"] is True
         assert body["pool"]["serial_mode"] is False
