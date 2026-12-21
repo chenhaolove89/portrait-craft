@@ -129,10 +129,6 @@ export function DarkroomAiEnhancePanels({
       label,
     );
 
-  const isDualInteractive =
-    relight.preset !== "none" &&
-    (relight.preset === "custom" || relight.key_light != null || relight.rim_light != null);
-
   return (
     <>
       <CollapsibleDetails
@@ -221,23 +217,7 @@ export function DarkroomAiEnhancePanels({
                 type="button"
                 className={`btn btn-xs ${relightGizmoVisible ? "btn-accent" : "btn-glass"}`}
                 aria-pressed={relightGizmoVisible}
-                onClick={() => {
-                  const nextVisible = !relightGizmoVisible;
-                  onToggleRelightGizmo(nextVisible);
-                  if (nextVisible && !isDualInteractive) {
-                    const initLights = presetVirtualLights(relight.preset);
-                    updateRelight(
-                      {
-                        preset: "custom",
-                        strength: relight.strength > 0 ? relight.strength : 80,
-                        key_light: initLights.key,
-                        rim_light: initLights.rim,
-                      },
-                      "画布显示 3D 双光源追光手柄",
-                      true,
-                    );
-                  }
-                }}
+                onClick={() => onToggleRelightGizmo(!relightGizmoVisible)}
               >
                 <Sun size={12} aria-hidden="true" />
                 {relightGizmoVisible ? "隐藏画布 3D 追光手柄" : "画布拖拽 3D 光源定位"}

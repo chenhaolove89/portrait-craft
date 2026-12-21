@@ -404,7 +404,11 @@ func (h *HostNode) Start(ctx context.Context, req StartRequest) (HostStatus, err
 
 	go func() {
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-			h.setError(fmt.Sprintf("Tailscale 网关服务异常退出: %v", err))
+			h.mu.Lock()
+			if h.httpServer == httpSrv && h.running {
+				h.lastError = fmt.Sprintf("Tailscale 网关服务异常退出: %v", err)
+			}
+			h.mu.Unlock()
 		}
 	}()
 
@@ -448,6 +452,10 @@ func (h *HostNode) watchIPNLoop(ctx context.Context, lc *local.Client) {
 			return
 		}
 		h.mu.Lock()
+		if h.localClient != lc || !h.running || ctx.Err() != nil {
+			h.mu.Unlock()
+			return
+		}
 		if n.State != nil {
 			h.backendState = n.State.String()
 			if *n.State == ipn.Running {

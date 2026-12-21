@@ -563,9 +563,7 @@ func (g *MobileGateway) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !isHTTP101ResponseHead(respHead) {
-		if tc, ok := backendConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
+		closeWriteOrClose(backendConn)
 		_, _ = io.Copy(clientConn, backendConn)
 		return
 	}
@@ -575,18 +573,29 @@ func (g *MobileGateway) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(backendConn, clientConn)
-		if tc, ok := backendConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
+		closeWriteOrClose(backendConn)
+		_ = backendConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	}()
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(clientConn, backendConn)
-		if tc, ok := clientConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
+		closeWriteOrClose(clientConn)
+		_ = clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	}()
 	wg.Wait()
+}
+
+type closeWriter interface {
+	CloseWrite() error
+}
+
+func closeWriteOrClose(conn net.Conn) {
+	if cw, ok := conn.(closeWriter); ok {
+		if err := cw.CloseWrite(); err == nil {
+			return
+		}
+	}
+	_ = conn.Close()
 }
 
 // ReadHTTPStatusCode is a small helper used by tests and raw proxy flows.
