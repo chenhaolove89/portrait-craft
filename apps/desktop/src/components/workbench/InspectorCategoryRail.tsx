@@ -18,6 +18,7 @@ import {
   SKIN_GLOBAL_TONE_SPECS,
   SKIN_WHITENING_SPECS,
   WRINKLE_MAKEUP_SPECS,
+  isFaceOverrideEffective,
   isRelightEffective,
 } from "../../services/parameterRegistry";
 import {
@@ -28,7 +29,7 @@ import {
   defaultRelightSettings,
   defaultRestoreSettings,
 } from "../../services/recipes";
-import type { ColorWheelSettings, WorkbenchRecipe } from "../../types/api";
+import type { ColorWheelSettings, FaceRetouchOverrides, WorkbenchRecipe } from "../../types/api";
 
 const MAKEUP_FACE_OVERRIDE_FIELDS = new Set<string>([
   ...MAKEUP_STRENGTH_SPECS.map((spec) => spec.field),
@@ -259,7 +260,8 @@ export function computeCategoryDirtyMap(
     (curRestoreActive && (
       curRestore.mode !== defRestore.mode ||
       Math.abs(curRestore.strength - defRestore.strength) > 0.5 ||
-      Math.abs(curRestore.detail_preserve - defRestore.detail_preserve) > 0.5
+      (curRestore.mode === "denoise" &&
+        Math.abs(curRestore.detail_preserve - defRestore.detail_preserve) > 0.5)
     )) ||
     (curFaceRestoreActive && (
       Math.abs(curRestore.face_restore_strength - defRestore.face_restore_strength) > 0.5 ||
@@ -339,8 +341,8 @@ export function computeCategoryDirtyMap(
   let faceEditMakeupDirty = false;
   let faceEditClothingDirty = false;
   for (const edit of recipe.face_edits) {
-    for (const [field, val] of Object.entries(edit.overrides)) {
-      if (val === undefined) continue;
+    for (const field of Object.keys(edit.overrides) as Array<keyof FaceRetouchOverrides>) {
+      if (!isFaceOverrideEffective(recipe, edit, field)) continue;
       if (MAKEUP_FACE_OVERRIDE_FIELDS.has(field)) {
         faceEditMakeupDirty = true;
       } else if (CLOTHING_FACE_OVERRIDE_FIELDS.has(field)) {

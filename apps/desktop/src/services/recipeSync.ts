@@ -436,8 +436,41 @@ export function syncRecipeFields(
       }
       rawFaceEdits = [...merged.values()].sort((left, right) => left.face_index - right.face_index);
     }
-  } else if (expected && options?.matchFaceByIdentity && equalValue(target.face_edits, expected.face_edits)) {
-    rawFaceEdits = source.face_edits;
+  } else if (expected && options?.matchFaceByIdentity) {
+    const faceIndices = new Set<number>();
+    for (const item of target.face_edits) faceIndices.add(item.face_index);
+    for (const item of expected.face_edits) faceIndices.add(item.face_index);
+    for (const item of source.face_edits) faceIndices.add(item.face_index);
+
+    const targetByFace = new Map(target.face_edits.map((item) => [item.face_index, item.overrides]));
+    const expectedByFace = new Map(expected.face_edits.map((item) => [item.face_index, item.overrides]));
+    const sourceByFace = new Map(source.face_edits.map((item) => [item.face_index, item.overrides]));
+
+    const nextFaceEdits: FaceEdit[] = [];
+    for (const faceIndex of [...faceIndices].sort((a, b) => a - b)) {
+      const tOv = targetByFace.get(faceIndex) ?? {};
+      const eOv = expectedByFace.get(faceIndex) ?? {};
+      const sOv = sourceByFace.get(faceIndex) ?? {};
+      const keys = new Set([
+        ...Object.keys(tOv),
+        ...Object.keys(eOv),
+        ...Object.keys(sOv),
+      ]) as Set<keyof FaceRetouchOverrides>;
+      const merged: FaceRetouchOverrides = { ...tOv };
+      for (const key of keys) {
+        if (!equalValue(sOv[key], eOv[key]) && equalValue(tOv[key], eOv[key])) {
+          if (sOv[key] === undefined) {
+            delete merged[key];
+          } else {
+            (merged as Record<string, unknown>)[key] = sOv[key];
+          }
+        }
+      }
+      if (Object.keys(merged).length > 0) {
+        nextFaceEdits.push({ face_index: faceIndex, overrides: merged });
+      }
+    }
+    rawFaceEdits = nextFaceEdits;
   }
 
   const reconciled = enforceChildSafeConstraints(

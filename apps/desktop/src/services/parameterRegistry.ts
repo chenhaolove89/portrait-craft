@@ -8,6 +8,7 @@ import type {
   BlushShade,
   CatchlightStyle,
   ContactLensShade,
+  FaceEdit,
   FaceRetouchOverrides,
   FacialDetailModuleKey,
   LipstickFinish,
@@ -18,6 +19,7 @@ import type {
   RetouchStrengths,
   SubjectRoleOverride,
   VirtualLightSource,
+  WorkbenchRecipe,
 } from "../types/api";
 
 export type NumericFaceField = {
@@ -664,6 +666,89 @@ export function normalizeFaceRetouchOverrides(raw: unknown): FaceRetouchOverride
     out.subject_role_override = input.subject_role_override as SubjectRoleOverride;
   }
   return out as FaceRetouchOverrides;
+}
+
+const FACE_WARP_ONLY_FIELD_SET: ReadonlySet<string> = new Set(
+  FACE_GEOMETRY_FIELDS.filter((field) => field !== "double_chin_removal"),
+);
+const BODY_WARP_ONLY_FIELD_SET: ReadonlySet<string> = new Set(
+  BODY_GEOMETRY_FIELDS.filter((field) => field !== "accessory_breast_removal"),
+);
+const ALL_GEOMETRY_FIELD_SET: ReadonlySet<string> = new Set(ALL_GEOMETRY_STRENGTH_FIELDS);
+
+/**
+ * Returns true iff a per-face override field actually alters rendering under the recipe's
+ * current global gates (child_safe, allow_face_reshape, allow_body_reshape, makeup gates)
+ * and differs from the effective global value.
+ */
+export function isFaceOverrideEffective(
+  recipe: Pick<WorkbenchRecipe, "preset" | "strength_overrides">,
+  edit: FaceEdit,
+  field: keyof FaceRetouchOverrides,
+): boolean {
+  const val = edit.overrides[field];
+  if (val === undefined) return false;
+  const s = recipe.strength_overrides;
+
+  if (recipe.preset === "child_safe" && ALL_GEOMETRY_FIELD_SET.has(field)) {
+    return false;
+  }
+  if (FACE_WARP_ONLY_FIELD_SET.has(field) && !s.allow_face_reshape) {
+    return false;
+  }
+  if (BODY_WARP_ONLY_FIELD_SET.has(field) && !s.allow_body_reshape) {
+    return false;
+  }
+  if (field === "lipstick_shade" || field === "lipstick_finish") {
+    const effLip = edit.overrides.lipstick ?? s.lipstick ?? 0;
+    if (effLip <= 1e-4) return false;
+    const globalVal =
+      field === "lipstick_shade"
+        ? (s.lipstick_shade ?? "bean_paste")
+        : (s.lipstick_finish ?? "satin");
+    return val !== globalVal;
+  }
+  if (field === "blush_shade") {
+    const effBlush = edit.overrides.blush ?? s.blush ?? 0;
+    if (effBlush <= 1e-4) return false;
+    return val !== (s.blush_shade ?? "peach");
+  }
+  if (field === "contact_lens_shade") {
+    const effLens = edit.overrides.contact_lens_tint ?? s.contact_lens_tint ?? 0;
+    if (effLens <= 1e-4) return false;
+    return val !== (s.contact_lens_shade ?? "natural");
+  }
+  if (field === "subject_role_override") {
+    return val !== "auto";
+  }
+
+  const globalVal = (s as unknown as Record<string, unknown>)[field];
+  if (typeof val === "number" && typeof globalVal === "number") {
+    const cap =
+      recipe.preset === "child_safe"
+        ? CHILD_SAFE_MAX_BY_FIELD[field as PortraitField]
+        : undefined;
+    const effVal = cap !== undefined ? Math.min(val, cap) : val;
+    const effGlobal = cap !== undefined ? Math.min(globalVal, cap) : globalVal;
+    return Math.abs(effVal - effGlobal) > 1e-4;
+  }
+  return val !== globalVal;
+}
+
+export function hasEffectiveFaceOverride(
+  recipe: Pick<WorkbenchRecipe, "preset" | "strength_overrides">,
+  edit: FaceEdit,
+): boolean {
+  for (const field of Object.keys(edit.overrides) as Array<keyof FaceRetouchOverrides>) {
+    if (isFaceOverrideEffective(recipe, edit, field)) return true;
+  }
+  return false;
+}
+
+export function hasAnyEffectiveFaceEdits(
+  recipe: Pick<WorkbenchRecipe, "preset" | "strength_overrides" | "face_edits">,
+): boolean {
+  return recipe.face_edits.some((edit) => hasEffectiveFaceOverride(recipe, edit));
 }
 
 export function normalizeRetouchStrengths(raw?: Partial<RetouchStrengths> | null): RetouchStrengths {

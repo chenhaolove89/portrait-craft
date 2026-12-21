@@ -848,6 +848,10 @@
   overflow-wrap: anywhere;
 }
 
+.studio-workbench:not([data-mode="library"]):has(.workbench-project-offline-banner) .workbench-notice {
+  top: 112px;
+}
+
 .studio-workbench[data-mode="library"] .workbench-notice {
   top: auto;
   bottom: 64px;
@@ -4771,6 +4775,9 @@
     left: 50%;
     max-width: calc(100vw - 24px);
     z-index: 42;
+  }
+  .studio-workbench:not([data-mode="library"]):has(.workbench-project-offline-banner) .workbench-notice {
+    top: 158px;
   }
   .studio-workbench[data-mode="library"] .workbench-notice {
     right: 12px;
@@ -9240,8 +9247,36 @@
   pointer-events: none;
 }
 
-.studio-workbench:has(.workbench-notice) .viewer-hud-readout {
-  top: 108px;
+.studio-workbench:not([data-mode="library"]):has(.workbench-notice) .viewer-hud-readout,
+.studio-workbench:has(.workbench-project-offline-banner) .viewer-hud-readout,
+.studio-workbench:has(+ .hub-save-alert) .viewer-hud-readout {
+  top: 112px;
+}
+
+.studio-workbench:not([data-mode="library"]):has(.workbench-project-offline-banner):has(.workbench-notice) .viewer-hud-readout,
+.studio-workbench:has(.workbench-project-offline-banner):has(+ .hub-save-alert) .viewer-hud-readout,
+.studio-workbench:not([data-mode="library"]):has(.workbench-notice):has(+ .hub-save-alert) .viewer-hud-readout {
+  top: 156px;
+}
+
+.studio-workbench:not([data-mode="library"]):has(.workbench-project-offline-banner):has(.workbench-notice):has(+ .hub-save-alert) .viewer-hud-readout {
+  top: 200px;
+}
+
+@media (max-width: 900px) {
+  .studio-workbench:not([data-mode="library"]):has(.workbench-notice) .viewer-hud-readout,
+  .studio-workbench:has(.workbench-project-offline-banner) .viewer-hud-readout,
+  .studio-workbench:has(+ .hub-save-alert) .viewer-hud-readout {
+    top: 158px;
+  }
+  .studio-workbench:not([data-mode="library"]):has(.workbench-project-offline-banner):has(.workbench-notice) .viewer-hud-readout,
+  .studio-workbench:has(.workbench-project-offline-banner):has(+ .hub-save-alert) .viewer-hud-readout,
+  .studio-workbench:not([data-mode="library"]):has(.workbench-notice):has(+ .hub-save-alert) .viewer-hud-readout {
+    top: 204px;
+  }
+  .studio-workbench:not([data-mode="library"]):has(.workbench-project-offline-banner):has(.workbench-notice):has(+ .hub-save-alert) .viewer-hud-readout {
+    top: 248px;
+  }
 }
 
 .hud-softproof-legend {

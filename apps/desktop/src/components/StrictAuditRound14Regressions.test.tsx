@@ -514,7 +514,7 @@ describe("Strict Audit Round 14 regressions", () => {
     expect(scaledS.recipe.adjustments.defringe?.purple_hue_high).toBeCloseTo(111, 1);
     expect(scaledS.recipe.adjustments.backdrop?.replace_color).toBe("#AA3355");
     expect(scaledS.recipe.adjustments.backdrop?.gradient_edge_darken).toBeCloseTo(0.73, 2);
-    expect(scaledS.recipe.adjustments.restore?.face_restore_strength).toBeCloseTo(81, 0);
+    expect(scaledS.recipe.adjustments.restore?.face_restore_strength).toBeCloseTo(74.5, 1);
   });
 
   it("does not leak natural_portrait classic defaults when editing 1-2 portrait sliders on a neutral photo and applying a Scene preset", () => {

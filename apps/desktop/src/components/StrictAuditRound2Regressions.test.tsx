@@ -394,7 +394,12 @@ describe("Strict Audit Round 2 regression tests", () => {
     expect(computeCategoryDirtyMap(withFacial, defaults, {}).portrait).toBe(true);
 
     // Makeup-only face_edit marks makeup dirty, NOT portrait
-    const withMakeupFace = setFaceStrength(structuredClone(defaults), 0, "lipstick_shade", "crimson");
+    const withMakeupFace = setFaceStrength(
+      setFaceStrength(structuredClone(defaults), 0, "lipstick", 0.35),
+      0,
+      "lipstick_shade",
+      "crimson",
+    );
     const makeupMap = computeCategoryDirtyMap(withMakeupFace, defaults, {});
     expect(makeupMap.makeup).toBe(true);
     expect(makeupMap.portrait).toBe(false);

@@ -28,6 +28,7 @@ export function RecipeSyncDialog({
   onSync,
 }: RecipeSyncDialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const backdropPointerDownRef = useRef(false);
   const [fields, setFields] = useState<SyncField[]>([
     "presetBase",
     "skinAndWhitening",
@@ -49,6 +50,17 @@ export function RecipeSyncDialog({
     }
   }, []);
 
+  const isPointerOutsideDialog = (event: React.PointerEvent<HTMLDialogElement>): boolean => {
+    if (event.target !== event.currentTarget) return false;
+    const rect = event.currentTarget.getBoundingClientRect();
+    return (
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom
+    );
+  };
+
   const allSelected = SYNC_CATEGORIES.every(([key]) => fields.includes(key));
   const canSubmit = !busy && (fields.length > 0 || (matchFaceByIdentity && hasFaceEdits)) && targetCount > 0;
   const runOptions: SyncRunOptions = { matchFaceByIdentity, sessionToneConsistency };
@@ -59,6 +71,17 @@ export function RecipeSyncDialog({
       className="recipe-sync-dialog pc-glass-dialog"
       aria-labelledby="sync-title"
       {...({ closedby: busy ? "none" : "any" } as Record<string, unknown>)}
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = !busy && isPointerOutsideDialog(event);
+      }}
+      onPointerUp={(event) => {
+        const shouldClose = backdropPointerDownRef.current && !busy && isPointerOutsideDialog(event);
+        backdropPointerDownRef.current = false;
+        if (shouldClose) onClose();
+      }}
+      onPointerCancel={() => {
+        backdropPointerDownRef.current = false;
+      }}
       onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
       onClose={(event) => {

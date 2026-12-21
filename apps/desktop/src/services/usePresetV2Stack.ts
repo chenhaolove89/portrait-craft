@@ -9,6 +9,7 @@ import { FALLBACK_PRESETS_V2 } from "./fallbackPresetsV2";
 import {
   applyPresetV2ToRecipe,
   clearPresetSlot,
+  createEmptyPresetStack,
   reconcileManualEdit,
   resetPresetSlotToBaseline,
   setPresetSlotStrength,
@@ -284,15 +285,28 @@ export function usePresetV2Stack({
   const clearSlot = useCallback(
     (slotKind: "portrait" | "scene") => {
       onCancelPrefetch();
-      if (isTrialActive) {
-        clearTrialIfActive();
-        return;
-      }
       const { recipe: nextRecipe, stack: nextStack } = clearPresetSlot(
         recipe,
         activeStack,
         slotKind,
       );
+      if (isTrialActive && onSetTrialPreview) {
+        const baseStack = committedStack ?? createEmptyPresetStack();
+        const baseRecipe = committedRecipe ?? recipe;
+        const returnedToCommitted =
+          JSON.stringify(nextStack) === JSON.stringify(baseStack) &&
+          JSON.stringify(nextRecipe) === JSON.stringify(baseRecipe);
+        if (returnedToCommitted) {
+          clearTrialIfActive();
+        } else {
+          onSetTrialPreview(
+            nextRecipe,
+            nextStack,
+            trialEntryName ? `试看：${trialEntryName}` : "社区试看",
+          );
+        }
+        return;
+      }
       onCommitRecipe(
         nextRecipe,
         `清空${slotKind === "portrait" ? "人物预设" : "场景色彩"}槽位`,
@@ -300,7 +314,18 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, clearTrialIfActive, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
+    [
+      activeStack,
+      clearTrialIfActive,
+      committedRecipe,
+      committedStack,
+      isTrialActive,
+      onCancelPrefetch,
+      onCommitRecipe,
+      onSetTrialPreview,
+      recipe,
+      trialEntryName,
+    ],
   );
 
   const updatePresetsV2 = useCallback((next: PresetV2[], root?: string) => {

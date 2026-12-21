@@ -28,7 +28,7 @@ const CHANNELS: Array<{
   { key: "blue", field: "curve_blue", label: "蓝", stroke: "#6c9be0" },
 ];
 
-/** Evaluate Fritsch-Carlson monotone cubic interpolation matching backend adjustments._pchip_curve_lut. */
+/** Evaluate C1 monotonic PCHIP interpolation matching backend adjustments._pchip_curve_lut and WebGL2 buildPchipCurveLut. */
 export function evaluatePchipCurve(curve: ToneCurve, samples = 64): Array<[number, number]> {
   const xs = KNOT_X;
   const ys = curve;
@@ -40,7 +40,7 @@ export function evaluatePchipCurve(curve: ToneCurve, samples = 64): Array<[numbe
     (ys[3] - ys[2]) / h,
     (ys[4] - ys[3]) / h,
   ];
-  const d = [deltas[0], 0, 0, 0, deltas[3]];
+  const d = [0, 0, 0, 0, 0];
 
   for (let i = 1; i < n - 1; i += 1) {
     if (deltas[i - 1] * deltas[i] > 0) {
@@ -50,22 +50,14 @@ export function evaluatePchipCurve(curve: ToneCurve, samples = 64): Array<[numbe
     }
   }
 
-  for (let k = 0; k < n - 1; k += 1) {
-    const dk = deltas[k];
-    if (Math.abs(dk) < 1e-12) {
-      d[k] = 0;
-      d[k + 1] = 0;
-    } else {
-      const a = d[k] / dk;
-      const b = d[k + 1] / dk;
-      const norm2 = a * a + b * b;
-      if (norm2 > 9) {
-        const tau = 3 / Math.sqrt(norm2);
-        d[k] = tau * a * dk;
-        d[k + 1] = tau * b * dk;
-      }
-    }
-  }
+  const endpointSlope = (d0: number, d1: number): number => {
+    const val = 1.5 * d0 - 0.5 * d1;
+    if (val * d0 <= 0) return 0;
+    if (d0 * d1 <= 0 && Math.abs(val) > 3 * Math.abs(d0)) return 3 * d0;
+    return val;
+  };
+  d[0] = endpointSlope(deltas[0], deltas[1]);
+  d[4] = endpointSlope(deltas[3], deltas[2]);
 
   const pts: Array<[number, number]> = [];
   for (let s = 0; s <= samples; s += 1) {

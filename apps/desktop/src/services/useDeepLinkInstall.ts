@@ -339,12 +339,12 @@ export function useDeepLinkInstall({
           else unlistenFn = unlisten;
         })
         .catch(() => {});
-    }
-
-    // 2) Browser fallback (?install_deeplink=portraitcraft://... or ?preset=PC2-...)
-    const browserColdStart = peekBrowserColdStart();
-    if (browserColdStart) {
-      void openInstallPreview(browserColdStart, { coldStart: browserColdStart });
+    } else {
+      // 2) Browser fallback (?install_deeplink=portraitcraft://... or ?preset=PC2-...)
+      const browserColdStart = peekBrowserColdStart();
+      if (browserColdStart) {
+        void openInstallPreview(browserColdStart, { coldStart: browserColdStart });
+      }
     }
 
     return () => {

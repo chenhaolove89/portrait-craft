@@ -1453,8 +1453,10 @@
 
 @media (max-width: 900px) {
   .workbench-project-offline-banner {
-    top: 106px;
-    right: 16px;
+    top: 108px;
+    left: 12px;
+    right: 12px;
+    z-index: 41;
   }
 }
 
@@ -1477,6 +1479,36 @@
   -webkit-backdrop-filter: blur(12px);
   color: #fecaca;
   font-size: 12px;
+}
+
+.studio-workbench + .hub-save-alert {
+  left: calc((100vw - var(--pc-inspector-width, 410px) - 12px) / 2);
+  max-width: min(640px, calc(100vw - var(--pc-inspector-width, 410px) - 48px));
+}
+
+.studio-workbench:has(.workbench-project-offline-banner) + .hub-save-alert,
+.studio-workbench:not([data-mode="library"]):has(.workbench-notice) + .hub-save-alert {
+  top: 112px;
+}
+
+.studio-workbench:not([data-mode="library"]):has(.workbench-project-offline-banner):has(.workbench-notice) + .hub-save-alert {
+  top: 156px;
+}
+
+@media (max-width: 900px) {
+  .hub-save-alert,
+  .studio-workbench + .hub-save-alert {
+    top: 108px;
+    left: 50%;
+    max-width: calc(100vw - 24px);
+  }
+  .studio-workbench:has(.workbench-project-offline-banner) + .hub-save-alert,
+  .studio-workbench:not([data-mode="library"]):has(.workbench-notice) + .hub-save-alert {
+    top: 158px;
+  }
+  .studio-workbench:not([data-mode="library"]):has(.workbench-project-offline-banner):has(.workbench-notice) + .hub-save-alert {
+    top: 204px;
+  }
 }
 
 .hub-save-alert .btn-glass {

@@ -647,9 +647,9 @@ export function DarkroomAiEnhancePanels({
               step={1}
               scale={1}
               defaultValue={defaultRestore.detail_preserve}
-              disabled={restore.mode === "off"}
+              disabled={restore.mode !== "denoise"}
               value={restore.detail_preserve}
-              hint="按比例回注高频微结构，避免降噪涂抹发蜡"
+              hint="仅 AI 高感降噪模式生效：按比例回注高频微结构，避免降噪涂抹发蜡"
               onChange={(value) =>
                 updateRestore({ detail_preserve: Math.round(value) }, "AI 细节保护比例")
               }
@@ -668,7 +668,12 @@ export function DarkroomAiEnhancePanels({
               checked={restore.face_restore_enabled}
               onChange={(event) =>
                 updateRestore(
-                  { face_restore_enabled: event.target.checked },
+                  {
+                    face_restore_enabled: event.target.checked,
+                    ...(event.target.checked && restore.face_restore_strength <= 0
+                      ? { face_restore_strength: defaultRestore.face_restore_strength || 65 }
+                      : {}),
+                  },
                   event.target.checked
                     ? "开启 人脸清晰化"
                     : "关闭 人脸清晰化",

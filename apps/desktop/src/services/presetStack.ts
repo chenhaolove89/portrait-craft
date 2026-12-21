@@ -17,6 +17,7 @@ import {
   CHILD_SAFE_MAX_WHITENING,
   CHILD_SAFE_MAX_WRINKLE_SCULPT,
   FACE_GEOMETRY_FIELDS,
+  hasAnyEffectiveFaceEdits,
   isRelightEffective,
   normalizeRetouchStrengths,
 } from "./parameterRegistry";
@@ -185,7 +186,7 @@ export const SCOPE_STRENGTH_FIELDS: Record<PresetScope, readonly (keyof RetouchS
   "portrait.face_reshape": [
     "allow_face_reshape",
     "allow_liquify",
-    ...FACE_GEOMETRY_FIELDS,
+    ...FACE_GEOMETRY_FIELDS.filter((field) => field !== "double_chin_removal"),
   ],
   "portrait.body_reshape": [
     "allow_body_reshape",
@@ -238,7 +239,7 @@ function round4(value: number): number {
 
 export function isRecipeUnretouched(recipe: WorkbenchRecipe): boolean {
   if (VIVID_LEGACY_PRESETS.has(recipe.preset)) return false;
-  if (recipe.face_edits && recipe.face_edits.length > 0) return false;
+  if (hasAnyEffectiveFaceEdits(recipe)) return false;
   if (recipe.color_match && recipe.color_match.strength > EPSILON) return false;
   const adj = recipe.adjustments;
   if ((adj.local_adjustments?.length ?? 0) > 0) return false;
@@ -284,7 +285,7 @@ export function isRecipeUnretouched(recipe: WorkbenchRecipe): boolean {
 }
 
 export function isPortraitDomainNeutral(recipe: WorkbenchRecipe): boolean {
-  if (recipe.face_edits && recipe.face_edits.length > 0) return false;
+  if (hasAnyEffectiveFaceEdits(recipe)) return false;
   if (recipe.adjustments.ai_skin) return false;
   return !detectChangedScopes(recipe).some((sc) => sc.startsWith("portrait."));
 }
@@ -1152,12 +1153,24 @@ export function materializeSlotIntoRecipe(
     const defRes = defaultRestoreSettings();
     const baseRes = baseAdj.restore ?? defRes;
     const baseRestoreMode = baseRes.mode ?? "off";
+    const dRestoreStr = typeof deltas["a.restore.strength"] === "number" ? (deltas["a.restore.strength"] as number) : 0;
     const restoreMode = typeof deltas["a.restore.mode"] === "string"
       ? (deltas["a.restore.mode"] as typeof defRes.mode)
-      : (s > 0 ? baseRestoreMode : "off");
+      : (s > 0 || dRestoreStr > EPSILON ? baseRestoreMode : "off");
     const sameRestoreMode = restoreMode === baseRestoreMode;
     const effBaseRes = sameRestoreMode ? baseRes : defRes;
     const dFaceEn = deltas["a.restore.face_restore_enabled"];
+    const baseFaceRestoreEnabled = Boolean(baseRes.face_restore_enabled);
+    const dFaceRestoreStr =
+      typeof deltas["a.restore.face_restore_strength"] === "number"
+        ? (deltas["a.restore.face_restore_strength"] as number)
+        : 0;
+    const faceRestoreEnabled = typeof dFaceEn === "boolean"
+      ? dFaceEn
+      : (s > 0 || dFaceRestoreStr > EPSILON ? baseFaceRestoreEnabled : false);
+    const effBaseFaceRestoreStrength = baseFaceRestoreEnabled
+      ? (baseRes.face_restore_strength ?? defRes.face_restore_strength)
+      : 0;
     nextAdj.restore = {
       ...defRes,
       ...baseRes,
@@ -1166,7 +1179,7 @@ export function materializeSlotIntoRecipe(
         0,
         effBaseRes.strength ?? 0,
         s,
-        typeof deltas["a.restore.strength"] === "number" ? (deltas["a.restore.strength"] as number) : 0,
+        dRestoreStr,
         0,
         100,
       ),
@@ -1178,9 +1191,7 @@ export function materializeSlotIntoRecipe(
         0,
         100,
       ),
-      face_restore_enabled: typeof dFaceEn === "boolean"
-        ? dFaceEn
-        : (s > 0 ? Boolean(baseRes.face_restore_enabled) : false),
+      face_restore_enabled: faceRestoreEnabled,
       face_restore_fidelity: scaleScalar(
         defRes.face_restore_fidelity,
         baseRes.face_restore_fidelity ?? defRes.face_restore_fidelity,
@@ -1192,12 +1203,10 @@ export function materializeSlotIntoRecipe(
         0.95,
       ),
       face_restore_strength: scaleScalar(
-        defRes.face_restore_strength,
-        baseRes.face_restore_strength ?? defRes.face_restore_strength,
+        0,
+        effBaseFaceRestoreStrength,
         s,
-        typeof deltas["a.restore.face_restore_strength"] === "number"
-          ? (deltas["a.restore.face_restore_strength"] as number)
-          : 0,
+        dFaceRestoreStr,
         0,
         100,
       ),
@@ -1260,10 +1269,10 @@ export function applyPresetV2ToRecipe(
 
   if (preset.kind === "portrait") {
     // Always clear the entire portrait domain first so legacy presets never bleed into the new portrait slot.
-    // When entering V2 portrait mode from a legacy full-package classic preset (no V2 scene slot active yet),
-    // also strip stale classic scene/background grading and classic preset name so choosing a portrait
-    // preset leaves the background 100% untouched.
-    const enteringFromLegacyClassic = !stack.portrait && !stack.scene;
+    // Only strip scene/background grading when entering from a non-default legacy full-package classic preset
+    // (never wipe user's manual scene edits on a neutral or cleared-slot "natural_portrait" recipe).
+    const enteringFromLegacyClassic =
+      !stack.portrait && !stack.scene && recipe.preset !== "natural_portrait";
     let nextRecipe = enteringFromLegacyClassic
       ? resetScopesToNeutral(recipe, [...PORTRAIT_SCOPES, ...SCENE_SCOPES])
       : resetScopesToNeutral(recipe, PORTRAIT_SCOPES);
@@ -2272,7 +2281,10 @@ function reconcileSlotManualEdit(
           else deltas["a.restore.face_restore_enabled"] = nRes.face_restore_enabled;
         }
         if (syncScalarWithReset("a.restore.face_restore_fidelity", pRes.face_restore_fidelity, nRes.face_restore_fidelity, defRes.face_restore_fidelity, bRes.face_restore_fidelity, faceRestoreEnChanged, 0.65, 0.95)) changed = true;
-        if (syncScalarWithReset("a.restore.face_restore_strength", pRes.face_restore_strength, nRes.face_restore_strength, defRes.face_restore_strength, bRes.face_restore_strength, faceRestoreEnChanged, 0, 100)) changed = true;
+        const effBaseFaceRestoreStrength = bRes.face_restore_enabled
+          ? (bRes.face_restore_strength ?? defRes.face_restore_strength)
+          : 0;
+        if (syncScalarWithReset("a.restore.face_restore_strength", pRes.face_restore_strength, nRes.face_restore_strength, 0, effBaseFaceRestoreStrength, faceRestoreEnChanged, 0, 100)) changed = true;
       }
     }
   }

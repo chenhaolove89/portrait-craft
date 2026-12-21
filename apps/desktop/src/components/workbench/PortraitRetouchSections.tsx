@@ -11,6 +11,7 @@ import {
   CONTACT_LENS_SHADE_OPTIONS,
   FACE_RESHAPE_SPECS,
   FACIAL_DETAILS,
+  hasEffectiveFaceOverride,
   LIPSTICK_FINISH_OPTIONS,
   LIPSTICK_SHADE_OPTIONS,
   MAKEUP_STRENGTH_SPECS,
@@ -220,7 +221,19 @@ export function PortraitRetouchSections({
     label: string,
   ) => {
     if (selectedFace !== null) {
-      onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+      const globalDefault =
+        field === "lipstick_shade"
+          ? (recipe.strength_overrides.lipstick_shade ?? "bean_paste")
+          : field === "lipstick_finish"
+            ? (recipe.strength_overrides.lipstick_finish ?? "satin")
+            : field === "blush_shade"
+              ? (recipe.strength_overrides.blush_shade ?? "peach")
+              : (recipe.strength_overrides.contact_lens_shade ?? "natural");
+      if (value === globalDefault) {
+        onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
+      } else {
+        onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+      }
     } else {
       onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
     }
@@ -228,7 +241,12 @@ export function PortraitRetouchSections({
 
   const updatePortrait = (field: PortraitField, value: number, label: string) => {
     if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
-      onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+      const globalVal = recipe.strength_overrides[field] ?? 0;
+      if (Math.abs(value - globalVal) <= 1e-6) {
+        onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
+      } else {
+        onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+      }
     } else {
       onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
     }
@@ -413,7 +431,8 @@ export function PortraitRetouchSections({
 
       {faceRegions.map((region) => {
         const diag = diagMap.get(region.face_index);
-        const hasOverride = recipe.face_edits.some((edit) => edit.face_index === region.face_index);
+        const faceEdit = recipe.face_edits.find((edit) => edit.face_index === region.face_index);
+        const hasOverride = Boolean(faceEdit && hasEffectiveFaceOverride(recipe, faceEdit));
         return (
           <button
             type="button"
@@ -514,7 +533,7 @@ export function PortraitRetouchSections({
             </label>
           )}
 
-          {selectedFace !== null && currentFaceEdit && (
+          {selectedFace !== null && currentFaceEdit && hasEffectiveFaceOverride(recipe, currentFaceEdit) && (
             <div className="face-override-actions">
               <span className="person-hint">当前调节仅针对人物 {selectedFace + 1} 生效</span>
               <button
