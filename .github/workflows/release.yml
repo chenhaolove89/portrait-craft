@@ -10,13 +10,23 @@ on:
         description: "Optional note when running a manual dry-run build"
         required: false
         default: "Manual offline installer verification build"
+      reuse_run_id:
+        description: "Optional workflow run ID to reuse already-built Windows + Android artifacts without rebuilding"
+        required: false
+        default: ""
+      release_tag:
+        description: "Optional existing Git tag (e.g. v0.4.1-beta.5) to publish when using workflow_dispatch"
+        required: false
+        default: ""
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-windows-installer:
     name: Windows Offline Installer (Sidecar + Tauri MSI/NSIS)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -88,6 +98,7 @@ jobs:
 
   build-android-apk:
     name: Android Signed APK (Tauri 2 + iroh P2P arm64-v8a)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -272,19 +283,35 @@ jobs:
   publish-release:
     name: Assemble SHA256SUMS & Publish Release
     needs: [build-windows-installer, build-android-apk]
+    if: ${{ always() && (needs.build-windows-installer.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != '')) && (needs.build-android-apk.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != '')) }}
     runs-on: ubuntu-latest
     steps:
       - name: Download Windows installers
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: portrait-craft-windows-installers
           path: release-artifacts
 
       - name: Download Android APK
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: portrait-craft-android-apk
           path: release-artifacts
+
+      - name: Download prebuilt Windows & Android artifacts from existing run
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" -n portrait-craft-windows-installers -D release-artifacts
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" -n portrait-craft-android-apk -D release-artifacts
+          ls -lh release-artifacts
 
       - name: Generate unified SHA256SUMS.txt
         shell: bash
@@ -309,12 +336,14 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ !contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(inputs.release_tag != '' && inputs.release_tag || github.ref_name, '-') }}
+          make_latest: ${{ !contains(inputs.release_tag != '' && inputs.release_tag || github.ref_name, '-') }}
           files: |
             release-artifacts/*.msi
             release-artifacts/*.exe
