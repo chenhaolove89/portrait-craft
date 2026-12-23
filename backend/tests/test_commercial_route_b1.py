@@ -134,6 +134,105 @@ def test_eyeglass_glare_removal_cleans_green_coating_and_preserves_rim_catchligh
     assert float(lab_after[lens_cy - 2, lens_cx - 2, 0]) > 82.0
 
 
+def test_eyeglass_glare_removal_cleans_heavy_white_veil_and_eye_haze_without_face_parsing() -> None:
+    from portrait_craft.retouch.skin_guards import build_accessory_guards
+
+    image, landmarks = _portrait_with_neck(480, seed=211)
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    h, w = image.shape[:2]
+
+    # Bare face with white under-eye star sticker must remain strictly untouched (exact no-op).
+    bare = image.copy()
+    cv2.circle(bare, (int(round(float(landmarks[473, 0]))), int(round(float(landmarks[473, 1]))) + 26), 4, (252, 252, 252), -1)
+    bare_guards = build_accessory_guards(bare, landmarks, face.skin_mask, face_parsing=None)
+    bare_tone = bare_guards.tone_skin_mask if bare_guards.tone_skin_mask is not None else bare_guards.working_skin_mask
+    bare_out = remove_eyeglass_glare(
+        bare,
+        landmarks,
+        bare_tone,
+        strength=1.0,
+        face_parsing=None,
+        eyeglass_frame_mask=bare_guards.eyeglass_frame_mask,
+        eyeglass_shadow_mask=bare_guards.eyeglass_shadow_mask,
+        sticker_mask=bare_guards.sticker_mask,
+    )
+    np.testing.assert_array_equal(bare_out, bare)
+
+    # Draw oversized dark frames around BOTH eyes + heavy white diffuse/speckled glare covering
+    # lower lenses AND a translucent milky white haze veil over both eyes (NO SegFormer face_parsing).
+    glared = image.astype(np.float32)
+    right_cx, right_cy = int(round(float(landmarks[473, 0]))), int(round(float(landmarks[473, 1])))
+    left_cx, left_cy = int(round(float(landmarks[468, 0]))), int(round(float(landmarks[468, 1])))
+    lens_fill = np.zeros((h, w), dtype=np.uint8)
+    for cx, cy in ((right_cx, right_cy), (left_cx, left_cy)):
+        cv2.ellipse(lens_fill, (cx, cy + 12), (42, 36), 0, 0, 360, 255, -1)
+
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    in_lens = (lens_fill > 0).astype(np.float32)
+    # Uniform milky haze across entire lens (including eyes) + dense bright white reflection over lower lens
+    lower_glare = np.clip((yy - (right_cy + 4.0)) / 14.0, 0.0, 1.0) * in_lens
+    veil = np.clip(0.38 * in_lens + 0.44 * lower_glare, 0.0, 0.82)
+    glared = glared * (1.0 - veil[:, :, None]) + np.array([248.0, 248.0, 252.0], dtype=np.float32) * veil[:, :, None]
+    glared_u8 = np.rint(np.clip(glared, 0, 255)).astype(np.uint8)
+    # Add crisp white glare speckles inside the lower lens (which _detect_sticker_mask could misread as decals)
+    cv2.circle(glared_u8, (left_cx - 6, left_cy + 26), 3, (254, 254, 255), -1)
+    cv2.circle(glared_u8, (right_cx + 6, right_cy + 26), 3, (254, 254, 255), -1)
+    # Paint rigid black rims + nose bridge on top
+    for cx, cy in ((right_cx, right_cy), (left_cx, left_cy)):
+        cv2.ellipse(glared_u8, (cx, cy + 12), (42, 36), 0, 0, 360, (16, 16, 18), 4)
+    cv2.line(glared_u8, (right_cx + 40, right_cy + 4), (left_cx - 40, left_cy + 4), (16, 16, 18), 4)
+
+    guards = build_accessory_guards(glared_u8, landmarks, face.skin_mask, face_parsing=None)
+    tone_mask = guards.tone_skin_mask if guards.tone_skin_mask is not None else guards.working_skin_mask
+
+    clean50 = remove_eyeglass_glare(
+        glared_u8,
+        landmarks,
+        tone_mask,
+        strength=0.5,
+        face_parsing=None,
+        eyeglass_frame_mask=guards.eyeglass_frame_mask,
+        eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+        sticker_mask=guards.sticker_mask,
+    )
+    clean100 = remove_eyeglass_glare(
+        glared_u8,
+        landmarks,
+        tone_mask,
+        strength=1.0,
+        face_parsing=None,
+        eyeglass_frame_mask=guards.eyeglass_frame_mask,
+        eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+        sticker_mask=guards.sticker_mask,
+    )
+
+    lab_in = rgb_to_lab(glared_u8)
+    lab50 = rgb_to_lab(clean50)
+    lab100 = rgb_to_lab(clean100)
+
+    # Lower-lens heavy white glare must drop substantially in L* and recover warm skin chroma monotonically
+    lower_roi = (lens_fill > 0) & (yy > right_cy + 14) & (yy < right_cy + 36) & (lab_in[:, :, 0] > 70.0)
+    l_in = float(np.median(lab_in[:, :, 0][lower_roi]))
+    l_50 = float(np.median(lab50[:, :, 0][lower_roi]))
+    l_100 = float(np.median(lab100[:, :, 0][lower_roi]))
+    c_in = float(np.median(np.hypot(lab_in[:, :, 1][lower_roi], lab_in[:, :, 2][lower_roi])))
+    c_100 = float(np.median(np.hypot(lab100[:, :, 1][lower_roi], lab100[:, :, 2][lower_roi])))
+    assert l_in - l_50 > 5.0
+    assert l_50 - l_100 > 3.0
+    assert l_in - l_100 > 10.0
+    assert c_100 > c_in + 6.0
+
+    # White glare speckle inside lower lens must also be cleaned (not blocked by sticker_mask)
+    assert float(lab100[left_cy + 26, left_cx - 6, 0]) < float(lab_in[left_cy + 26, left_cx - 6, 0]) - 15.0
+
+    # Milky haze sitting over the dark iris/pupil must be physically dehazed back down
+    assert float(lab100[left_cy, left_cx, 0]) < float(lab_in[left_cy, left_cx, 0]) - 8.0
+
+    # Rigid black lower rims must stay dark and intact
+    assert float(lab100[left_cy + 48, left_cx, 0]) < 26.0
+    assert float(lab100[right_cy + 48, right_cx, 0]) < 26.0
+
+
 def test_neck_wrinkles_and_double_chin_remove_horizontal_folds_while_protecting_pearls() -> None:
     image, landmarks = _portrait_with_neck(440, seed=115)
     face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)

@@ -833,6 +833,7 @@ class LocalRetouchEngine:
                     tone_mask,
                     strength=strengths.eyeglass_glare_removal * special_limit,
                     face_parsing=crop_parsing,
+                    eyeglass_frame_mask=guards.eyeglass_frame_mask,
                     eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
                     sticker_mask=guards.sticker_mask,
                     inpainter=self.inpainter,

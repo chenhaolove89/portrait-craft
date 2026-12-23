@@ -205,7 +205,7 @@ def _detect_eyeglass_masks(
     seed_roi = (
         (np.abs(along) <= eye_dist * 0.94)
         & (down >= -eye_dist * 0.40)
-        & (down <= eye_dist * 0.72)
+        & (down <= eye_dist * 0.78)
     )
     outer_border = skin_mask == 0
     outer_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, round(face_width * 0.035)) * 2 + 1,) * 2)
