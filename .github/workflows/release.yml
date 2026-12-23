@@ -89,86 +89,6 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  build-macos-installer:
-    name: macOS Apple Silicon Offline Installer (CoreML Sidecar + Tauri DMG)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Set up Python 3.12
-        run: uv python install 3.12
-
-      - name: Sync backend dependencies
-        working-directory: backend
-        run: uv sync --frozen
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
-
-      - name: Install desktop frontend dependencies
-        working-directory: apps/desktop
-        run: npm ci
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri
-
-      - name: Set up Go (for embedded Tailscale sidecar)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: native/tsnet-bridge/go.mod
-          cache-dependency-path: native/tsnet-bridge/go.sum
-
-      - name: Build standalone macOS sidecar & Tauri DMG installer
-        shell: bash
-        env:
-          PORTRAIT_CRAFT_TELEMETRY_URL: ${{ vars.PORTRAIT_CRAFT_TELEMETRY_URL || 'https://telemetry.fuckclaude.online' }}
-          PORTRAIT_CRAFT_TELEMETRY_KEY: ${{ secrets.PORTRAIT_CRAFT_TELEMETRY_KEY }}
-        run: |
-          set -euo pipefail
-          chmod +x ./scripts/build_offline_installer_macos.sh
-          ./scripts/build_offline_installer_macos.sh
-
-      - name: Collect macOS DMG installers
-        shell: bash
-        run: |
-          set -euo pipefail
-          OUT_DIR="release-macos"
-          mkdir -p "$OUT_DIR"
-          BUNDLE_DIR="apps/desktop/src-tauri/target/release/bundle"
-          FOUND=0
-          while IFS= read -r -d '' file; do
-            cp -f "$file" "$OUT_DIR/$(basename "$file")"
-            FOUND=1
-          done < <(find "$BUNDLE_DIR" -type f -name '*.dmg' -print0)
-          if [ "$FOUND" -eq 0 ]; then
-            echo "No .dmg installers found under $BUNDLE_DIR" >&2
-            exit 1
-          fi
-          ls -lh "$OUT_DIR"
-
-      - name: Upload macOS installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: portrait-craft-macos-installers
-          path: release-macos/*.dmg
-          retention-days: 14
-          if-no-files-found: error
-
   build-android-apk:
     name: Android Signed APK (Tauri 2 + iroh P2P arm64-v8a)
     runs-on: ubuntu-latest
@@ -354,19 +274,13 @@ jobs:
 
   publish-release:
     name: Assemble SHA256SUMS & Publish Release
-    needs: [build-windows-installer, build-macos-installer, build-android-apk]
+    needs: [build-windows-installer, build-android-apk]
     runs-on: ubuntu-latest
     steps:
       - name: Download Windows installers
         uses: actions/download-artifact@v4
         with:
           name: portrait-craft-windows-installers
-          path: release-artifacts
-
-      - name: Download macOS installers
-        uses: actions/download-artifact@v4
-        with:
-          name: portrait-craft-macos-installers
           path: release-artifacts
 
       - name: Download Android APK
@@ -381,7 +295,7 @@ jobs:
           set -euo pipefail
           cd release-artifacts
           shopt -s nullglob
-          FILES=(*.msi *.exe *.dmg *.apk)
+          FILES=(*.msi *.exe *.apk)
           if [ "${#FILES[@]}" -eq 0 ]; then
             echo "No release artifacts collected!" >&2
             exit 1
@@ -407,6 +321,5 @@ jobs:
           files: |
             release-artifacts/*.msi
             release-artifacts/*.exe
-            release-artifacts/*.dmg
             release-artifacts/*.apk
             release-artifacts/SHA256SUMS.txt
