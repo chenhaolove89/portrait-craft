@@ -2,14 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import App from "../App";
 import {
+  ApiHttpError,
   cancelAIModelDownloads,
   fetchAIModels,
+  fetchEditionInfo,
+  fetchHealth,
   fetchPresetsV2,
+  getApiBaseUrl,
+  getBackendConnectionProfile,
   getNativeBackendStatus,
   inspectPaths,
   installRecommendedPack,
+  restartNativeBackend,
   updateAccelerationConfig,
   waitForNativeBackendReady,
+  type NativeBackendStatus,
 } from "../services/client";
 import { resolveRecommendedPackStats } from "../services/aiModelStatus";
 import { FALLBACK_PRESETS_V2 } from "../services/fallbackPresetsV2";
@@ -61,6 +68,7 @@ import { AIModelCenterDialog } from "./AIModelCenterDialog";
 import { AppSettingsDialog } from "./AppSettingsDialog";
 import { CreateProjectDialog, type CreateProjectSeed } from "./CreateProjectDialog";
 import { DeepLinkInstallDialog } from "./DeepLinkInstallDialog";
+import { EngineStartupSplash, type EngineStartupStage } from "./EngineStartupSplash";
 import { FirstRunModelSetupDialog } from "./FirstRunModelSetupDialog";
 import { MobileP2pDialog } from "./MobileP2pDialog";
 import { ProjectHubView } from "./ProjectHubView";
@@ -81,6 +89,41 @@ interface ActiveSession {
   initialAssistantOpen?: boolean;
 }
 
+interface StartupFlowState {
+  stage: EngineStartupStage;
+  failedAtStep: 0 | 1 | 2 | 3;
+  isRemote: boolean;
+  endpoint: string | null;
+  engineVersion: string | null;
+  error: string | null;
+  retrying: boolean;
+}
+
+function formatStartupError(err: unknown, isRemote: boolean): string {
+  if (err instanceof ApiHttpError) {
+    if (err.status === 401 || err.status === 403) {
+      return isRemote
+        ? "远端服务器拒绝访问（HTTP 403），请进入离线界面并在「设置」中核对访问令牌 Token。"
+        : "本地引擎会话鉴权未通过（HTTP 403），请点击「重新启动并连接」刷新握手令牌。";
+    }
+    if (err.status === 402) {
+      return err.message || "商业授权未激活或已过期，请检查许可证配置。";
+    }
+    return err.message || `服务返回异常状态（HTTP ${err.status}）。`;
+  }
+  if (err instanceof Error && err.message) {
+    if (/failed to fetch|networkerror|load failed|err_connection|econnrefused/i.test(err.message)) {
+      return isRemote
+        ? "无法连接到远端修图服务器，请确认网络、服务器地址、端口及防火墙设置。"
+        : "无法连接到本地 AI 修图引擎，后台服务可能尚未启动完成或被安全软件拦截。";
+    }
+    return err.message;
+  }
+  return isRemote
+    ? "远端修图服务器未在预期时间内响应，请重试或进入离线界面检查连接配置。"
+    : "本地 AI 修图引擎未能在预期时间内响应，请重试或进入离线界面查看设置。";
+}
+
 export function DesktopProjectShell({
   legacyWorkspace,
   legacyWorkspaceError,
@@ -89,6 +132,24 @@ export function DesktopProjectShell({
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [engineStarting, setEngineStarting] = useState(false);
+  const [startupFlow, setStartupFlow] = useState<StartupFlowState>(() => {
+    const profile = getBackendConnectionProfile();
+    const isRemote = profile.mode !== "local_sidecar";
+    return {
+      stage: !isRemote && isTauri() ? "booting" : "connecting",
+      failedAtStep: 1,
+      isRemote,
+      endpoint: profile.baseUrl || getApiBaseUrl(),
+      engineVersion: null,
+      error: null,
+      retrying: false,
+    };
+  });
+  const [startupDismissed, setStartupDismissed] = useState(false);
+  const [startupElapsedSec, setStartupElapsedSec] = useState(0);
+  const startupSeqRef = useRef(0);
+  const startupStartedAtRef = useRef<number>(Date.now());
+  const mountedRef = useRef(true);
   const [hubError, setHubError] = useState<string | null>(null);
   const [openingProjectId, setOpeningProjectId] = useState<string | null>(null);
   const [importingDrop, setImportingDrop] = useState(false);
@@ -176,7 +237,11 @@ export function DesktopProjectShell({
   }, []);
   const [nativeBackendSettled, setNativeBackendSettled] = useState(() => !isTauri());
   const hubDeepLink = useDeepLinkInstall({
-    enabled: nativeBackendSettled && !activeSession && !quickDraftMode.open,
+    enabled:
+      nativeBackendSettled &&
+      startupFlow.stage === "ready" &&
+      !activeSession &&
+      !quickDraftMode.open,
     onInstalled: (preset) => {
       setPresetsV2((prev) => [preset, ...prev.filter((item) => item.id !== preset.id)]);
       showHubNotice(`已安装社区预设「${preset.name}」，进入任意项目即可在「风格预设」中套用。`);
@@ -255,12 +320,6 @@ export function DesktopProjectShell({
   }, []);
 
   useEffect(() => {
-    if (!isTauri()) {
-      loadPresetsV2();
-    }
-  }, [loadPresetsV2]);
-
-  useEffect(() => {
     loadMobileP2pStatus();
   }, [loadMobileP2pStatus]);
 
@@ -281,6 +340,9 @@ export function DesktopProjectShell({
         if (projectsSeqRef.current === seq) {
           setProjects(list);
           setHubError(null);
+          setStartupFlow((prev) =>
+            prev.stage === "failed" ? { ...prev, stage: "ready", error: null } : prev,
+          );
         }
         if (!presetsLoadedRef.current) {
           loadPresetsV2();
@@ -396,34 +458,233 @@ export function DesktopProjectShell({
     [flushPendingWorkspaceSave],
   );
 
-  // Initial startup load + one-time non-destructive migration of legacy editor-workspace.json
   useEffect(() => {
-    if (initializedRef.current) return;
-    initializedRef.current = true;
-    void (async () => {
-      if (isTauri()) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isStartupSplashCounting =
+    startupFlow.stage !== "ready" && startupFlow.stage !== "failed" && !startupDismissed;
+
+  useEffect(() => {
+    if (!isStartupSplashCounting) return;
+    const tick = () => {
+      setStartupElapsedSec(
+        Math.max(0, Math.floor((Date.now() - startupStartedAtRef.current) / 1000)),
+      );
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [isStartupSplashCounting]);
+
+  // Initial startup load + retryable engine health gate + one-time non-destructive legacy migration
+  const runEngineStartup = useCallback(
+    async (options?: { allowRestart?: boolean }) => {
+      const seq = ++startupSeqRef.current;
+      const isStale = () => !mountedRef.current || startupSeqRef.current !== seq;
+      const profile = getBackendConnectionProfile();
+      const isRemote = profile.mode !== "local_sidecar";
+      const initialEndpoint = profile.baseUrl || getApiBaseUrl();
+
+      startupStartedAtRef.current = Date.now();
+      setStartupElapsedSec(0);
+      setStartupDismissed(false);
+      setHubError(null);
+      setLoading(true);
+      setStartupFlow({
+        stage: !isRemote && isTauri() ? "booting" : "connecting",
+        failedAtStep: 0,
+        isRemote,
+        endpoint: initialEndpoint,
+        engineVersion: null,
+        error: null,
+        retrying: Boolean(options?.allowRestart),
+      });
+
+      let engineVersion: string | null = null;
+      let activeEndpoint = initialEndpoint;
+
+      if (!isRemote && isTauri()) {
+        let status: NativeBackendStatus | null = null;
         try {
-          const status = await getNativeBackendStatus();
+          status = await getNativeBackendStatus();
+          if (isStale()) return;
+
+          if (options?.allowRestart && (!status || (!status.starting && !status.reachable))) {
+            const restarted = await restartNativeBackend();
+            if (isStale()) return;
+            if (restarted) status = restarted;
+          }
+
+          activeEndpoint = status?.url || getApiBaseUrl();
           const needsWait = Boolean(
             status &&
               (status.starting || (status.managed_running && !status.reachable)),
           );
+
           if (needsWait) {
             setEngineStarting(true);
-            setLoading(true);
-            setHubError(null);
-            await waitForNativeBackendReady({ timeoutMs: 90000 });
+            let lastStatus: NativeBackendStatus | null = status;
+            setStartupFlow((prev) => ({
+              ...prev,
+              stage: status?.starting ? "booting" : "connecting",
+              endpoint: activeEndpoint,
+              retrying: false,
+            }));
+
+            const ready = await waitForNativeBackendReady({
+              timeoutMs: 90000,
+              onStatus: (next) => {
+                lastStatus = next;
+                if (isStale()) return;
+                if (next.url) activeEndpoint = next.url;
+                setStartupFlow((prev) => ({
+                  ...prev,
+                  stage: next.starting
+                    ? "booting"
+                    : next.reachable
+                      ? "verifying"
+                      : "connecting",
+                  endpoint: activeEndpoint,
+                  retrying: false,
+                }));
+              },
+            });
+            if (isStale()) return;
             setEngineStarting(false);
+
+            if (!ready) {
+              setNativeBackendSettled(true);
+              setLoading(false);
+              const exitedEarly = Boolean(
+                lastStatus &&
+                  !lastStatus.starting &&
+                  !lastStatus.managed_running &&
+                  !lastStatus.reachable,
+              );
+              setStartupFlow((prev) => ({
+                ...prev,
+                stage: "failed",
+                failedAtStep: exitedEarly ? 0 : 1,
+                endpoint: activeEndpoint,
+                retrying: false,
+                error: exitedEarly
+                  ? "本地修图引擎进程未能保持运行，可能被安全软件拦截或初始化异常。请点击「重新启动并连接」重试。"
+                  : "等待本地修图引擎响应超时（90 秒）。首次运行或升级后解压 AI 组件可能较慢，可点击「重新启动并连接」重试。",
+              }));
+              return;
+            }
           }
+
+          setStartupFlow((prev) => ({
+            ...prev,
+            stage: "verifying",
+            endpoint: activeEndpoint,
+            retrying: false,
+          }));
+          const healthReport = await fetchHealth();
+          if (isStale()) return;
+          engineVersion = healthReport.version ?? null;
+          activeEndpoint = getApiBaseUrl();
+          void fetchEditionInfo();
           loadPresetsV2();
           loadMobileP2pStatus();
+        } catch (err) {
+          if (isStale()) return;
+          setEngineStarting(false);
+          setLoading(false);
+          const processMissing = Boolean(
+            status && !status.starting && !status.managed_running && !status.reachable,
+          );
+          setStartupFlow((prev) => ({
+            ...prev,
+            stage: "failed",
+            failedAtStep: processMissing ? 0 : 2,
+            endpoint: activeEndpoint,
+            retrying: false,
+            error: formatStartupError(err, false),
+          }));
+          return;
         } finally {
-          setNativeBackendSettled(true);
+          if (!isStale()) {
+            setNativeBackendSettled(true);
+          }
         }
+      } else {
+        activeEndpoint = getApiBaseUrl();
+        setStartupFlow((prev) => ({
+          ...prev,
+          stage: "connecting",
+          endpoint: activeEndpoint,
+          retrying: false,
+        }));
+
+        let healthReport = null;
+        let lastErr: unknown = null;
+        const retryDelaysMs = [0, 700, 1200];
+        for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+          if (retryDelaysMs[attempt] > 0) {
+            await new Promise((resolve) => window.setTimeout(resolve, retryDelaysMs[attempt]));
+          }
+          if (isStale()) return;
+          try {
+            healthReport = await fetchHealth();
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (
+              err instanceof ApiHttpError &&
+              (err.status === 401 || err.status === 402 || err.status === 403)
+            ) {
+              break;
+            }
+          }
+        }
+        if (isStale()) return;
+        if (!healthReport) {
+          setLoading(false);
+          setStartupFlow((prev) => ({
+            ...prev,
+            stage: "failed",
+            failedAtStep: 1,
+            endpoint: activeEndpoint,
+            retrying: false,
+            error: formatStartupError(lastErr, isRemote),
+          }));
+          return;
+        }
+        engineVersion = healthReport.version ?? null;
+        void fetchEditionInfo();
+        loadPresetsV2();
+        loadMobileP2pStatus();
       }
 
+      if (isStale()) return;
+      setStartupFlow((prev) => ({
+        ...prev,
+        stage: "loading_workspace",
+        endpoint: activeEndpoint,
+        engineVersion,
+        retrying: false,
+      }));
+
       const loaded = await refreshProjects(false);
-      if (!loaded) return;
+      if (isStale()) return;
+      if (!loaded) {
+        setStartupFlow((prev) => ({
+          ...prev,
+          stage: "failed",
+          failedAtStep: 3,
+          endpoint: activeEndpoint,
+          engineVersion,
+          retrying: false,
+          error: "引擎服务已启动，但读取项目列表失败，请点击重试或进入离线界面查看详情。",
+        }));
+        return;
+      }
 
       let effectiveList = loaded;
       const currentPrefs = loadProjectHubPreferences();
@@ -481,32 +742,70 @@ export function DesktopProjectShell({
           const refreshed = await refreshProjects(true);
           if (refreshed) effectiveList = refreshed;
         } catch (error) {
-          setHubError(`历史工作区未完成迁移，原存档已保留。${error instanceof Error ? error.message : String(error)}`);
+          if (!isStale()) {
+            setHubError(`历史工作区未完成迁移，原存档已保留。${error instanceof Error ? error.message : String(error)}`);
+            setStartupFlow((prev) => ({
+              ...prev,
+              stage: "ready",
+              endpoint: activeEndpoint,
+              engineVersion,
+              error: null,
+              retrying: false,
+            }));
+          }
           return;
         }
       } else if (!currentPrefs.legacyWorkspaceMigrated && !legacyWorkspaceError) {
         saveProjectHubPreferences({ legacyWorkspaceMigrated: true });
       }
 
+      if (isStale()) return;
+
       // Respect user preference if they explicitly opted into auto-opening the last project.
       if (currentPrefs.autoOpenLastProject && currentPrefs.lastProjectId) {
         const match = effectiveList.find((p) => p.project_id === currentPrefs.lastProjectId);
         if (match) {
           await openProjectByRecord(match);
+          if (!isStale()) {
+            setStartupFlow((prev) => ({
+              ...prev,
+              stage: "ready",
+              endpoint: activeEndpoint,
+              engineVersion,
+              error: null,
+              retrying: false,
+            }));
+          }
           return;
         }
       }
+
+      setStartupFlow((prev) => ({
+        ...prev,
+        stage: "ready",
+        endpoint: activeEndpoint,
+        engineVersion,
+        error: null,
+        retrying: false,
+      }));
       void refreshAiModelsState(true);
-    })();
-  }, [
-    legacyWorkspace,
-    legacyWorkspaceError,
-    loadMobileP2pStatus,
-    loadPresetsV2,
-    openProjectByRecord,
-    refreshAiModelsState,
-    refreshProjects,
-  ]);
+    },
+    [
+      legacyWorkspace,
+      legacyWorkspaceError,
+      loadMobileP2pStatus,
+      loadPresetsV2,
+      openProjectByRecord,
+      refreshAiModelsState,
+      refreshProjects,
+    ],
+  );
+
+  useEffect(() => {
+    if (initializedRef.current) return;
+    initializedRef.current = true;
+    void runEngineStartup({ allowRestart: false });
+  }, [runEngineStartup]);
 
   const modelPackStats = useMemo(
     () =>
@@ -519,7 +818,7 @@ export function DesktopProjectShell({
 
   // Poll model download progress while setup dialog is open or downloads run in background on Hub.
   useEffect(() => {
-    if (activeSession || quickDraftMode.open || engineStarting) return;
+    if (activeSession || quickDraftMode.open || engineStarting || startupFlow.stage !== "ready") return;
     if (!modelSetupOpen && modelPackStats.activeCount === 0) return;
     const timer = window.setInterval(() => {
       void refreshAiModelsState(false);
@@ -532,6 +831,7 @@ export function DesktopProjectShell({
     modelSetupOpen,
     quickDraftMode.open,
     refreshAiModelsState,
+    startupFlow.stage,
   ]);
 
   const handleChangeSetupMirror = useCallback(
@@ -625,7 +925,7 @@ export function DesktopProjectShell({
 
   // Periodically refresh hub every 6s while visible so newly created mobile projects appear live.
   useEffect(() => {
-    if (activeSession || quickDraftMode.open || engineStarting) return;
+    if (activeSession || quickDraftMode.open || engineStarting || startupFlow.stage !== "ready") return;
     let cancelled = false;
     let timer: number | null = null;
     const schedule = () => {
@@ -640,7 +940,7 @@ export function DesktopProjectShell({
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [activeSession, engineStarting, quickDraftMode.open, refreshProjects]);
+  }, [activeSession, engineStarting, quickDraftMode.open, refreshProjects, startupFlow.stage]);
 
   const existingNames = useMemo(() => projects.map((p) => p.project_name), [projects]);
 
@@ -968,6 +1268,51 @@ export function DesktopProjectShell({
     );
   }
 
+  if (
+    startupFlow.stage !== "ready" &&
+    !startupDismissed &&
+    !activeSession &&
+    !quickDraftMode.open
+  ) {
+    return (
+      <EngineStartupSplash
+        stage={startupFlow.stage}
+        failedAtStep={startupFlow.failedAtStep}
+        isRemote={startupFlow.isRemote}
+        endpoint={startupFlow.endpoint}
+        engineVersion={startupFlow.engineVersion}
+        elapsedSec={startupElapsedSec}
+        error={startupFlow.error}
+        canRestartNative={isTauri() && !startupFlow.isRemote}
+        retrying={startupFlow.retrying}
+        onRetry={() => void runEngineStartup({ allowRestart: true })}
+        onContinueOffline={() => {
+          setStartupDismissed(true);
+          setLoading(false);
+          if (startupFlow.error) {
+            setHubError(startupFlow.error);
+          }
+        }}
+      />
+    );
+  }
+
+  const hubEngineStatus = {
+    state:
+      startupFlow.stage === "ready"
+        ? ("ready" as const)
+        : startupFlow.stage === "failed"
+          ? ("offline" as const)
+          : ("starting" as const),
+    version: startupFlow.engineVersion,
+    accelerator:
+      aiAcceleration?.hardware.gpu?.name ||
+      aiAcceleration?.hardware.selected_provider ||
+      null,
+    endpoint: startupFlow.endpoint,
+    isRemote: startupFlow.isRemote,
+  };
+
   return (
     <>
       <ProjectHubView
@@ -980,6 +1325,8 @@ export function DesktopProjectShell({
         lastProjectId={prefs.lastProjectId}
         autoOpenLastProject={prefs.autoOpenLastProject}
         mobileP2pActive={mobileP2pActive}
+        engineStatus={hubEngineStatus}
+        onRetryEngineStartup={() => void runEngineStartup({ allowRestart: true })}
         onToggleAutoOpenLast={(enabled) =>
           setPrefs(saveProjectHubPreferences({ autoOpenLastProject: enabled }))
         }

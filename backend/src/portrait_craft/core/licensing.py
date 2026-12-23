@@ -140,12 +140,17 @@ def collect_local_hardware_fingerprints() -> set[str]:
     if node:
         fps.add("host:" + hashlib.sha256(f"{platform.system()}:{node}".encode()).hexdigest()[:24])
     try:
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 2,
+            "check": False,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         res = subprocess.run(
             ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
+            **run_kwargs,
         )
         if res.returncode == 0:
             for line in res.stdout.splitlines():

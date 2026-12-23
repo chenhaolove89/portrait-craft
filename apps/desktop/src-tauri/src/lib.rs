@@ -192,6 +192,15 @@ impl ManagedBackend {
         self.starting.load(Ordering::SeqCst)
     }
 
+    fn try_begin_starting(&self) -> bool {
+        if self.is_exiting() {
+            return false;
+        }
+        self.starting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
     fn is_exiting(&self) -> bool {
         self.exiting.load(Ordering::SeqCst)
     }
@@ -691,7 +700,9 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
         "uv_dev"
     };
     let data_dir = app.path().app_local_data_dir().ok();
-    state.set_starting(true);
+    if !state.try_begin_starting() {
+        return;
+    }
     state.set_auto_started(true);
     state.set_launch_mode(initial_mode);
 
@@ -836,6 +847,17 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
         "session_token": token,
         "token_protected": token.is_some(),
     })
+}
+
+#[tauri::command]
+fn restart_backend(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ManagedBackend>,
+) -> serde_json::Value {
+    if !state.is_starting() && !state.is_exiting() {
+        try_autostart_backend(&app, &state);
+    }
+    get_backend_status(state)
 }
 
 fn workspace_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -1248,6 +1270,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_backend_url,
             get_backend_status,
+            restart_backend,
             load_editor_workspace,
             save_editor_workspace,
             open_external_url,

@@ -319,11 +319,19 @@ export async function getNativeBackendStatus(): Promise<NativeBackendStatus | nu
   return status;
 }
 
+export async function restartNativeBackend(): Promise<NativeBackendStatus | null> {
+  if (!isTauri()) return null;
+  const status = await invoke<NativeBackendStatus>("restart_backend").catch(() => null);
+  syncNativeBindingFromStatus(status);
+  return status;
+}
+
 export async function waitForNativeBackendReady(options?: {
   timeoutMs?: number;
   pollIntervalMs?: number;
   checkStatus?: () => Promise<NativeBackendStatus | null>;
   checkHealth?: () => Promise<boolean>;
+  onStatus?: (status: NativeBackendStatus) => void;
 }): Promise<boolean> {
   const timeoutMs = options?.timeoutMs ?? 30000;
   const pollIntervalMs = options?.pollIntervalMs ?? 180;
@@ -342,6 +350,7 @@ export async function waitForNativeBackendReady(options?: {
     const status = await checkStatus();
     if (!status) return false;
     syncNativeBindingFromStatus(status);
+    options?.onStatus?.(status);
     if (!status.starting && status.reachable && await checkHealth()) return true;
     if (!status.starting && !status.managed_running && !status.reachable) return false;
     if (Date.now() >= deadline) return false;
@@ -359,9 +368,9 @@ export async function initializeNativeBackend(): Promise<void> {
   const configured = await invoke<string | null>("get_backend_url").catch(() => null);
   const url = configured?.trim();
   if (url && /^https?:\/\//i.test(url)) nativeApiBase = url;
-  // Give fast/dev engines a brief head start without stalling initial window paint on a blank screen.
-  // DesktopProjectShell continues waiting silently if the bundled sidecar is still unpacking.
-  const ready = await waitForNativeBackendReady({ timeoutMs: 1200 });
+  // Brief head start for already-warm dev engines; cold sidecar boot hands off quickly
+  // to DesktopProjectShell's multi-stage EngineStartupSplash so the user sees live progress.
+  const ready = await waitForNativeBackendReady({ timeoutMs: 250 });
   if (ready) {
     void fetchEditionInfo();
   }

@@ -168,6 +168,14 @@ export interface ProjectHubViewProps {
   onOpenAiAssistant?: () => void;
   onQuickDropImport?: (paths: string[]) => Promise<void>;
   onOpenQuickDraft?: () => void;
+  engineStatus?: {
+    state: "ready" | "starting" | "offline";
+    version?: string | null;
+    accelerator?: string | null;
+    endpoint?: string | null;
+    isRemote?: boolean;
+  };
+  onRetryEngineStartup?: () => void;
   modelPackProgress?: {
     activeCount: number;
     failedCount: number;
@@ -241,6 +249,8 @@ export function ProjectHubView({
   onOpenAiAssistant,
   onQuickDropImport,
   onOpenQuickDraft,
+  engineStatus,
+  onRetryEngineStartup,
   modelPackProgress = null,
 }: ProjectHubViewProps) {
   const [sidebarSection, setSidebarSection] = useState<HubSidebarSection>("home");
@@ -554,6 +564,47 @@ export function ProjectHubView({
           </div>
 
           <div className="hub-topbar-right">
+            {engineStatus && (
+              <button
+                type="button"
+                className={`hub-engine-pill is-${engineStatus.state}`}
+                onClick={() => {
+                  if (engineStatus.state === "offline" && onRetryEngineStartup) {
+                    onRetryEngineStartup();
+                  } else if (onOpenAppSettings) {
+                    onOpenAppSettings();
+                  }
+                }}
+                title={
+                  engineStatus.state === "ready"
+                    ? `${engineStatus.isRemote ? "远端" : "本地"} AI 引擎已就绪${engineStatus.version ? ` · v${engineStatus.version}` : ""}${engineStatus.accelerator ? ` · ${engineStatus.accelerator}` : ""}${engineStatus.endpoint ? ` (${engineStatus.endpoint})` : ""}`
+                    : engineStatus.state === "starting"
+                      ? "本地 AI 引擎正在后台启动中…"
+                      : "引擎尚未连接，点击重新启动并检测连接"
+                }
+                aria-label={
+                  engineStatus.state === "ready"
+                    ? engineStatus.isRemote
+                      ? "远端引擎已就绪"
+                      : "本地引擎已就绪"
+                    : engineStatus.state === "starting"
+                      ? "引擎启动中"
+                      : "引擎未连接，点击重试"
+                }
+              >
+                <span className="hub-engine-pill-dot" aria-hidden="true" />
+                <span>
+                  {engineStatus.state === "ready"
+                    ? engineStatus.isRemote
+                      ? "远端就绪"
+                      : "引擎就绪"
+                    : engineStatus.state === "starting"
+                      ? "启动中…"
+                      : "引擎未连接"}
+                </span>
+              </button>
+            )}
+
             {modelPackProgress && modelPackProgress.activeCount > 0 && (
               <button
                 type="button"
