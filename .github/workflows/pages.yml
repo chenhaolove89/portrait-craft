@@ -7,6 +7,8 @@ on:
     paths:
       - "website/**"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published, edited, deleted, prereleased, released]
   workflow_dispatch:
 
 permissions:
@@ -36,6 +38,12 @@ jobs:
       - name: Install website dependencies
         working-directory: website
         run: npm ci
+
+      - name: Generate same-origin GitHub Releases snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node website/scripts/fetch_releases_snapshot.mjs
 
       - name: Typecheck & build production bundle
         working-directory: website
