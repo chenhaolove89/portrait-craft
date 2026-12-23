@@ -3,20 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
 import sys
+import time
+import traceback
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-
-import uvicorn
-
-from portrait_craft import __version__
-from portrait_craft.api.app import create_app
-from portrait_craft.core.security import is_loopback_host, resolve_admin_token_requirement
-from portrait_craft.runtime import create_container
 
 
 def resolve_default_data_dir(explicit: str | None = None) -> Path:
@@ -29,6 +25,14 @@ def resolve_default_data_dir(explicit: str | None = None) -> Path:
         if local_app_data:
             return (Path(local_app_data) / "PortraitCraft").resolve(strict=False)
     return (Path.home() / ".portrait-craft").resolve(strict=False)
+
+
+def _log_sidecar(message: str) -> None:
+    stream = sys.stderr or sys.stdout
+    if stream is not None:
+        with contextlib.suppress(Exception):
+            stream.write(f"[sidecar] {message}\n")
+            stream.flush()
 
 
 def _ensure_safe_stdio(data_dir: Path) -> None:
@@ -79,6 +83,14 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
     import rawpy
     from PIL import Image
 
+    from portrait_craft import __version__
+    from portrait_craft.ai_runtime.cuda_loader import preload_nvidia_cuda_runtime
+    from portrait_craft.api.app import create_app
+    from portrait_craft.runtime import create_container
+
+    if os.environ.get("PORTRAIT_CRAFT_CUDA_ARCHIVE", "").strip():
+        preload_nvidia_cuda_runtime(extract_archive=True)
+
     try:
         import onnxruntime as ort
 
@@ -119,46 +131,78 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    t0 = time.perf_counter()
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     data_dir = resolve_default_data_dir(args.data_dir)
     _ensure_safe_stdio(data_dir)
 
-    if args.self_test:
-        report = _run_self_test(data_dir)
-        payload = json.dumps(report, ensure_ascii=False)
-        if args.self_test_out:
-            out_path = Path(args.self_test_out).expanduser()
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(payload + "\n", encoding="utf-8")
-        print(payload)
-        return 0
+    try:
+        if args.self_test:
+            report = _run_self_test(data_dir)
+            payload = json.dumps(report, ensure_ascii=False)
+            if args.self_test_out:
+                out_path = Path(args.self_test_out).expanduser()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(payload + "\n", encoding="utf-8")
+            print(payload, flush=True)
+            return 0
 
-    data_dir.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("PORTRAIT_CRAFT_DATA_DIR", str(data_dir))
-    requested_admin_token = True if not is_loopback_host(args.host) else None
-    admin_required = resolve_admin_token_requirement(
-        requested_admin_token,
-        os.getenv("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN"),
-    )
-    container = create_container(
-        asset_dir=data_dir / "luts",
-        preset_dir=data_dir / "presets",
-        review_dir=data_dir / "reviews",
-        project_dir=data_dir / "projects",
-        jobs_db=data_dir / "jobs.sqlite3",
-        collaboration_db=data_dir / "collaboration.sqlite3",
-    )
-    fastapi_app = create_app(container=container, require_admin_token=admin_required)
-    config = uvicorn.Config(
-        fastapi_app,
-        host=args.host,
-        port=args.port,
-        log_config=None,
-        access_log=False,
-    )
-    server = uvicorn.Server(config)
-    server.run()
-    return 0
+        _log_sidecar(
+            f"boot pid={os.getpid()} frozen={bool(getattr(sys, 'frozen', False))} "
+            f"target=http://{args.host}:{args.port} data_dir={data_dir}"
+        )
+        data_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("PORTRAIT_CRAFT_DATA_DIR", str(data_dir))
+
+        import uvicorn
+
+        from portrait_craft.ai_runtime.cuda_loader import start_cuda_runtime_background_warmup
+        from portrait_craft.api.app import create_app
+        from portrait_craft.core.security import (
+            is_loopback_host,
+            resolve_admin_token_requirement,
+        )
+        from portrait_craft.runtime import create_container
+
+        requested_admin_token = True if not is_loopback_host(args.host) else None
+        admin_required = resolve_admin_token_requirement(
+            requested_admin_token,
+            os.getenv("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN"),
+        )
+        container = create_container(
+            asset_dir=data_dir / "luts",
+            preset_dir=data_dir / "presets",
+            review_dir=data_dir / "reviews",
+            project_dir=data_dir / "projects",
+            jobs_db=data_dir / "jobs.sqlite3",
+            collaboration_db=data_dir / "collaboration.sqlite3",
+        )
+        fastapi_app = create_app(container=container, require_admin_token=admin_required)
+        _log_sidecar(
+            f"app wired in {time.perf_counter() - t0:.2f}s; starting uvicorn on {args.host}:{args.port}"
+        )
+        # Warm up bundled CUDA/cuDNN archive asynchronously after FastAPI is ready so
+        # port binding never stalls behind gigabyte-scale LZMA extraction.
+        start_cuda_runtime_background_warmup()
+
+        config = uvicorn.Config(
+            fastapi_app,
+            host=args.host,
+            port=args.port,
+            log_config=None,
+            access_log=False,
+        )
+        server = uvicorn.Server(config)
+        server.run()
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        _log_sidecar(f"fatal startup error: {type(exc).__name__}: {exc}")
+        _log_sidecar(traceback.format_exc().rstrip())
+        return 1
 
 
 if __name__ == "__main__":

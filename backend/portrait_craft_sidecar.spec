@@ -39,6 +39,7 @@ COMMERCIAL_EXCLUDED_DATA_FILES = frozenset(
 datas = []
 binaries = []
 hiddenimports = [
+    "uvicorn",
     "uvicorn.logging",
     "uvicorn.loops",
     "uvicorn.loops.auto",
@@ -50,6 +51,7 @@ hiddenimports = [
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
     "portrait_craft.api.app",
+    "portrait_craft.runtime",
     "portrait_craft.core.id_photo",
     "portrait_craft.adapters.camera_profiles",
     "portrait_craft.adapters.rawpy_decoder",

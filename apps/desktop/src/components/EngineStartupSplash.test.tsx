@@ -68,6 +68,8 @@ describe("EngineStartupSplash & startup flow regressions", () => {
         failedAtStep={0}
         endpoint="http://127.0.0.1:8765"
         error="本地修图引擎进程未能保持运行"
+        diagnosticDetail="[sidecar] fatal startup error: OSError: WinError 10013"
+        logPath="C:\\Users\\demo\\AppData\\Local\\dev.portraitcraft.studio\\sidecar.log"
         canRestartNative
         onRetry={vi.fn()}
         onContinueOffline={vi.fn()}
@@ -76,6 +78,8 @@ describe("EngineStartupSplash & startup flow regressions", () => {
     expect(localFailHtml).toContain('role="alert"');
     expect(localFailHtml).toContain("本地 AI 修图引擎启动未成功");
     expect(localFailHtml).toContain("本地修图引擎进程未能保持运行");
+    expect(localFailHtml).toContain("WinError 10013");
+    expect(localFailHtml).toContain("sidecar.log");
     expect(localFailHtml).toContain("http://127.0.0.1:8765");
     expect(localFailHtml).toContain("重新启动并连接");
     expect(localFailHtml).toContain("进入离线界面");

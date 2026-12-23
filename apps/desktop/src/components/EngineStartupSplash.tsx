@@ -18,6 +18,8 @@ export interface EngineStartupSplashProps {
   engineVersion?: string | null;
   elapsedSec?: number;
   error?: string | null;
+  diagnosticDetail?: string | null;
+  logPath?: string | null;
   canRestartNative?: boolean;
   retrying?: boolean;
   onRetry?: () => void;
@@ -118,6 +120,8 @@ export function EngineStartupSplash({
   engineVersion = null,
   elapsedSec = 0,
   error = null,
+  diagnosticDetail = null,
+  logPath = null,
   canRestartNative = false,
   retrying = false,
   onRetry,
@@ -213,9 +217,17 @@ export function EngineStartupSplash({
               <span>{meta.headline}</span>
             </div>
             <p className="startup-error-detail">{meta.detail}</p>
+            {diagnosticDetail && diagnosticDetail !== meta.detail && (
+              <pre className="startup-error-diag">{diagnosticDetail}</pre>
+            )}
             {endpoint && (
               <p className="startup-error-endpoint tnum">
                 目标服务：<code>{endpoint}</code>
+              </p>
+            )}
+            {logPath && (
+              <p className="startup-error-endpoint tnum">
+                运行日志：<code>{logPath}</code>
               </p>
             )}
             <div className="startup-error-actions">

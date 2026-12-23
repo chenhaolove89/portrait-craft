@@ -1101,13 +1101,61 @@ def create_app(
 
     @api.get("/health")
     @api.get("/api/health")
-    async def health() -> dict[str, Any]:
-        photocraft_info = await deps.photocraft.doctor()
-        darktable_info = await deps.darktable.doctor()
-        rawpy_info = await deps.raw_decoder.doctor()
-        lightcraft_info = await deps.lightcraft.doctor()
-        local_compute = await deps.local_compute.healthcheck()
-        cloud_compute = await deps.cloud_compute.healthcheck()
+    async def health(fast: bool = False) -> dict[str, Any]:
+        if fast:
+            rawpy_info, lightcraft_info, local_compute = await asyncio.gather(
+                deps.raw_decoder.doctor(),
+                deps.lightcraft.doctor(),
+                deps.local_compute.healthcheck(),
+            )
+            photocraft_info: dict[str, Any] = {
+                "tool": "photocraft",
+                "available": deps.photocraft.discover_cli() is not None,
+                "status": "deferred",
+                "version": None,
+            }
+            darktable_info: dict[str, Any] = {
+                "tool": "darktable",
+                "available": deps.darktable.discover_cli() is not None,
+                "status": "deferred",
+                "version": None,
+            }
+            cloud_compute: dict[str, Any] = {
+                "provider": deps.cloud_compute.name,
+                "mode": deps.cloud_compute.mode.value,
+                "configured": deps.cloud_compute.is_configured,
+                "enabled": deps.cloud_compute.enabled,
+                "status": "deferred" if deps.cloud_compute.is_configured else "unconfigured",
+            }
+        else:
+            async def _bounded_cloud_health() -> dict[str, Any]:
+                try:
+                    return await asyncio.wait_for(deps.cloud_compute.healthcheck(), timeout=2.5)
+                except TimeoutError:
+                    return {
+                        "provider": deps.cloud_compute.name,
+                        "mode": deps.cloud_compute.mode.value,
+                        "configured": deps.cloud_compute.is_configured,
+                        "enabled": deps.cloud_compute.enabled,
+                        "status": "timeout",
+                        "error": "Cloud compute healthcheck timed out",
+                    }
+
+            (
+                photocraft_info,
+                darktable_info,
+                rawpy_info,
+                lightcraft_info,
+                local_compute,
+                cloud_compute,
+            ) = await asyncio.gather(
+                deps.photocraft.doctor(),
+                deps.darktable.doctor(),
+                deps.raw_decoder.doctor(),
+                deps.lightcraft.doctor(),
+                deps.local_compute.healthcheck(),
+                _bounded_cloud_health(),
+            )
         return {
             "status": "ok",
             "version": __version__,

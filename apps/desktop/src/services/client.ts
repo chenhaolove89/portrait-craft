@@ -252,6 +252,10 @@ export interface NativeBackendStatus {
   url?: string;
   session_token?: string | null;
   token_protected?: boolean;
+  sidecar_found?: boolean;
+  last_exit_code?: number | null;
+  log_path?: string | null;
+  last_error?: string | null;
 }
 
 export function getNativeSessionInfo(): { baseUrl: string; port: number; tokenProtected: boolean } {
@@ -338,7 +342,7 @@ export async function waitForNativeBackendReady(options?: {
   const checkStatus = options?.checkStatus ?? getNativeBackendStatus;
   const checkHealth = options?.checkHealth ?? (async () => {
     try {
-      await fetchHealth();
+      await fetchHealth({ fast: true });
       return true;
     } catch {
       return false;
@@ -579,8 +583,8 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
-export function fetchHealth(): Promise<HealthReport> {
-  return requestJson<HealthReport>("/health");
+export function fetchHealth(options?: { fast?: boolean }): Promise<HealthReport> {
+  return requestJson<HealthReport>(options?.fast ? "/health?fast=1" : "/health");
 }
 
 export function fetchPresets(): Promise<PresetConfig[]> {

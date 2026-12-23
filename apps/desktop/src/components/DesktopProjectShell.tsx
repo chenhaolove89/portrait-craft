@@ -96,7 +96,26 @@ interface StartupFlowState {
   endpoint: string | null;
   engineVersion: string | null;
   error: string | null;
+  diagnosticDetail: string | null;
+  logPath: string | null;
   retrying: boolean;
+}
+
+function formatNativeExitReason(status: NativeBackendStatus | null): string {
+  if (status?.sidecar_found === false && status.launch_mode === "none") {
+    return "未找到本地引擎程序 portrait-craft-backend.exe（可能被安全软件隔离或安装不完整），请将安装目录加入白名单或重新安装。";
+  }
+  const code = status?.last_exit_code;
+  if (code === -1073741515 || code === 3221225781) {
+    return "本地引擎因缺少系统运行库无法启动（退出码 0xC0000135），请安装 Microsoft Visual C++ 2015–2022 Redistributable (x64) 后点击重试。";
+  }
+  if (code === -1073741819 || code === 3221225477) {
+    return "本地引擎在初始化原生加速组件时异常退出（退出码 0xC0000005），建议更新显卡驱动或点击重试。";
+  }
+  if (typeof code === "number") {
+    return `本地修图引擎进程启动后异常退出（退出码 ${code}），请查看下方日志摘要或点击「重新启动并连接」重试。`;
+  }
+  return "本地修图引擎进程未能保持运行，可能被安全软件拦截或初始化异常。请点击「重新启动并连接」重试。";
 }
 
 function formatStartupError(err: unknown, isRemote: boolean): string {
@@ -142,6 +161,8 @@ export function DesktopProjectShell({
       endpoint: profile.baseUrl || getApiBaseUrl(),
       engineVersion: null,
       error: null,
+      diagnosticDetail: null,
+      logPath: null,
       retrying: false,
     };
   });
@@ -501,6 +522,8 @@ export function DesktopProjectShell({
         endpoint: initialEndpoint,
         engineVersion: null,
         error: null,
+        diagnosticDetail: null,
+        logPath: null,
         retrying: Boolean(options?.allowRestart),
       });
 
@@ -532,6 +555,7 @@ export function DesktopProjectShell({
               ...prev,
               stage: status?.starting ? "booting" : "connecting",
               endpoint: activeEndpoint,
+              logPath: status?.log_path ?? prev.logPath,
               retrying: false,
             }));
 
@@ -549,6 +573,7 @@ export function DesktopProjectShell({
                       ? "verifying"
                       : "connecting",
                   endpoint: activeEndpoint,
+                  logPath: next.log_path ?? prev.logPath,
                   retrying: false,
                 }));
               },
@@ -557,23 +582,27 @@ export function DesktopProjectShell({
             setEngineStarting(false);
 
             if (!ready) {
+              const latest = (await getNativeBackendStatus()) ?? lastStatus;
+              if (isStale()) return;
               setNativeBackendSettled(true);
               setLoading(false);
               const exitedEarly = Boolean(
-                lastStatus &&
-                  !lastStatus.starting &&
-                  !lastStatus.managed_running &&
-                  !lastStatus.reachable,
+                latest &&
+                  !latest.starting &&
+                  !latest.managed_running &&
+                  !latest.reachable,
               );
               setStartupFlow((prev) => ({
                 ...prev,
                 stage: "failed",
                 failedAtStep: exitedEarly ? 0 : 1,
-                endpoint: activeEndpoint,
+                endpoint: latest?.url || activeEndpoint,
+                diagnosticDetail: latest?.last_error ?? null,
+                logPath: latest?.log_path ?? prev.logPath,
                 retrying: false,
                 error: exitedEarly
-                  ? "本地修图引擎进程未能保持运行，可能被安全软件拦截或初始化异常。请点击「重新启动并连接」重试。"
-                  : "等待本地修图引擎响应超时（90 秒）。首次运行或升级后解压 AI 组件可能较慢，可点击「重新启动并连接」重试。",
+                  ? formatNativeExitReason(latest)
+                  : "等待本地修图引擎响应超时（90 秒）。首次启动解压引擎组件或杀毒软件扫描可能耗时较长，可点击「重新启动并连接」重试。",
               }));
               return;
             }
@@ -583,9 +612,10 @@ export function DesktopProjectShell({
             ...prev,
             stage: "verifying",
             endpoint: activeEndpoint,
+            logPath: status?.log_path ?? prev.logPath,
             retrying: false,
           }));
-          const healthReport = await fetchHealth();
+          const healthReport = await fetchHealth({ fast: true });
           if (isStale()) return;
           engineVersion = healthReport.version ?? null;
           activeEndpoint = getApiBaseUrl();
@@ -596,16 +626,22 @@ export function DesktopProjectShell({
           if (isStale()) return;
           setEngineStarting(false);
           setLoading(false);
+          const latest = (await getNativeBackendStatus().catch(() => null)) ?? status;
+          if (isStale()) return;
           const processMissing = Boolean(
-            status && !status.starting && !status.managed_running && !status.reachable,
+            latest && !latest.starting && !latest.managed_running && !latest.reachable,
           );
           setStartupFlow((prev) => ({
             ...prev,
             stage: "failed",
             failedAtStep: processMissing ? 0 : 2,
-            endpoint: activeEndpoint,
+            endpoint: latest?.url || activeEndpoint,
+            diagnosticDetail: latest?.last_error ?? null,
+            logPath: latest?.log_path ?? prev.logPath,
             retrying: false,
-            error: formatStartupError(err, false),
+            error: processMissing
+              ? formatNativeExitReason(latest)
+              : formatStartupError(err, false),
           }));
           return;
         } finally {
@@ -631,7 +667,7 @@ export function DesktopProjectShell({
           }
           if (isStale()) return;
           try {
-            healthReport = await fetchHealth();
+            healthReport = await fetchHealth({ fast: true });
             break;
           } catch (err) {
             lastErr = err;
@@ -651,6 +687,7 @@ export function DesktopProjectShell({
             stage: "failed",
             failedAtStep: 1,
             endpoint: activeEndpoint,
+            diagnosticDetail: null,
             retrying: false,
             error: formatStartupError(lastErr, isRemote),
           }));
@@ -1283,6 +1320,8 @@ export function DesktopProjectShell({
         engineVersion={startupFlow.engineVersion}
         elapsedSec={startupElapsedSec}
         error={startupFlow.error}
+        diagnosticDetail={startupFlow.diagnosticDetail}
+        logPath={startupFlow.logPath}
         canRestartNative={isTauri() && !startupFlow.isRemote}
         retrying={startupFlow.retrying}
         onRetry={() => void runEngineStartup({ allowRestart: true })}

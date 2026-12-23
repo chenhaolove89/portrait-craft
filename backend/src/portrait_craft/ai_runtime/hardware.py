@@ -416,7 +416,9 @@ def _default_ort_probe() -> tuple[bool, str | None, list[str]]:
     try:
         from portrait_craft.ai_runtime.cuda_loader import preload_nvidia_cuda_runtime
 
-        preload_nvidia_cuda_runtime()
+        # Register already-extracted CUDA caches immediately, but never stall cold server boot
+        # on multi-gigabyte LZMA decompression before Uvicorn opens its HTTP port.
+        preload_nvidia_cuda_runtime(extract_archive=False)
         import onnxruntime as ort  # type: ignore[import-not-found]
 
         return True, getattr(ort, "__version__", None), list(ort.get_available_providers())
