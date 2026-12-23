@@ -10,13 +10,23 @@ on:
         description: "Optional note when running a manual dry-run build"
         required: false
         default: "Manual offline installer verification build"
+      reuse_run_id:
+        description: "Optional workflow run ID to reuse already-built Windows + Android artifacts without rebuilding"
+        required: false
+        default: ""
+      release_tag:
+        description: "Optional existing Git tag (e.g. v0.4.1-beta.5) to publish when using workflow_dispatch"
+        required: false
+        default: ""
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-windows-installer:
     name: Windows Offline Installer (Sidecar + Tauri MSI/NSIS)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -86,85 +96,9 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  build-macos-installer:
-    name: macOS Apple Silicon Offline Installer (CoreML Sidecar + Tauri DMG)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Set up Python 3.12
-        run: uv python install 3.12
-
-      - name: Sync backend dependencies
-        working-directory: backend
-        run: uv sync --frozen
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
-
-      - name: Install desktop frontend dependencies
-        working-directory: apps/desktop
-        run: npm ci
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri
-
-      - name: Set up Go (for embedded Tailscale sidecar)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: native/tsnet-bridge/go.mod
-          cache-dependency-path: native/tsnet-bridge/go.sum
-
-      - name: Build standalone macOS sidecar & Tauri DMG installer
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x ./scripts/build_offline_installer_macos.sh
-          ./scripts/build_offline_installer_macos.sh
-
-      - name: Collect macOS DMG installers
-        shell: bash
-        run: |
-          set -euo pipefail
-          OUT_DIR="release-macos"
-          mkdir -p "$OUT_DIR"
-          BUNDLE_DIR="apps/desktop/src-tauri/target/release/bundle"
-          FOUND=0
-          while IFS= read -r -d '' file; do
-            cp -f "$file" "$OUT_DIR/$(basename "$file")"
-            FOUND=1
-          done < <(find "$BUNDLE_DIR" -type f -name '*.dmg' -print0)
-          if [ "$FOUND" -eq 0 ]; then
-            echo "No .dmg installers found under $BUNDLE_DIR" >&2
-            exit 1
-          fi
-          ls -lh "$OUT_DIR"
-
-      - name: Upload macOS installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: portrait-craft-macos-installers
-          path: release-macos/*.dmg
-          retention-days: 14
-          if-no-files-found: error
-
   build-android-apk:
     name: Android Signed APK (Tauri 2 + iroh P2P arm64-v8a)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -348,26 +282,36 @@ jobs:
 
   publish-release:
     name: Assemble SHA256SUMS & Publish Release
-    needs: [build-windows-installer, build-macos-installer, build-android-apk]
+    needs: [build-windows-installer, build-android-apk]
+    if: ${{ always() && (needs.build-windows-installer.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != '')) && (needs.build-android-apk.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != '')) }}
     runs-on: ubuntu-latest
     steps:
       - name: Download Windows installers
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: portrait-craft-windows-installers
           path: release-artifacts
 
-      - name: Download macOS installers
-        uses: actions/download-artifact@v4
-        with:
-          name: portrait-craft-macos-installers
-          path: release-artifacts
-
       - name: Download Android APK
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: portrait-craft-android-apk
           path: release-artifacts
+
+      - name: Download prebuilt Windows & Android artifacts from existing run
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" -n portrait-craft-windows-installers -D release-artifacts
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" -n portrait-craft-android-apk -D release-artifacts
+          ls -lh release-artifacts
 
       - name: Generate unified SHA256SUMS.txt
         shell: bash
@@ -375,7 +319,7 @@ jobs:
           set -euo pipefail
           cd release-artifacts
           shopt -s nullglob
-          FILES=(*.msi *.exe *.dmg *.apk)
+          FILES=(*.msi *.exe *.apk)
           if [ "${#FILES[@]}" -eq 0 ]; then
             echo "No release artifacts collected!" >&2
             exit 1
@@ -392,15 +336,16 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ !contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(inputs.release_tag != '' && inputs.release_tag || github.ref_name, '-') }}
+          make_latest: ${{ !contains(inputs.release_tag != '' && inputs.release_tag || github.ref_name, '-') }}
           files: |
             release-artifacts/*.msi
             release-artifacts/*.exe
-            release-artifacts/*.dmg
             release-artifacts/*.apk
             release-artifacts/SHA256SUMS.txt
