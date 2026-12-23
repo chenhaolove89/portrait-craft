@@ -321,6 +321,8 @@ class WorkingImage:
     def __post_init__(self) -> None:
         if self.rgb.ndim != 3 or self.rgb.shape[2] != 3 or self.rgb.dtype != np.float32:
             raise ValueError("WorkingImage requires an H x W x 3 float32 RGB array.")
+        if not np.all(np.isfinite(self.rgb)):
+            np.nan_to_num(self.rgb, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
         np.clip(self.rgb, 0, 1, out=self.rgb)
 
     @property

@@ -24,6 +24,10 @@ class ModelOomError(RuntimeError):
     """Raised when session creation or inference exhausts device or host memory."""
 
 
+class NonFiniteOutputError(ValueError):
+    """Raised when an ONNX provider emits NaN or Inf tensors (e.g. Windows GPU FP16 overflow)."""
+
+
 def is_oom_error(exc: BaseException) -> bool:
     """Detect CUDA / DirectML / host memory allocation errors across runtimes."""
     if isinstance(exc, (MemoryError, ModelOomError)):
@@ -286,6 +290,7 @@ class ModelPool:
         self._last_fallback_reason: str | None = None
         self._model_locks: dict[str, threading.Lock] = {}
         self._lama_dml_fallbacks: set[tuple[Path, str]] = set()
+        self._nonfinite_gpu_fallbacks: set[tuple[Path, str, str]] = set()
 
     def _pin_session(self, loaded: LoadedSession) -> None:
         with self._lock:
@@ -538,7 +543,11 @@ class ModelPool:
             existing = self._sessions.get(spec.id)
             if existing is not None:
                 same_path = existing.model_path == model_path
-                same_provider = force_provider is None or existing.provider == force_provider
+                same_provider = (
+                    existing.provider == force_provider
+                    if force_provider is not None
+                    else (not requested or existing.provider in requested)
+                )
                 if same_path and same_provider:
                     existing.last_used_at = now
                     existing.use_count += 1
@@ -621,7 +630,10 @@ class ModelPool:
             provider_chain = providers
             with self._lock:
                 if weight_key in self._lama_dml_fallbacks:
-                    provider_chain = tuple(p for p in providers if p != "DmlExecutionProvider")
+                    provider_chain = tuple(p for p in provider_chain if p != "DmlExecutionProvider")
+                provider_chain = tuple(
+                    p for p in provider_chain if (model_path, spec.sha256, p) not in self._nonfinite_gpu_fallbacks
+                )
             provider_attempts: list[Sequence[str]] = [provider_chain] if provider_chain else []
             if (
                 "CPUExecutionProvider" not in provider_chain
@@ -630,6 +642,7 @@ class ModelPool:
                 provider_attempts.append(("CPUExecutionProvider",))
 
             lama_dml_failure = False
+            nonfinite_gpu_providers: set[str] = set()
             for attempt_providers in provider_attempts:
                 force_cpu = list(attempt_providers) == ["CPUExecutionProvider"]
                 needs_dml_lock = "DmlExecutionProvider" in attempt_providers
@@ -684,6 +697,10 @@ class ModelPool:
                         if lama_dml_failure and loaded.provider == "CPUExecutionProvider":
                             with self._lock:
                                 self._lama_dml_fallbacks.add(weight_key)
+                        if nonfinite_gpu_providers and loaded.provider == "CPUExecutionProvider":
+                            with self._lock:
+                                for bad_provider in nonfinite_gpu_providers:
+                                    self._nonfinite_gpu_fallbacks.add((model_path, spec.sha256, bad_provider))
                         return PoolExecutionResult(
                             value=value,
                             model_id=spec.id,
@@ -702,6 +719,14 @@ class ModelPool:
                             continue
                         with self._lock:
                             self._last_fallback_reason = f"Inference error on {spec.id}: {exc}"
+                        if (
+                            isinstance(exc, NonFiniteOutputError)
+                            and loaded is not None
+                            and loaded.provider != "CPUExecutionProvider"
+                        ):
+                            nonfinite_gpu_providers.add(loaded.provider)
+                            with self._lock:
+                                self.unload(spec.id)
                         # The fixed-shape LaMa graph can fail with E_INVALIDARG on DirectML.
                         # ORT can also fail while decoding that driver's localized error message.
                         if (

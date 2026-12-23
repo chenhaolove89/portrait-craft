@@ -2124,6 +2124,7 @@ def create_app(
             media_type=media_type,
             headers={
                 "Cache-Control": "private, max-age=300, immutable",
+                "Vary": "Origin",
                 "X-Content-Type-Options": "nosniff",
             },
         )
@@ -2879,9 +2880,17 @@ def create_app(
                     subsampling=0 if high_res_view else 2,
                     icc_profile=SRGB_ICC,
                 )
-                return Response(buffer.getvalue(), media_type="image/jpeg")
+                return Response(
+                    buffer.getvalue(),
+                    media_type="image/jpeg",
+                    headers={"Vary": "Origin"},
+                )
             media_type, _ = mimetypes.guess_type(str(resolved))
-            return FileResponse(path=Path(resolved), media_type=media_type or "application/octet-stream")
+            return FileResponse(
+                path=Path(resolved),
+                media_type=media_type or "application/octet-stream",
+                headers={"Vary": "Origin"},
+            )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -2955,6 +2964,7 @@ def create_app(
                 media_type=media,
                 headers={
                     "Cache-Control": "private, max-age=300",
+                    "Vary": "Origin",
                     "X-Content-Type-Options": "nosniff",
                 },
             )

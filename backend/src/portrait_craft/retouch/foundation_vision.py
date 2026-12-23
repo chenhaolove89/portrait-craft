@@ -606,6 +606,7 @@ class BuiltinMicroModelSuite:
         self._strict_commercial_provenance = strict_commercial_provenance
         self._sessions: dict[str, Any] = {}
         self._session_uses_dml: dict[str, bool] = {}
+        self._cpu_fallback_models: set[str] = set()
         self._model_locks: dict[str, threading.Lock] = {}
         self._failed: set[str] = set()
         self._meta_lock = threading.Lock()
@@ -662,7 +663,7 @@ class BuiltinMicroModelSuite:
                 import onnxruntime as ort
 
                 avail = list(ort.get_available_providers())
-                if self._prefer_cpu:
+                if self._prefer_cpu or filename in self._cpu_fallback_models:
                     provs: list[Any] = ["CPUExecutionProvider"]
                     uses_dml = False
                 else:
@@ -713,13 +714,66 @@ class BuiltinMicroModelSuite:
                 self._failed.add(filename)
                 return None
 
+    def _force_cpu_session(self, filename: str) -> Any | None:
+        """Replace a GPU micro-model session with CPUExecutionProvider after a non-finite output."""
+        model_lock = self._lock_for(filename)
+        with model_lock:
+            self._cpu_fallback_models.add(filename)
+            existing = self._sessions.get(filename)
+            if existing is not None:
+                provs = list(existing.get_providers()) if hasattr(existing, "get_providers") else []
+                if provs and provs[0] == "CPUExecutionProvider":
+                    return existing
+                self._sessions.pop(filename, None)
+                self._session_uses_dml.pop(filename, None)
+                close_fn = getattr(existing, "close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn()
+            path = self.resolve_path(filename)
+            if not path.is_file():
+                return None
+            try:
+                import onnxruntime as ort
+
+                opts = ort.SessionOptions()
+                opts.log_severity_level = 3
+                opts.enable_mem_pattern = False
+                opts.enable_cpu_mem_arena = False
+                sess = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+                self._session_uses_dml[filename] = False
+                self._sessions[filename] = sess
+                return sess
+            except Exception:
+                self._failed.add(filename)
+                return None
+
+    @staticmethod
+    def _outputs_are_finite(outs: list[Any]) -> bool:
+        for out in outs:
+            arr = np.asarray(out)
+            if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+                return False
+        return True
+
     def _run_session(self, filename: str, sess: Any, feeds: dict[str, Any]) -> list[Any]:
         # CUDAExecutionProvider & CPUExecutionProvider C++ sessions are thread-safe for concurrent Run().
         # DirectML ORT_SEQUENTIAL requires per-session serialization.
         if self._session_uses_dml.get(filename, False):
             with self._lock_for(filename):
-                return list(sess.run(None, feeds))
-        return list(sess.run(None, feeds))
+                outs = list(sess.run(None, feeds))
+        else:
+            outs = list(sess.run(None, feeds))
+        if self._outputs_are_finite(outs):
+            return outs
+        provs = list(sess.get_providers()) if hasattr(sess, "get_providers") else []
+        if provs and provs[0] != "CPUExecutionProvider":
+            cpu_sess = self._force_cpu_session(filename)
+            if cpu_sess is not None:
+                cpu_outs = list(cpu_sess.run(None, feeds))
+                if self._outputs_are_finite(cpu_outs):
+                    return cpu_outs
+        raise ValueError(f"Non-finite output tensor from built-in ONNX micro-model '{filename}'")
 
     def active_providers(self) -> dict[str, str]:
         out: dict[str, str] = {}

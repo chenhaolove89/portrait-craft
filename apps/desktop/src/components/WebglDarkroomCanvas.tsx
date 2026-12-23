@@ -41,6 +41,7 @@ export function WebglDarkroomCanvas({
   const [readyBeforeSrc, setReadyBeforeSrc] = useState<string | null>(null);
   const [readyMaskSrc, setReadyMaskSrc] = useState<string | null>(null);
   const [readyLocalMaskSrc, setReadyLocalMaskSrc] = useState<string | null>(null);
+  const [drawnKey, setDrawnKey] = useState<string | null>(null);
   const uv0 = uvRect?.[0] ?? 0;
   const uv1 = uvRect?.[1] ?? 0;
   const uv2 = uvRect?.[2] ?? 1;
@@ -58,6 +59,7 @@ export function WebglDarkroomCanvas({
       const renderer = createWebglDarkroomRenderer(canvas);
       if (!renderer) {
         setSupported(false);
+        setDrawnKey(null);
         return false;
       }
       rendererRef.current = renderer;
@@ -71,6 +73,7 @@ export function WebglDarkroomCanvas({
       event.preventDefault();
       rendererRef.current = null;
       setContextLost(true);
+      setDrawnKey(null);
       setReadySrc(null);
       setReadyBeforeSrc(null);
       setReadyMaskSrc(null);
@@ -98,6 +101,7 @@ export function WebglDarkroomCanvas({
   useEffect(() => {
     if (!glReady || !baseSrc) {
       setReadySrc(null);
+      setDrawnKey(null);
       return;
     }
     let cancelled = false;
@@ -108,12 +112,21 @@ export function WebglDarkroomCanvas({
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
       if (w > 0 && h > 0) {
-        rendererRef.current.uploadBaseImage(img, w, h);
+        const uploaded = rendererRef.current.uploadBaseImage(img, w, h);
+        if (uploaded === false) {
+          setReadySrc(null);
+          setDrawnKey(null);
+          setSupported(false);
+          return;
+        }
         setReadySrc(baseSrc);
       }
     };
     img.onerror = () => {
-      if (!cancelled) setReadySrc(null);
+      if (!cancelled) {
+        setReadySrc(null);
+        setDrawnKey(null);
+      }
     };
     img.src = baseSrc;
     return () => {
@@ -231,10 +244,11 @@ export function WebglDarkroomCanvas({
   const wasActiveRef = useRef(false);
   const lastDrawnKeyRef = useRef<string | null>(null);
   const activeKey = active ? `${contextGeneration}:${readySrc ?? ""}` : null;
+  const visible = Boolean(active && activeKey !== null && drawnKey === activeKey);
 
   useEffect(() => {
-    onActiveChange?.(active);
-  }, [active, onActiveChange]);
+    onActiveChange?.(visible);
+  }, [visible, onActiveChange]);
 
   useEffect(() => () => {
     onActiveChange?.(false);
@@ -243,16 +257,25 @@ export function WebglDarkroomCanvas({
   useEffect(() => {
     if (!active || !delta || !rendererRef.current) {
       wasActiveRef.current = false;
+      setDrawnKey(null);
       return;
     }
     let rafId = 0;
     const draw = () => {
-      rendererRef.current?.render(
+      const ok = rendererRef.current?.render(
         delta,
         [uv0, uv1, uv2, uv3],
         refW && refH ? [refW, refH] : undefined,
       );
+      if (ok === false) {
+        wasActiveRef.current = false;
+        lastDrawnKeyRef.current = null;
+        setDrawnKey(null);
+        setSupported(false);
+        return;
+      }
       lastDrawnKeyRef.current = activeKey;
+      setDrawnKey(activeKey);
     };
     const needsSyncDraw = !wasActiveRef.current || lastDrawnKeyRef.current !== activeKey;
     wasActiveRef.current = true;
@@ -288,10 +311,10 @@ export function WebglDarkroomCanvas({
       ref={canvasRef}
       className={className}
       aria-hidden="true"
-      data-webgl-darkroom={active ? "active" : "idle"}
+      data-webgl-darkroom={visible ? "active" : "idle"}
       style={{
         ...style,
-        opacity: active ? 1 : 0,
+        opacity: visible ? 1 : 0,
       }}
     />
   );

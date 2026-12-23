@@ -337,4 +337,187 @@ describe("Route C — WebGL2 60fps darkroom preview & ID photo print suite", () 
       export_format: "jpg",
     });
   });
+
+  it("hardens WebGL2 renderer with preserveDrawingBuffer, D3D11 safePow/NaN guards, and gl.getError fallback", async () => {
+    const { CenterViewport } = await import("../components/CenterViewport");
+    let capturedCtxOpts: Record<string, unknown> | undefined;
+    let capturedFragSource = "";
+    let injectedError = 0;
+
+    const fakeGl = {
+      VERTEX_SHADER: 35633,
+      FRAGMENT_SHADER: 35632,
+      COMPILE_STATUS: 35713,
+      LINK_STATUS: 35714,
+      ARRAY_BUFFER: 34962,
+      STATIC_DRAW: 35044,
+      FLOAT: 5126,
+      TEXTURE_2D: 3553,
+      TEXTURE_3D: 32879,
+      TEXTURE_MIN_FILTER: 10241,
+      TEXTURE_MAG_FILTER: 10240,
+      TEXTURE_WRAP_S: 10242,
+      TEXTURE_WRAP_T: 10243,
+      TEXTURE_WRAP_R: 32882,
+      LINEAR: 9729,
+      NEAREST: 9728,
+      CLAMP_TO_EDGE: 33071,
+      RGBA: 6408,
+      UNSIGNED_BYTE: 5121,
+      TEXTURE0: 33984,
+      TEXTURE1: 33985,
+      TEXTURE2: 33986,
+      TEXTURE3: 33987,
+      TEXTURE4: 33988,
+      TEXTURE5: 33989,
+      TEXTURE6: 33990,
+      UNPACK_FLIP_Y_WEBGL: 37440,
+      UNPACK_ALIGNMENT: 3317,
+      TRIANGLE_STRIP: 5,
+      NO_ERROR: 0,
+      createShader: vi.fn((type: number) => ({ type })),
+      shaderSource: vi.fn((shader: { type: number }, src: string) => {
+        if (shader.type === 35632) capturedFragSource = src;
+      }),
+      compileShader: vi.fn(),
+      getShaderParameter: vi.fn(() => true),
+      deleteShader: vi.fn(),
+      createProgram: vi.fn(() => ({})),
+      attachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: vi.fn(() => true),
+      deleteProgram: vi.fn(),
+      createVertexArray: vi.fn(() => ({})),
+      bindVertexArray: vi.fn(),
+      deleteVertexArray: vi.fn(),
+      createBuffer: vi.fn(() => ({})),
+      bindBuffer: vi.fn(),
+      bufferData: vi.fn(),
+      deleteBuffer: vi.fn(),
+      getAttribLocation: vi.fn(() => 0),
+      enableVertexAttribArray: vi.fn(),
+      vertexAttribPointer: vi.fn(),
+      createTexture: vi.fn(() => ({})),
+      bindTexture: vi.fn(),
+      deleteTexture: vi.fn(),
+      activeTexture: vi.fn(),
+      texParameteri: vi.fn(),
+      texImage2D: vi.fn(),
+      texImage3D: vi.fn(),
+      pixelStorei: vi.fn(),
+      getUniformLocation: vi.fn(() => ({})),
+      viewport: vi.fn(),
+      useProgram: vi.fn(),
+      uniform1i: vi.fn(),
+      uniform1f: vi.fn(),
+      uniform2f: vi.fn(),
+      uniform3f: vi.fn(),
+      uniform4f: vi.fn(),
+      uniform3fv: vi.fn(),
+      uniform4fv: vi.fn(),
+      uniformMatrix3fv: vi.fn(),
+      drawArrays: vi.fn(),
+      isContextLost: vi.fn(() => false),
+      getError: vi.fn(() => {
+        const err = injectedError;
+        injectedError = 0;
+        return err;
+      }),
+    };
+
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn((_kind: string, opts?: Record<string, unknown>) => {
+        capturedCtxOpts = opts;
+        return fakeGl;
+      }),
+    } as unknown as HTMLCanvasElement;
+
+    const renderer = createWebglDarkroomRenderer(fakeCanvas);
+    expect(renderer).not.toBeNull();
+    expect(capturedCtxOpts?.preserveDrawingBuffer).toBe(true);
+    expect(capturedFragSource).toContain("safePow3");
+    expect(capturedFragSource).toContain("isnan(rgb.r)");
+
+    const base = makeBaseRecipe();
+    const edited = {
+      ...base,
+      adjustments: {
+        ...base.adjustments,
+        color: { ...base.adjustments.color, exposure: base.adjustments.color.exposure + 0.4 },
+      },
+    };
+    const delta = computeDarkroomGpuDelta(edited, base)!;
+    expect(renderer!.uploadBaseImage({} as TexImageSource, 640, 480)).toBe(true);
+    expect(renderer!.render(delta)).toBe(true);
+
+    // Simulate a WebGL driver error during drawArrays (e.g. D3D11 INVALID_OPERATION = 0x0502)
+    fakeGl.drawArrays.mockImplementationOnce(() => {
+      injectedError = 0x0502;
+    });
+    expect(renderer!.render(delta)).toBe(false);
+    renderer!.dispose();
+
+    // Base preview <img> in CenterViewport must use crossOrigin="anonymous" to match WebglDarkroomCanvas
+    const viewportHtml = renderToStaticMarkup(
+      <CenterViewport
+        sourcePath="D:\\photos\\portrait.jpg"
+        fitPreview={{
+          before: "http://127.0.0.1:8765/api/preview/frame/before1",
+          after: "http://127.0.0.1:8765/api/preview/frame/after1",
+          faces: 1,
+          bodies: 1,
+          body_face_indices: [0],
+          clothing_coverage: 0.25,
+          clothing_mask: null,
+          source_size: [800, 1200],
+          framed_size: [800, 1200],
+          histogram: [],
+          face_regions: [],
+        }}
+        editPreview={null}
+        renderedFraming={base.adjustments.framing}
+        recipe={edited}
+        renderedRecipe={base}
+        previewError="Backend failed"
+        previewBusy={false}
+        previewCurrent={false}
+        previewReady={false}
+        livePreview={true}
+        onLivePreview={vi.fn()}
+        onPreview={vi.fn()}
+        holdingBefore={false}
+        onHoldingBefore={vi.fn()}
+        panKeyActive={false}
+        zoomMode="fit"
+        onZoomMode={vi.fn()}
+        onRequestRoi={vi.fn()}
+        onDropFiles={vi.fn()}
+        showClothingMask={false}
+        repairEditor={{
+          tool: null,
+          brush: { mode: "paint", size: 0.04, feather: 0.5, flow: 1 },
+          cloneSource: null,
+          showMask: false,
+        }}
+        onRepairStroke={vi.fn()}
+        onPickCloneSource={vi.fn()}
+        localEditorState={{
+          layerId: null,
+          toolActive: false,
+          showMask: false,
+          brushRefine: false,
+          colorRangePicker: false,
+          brush: { mode: "paint", size: 0.08, feather: 0.6, flow: 1 },
+        }}
+        onLocalStroke={vi.fn()}
+        selectedFace={null}
+        onSelectFace={vi.fn()}
+      />,
+    );
+    expect(viewportHtml).toContain('class="viewer-photo viewer-base-photo"');
+    expect(viewportHtml).toContain('crossorigin="anonymous"');
+    expect(viewportHtml).toContain('data-webgl-darkroom="idle"');
+  });
 });

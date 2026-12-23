@@ -839,7 +839,11 @@ export function CenterViewport({
   const desiredGpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {
-        disabled: hasStagedPreview || cropActive || (freqSepState?.soloView ?? "composite") !== "composite",
+        disabled:
+          hasStagedPreview ||
+          cropActive ||
+          Boolean(previewError) ||
+          (freqSepState?.soloView ?? "composite") !== "composite",
         hasSemanticMask: Boolean(semanticMaskSrc) || canRequestSemanticMask,
         hasLocalMask: Boolean(activeLocalMaskSrc),
         hasBeforeImage: Boolean(baseBeforeSrc),
@@ -861,6 +865,7 @@ export function CenterViewport({
       cropActive,
       freqSepState?.soloView,
       hasStagedPreview,
+      previewError,
       recipe,
       renderedRecipe,
       semanticMaskSrc,
@@ -1286,6 +1291,7 @@ export function CenterViewport({
             src={baseSrc}
             alt={kind === "before" ? "原图预览" : "精修效果预览"}
             className="viewer-photo viewer-base-photo"
+            crossOrigin="anonymous"
             draggable={false}
           />
         )}
@@ -1310,6 +1316,7 @@ export function CenterViewport({
               alt={kind === "before" ? "原图 1:1 高清区域" : "精修 1:1 高清区域"}
               className="viewer-roi-layer"
               style={roiOverlayStyle}
+              crossOrigin="anonymous"
               draggable={false}
             />
             {kind === "after" && (

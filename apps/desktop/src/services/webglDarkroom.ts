@@ -175,7 +175,7 @@ export interface DarkroomGpuDelta {
 
 export interface WebglDarkroomRenderer {
   readonly supported: boolean;
-  uploadBaseImage(source: TexImageSource, width: number, height: number): void;
+  uploadBaseImage(source: TexImageSource, width: number, height: number): boolean | void;
   uploadBeforeImage(source: TexImageSource | null): void;
   uploadSemanticMask(source: TexImageSource | null): void;
   uploadLocalMask(source: TexImageSource | null): void;
@@ -185,7 +185,7 @@ export interface WebglDarkroomRenderer {
     delta: DarkroomGpuDelta,
     uvRect?: [number, number, number, number],
     refSize?: [number, number],
-  ): void;
+  ): boolean | void;
   dispose(): void;
 }
 
@@ -1652,13 +1652,21 @@ float vignetteWeight(vec2 fullUv, float midpoint, float feather) {
   return smoothstep(rMid - soft * 0.5, rMid + soft * 0.5, dist);
 }
 
+float safePow(float x, float e) {
+  return (x <= 0.0) ? 0.0 : pow(x, e);
+}
+
+vec3 safePow3(vec3 v, float e) {
+  return vec3(safePow(v.r, e), safePow(v.g, e), safePow(v.b, e));
+}
+
 vec3 invertVignette(vec3 rgb, vec2 fullUv, vec3 vig) {
   if (abs(vig.x) < 1e-4) return rgb;
   float w = vignetteWeight(fullUv, vig.y, vig.z);
   if (vig.x < 0.0) {
     float gain = max(0.05, pow(2.0, vig.x * 2.4 * w));
-    vec3 lin = pow(clamp(rgb, 0.0, 1.0), vec3(2.2)) / gain;
-    return pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
+    vec3 lin = safePow3(clamp(rgb, 0.0, 1.0), 2.2) / gain;
+    return safePow3(clamp(lin, 0.0, 1.0), 1.0 / 2.2);
   }
   float lift = min(0.92, vig.x * 0.65 * w);
   return clamp((rgb - lift) / max(0.08, 1.0 - lift), 0.0, 1.0);
@@ -1669,8 +1677,8 @@ vec3 applyVignette(vec3 rgb, vec2 fullUv, vec3 vig) {
   float w = vignetteWeight(fullUv, vig.y, vig.z);
   if (vig.x < 0.0) {
     float gain = pow(2.0, vig.x * 2.4 * w);
-    vec3 lin = pow(clamp(rgb, 0.0, 1.0), vec3(2.2)) * gain;
-    return pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
+    vec3 lin = safePow3(clamp(rgb, 0.0, 1.0), 2.2) * gain;
+    return safePow3(clamp(lin, 0.0, 1.0), 1.0 / 2.2);
   }
   float lift = vig.x * 0.65 * w;
   return clamp(rgb + (1.0 - rgb) * lift, 0.0, 1.0);
@@ -1908,7 +1916,7 @@ vec3 applyCameraCalibrationGpu(vec3 rgb) {
   );
   if (abs(u_calibDefringe.x) > 1e-4) {
     float luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
-    float wShadow = pow(1.0 - smoothstep(0.0, 0.42, luma), 1.5) * smoothstep(0.0, 0.025, luma);
+    float wShadow = safePow(1.0 - smoothstep(0.0, 0.42, luma), 1.5) * smoothstep(0.0, 0.025, luma);
     float shift = u_calibDefringe.x * 0.065 * wShadow;
     lin = clamp(lin + vec3(shift * 0.55, -shift * 0.85, shift * 0.55), 0.0, 1.0);
   }
@@ -2095,7 +2103,7 @@ vec3 applyBackgroundBlurGpu(vec3 rgb, vec2 uv, vec2 fullUv, float dBlur) {
       vec2 sFullUv = u_uvRect.xy + sUv * u_uvRect.zw;
       float sBg = clamp(1.0 - texture(u_maskTex, sFullUv).r, 0.03, 1.0);
       vec3 sRgb = texture(u_baseTex, sUv).rgb;
-      vec3 sLin = pow(clamp(sRgb, 0.0, 1.0), vec3(2.2));
+      vec3 sLin = safePow3(clamp(sRgb, 0.0, 1.0), 2.2);
       float spec = 1.0 + 0.28 * dBlur * smoothstep(0.62, 0.96, dot(sLin, vec3(0.2126, 0.7152, 0.0722)));
       float w = discW * sBg * spec;
       accLin += sLin * w;
@@ -2103,12 +2111,13 @@ vec3 applyBackgroundBlurGpu(vec3 rgb, vec2 uv, vec2 fullUv, float dBlur) {
     }
   }
   if (accW <= 1e-5) return rgb;
-  vec3 blurred = pow(clamp(accLin / accW, 0.0, 1.0), vec3(1.0 / 2.2));
+  vec3 blurred = safePow3(clamp(accLin / accW, 0.0, 1.0), 1.0 / 2.2);
   return mix(rgb, blurred, bgW);
 }
 
 void main() {
-  vec3 rgb = texture(u_baseTex, v_uv).rgb;
+  vec3 baseRgb = texture(u_baseTex, v_uv).rgb;
+  vec3 rgb = baseRgb;
   vec2 fullUv = u_uvRect.xy + v_uv * u_uvRect.zw;
 
   if (u_retouchParams.w > 0.5) {
@@ -2224,7 +2233,14 @@ void main() {
     rgb = applyVignette(rgb, fullUv, u_newVig);
   }
 
-  fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+  vec3 safeBase = clamp(baseRgb, 0.0, 1.0);
+  vec3 safeOut = clamp(rgb, 0.0, 1.0);
+  rgb = vec3(
+    (isnan(rgb.r) || isinf(rgb.r)) ? safeBase.r : safeOut.r,
+    (isnan(rgb.g) || isinf(rgb.g)) ? safeBase.g : safeOut.g,
+    (isnan(rgb.b) || isinf(rgb.b)) ? safeBase.b : safeOut.b
+  );
+  fragColor = vec4(rgb, 1.0);
 }
 `;
 
@@ -2249,7 +2265,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       depth: false,
       stencil: false,
       premultipliedAlpha: false,
-      preserveDrawingBuffer: false,
+      preserveDrawingBuffer: true,
     });
   } catch {
     return null;
@@ -2410,20 +2426,42 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
 
   let disposed = false;
   let hasBase = false;
+  const drainGlErrors = () => {
+    if (!gl || typeof gl.getError !== "function") return;
+    for (let i = 0; i < 8; i += 1) {
+      if (gl.getError() === gl.NO_ERROR) break;
+    }
+  };
+  const checkGlHealthy = () => {
+    if (!gl || gl.isContextLost()) return false;
+    if (typeof gl.getError !== "function") return true;
+    return gl.getError() === gl.NO_ERROR;
+  };
 
   return {
     supported: true,
-    uploadBaseImage(source: TexImageSource, width: number, height: number) {
-      if (disposed || !gl || gl.isContextLost()) return;
+    uploadBaseImage(source: TexImageSource, width: number, height: number): boolean {
+      if (disposed || !gl || gl.isContextLost()) return false;
+      drainGlErrors();
       if (width > 0 && height > 0) {
         if (canvas.width !== width) canvas.width = width;
         if (canvas.height !== height) canvas.height = height;
       }
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, baseTex);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, baseTex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      } catch {
+        hasBase = false;
+        return false;
+      }
+      if (!checkGlHealthy()) {
+        hasBase = false;
+        return false;
+      }
       hasBase = true;
+      return true;
     },
     uploadBeforeImage(source: TexImageSource | null) {
       if (disposed || !gl || gl.isContextLost()) return;
@@ -2484,8 +2522,9 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       delta: DarkroomGpuDelta,
       uvRect: [number, number, number, number] = [0, 0, 1, 1],
       refSize?: [number, number],
-    ) {
-      if (disposed || !gl || !hasBase || gl.isContextLost()) return;
+    ): boolean {
+      if (disposed || !gl || !hasBase || gl.isContextLost()) return false;
+      drainGlErrors();
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.useProgram(program);
 
@@ -2661,6 +2700,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.bindVertexArray(vao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.bindVertexArray(null);
+      return checkGlHealthy();
     },
     dispose() {
       if (disposed || !gl) return;

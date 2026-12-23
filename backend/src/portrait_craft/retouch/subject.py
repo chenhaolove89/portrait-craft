@@ -53,11 +53,12 @@ class MediaPipeSubjectMasker:
             predicted = self._vision_suite.predict_matte(image, source_sha256=source_sha256)
             if predicted is not None:
                 alpha, model_id = predicted
-                self._last_backend = model_id
-                return alpha
+                if alpha.shape == image.shape[:2] and np.all(np.isfinite(alpha)):
+                    self._last_backend = model_id
+                    return alpha
 
         onnx_matte = self._onnx_matting.matte(image)
-        if onnx_matte is not None:
+        if onnx_matte is not None and onnx_matte.shape == image.shape[:2] and np.all(np.isfinite(onnx_matte)):
             self._last_backend = "onnx-matting-hook"
             return onnx_matte
 
@@ -80,10 +81,13 @@ class MediaPipeSubjectMasker:
 
         # Tighten MediaPipe's soft 256px probability tail and snap with a scale-aware guided radius
         # so background walls outside shoulders and arms never inherit bright foreground halo weights.
-        alpha = smoothstep(confidence.astype(np.float32), 0.36, 0.78)
+        conf_f = np.nan_to_num(confidence.astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+        alpha = smoothstep(conf_f, 0.36, 0.78)
         guide = cv2.cvtColor(thumbnail, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
         gf_radius = max(6, round(min(size) / 48))
         refined = cv2.ximgproc.guidedFilter(guide, alpha, gf_radius, 0.001)
+        if not np.all(np.isfinite(refined)):
+            refined = np.nan_to_num(refined, nan=0.0, posinf=1.0, neginf=0.0)
         refined = np.clip((refined - 0.06) / 0.90, 0.0, 1.0).astype(np.float32)
         return cv2.resize(refined, (width, height), interpolation=cv2.INTER_LINEAR).astype(np.float32)
 
