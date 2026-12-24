@@ -174,6 +174,17 @@ def apply_vivid_face_light(
     affected = (alpha > 0) | (tint > 0)
     result = image.copy()
     result[affected] = lab_to_rgb(lab)[affected]
+    if strengths.dodge_burn > 0 and np.any(skin_mask):
+        from portrait_craft.retouch.lighting import apply_facial_dodge_burn_3d
+
+        sculpted_f = apply_facial_dodge_burn_3d(
+            result.astype(np.float32) * (1.0 / 255.0),
+            landmarks,
+            skin_mask,
+            strengths.dodge_burn * 0.70,
+        )
+        changed = skin_mask > 0
+        result[changed] = np.rint(np.clip(sculpted_f[changed] * 255.0, 0.0, 255.0)).astype(np.uint8)
     return result
 
 

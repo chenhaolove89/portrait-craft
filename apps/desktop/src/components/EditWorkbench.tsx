@@ -739,6 +739,11 @@ export function EditWorkbench({
                   recipe={recipe}
                   presetDefaults={effectivePresetDefaults}
                   scope={scope}
+                  scopeDisabled={
+                    scope === "clothing" &&
+                    previewReady &&
+                    (!clothingMaskAvailable || (clothingCoverage !== null && clothingCoverage < 0.001))
+                  }
                   histogram={histogram}
                   previewReady={previewReady}
                   wbEyedropperActive={wbEyedropperActive}
@@ -777,40 +782,59 @@ export function EditWorkbench({
                       />
                     ))}
                   </div>
-                  <OpticalSlider
-                    label="色相 (°)"
-                    min={-45}
-                    max={45}
-                    step={1}
-                    scale={1}
-                    defaultValue={defaultBand.hue}
-                    value={band.hue}
-                    onChange={(value) => updateBand("hue", value)}
-                  />
-                  <OpticalSlider
-                    label="饱和度"
-                    min={-1}
-                    max={1}
-                    defaultValue={defaultBand.saturation}
-                    value={band.saturation}
-                    onChange={(value) => updateBand("saturation", value)}
-                  />
-                  <OpticalSlider
-                    label="明度"
-                    min={-1}
-                    max={1}
-                    defaultValue={defaultBand.lightness}
-                    value={band.lightness}
-                    onChange={(value) => updateBand("lightness", value)}
-                  />
-                  <OpticalSlider
-                    label="饱和度上限"
-                    min={0}
-                    max={1}
-                    defaultValue={defaultBand.saturation_limit}
-                    value={band.saturation_limit}
-                    onChange={(value) => updateBand("saturation_limit", value)}
-                  />
+                  {(() => {
+                    const hslDisabled =
+                      scope === "clothing" &&
+                      previewReady &&
+                      (!clothingMaskAvailable || (clothingCoverage !== null && clothingCoverage < 0.001));
+                    const hslCap = hslDisabled ? "未检出衣物" : undefined;
+                    return (
+                      <>
+                        <OpticalSlider
+                          label="色相 (°)"
+                          min={-45}
+                          max={45}
+                          step={1}
+                          scale={1}
+                          disabled={hslDisabled}
+                          capLabel={hslCap}
+                          defaultValue={defaultBand.hue}
+                          value={band.hue}
+                          onChange={(value) => updateBand("hue", value)}
+                        />
+                        <OpticalSlider
+                          label="饱和度"
+                          min={-1}
+                          max={1}
+                          disabled={hslDisabled}
+                          capLabel={hslCap}
+                          defaultValue={defaultBand.saturation}
+                          value={band.saturation}
+                          onChange={(value) => updateBand("saturation", value)}
+                        />
+                        <OpticalSlider
+                          label="明度"
+                          min={-1}
+                          max={1}
+                          disabled={hslDisabled}
+                          capLabel={hslCap}
+                          defaultValue={defaultBand.lightness}
+                          value={band.lightness}
+                          onChange={(value) => updateBand("lightness", value)}
+                        />
+                        <OpticalSlider
+                          label="饱和度上限"
+                          min={0}
+                          max={1}
+                          disabled={hslDisabled}
+                          capLabel={hslCap}
+                          defaultValue={defaultBand.saturation_limit}
+                          value={band.saturation_limit}
+                          onChange={(value) => updateBand("saturation_limit", value)}
+                        />
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 

@@ -105,6 +105,11 @@ class _PreviewCacheEntry:
     stage1_geom_outputs: dict[str, Any] | None = None
     stage1_pre_restored: bool = False
     semantic_pack: tuple[tuple[Any, ...], Image.Image] | None = None
+    analyzed_bodies: list[BodyPose] = field(default_factory=list)
+    background_luma: float | None = None
+    face_crop_cache: OrderedDict[tuple[object, ...], CachedFaceCrop] = field(default_factory=OrderedDict)
+    perception_cache: dict[tuple[object, ...], Any] = field(default_factory=dict)
+    framed_before_cache: tuple[str, Image.Image] | None = None
 
 
 @dataclass(slots=True)

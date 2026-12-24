@@ -810,6 +810,12 @@ def create_app(
     api.state.web_dist = frontend
     preview_frames = _PreviewFrameStore(max_entries=96)
     api.state.preview_frames = preview_frames
+    import threading as _threading
+    from collections import OrderedDict as _OrderedDict
+
+    _meta_cache_lock = _threading.Lock()
+    _exif_cache: _OrderedDict[tuple[str, int, int], tuple[dict[str, Any], dict[str, Any]]] = _OrderedDict()
+    _before_frame_cache: _OrderedDict[tuple[Any, ...], str] = _OrderedDict()
     personal_beautygrpo_status = None
     if edition_policy.allow_personal_routes:
         from portrait_craft.api.personal_models import register_personal_model_routes
@@ -2177,8 +2183,31 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         luminance = preview.after.convert("L").histogram()
-        exif_summary = extract_photo_exif_summary(Path(resolved_input))
-        lens_profile = resolve_auto_lens_profile(exif_summary)
+        resolved_path = Path(resolved_input)
+        try:
+            st = resolved_path.stat()
+            exif_key: tuple[str, int, int] | None = (str(resolved_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            exif_key = None
+        exif_cached = None
+        if exif_key is not None:
+            with _meta_cache_lock:
+                exif_cached = _exif_cache.get(exif_key)
+                if exif_cached is not None:
+                    _exif_cache.move_to_end(exif_key)
+        if exif_cached is not None:
+            exif_dict, lens_dict = exif_cached
+        else:
+            exif_summary = extract_photo_exif_summary(resolved_path)
+            lens_profile = resolve_auto_lens_profile(exif_summary)
+            exif_dict = exif_summary.model_dump(mode="json")
+            lens_dict = lens_profile.model_dump(mode="json")
+            if exif_key is not None:
+                with _meta_cache_lock:
+                    _exif_cache[exif_key] = (exif_dict, lens_dict)
+                    _exif_cache.move_to_end(exif_key)
+                    while len(_exif_cache) > 64:
+                        _exif_cache.popitem(last=False)
 
         active_lut_3d_b64: str | None = None
         active_lut_asset_id: str | None = None
@@ -2224,11 +2253,36 @@ def create_app(
                     )
 
         use_url = delivery == "url"
-        before_val = (
-            preview_frames.put_bytes(_jpeg_preview_bytes(preview.before), "image/jpeg")
-            if use_url
-            else _encoded_preview(preview.before)
-        )
+        if use_url:
+            before_cache_key: tuple[Any, ...] | None = (
+                (
+                    *exif_key,
+                    preset.adjustments.cleanup_id,
+                    preset.adjustments.framing.model_dump_json(),
+                    bool(request.untrimmed_framing),
+                )
+                if exif_key is not None and not request.full_resolution_roi and request.crop_rect is None
+                else None
+            )
+            before_val = None
+            if before_cache_key is not None:
+                with _meta_cache_lock:
+                    cached_token = _before_frame_cache.get(before_cache_key)
+                    if cached_token is not None:
+                        _before_frame_cache.move_to_end(before_cache_key)
+                if cached_token is not None and preview_frames.get(cached_token) is not None:
+                    before_val = f"/api/preview/frame/{cached_token}"
+            if before_val is None:
+                before_val = preview_frames.put_bytes(_jpeg_preview_bytes(preview.before), "image/jpeg")
+                if before_cache_key is not None:
+                    token_only = before_val.rsplit("/", 1)[-1]
+                    with _meta_cache_lock:
+                        _before_frame_cache[before_cache_key] = token_only
+                        _before_frame_cache.move_to_end(before_cache_key)
+                        while len(_before_frame_cache) > 32:
+                            _before_frame_cache.popitem(last=False)
+        else:
+            before_val = _encoded_preview(preview.before)
         after_val = (
             preview_frames.put_bytes(_jpeg_preview_bytes(preview.after), "image/jpeg")
             if use_url
@@ -2252,8 +2306,8 @@ def create_app(
             "after": after_val,
             "histogram": [sum(luminance[index : index + 4]) for index in range(0, 256, 4)],
             "histogram_rgb": compute_rgb_histogram_256(preview.after, preview.face_regions),
-            "exif": exif_summary.model_dump(mode="json"),
-            "auto_lens_profile": lens_profile.model_dump(mode="json"),
+            "exif": exif_dict,
+            "auto_lens_profile": lens_dict,
             "semantic_mask": sem_val,
             "semantic_mask_key": preview.semantic_mask_key,
             "faces": preview.faces,

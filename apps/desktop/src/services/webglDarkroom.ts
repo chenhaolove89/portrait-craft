@@ -654,7 +654,6 @@ function resolveSingleLocalLayerGpuDelta(
 const GPU_RETOUCH_SMOOTH_WEIGHTS: Readonly<Record<string, number>> = {
   skin_smoothing: 1.0,
   neutral_gray: 1.0,
-  dodge_burn: 0.55,
   blemish_removal: 0.5,
   freckle_reduction: 0.35,
   shine_removal: 0.35,

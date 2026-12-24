@@ -257,8 +257,54 @@ describe("P2 Manual Frequency Separation UI & Services", () => {
         onQuickToolAction={vi.fn()}
       />,
     );
-    expect(busyViewportHtml).toContain('data-testid="retouch-loading-mask"');
-    expect(busyViewportHtml).toContain("正在智能精修中…");
+    expect(busyViewportHtml).not.toContain('data-testid="retouch-loading-mask"');
+    expect(busyViewportHtml).toContain("正在精修渲染…");
+
+    const initialLoadingHtml = renderToStaticMarkup(
+      <CenterViewport
+        sourcePath="D:/photos/portrait.jpg"
+        editPreview={null}
+        fitPreview={null}
+        renderedFraming={recipe.adjustments.framing}
+        previewBusy={true}
+        previewCurrent={false}
+        previewReady={false}
+        livePreview={true}
+        onLivePreview={vi.fn()}
+        onPreview={vi.fn()}
+        zoomMode="fit"
+        onZoomMode={vi.fn()}
+        holdingBefore={false}
+        onHoldingBefore={vi.fn()}
+        panKeyActive={false}
+        onRequestRoi={vi.fn()}
+        onDropFiles={vi.fn()}
+        recipe={recipe}
+        localEditorState={{
+          layerId: null,
+          toolActive: false,
+          showMask: false,
+          brushRefine: false,
+          colorRangePicker: false,
+          brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 },
+        }}
+        showClothingMask={false}
+        onLocalStroke={vi.fn()}
+        repairEditor={{
+          tool: null,
+          brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
+          cloneSource: null,
+          showMask: true,
+        }}
+        onRepairStroke={vi.fn()}
+        onPickCloneSource={vi.fn()}
+        selectedFace={null}
+        onSelectFace={vi.fn()}
+        onQuickToolAction={vi.fn()}
+      />,
+    );
+    expect(initialLoadingHtml).toContain('data-testid="retouch-loading-mask"');
+    expect(initialLoadingHtml).toContain("正在分析人像与加载预览…");
   });
 
   it("forwards freq_sep_view in previewEdits POST request body", async () => {

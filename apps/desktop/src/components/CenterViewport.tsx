@@ -1366,8 +1366,8 @@ export function CenterViewport({
     !showEngineConnectingMask &&
     !showEngineOfflineMask &&
     !showPreviewErrorMask &&
-    (previewBusy || (!basePreview && backendState === "ready" && livePreview && !previewError)) &&
-    !(gpuLiveActive && gpuDelta !== null);
+    !basePreview &&
+    (previewBusy || (backendState === "ready" && livePreview && !previewError));
 
   return (
     <section

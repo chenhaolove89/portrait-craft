@@ -26,6 +26,8 @@ from portrait_craft.retouch.local_masks import layer_has_active_mask
 from portrait_craft.retouch.relight import relight_is_active
 from portrait_craft.retouch.restore import face_restore_is_active, restore_is_active
 
+from portrait_craft.compute.local_provider import build_grade_skin_matte
+
 if TYPE_CHECKING:
     from portrait_craft.compute.local_provider import LocalComputeProvider
 
@@ -312,12 +314,25 @@ def render_preset_thumbnail_batch(
 
             graded = WorkingImage(apply_vivid_grade_float(rendered.rgb, thumb_subject))
         else:
+            thumb_grade_skin = (
+                build_grade_skin_matte(scaled_faces, rendered.rgb.shape[:2])
+                if (
+                    preset_cfg.strengths.warmth_shift != 0
+                    or preset_cfg.strengths.highlight_recovery > 0
+                )
+                else None
+            )
             try:
                 graded = local_compute.color_grade_precision(
-                    rendered, preset_cfg, subject_matte=thumb_subject,
+                    rendered, preset_cfg, subject_matte=thumb_subject, skin_matte=thumb_grade_skin,
                 )
             except TypeError:
-                graded = local_compute.color_grade_precision(rendered, preset_cfg)
+                try:
+                    graded = local_compute.color_grade_precision(
+                        rendered, preset_cfg, subject_matte=thumb_subject,
+                    )
+                except TypeError:
+                    graded = local_compute.color_grade_precision(rendered, preset_cfg)
         adjusted = WorkingImage(
             apply_adjustments_float(
                 graded.rgb,

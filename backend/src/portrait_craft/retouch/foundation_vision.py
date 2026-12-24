@@ -11,9 +11,11 @@ Provides:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import math
 import re
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -610,6 +612,34 @@ class BuiltinMicroModelSuite:
         self._model_locks: dict[str, threading.Lock] = {}
         self._failed: set[str] = set()
         self._meta_lock = threading.Lock()
+        self._crop_cache_lock = threading.Lock()
+        self._crop_infer_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._crop_cache_max_entries = 24
+
+    @staticmethod
+    def _crop_cache_key(
+        model_name: str,
+        crop_rgb: NDArray[Any],
+        mask: NDArray[Any],
+        max_infer_edge: int,
+    ) -> tuple[Any, ...]:
+        crop_h = hashlib.blake2b(np.ascontiguousarray(crop_rgb), digest_size=12).digest()
+        mask_h = hashlib.blake2b(np.ascontiguousarray(mask), digest_size=12).digest()
+        return (model_name, crop_rgb.shape, str(crop_rgb.dtype), mask.shape, str(mask.dtype), max_infer_edge, crop_h, mask_h)
+
+    def _crop_cache_get(self, key: tuple[Any, ...]) -> Any | None:
+        with self._crop_cache_lock:
+            hit = self._crop_infer_cache.get(key)
+            if hit is not None:
+                self._crop_infer_cache.move_to_end(key)
+            return hit
+
+    def _crop_cache_put(self, key: tuple[Any, ...], value: Any) -> None:
+        with self._crop_cache_lock:
+            self._crop_infer_cache[key] = value
+            self._crop_infer_cache.move_to_end(key)
+            while len(self._crop_infer_cache) > self._crop_cache_max_entries:
+                self._crop_infer_cache.popitem(last=False)
 
     def _is_strict_commercial_provenance(self) -> bool:
         if self._strict_commercial_provenance is not None:
@@ -798,6 +828,11 @@ class BuiltinMicroModelSuite:
         if sess is None:
             return None
 
+        cache_key = self._crop_cache_key("pc_skin_unet_v2.onnx", crop_rgb, skin_mask_u8, max_infer_edge)
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return cached[0].copy(), cached[1].copy()
+
         h, w = crop_rgb.shape[:2]
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
         if scale < 1.0:
@@ -824,7 +859,10 @@ class BuiltinMicroModelSuite:
         if (ih_orig, iw_orig) != (h, w):
             prob = cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR)
             res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
-        return np.clip(prob, 0.0, 1.0).astype(np.float32), res.astype(np.float32)
+        prob_out = np.clip(prob, 0.0, 1.0).astype(np.float32)
+        res_out = res.astype(np.float32)
+        self._crop_cache_put(cache_key, (prob_out, res_out))
+        return prob_out.copy(), res_out.copy()
 
     def predict_neural_color_lut(
         self,
@@ -863,6 +901,11 @@ class BuiltinMicroModelSuite:
         if sess is None:
             return None
 
+        cache_key = self._crop_cache_key("pc_eyeglass_deglare_v1.onnx", crop_rgb, lens_mask_01, max_infer_edge)
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return cached[0].copy(), cached[1].copy()
+
         h, w = crop_rgb.shape[:2]
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
         if scale < 1.0:
@@ -889,7 +932,10 @@ class BuiltinMicroModelSuite:
         if (ih_orig, iw_orig) != (h, w):
             prob = cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR)
             res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
-        return np.clip(prob, 0.0, 1.0).astype(np.float32), res.astype(np.float32)
+        prob_out = np.clip(prob, 0.0, 1.0).astype(np.float32)
+        res_out = res.astype(np.float32)
+        self._crop_cache_put(cache_key, (prob_out, res_out))
+        return prob_out.copy(), res_out.copy()
 
     def predict_portrait_iqa(
         self,
@@ -1104,6 +1150,17 @@ class BuiltinMicroModelSuite:
         if sess is None:
             return None
 
+        cache_key = self._crop_cache_key("pc_skin_lesion_seg_v1.onnx", crop_rgb, skin_mask_u8, max_infer_edge)
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return SkinLesionSegMaps(
+                acne_redness=cached.acne_redness.copy(),
+                freckle_pigment=cached.freckle_pigment.copy(),
+                mole_nevus=cached.mole_nevus.copy(),
+                decal_sequin=cached.decal_sequin.copy(),
+                oil_shine=cached.oil_shine.copy(),
+            )
+
         h, w = crop_rgb.shape[:2]
         rgb_01 = crop_rgb.astype(np.float32) / 255.0
         msk_01 = np.clip(skin_mask_u8.astype(np.float32) / 255.0, 0.0, 1.0)
@@ -1130,12 +1187,20 @@ class BuiltinMicroModelSuite:
             if (ih_o, iw_o) != (h, w):
                 ch = cv2.resize(ch, (w, h), interpolation=cv2.INTER_LINEAR)
             channels.append((ch * msk_01).astype(np.float32))
-        return SkinLesionSegMaps(
+        result = SkinLesionSegMaps(
             acne_redness=channels[0],
             freckle_pigment=channels[1],
             mole_nevus=channels[2],
             decal_sequin=channels[3],
             oil_shine=channels[4],
+        )
+        self._crop_cache_put(cache_key, result)
+        return SkinLesionSegMaps(
+            acne_redness=result.acne_redness.copy(),
+            freckle_pigment=result.freckle_pigment.copy(),
+            mole_nevus=result.mole_nevus.copy(),
+            decal_sequin=result.decal_sequin.copy(),
+            oil_shine=result.oil_shine.copy(),
         )
 
     def predict_pair_parameters(
@@ -1327,6 +1392,8 @@ class BuiltinMicroModelSuite:
                         with contextlib.suppress(Exception):
                             close_fn()
                     del sess
+        with self._crop_cache_lock:
+            self._crop_infer_cache.clear()
         return count
 
     def close(self) -> None:

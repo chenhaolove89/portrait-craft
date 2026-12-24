@@ -85,6 +85,7 @@ export interface DarkroomTonePanelProps {
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   updateColor: (partial: Partial<ColorAdjustments>, label?: string) => void;
   updateFraming: (partial: Partial<Framing>, label?: string) => void;
+  scopeDisabled?: boolean;
 }
 
 export function DarkroomTonePanel({
@@ -111,12 +112,14 @@ export function DarkroomTonePanel({
   onChange,
   updateColor,
   updateFraming,
+  scopeDisabled = false,
 }: DarkroomTonePanelProps) {
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
   const activeFraming = cropMode && draftFraming ? draftFraming : settings.framing;
   const color = settings[scope];
   const defaultColor = defaultSettings[scope];
+  const depthModelMissing = acceleration !== null && !acceleration.slots?.depth?.installed;
 
   const [lensBusy, setLensBusy] = useState(false);
   const lensAbortRef = useRef<AbortController | null>(null);
@@ -160,6 +163,8 @@ export function DarkroomTonePanel({
           key={field}
           {...range}
           label={displayLabel}
+          disabled={scopeDisabled}
+          capLabel={scopeDisabled && scope === "clothing" ? "未检出衣物" : undefined}
           defaultValue={defaultColor[field]}
           value={color[field]}
           onChange={(value) => updateColor({ [field]: value }, label)}
@@ -352,6 +357,8 @@ export function DarkroomTonePanel({
             <div className="edit-tabs ai-engine-mode-tabs" role="group" aria-label="背景虚化模式">
               <button
                 type="button"
+                disabled={depthModelMissing}
+                title={depthModelMissing ? "需先在 AI 模型中心安装 Depth V2 3D 散景模型" : undefined}
                 aria-pressed={(settings.background_blur_mode ?? "depth_3d") === "depth_3d"}
                 onClick={() =>
                   onChange(
@@ -380,6 +387,7 @@ export function DarkroomTonePanel({
                 <label className="field-check ai-depth-autofocus">
                   <input
                     type="checkbox"
+                    disabled={depthModelMissing}
                     checked={settings.depth_auto_focus ?? true}
                     onChange={(event) =>
                       onChange(
@@ -399,7 +407,8 @@ export function DarkroomTonePanel({
                   max={1}
                   step={0.01}
                   defaultValue={defaultSettings.depth_focal_plane ?? 0.78}
-                  disabled={settings.depth_auto_focus ?? true}
+                  disabled={depthModelMissing || (settings.depth_auto_focus ?? true)}
+                  capLabel={depthModelMissing ? "需安装 Depth V2" : undefined}
                   value={settings.depth_focal_plane ?? 0.78}
                   onChange={(value) =>
                     onChange(
@@ -414,6 +423,8 @@ export function DarkroomTonePanel({
                   max={1}
                   step={0.01}
                   defaultValue={defaultSettings.depth_aperture ?? 0.65}
+                  disabled={depthModelMissing}
+                  capLabel={depthModelMissing ? "需安装 Depth V2" : undefined}
                   value={settings.depth_aperture ?? 0.65}
                   onChange={(value) =>
                     onChange(

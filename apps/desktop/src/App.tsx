@@ -1129,6 +1129,9 @@ export function App({
   const stagedPreview = agentPreview?.baseRecipe === recipe ? agentPreview : null;
   const previewReady = previewCurrent && !previewBusy && !stagedPreview;
 
+  const fitPreviewRef = useRef(fitPreview);
+  fitPreviewRef.current = fitPreview;
+
   const handlePreview = useCallback(async () => {
     if (!previewSource) return;
     prefetchSchedulerRef.current?.cancelAll();
@@ -1144,28 +1147,62 @@ export function App({
     setAgentPreview(null);
     setPreviewError(null);
     try {
+      const prevFit = fitPreviewRef.current;
+      const needInitialSemanticMask =
+        !prevFit || renderedPreview.current?.path !== previewSource;
       const preview = await previewEdits(previewSource, effectivePreviewRecipe, {
         portraitMask: maskTarget,
         localMaskLayerId: localMaskTargetId,
         untrimmedFraming: cropMode,
         freqSepView: activeFreqSepView,
-        includeSemanticMask: false,
+        includeSemanticMask: needInitialSemanticMask,
         delivery: "url",
         signal: controller.signal,
       });
       if (requestId === previewVersion.current) {
+        const samePhoto = renderedPreview.current?.path === previewSource;
+        const mergedPreview =
+          preview.semantic_mask == null &&
+          samePhoto &&
+          preview.semantic_mask_key &&
+          prevFit?.semantic_mask_key === preview.semantic_mask_key &&
+          prevFit.semantic_mask
+            ? { ...preview, semantic_mask: prevFit.semantic_mask }
+            : preview;
         renderedPreview.current = {
           path: previewSource, key: renderKey, modelKey, manualKey, framing: effectivePreviewRecipe.adjustments.framing,
         };
         setRenderedRecipeState({ path: previewSource, recipe: effectivePreviewRecipe });
-        setFitPreview(preview);
-        setEditPreview(preview);
+        setFitPreview((prev) => {
+          if (
+            mergedPreview.semantic_mask == null &&
+            samePhoto &&
+            mergedPreview.semantic_mask_key &&
+            prev?.semantic_mask_key === mergedPreview.semantic_mask_key &&
+            prev.semantic_mask
+          ) {
+            return { ...mergedPreview, semantic_mask: prev.semantic_mask };
+          }
+          return mergedPreview;
+        });
+        setEditPreview((prev) => {
+          if (
+            mergedPreview.semantic_mask == null &&
+            samePhoto &&
+            mergedPreview.semantic_mask_key &&
+            prev?.semantic_mask_key === mergedPreview.semantic_mask_key &&
+            prev.semantic_mask
+          ) {
+            return { ...mergedPreview, semantic_mask: prev.semantic_mask };
+          }
+          return mergedPreview;
+        });
         prefetchSchedulerRef.current?.markWarmed(previewSource);
-        setFaceRegions(preview.face_regions);
-        setFaceDiagnostics(preview.face_diagnostics ?? []);
-        setBodyFaceIndices(preview.body_face_indices ?? []);
+        setFaceRegions(mergedPreview.face_regions);
+        setFaceDiagnostics(mergedPreview.face_diagnostics ?? []);
+        setBodyFaceIndices(mergedPreview.body_face_indices ?? []);
         setSelectedFace((current) => current !== null &&
-          preview.face_regions.some((region) => region.face_index === current) ? current : null);
+          mergedPreview.face_regions.some((region) => region.face_index === current) ? current : null);
       }
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") return;

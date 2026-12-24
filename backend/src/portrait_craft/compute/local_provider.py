@@ -169,6 +169,26 @@ def _geometry_requested(preset: PresetConfig) -> bool:
     )
 
 
+def build_grade_skin_matte(
+    faces: Sequence[AnalyzedFace] | None,
+    shape: tuple[int, int],
+) -> NDArray[np.float32] | None:
+    """Build a feathered float32 [0, 1] skin matte from analyzed face skin masks for tonal skin-scoping."""
+    if not faces:
+        return None
+    h_g, w_g = shape
+    valid_masks = [face.skin_mask for face in faces if face.skin_mask.shape == (h_g, w_g)]
+    if not valid_masks:
+        return None
+    merged_u8 = np.maximum.reduce(valid_masks)
+    if not np.any(merged_u8):
+        return None
+    skin_f = cv2.GaussianBlur(merged_u8.astype(np.float32) * (1.0 / 255.0), (0, 0), 2.5)
+    if float(skin_f.max()) <= 1e-3:
+        return None
+    return np.clip(skin_f, 0.0, 1.0).astype(np.float32)
+
+
 class LocalComputeProvider(ComputeProvider):
     """Local 478-landmark FaceMesh pipeline; no cloud API is used by any local stage."""
 
@@ -541,6 +561,7 @@ class LocalComputeProvider(ComputeProvider):
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
         capture_geometry_outputs: dict[str, Any] | None = None,
         research_adult_faces: frozenset[int] = frozenset(),
+        perception_cache: dict[tuple[object, ...], Any] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         view = source_view or image.to_image()
         source = np.asarray(view, dtype=np.uint8)
@@ -590,6 +611,7 @@ class LocalComputeProvider(ComputeProvider):
             clothing_matte=resolved_clothing_matte,
             session_tone_targets=session_tone_targets,
             research_adult_faces=research_adult_faces,
+            perception_cache=perception_cache,
         )
         if active_roi is not None:
             rx0, ry0, rx1, ry1 = active_roi
@@ -838,6 +860,7 @@ class LocalComputeProvider(ComputeProvider):
         preset: PresetConfig,
         *,
         subject_matte: NDArray[np.float32] | None = None,
+        skin_matte: NDArray[np.float32] | None = None,
     ) -> WorkingImage:
         if preset.look == "vivid":
             pixels = image.to_image()
@@ -854,7 +877,20 @@ class LocalComputeProvider(ComputeProvider):
             and strengths.warmth_shift == 0
         ):
             return WorkingImage(image.rgb.copy())
-        arr = image.rgb.copy()
+
+        use_skin_scope = (
+            skin_matte is not None
+            and skin_matte.shape == image.rgb.shape[:2]
+            and float(skin_matte.max()) > 1e-3
+        )
+        src = image.rgb
+        arr = src.copy()
+
+        def _blend_masked(target: NDArray[np.float32], base_arr: NDArray[np.float32], mask: NDArray[np.float32]) -> None:
+            for y0 in range(0, target.shape[0], 192):
+                alpha = np.clip(mask[y0 : y0 + 192], np.float32(0.0), np.float32(1.0))[..., None]
+                target[y0 : y0 + 192] = base_arr[y0 : y0 + 192] * (np.float32(1.0) - alpha) + target[y0 : y0 + 192] * alpha
+
         if strengths.shadow_lift > 0:
             luma = (
                 np.float32(0.2126) * arr[:, :, 0]
@@ -866,32 +902,50 @@ class LocalComputeProvider(ComputeProvider):
             shadow_bell *= np.float32(1.0) - smoothstep(luma, 0.34, 0.70)
             shadow_bell *= np.float32(strengths.shadow_lift * 0.14)
             arr += shadow_bell[..., None]
+            if use_skin_scope:
+                shadow_mask = (
+                    subject_matte
+                    if (subject_matte is not None and subject_matte.shape == arr.shape[:2])
+                    else skin_matte
+                )
+                assert shadow_mask is not None
+                _blend_masked(arr, src, shadow_mask)
+
+        if use_skin_scope:
+            assert skin_matte is not None
+            skin_base = arr.copy()
+            skin_work = arr
+        else:
+            skin_base = src
+            skin_work = arr
+
         if strengths.highlight_recovery > 0:
             # 512-point (2 KB L1-resident) exact 1D LUT avoids allocating full-frame smoothstep temporaries.
             lut_x = np.linspace(0.0, 1.0, 512, dtype=np.float32)
             over = np.maximum(np.float32(0.0), lut_x - np.float32(0.68))
             roll = smoothstep(lut_x, 0.68, 0.96)
             hl_lut = (lut_x - over * roll * np.float32(strengths.highlight_recovery * 0.38)).astype(np.float32)
-            for y0 in range(0, arr.shape[0], 192):
-                strip = arr[y0 : y0 + 192]
+            for y0 in range(0, skin_work.shape[0], 192):
+                strip = skin_work[y0 : y0 + 192]
                 pos = np.clip(strip * np.float32(511.0), np.float32(0.0), np.float32(511.0))
                 fl = np.minimum(np.floor(pos), np.float32(510.0))
                 frac = pos - fl
                 idx = fl.astype(np.int32)
                 base = hl_lut[idx]
-                arr[y0 : y0 + 192] = base + (hl_lut[idx + 1] - base) * frac
+                skin_work[y0 : y0 + 192] = base + (hl_lut[idx + 1] - base) * frac
         if strengths.warmth_shift != 0:
             warmth = strengths.warmth_shift
-            arr[:, :, 0] += np.float32(warmth * 0.06)
-            arr[:, :, 1] += np.float32(warmth * 0.015)
-            arr[:, :, 2] -= np.float32(warmth * 0.05)
-        if subject_matte is not None and subject_matte.shape == arr.shape[:2]:
+            skin_work[:, :, 0] += np.float32(warmth * 0.06)
+            skin_work[:, :, 1] += np.float32(warmth * 0.015)
+            skin_work[:, :, 2] -= np.float32(warmth * 0.05)
+
+        if use_skin_scope and (strengths.highlight_recovery > 0 or strengths.warmth_shift != 0):
+            assert skin_matte is not None
+            _blend_masked(skin_work, skin_base, skin_matte)
+        elif not use_skin_scope and subject_matte is not None and subject_matte.shape == arr.shape[:2]:
             # Confine portrait-domain lighting & warmth strictly inside the AI foreground subject matte
             # so background sky, walls, and surroundings remain 100% untouched when only a portrait preset is active.
-            src = image.rgb
-            for y0 in range(0, arr.shape[0], 192):
-                alpha = np.clip(subject_matte[y0 : y0 + 192], np.float32(0.0), np.float32(1.0))[..., None]
-                arr[y0 : y0 + 192] = src[y0 : y0 + 192] * (np.float32(1.0) - alpha) + arr[y0 : y0 + 192] * alpha
+            _blend_masked(arr, src, subject_matte)
         return WorkingImage(arr)
 
     async def color_grade(
@@ -900,12 +954,20 @@ class LocalComputeProvider(ComputeProvider):
         preset: PresetConfig,
     ) -> Image.Image:
         rgb = image.convert("RGB")
+        pixels = np.asarray(rgb, dtype=np.uint8)
         if preset.look == "vivid":
-            pixels = np.asarray(rgb, dtype=np.uint8)
             return Image.fromarray(apply_vivid_grade(pixels, self.subject_masker.matte(pixels)))
 
-        arr = np.asarray(rgb, dtype=np.float32) / 255.0
         strengths = preset.strengths
+        if (
+            strengths.shadow_lift <= 0
+            and strengths.highlight_recovery <= 0
+            and strengths.warmth_shift == 0
+        ):
+            return rgb
+
+        src = pixels.astype(np.float32) / 255.0
+        arr = src.copy()
 
         if strengths.shadow_lift > 0:
             luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
@@ -924,6 +986,11 @@ class LocalComputeProvider(ComputeProvider):
             arr[:, :, 0] = arr[:, :, 0] + warmth * 0.06
             arr[:, :, 1] = arr[:, :, 1] + warmth * 0.015
             arr[:, :, 2] = arr[:, :, 2] - warmth * 0.05
+
+        matte = self.subject_masker.matte(pixels)
+        if matte.shape == arr.shape[:2]:
+            alpha = np.clip(matte, 0.0, 1.0)[..., None]
+            arr = src * (1.0 - alpha) + arr * alpha
 
         clipped = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
         return Image.fromarray(clipped, mode="RGB")

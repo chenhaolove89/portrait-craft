@@ -42,6 +42,7 @@ from portrait_craft.compute.local_provider import (
     _clothing_lint_requested,
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
+    build_grade_skin_matte,
 )
 from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
 from portrait_craft.core.cleanup import CleanupStore
@@ -343,6 +344,7 @@ class RetouchPipeline:
             bodies=bodies,
         )
         base_face_metrics = _compute_face_metrics(array, analyzed_faces)
+        bg_luma = estimate_background_luma(array) if analyzed_faces else 0.0
         array_sha = compute_array_sha256(array)
         return _PreviewCacheEntry(
             before=before,
@@ -352,6 +354,8 @@ class RetouchPipeline:
             analyzed_faces=analyzed_faces,
             base_face_metrics=base_face_metrics,
             source_sha256=array_sha,
+            analyzed_bodies=bodies,
+            background_luma=bg_luma,
         )
 
     async def _load_preview_entry(
@@ -505,6 +509,8 @@ class RetouchPipeline:
             return None
 
         def matte(image: RGBImage) -> NDArray[np.float32]:
+            if not self.local_compute.clothing_segmenter.available:
+                return np.zeros(image.shape[:2], dtype=np.float32)
             semantic = self.local_compute.clothing_segmenter.matte(image)
             if results is not None:
                 results.append(semantic)
@@ -799,6 +805,8 @@ class RetouchPipeline:
             return entry.surface_normals
 
         def cached_clothing_matte(image: RGBImage) -> NDArray[np.float32]:
+            if not self.local_compute.clothing_segmenter.available:
+                return np.zeros(image.shape[:2], dtype=np.float32)
             if (
                 entry.clothing_matte is None
                 or entry.clothing_matte.clothing.shape != image.shape[:2]
@@ -865,6 +873,7 @@ class RetouchPipeline:
             clothing_results,
             mask_preview,
             analyzed_faces=entry.analyzed_faces,
+            analyzed_bodies=entry.analyzed_bodies,
             subject_matte_fn=cached_subject_matte,
             clothing_matte_fn=cached_clothing_matte if clothing_results is not None else None,
             semantic_matte_fn=cached_semantic_matte,
@@ -878,17 +887,17 @@ class RetouchPipeline:
             stage1_cache_entry=entry,
             capture_geom_outputs=preview_geom_outputs,
         )
-        stat = source.stat()
-        preset_sig = preset.model_dump_json()
-        pre_cm_key = (f"{source}:{stat.st_mtime_ns}:{stat.st_size}", preset_sig)
-        edited_pre_cm_view = edited.to_image()
-        with self._preview_cache_lock:
-            self._fit_graded_cache[pre_cm_key] = edited_pre_cm_view
-            self._fit_graded_cache.move_to_end(pre_cm_key)
-            while len(self._fit_graded_cache) > 6:
-                self._fit_graded_cache.popitem(last=False)
 
         if prepared_color_match is not None and prepared_color_match.settings.strength > 0:
+            stat = source.stat()
+            preset_sig = preset.model_dump_json()
+            pre_cm_key = (f"{source}:{stat.st_mtime_ns}:{stat.st_size}", preset_sig)
+            edited_pre_cm_view = edited.to_image()
+            with self._preview_cache_lock:
+                self._fit_graded_cache[pre_cm_key] = edited_pre_cm_view
+                self._fit_graded_cache.move_to_end(pre_cm_key)
+                while len(self._fit_graded_cache) > 6:
+                    self._fit_graded_cache.popitem(last=False)
             skin_mask = None
             subject_mask = None
             cm_faces = preview_geom_outputs.get("warped_faces") or entry.analyzed_faces
@@ -920,7 +929,12 @@ class RetouchPipeline:
         )
         frame = Frame.create(before.size, preset.adjustments.framing)
         native_frame = Frame.create(entry.native_size, preset.adjustments.framing)
-        framed_before = frame.apply(entry.original_view or view)
+        framing_sig = preset.adjustments.framing.model_dump_json()
+        if entry.framed_before_cache is not None and entry.framed_before_cache[0] == framing_sig:
+            framed_before = entry.framed_before_cache[1]
+        else:
+            framed_before = frame.apply(entry.original_view or view)
+            entry.framed_before_cache = (framing_sig, framed_before)
         regions = build_framed_face_regions(faces.subject_regions, frame, framed_before.size)
         diagnostics = _build_face_diagnostics(regions, entry.base_face_metrics, preset)
         framed_after = edited.framed(frame)
@@ -1154,6 +1168,7 @@ class RetouchPipeline:
                     resolved_bodies = analyzed_bodies
                     if resolved_bodies is None and not effective_provider.body_pose_available:
                         resolved_bodies = []
+                    use_entry_caches = stage1_cache_entry is not None and not pre_restored
                     retouched, layers_local = effective_provider.retouch_precision(
                         working_base,
                         preset,
@@ -1162,11 +1177,23 @@ class RetouchPipeline:
                         bodies=resolved_bodies,
                         mask_preview=mask_preview,
                         capture_gray_canvas=capture_gray_canvas,
+                        background_luma_override=(
+                            stage1_cache_entry.background_luma if use_entry_caches and stage1_cache_entry is not None else None
+                        ),
+                        face_crop_cache=(
+                            stage1_cache_entry.face_crop_cache if use_entry_caches and stage1_cache_entry is not None else None
+                        ),
                         subject_matte=resolved_precomputed_matte,
                         clothing_matte=precomputed_clothing_matte,
                         session_tone_targets=session_tone_targets,
                         capture_geometry_outputs=geom_outputs,
+                        perception_cache=(
+                            stage1_cache_entry.perception_cache if use_entry_caches and stage1_cache_entry is not None else None
+                        ),
                     )
+                    if use_entry_caches and stage1_cache_entry is not None:
+                        while len(stage1_cache_entry.face_crop_cache) > 24:
+                            stage1_cache_entry.face_crop_cache.popitem(last=False)
                     if can_cache_stage1 and stage1_cache_entry is not None:
                         stage1_cache_entry.stage1_retouched = WorkingImage(retouched.rgb.copy())
                         stage1_cache_entry.stage1_layers = list(layers_local)
@@ -1184,6 +1211,7 @@ class RetouchPipeline:
 
                 if capture_retouch_stage is not None:
                     capture_retouch_stage.append(retouched)
+                resolved_faces = geom_outputs.get("warped_faces", analyzed_faces)
                 if preset.look == "vivid" and subject_matte_fn is not None:
                     from portrait_craft.retouch.look import apply_vivid_grade_float
 
@@ -1202,13 +1230,25 @@ class RetouchPipeline:
                         if needs_portrait_grade
                         else None
                     )
+                    grade_skin_matte = (
+                        build_grade_skin_matte(resolved_faces, retouched.rgb.shape[:2])
+                        if (
+                            preset.strengths.warmth_shift != 0
+                            or preset.strengths.highlight_recovery > 0
+                        )
+                        else None
+                    )
                     try:
                         graded = effective_provider.color_grade_precision(
-                            retouched, preset, subject_matte=grade_matte,
+                            retouched, preset, subject_matte=grade_matte, skin_matte=grade_skin_matte,
                         )
                     except TypeError:
-                        graded = effective_provider.color_grade_precision(retouched, preset)
-                resolved_faces = geom_outputs.get("warped_faces", analyzed_faces)
+                        try:
+                            graded = effective_provider.color_grade_precision(
+                                retouched, preset, subject_matte=grade_matte,
+                            )
+                        except TypeError:
+                            graded = effective_provider.color_grade_precision(retouched, preset)
                 if resolved_faces is None and (
                     relight_is_active(preset.adjustments.relight)
                     or face_restore_is_active(preset.adjustments.restore)
@@ -1394,12 +1434,26 @@ class RetouchPipeline:
                 if needs_grade
                 else None
             )
+            full_grade_skin = (
+                build_grade_skin_matte(entry.analyzed_faces, (h, w))
+                if (
+                    preset.strengths.warmth_shift != 0
+                    or preset.strengths.highlight_recovery > 0
+                )
+                else None
+            )
+            patch_skin = full_grade_skin[y0:y1, x0:x1] if full_grade_skin is not None else None
             try:
                 graded_patch = self.local_compute.color_grade_precision(
-                    patch_img, preset, subject_matte=patch_matte,
+                    patch_img, preset, subject_matte=patch_matte, skin_matte=patch_skin,
                 ).rgb
             except TypeError:
-                graded_patch = self.local_compute.color_grade_precision(patch_img, preset).rgb
+                try:
+                    graded_patch = self.local_compute.color_grade_precision(
+                        patch_img, preset, subject_matte=patch_matte,
+                    ).rgb
+                except TypeError:
+                    graded_patch = self.local_compute.color_grade_precision(patch_img, preset).rgb
 
         temp, tint = solve_white_balance_for_patch(graded_patch, preset.adjustments.color)
         med = np.median(graded_patch.reshape(-1, 3), axis=0)

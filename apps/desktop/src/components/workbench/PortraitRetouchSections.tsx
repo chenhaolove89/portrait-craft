@@ -171,11 +171,16 @@ export function PortraitRetouchSections({
     : recipe.face_edits.find((edit) => edit.face_index === selectedFace);
   const geometryEnabled = geometryAvailable && recipe.strength_overrides.allow_face_reshape;
   const bodyGeometryEnabled = geometryAvailable && recipe.strength_overrides.allow_body_reshape;
-  const bodyUnavailable = selectedFace !== null && bodyFaceIndices.length > 0 && !bodyFaceIndices.includes(selectedFace);
+  const hasBodyPoseSubject = selectedFace === null
+    ? bodyFaceIndices.length > 0
+    : bodyFaceIndices.includes(selectedFace);
+  const bodyUnavailable = !bodyToneAvailable || (previewReady && !hasBodyPoseSubject);
   const hasBodyToneSubject = selectedFace === null
     ? bodyFaceIndices.some((index) => index !== null)
     : bodyFaceIndices.includes(selectedFace);
   const bodyToneDisabled = !bodyToneAvailable || (previewReady && !hasBodyToneSubject);
+  const clothingUnavailable =
+    previewReady && (!clothingMaskAvailable || (clothingCoverage !== null && clothingCoverage < 0.001));
 
   const isGlobalOnlyPortraitField = (field: PortraitField): field is "warmth_shift" | "highlight_recovery" | "shadow_lift" =>
     field === "warmth_shift" || field === "highlight_recovery" || field === "shadow_lift";
@@ -186,6 +191,11 @@ export function PortraitRetouchSections({
     }
     return recipe.strength_overrides[field] ?? 0;
   };
+
+  const hasSmoothingActive =
+    portraitValue("skin_smoothing") > 1e-4 || portraitValue("fine_wrinkle_removal") > 1e-4;
+  const teethTakenOverByDetail =
+    selectedFace === null && settings.facial_details.teeth_whitening.enabled;
 
   const portraitDefault = (field: PortraitField): number => {
     if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
@@ -272,27 +282,44 @@ export function PortraitRetouchSections({
       const childSafeCap = !geometryAvailable && !lockedByChildSafe ? CHILD_SAFE_MAX_BY_FIELD[field] : undefined;
       const boundedMax = childSafeCap !== undefined ? Math.min(max, childSafeCap) : max;
       const cappedByChildSafe = childSafeCap !== undefined && childSafeCap < max;
+      const isBodyDep = BODY_DEPENDENT_PORTRAIT_FIELDS.has(field);
+      const isClothingDep = field === "clothing_dewrinkle" || field === "clothing_lint_removal";
+      const isTeethOverridden = field === "teeth_whitening" && teethTakenOverByDetail;
+      const isPreserveTextureIdle = field === "preserve_texture" && !hasSmoothingActive;
       const disabled =
         lockedByChildSafe
           ? true
           : field === "body_skin_tone" ? bodyToneDisabled
-            : BODY_DEPENDENT_PORTRAIT_FIELDS.has(field) ? bodyUnavailable
-              : false;
+            : isBodyDep ? bodyUnavailable
+              : isClothingDep ? clothingUnavailable
+                : isTeethOverridden ? true
+                  : isPreserveTextureIdle ? true
+                    : false;
       const defaultVal = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitDefault(field));
       const val = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitValue(field));
       const displayScale = range.scale ?? 100;
+      const reasonLabel =
+        lockedByChildSafe
+          ? "护童锁定"
+          : cappedByChildSafe
+            ? `护童 ≤${Math.round(boundedMax * displayScale)}`
+            : isBodyDep && bodyUnavailable
+              ? (!bodyToneAvailable ? "需姿态模型" : "未检出体态")
+              : field === "body_skin_tone" && bodyToneDisabled
+                ? (!bodyToneAvailable ? "需姿态模型" : "未检出体态")
+                : isClothingDep && clothingUnavailable
+                  ? "未检出衣物"
+                  : isTeethOverridden
+                    ? "已由亮白增强接管"
+                    : isPreserveTextureIdle
+                      ? "开启磨皮后生效"
+                      : undefined;
       return (
         <OpticalSlider
           key={field}
           {...range}
           max={boundedMax}
-          capLabel={
-            lockedByChildSafe
-              ? "护童锁定"
-              : cappedByChildSafe
-                ? `护童 ≤${Math.round(boundedMax * displayScale)}`
-                : undefined
-          }
+          capLabel={reasonLabel}
           defaultValue={defaultVal}
           value={val}
           disabled={disabled}
@@ -744,6 +771,13 @@ export function PortraitRetouchSections({
                     切换「商业旗舰」
                   </button>
                 </div>
+              </div>
+            )}
+            {bodyUnavailable && (
+              <div role="status" className="person-hint text-warn">
+                {!bodyToneAvailable
+                  ? "全身美型、手部美肤与腋下/副乳修护需待人体姿态模型就绪后启用。"
+                  : "当前照片未检出可靠人体姿态（如近景特写），美体相关滑块已自动禁用。"}
               </div>
             )}
             {renderPortraitSpecs(bodyCleanupSpecs)}

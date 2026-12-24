@@ -16,6 +16,7 @@ from portrait_craft.compute.local_provider import (
     _clothing_lint_requested,
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
+    build_grade_skin_matte,
 )
 from portrait_craft.core.edit_settings import (
     ColorAdjustments,
@@ -250,6 +251,12 @@ async def render_fullres_roi_preview(
                 and (not include_body_skin or entry.pre_clothing_matte.body_skin is not None)
             ):
                 entry.clothing_matte = entry.pre_clothing_matte
+            elif not pipeline.local_compute.clothing_segmenter.available:
+                empty_mask = np.zeros((h, w), dtype=np.float32)
+                entry.clothing_matte = SemanticMatte(
+                    clothing=empty_mask,
+                    body_skin=empty_mask.copy() if include_body_skin else None,
+                )
             else:
                 entry.clothing_matte = pipeline.local_compute.clothing_segmenter.matte(
                     _segmentation_source_full(),
@@ -516,12 +523,30 @@ async def render_fullres_roi_preview(
                 if needs_portrait_grade
                 else None
             )
+            full_grade_skin_matte = (
+                build_grade_skin_matte(roi_faces, (h, w))
+                if (
+                    preset.strengths.warmth_shift != 0
+                    or preset.strengths.highlight_recovery > 0
+                )
+                else None
+            )
+            roi_skin_matte = (
+                full_grade_skin_matte[by0:by1, bx0:bx1]
+                if full_grade_skin_matte is not None
+                else None
+            )
             try:
                 graded_box = pipeline.local_compute.color_grade_precision(
-                    box_retouched, preset, subject_matte=roi_matte,
+                    box_retouched, preset, subject_matte=roi_matte, skin_matte=roi_skin_matte,
                 )
             except TypeError:
-                graded_box = pipeline.local_compute.color_grade_precision(box_retouched, preset)
+                try:
+                    graded_box = pipeline.local_compute.color_grade_precision(
+                        box_retouched, preset, subject_matte=roi_matte,
+                    )
+                except TypeError:
+                    graded_box = pipeline.local_compute.color_grade_precision(box_retouched, preset)
 
         local_needs_sem = local_layers_need_semantic_context(preset.adjustments.local_adjustments)
         local_needs_subj = local_layers_need_subject_matte(preset.adjustments.local_adjustments)

@@ -307,7 +307,8 @@ export function DarkroomAiEnhancePanels({
               step={1}
               scale={1}
               defaultValue={defaultRelight.shadow_contrast ?? 35}
-              disabled={!isRelightDual3DMode(relight)}
+              disabled={!isRelightDual3DMode(relight) || (acceleration !== null && !acceleration.slots?.depth?.installed)}
+              capLabel={acceleration !== null && !acceleration.slots?.depth?.installed ? "需安装 Depth V2" : undefined}
               value={relight.shadow_contrast ?? 35}
               hint="仅 3D 物理灯/双灯追光模式生效：基于 3D 深度射线步进计算面颊与背景方向性微阴影"
               onChange={(value) =>
