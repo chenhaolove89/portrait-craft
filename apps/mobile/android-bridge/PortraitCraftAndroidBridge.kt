@@ -403,9 +403,9 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     @Suppress("DEPRECATION")
     private fun getAppVersionName(): String {
         return try {
-            activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "0.4.1"
+            activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "0.4.2-beta.1"
         } catch (_: Exception) {
-            "0.4.1"
+            "0.4.2-beta.1"
         }
     }
 
