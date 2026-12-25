@@ -286,33 +286,18 @@ def test_ed25519_offline_license_verification_and_fastapi_seat_enforcement(tmp_p
     assert client.get("/api/license/status").json()["valid"] is False
     assert client.get("/api/models").status_code == 402
 
-    # Swap in valid (non-hardware-bound) license with max_concurrent_seats=2
+    # Swap in valid (non-hardware-bound) license — open-source server validates signature without commercial seat caps
     active_doc = sign_license(valid_payload.model_copy(update={"hardware_fingerprints": []}), priv)
     lic_file.write_text(active_doc.model_dump_json(), encoding="utf-8")
-    assert client.get("/api/models", headers={"X-Client-Seat-Id": "retoucher-1"}).status_code == 200
-    assert client.get("/api/models", headers={"X-Client-Seat-Id": "retoucher-2"}).status_code == 200
-    assert client.get("/api/models", headers={"X-Client-Seat-Id": "retoucher-3"}).status_code == 429
+    assert client.get("/api/license/status").json()["valid"] is True
+    assert client.get("/api/models").status_code == 200
 
 
-def test_commercial_private_repo_export_boots_isolated_with_build_lock(tmp_path: Path) -> None:
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from export_commercial_repo import EXCLUDED_REL_FILES, export_commercial_tree
-    finally:
-        sys.path.pop(0)
-
-    exported = tmp_path / "portrait-craft-commercial"
-    receipt = export_commercial_tree(REPO_ROOT, exported, force=True)
-    assert receipt["leaked_excluded_files"] == []
-    assert receipt["locked_by_build"] is True
-    for rel in EXCLUDED_REL_FILES:
-        assert not (exported / rel).exists()
-    assert "opencv-python-headless" in (exported / "backend" / "pyproject.toml").read_text(encoding="utf-8")
-
-    # Boot server_main --self-check purely from the exported commercial tree even when env asks for personal!
+def test_server_main_self_check_boots_unified_personal_edition(tmp_path: Path) -> None:
+    # Even when PORTRAIT_CRAFT_EDITION=commercial is set in env, the unified open-source server boots as personal.
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(exported / "backend" / "src")
-    env["PORTRAIT_CRAFT_EDITION"] = "personal"
+    env["PYTHONPATH"] = str(REPO_ROOT / "backend" / "src")
+    env["PORTRAIT_CRAFT_EDITION"] = "commercial"
     proc = subprocess.run(
         [
             sys.executable,
@@ -333,8 +318,8 @@ def test_commercial_private_repo_export_boots_isolated_with_build_lock(tmp_path:
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     out = json.loads(proc.stdout)
     assert out["status"] == "ok"
-    assert out["edition"] == "commercial"
-    assert out["locked_by_build"] is True
+    assert out["edition"] == "personal"
+    assert out["locked_by_build"] is False
     assert out["server_mode"] == "all-in-one"
 
 

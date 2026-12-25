@@ -52,6 +52,6 @@ The following imaging decoders are used strictly via dynamic linking (`.so` / `.
 
 ---
 
-## 4. Optional Downloadable Commercial Model Catalog
+## 4. Optional Downloadable Permissive Model Catalog
 
-All optional weights listed in `backend/src/portrait_craft/ai_runtime/models_manifest.json` carry strictly permissive commercial licenses (**MIT**, **Apache-2.0**, or **BSD-2-Clause**) verified via SHA-256 checksums and automated compliance tests (`scripts/commercial_compliance_gate.py`).
+All optional weights listed in `backend/src/portrait_craft/ai_runtime/models_manifest.json` carry strictly permissive licenses (**MIT**, **Apache-2.0**, or **BSD-2-Clause**) verified via SHA-256 checksums.

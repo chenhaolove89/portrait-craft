@@ -773,20 +773,6 @@ def create_app(
                     },
                     status_code=402,
                 )
-            seat_id = (
-                request.headers.get("X-Client-Seat-Id", "").strip()
-                or (request.client.host if request.client else "unknown")
-            )
-            allowed, active_count, limit = deps.license_enforcer.touch_seat(seat_id)
-            if not allowed:
-                return JSONResponse(
-                    {
-                        "detail": f"Concurrent licensed seat limit exceeded ({active_count}/{limit}).",
-                        "active_seats": active_count,
-                        "max_concurrent_seats": limit,
-                    },
-                    status_code=429,
-                )
         return await call_next(request)
 
     # Register CORSMiddleware LAST so Starlette runs it as the outermost middleware (LIFO):

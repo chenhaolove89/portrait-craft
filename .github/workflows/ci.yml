@@ -41,9 +41,6 @@ jobs:
           uv pip install 'torch==2.8.0+cpu' --index https://download.pytorch.org/whl/cpu
           uv run --no-sync pytest -v
 
-      - name: Run Commercial Edition Compliance Gate
-        run: uv run --no-sync python ../scripts/commercial_compliance_gate.py
-
   desktop:
     name: Desktop Frontend (TypeScript + Vite)
     runs-on: ubuntu-latest
@@ -70,23 +67,7 @@ jobs:
       - name: Run Desktop unit tests
         run: npm test
 
-      - name: Build production bundle (Personal · Local Sidecar)
-        env:
-          VITE_EDITION: personal
-          VITE_BACKEND_MODE: local_sidecar
-        run: npm run build
-
-      - name: Build production bundle (Commercial · Studio LAN 5090)
-        env:
-          VITE_EDITION: commercial
-          VITE_BACKEND_MODE: lan_server
-        run: npm run build
-
-      - name: Build production bundle (Commercial · Cloud SaaS)
-        env:
-          VITE_EDITION: commercial
-          VITE_BACKEND_MODE: cloud_saas
-          VITE_API_BASE_URL: https://api.portraitcraft.example.com
+      - name: Build production bundle
         run: npm run build
 
   mobile:
@@ -115,23 +96,7 @@ jobs:
       - name: Run Mobile unit tests
         run: npm test
 
-      - name: Build production bundle (Personal · Local Sidecar)
-        env:
-          VITE_EDITION: personal
-          VITE_BACKEND_MODE: local_sidecar
-        run: npm run build
-
-      - name: Build production bundle (Commercial · Studio LAN 5090)
-        env:
-          VITE_EDITION: commercial
-          VITE_BACKEND_MODE: lan_server
-        run: npm run build
-
-      - name: Build production bundle (Commercial · Cloud SaaS)
-        env:
-          VITE_EDITION: commercial
-          VITE_BACKEND_MODE: cloud_saas
-          VITE_API_BASE_URL: https://api.portraitcraft.example.com
+      - name: Build production bundle
         run: npm run build
 
   rust-native:

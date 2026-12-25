@@ -9,32 +9,6 @@ SPEC_DIR = Path(SPECPATH).resolve()
 SRC_DIR = SPEC_DIR / "src"
 ENTRY_SCRIPT = SRC_DIR / "portrait_craft" / "sidecar_main.py"
 BINARY_NAME = os.environ.get("PORTRAIT_CRAFT_SIDECAR_NAME", "portrait-craft-backend")
-EDITION = os.environ.get("PORTRAIT_CRAFT_EDITION", "personal").strip().lower()
-IS_COMMERCIAL_EDITION = EDITION == "commercial"
-
-COMMERCIAL_EXCLUDED_MODULES = [
-    "portrait_craft.api.personal_models",
-    "portrait_craft.ai_runtime.personal_catalog",
-    "portrait_craft.ai_runtime.personal_doctor",
-    "portrait_craft.ai_runtime.sdcpp_runner",
-    "portrait_craft.retouch.beautygrpo",
-    "portrait_craft.retouch.beautygrpo_runtime",
-    "portrait_craft.compute.beautygrpo_preview",
-]
-
-COMMERCIAL_EXCLUDED_DATA_FILES = frozenset(
-    {
-        "extended_onnx_manifest.json",
-        "personal_models_manifest.json",
-        "pc_fivek_adaptive_3dlut_v1.onnx",
-        "pc_nafnet_face_sculpt_v1.onnx",
-        "pc_nafnet_dewrinkle_v1.onnx",
-        "pc_skin_lesion_seg_v1.onnx",
-        "pc_pair_param_regressor_v1.onnx",
-        "pc_neural_dehaze_v1.onnx",
-        "pc_horizon_upright_v1.onnx",
-    }
-)
 
 datas = []
 binaries = []
@@ -104,26 +78,9 @@ if not EXTERNAL_CUDA:
         except Exception:
             pass
 
-if IS_COMMERCIAL_EDITION:
-    hiddenimports = [
-        mod
-        for mod in hiddenimports
-        if not any(
-            mod == blocked or mod.startswith(f"{blocked}.")
-            for blocked in COMMERCIAL_EXCLUDED_MODULES
-        )
-    ]
-    datas = [
-        entry
-        for entry in datas
-        if os.path.basename(entry[0]).lower() not in COMMERCIAL_EXCLUDED_DATA_FILES
-    ]
-
 _base_excludes = ["pytest", "ruff", "tkinter", "IPython", "jupyter"]
 if EXTERNAL_CUDA:
     _base_excludes.append("nvidia")
-if IS_COMMERCIAL_EDITION:
-    _base_excludes.extend(COMMERCIAL_EXCLUDED_MODULES)
 
 a = Analysis(
     [str(ENTRY_SCRIPT)],
@@ -138,13 +95,6 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
-
-if IS_COMMERCIAL_EDITION:
-    a.datas = [
-        entry
-        for entry in a.datas
-        if os.path.basename(entry[0]).lower() not in COMMERCIAL_EXCLUDED_DATA_FILES
-    ]
 
 if EXTERNAL_CUDA:
     _cuda_dll_prefixes = (

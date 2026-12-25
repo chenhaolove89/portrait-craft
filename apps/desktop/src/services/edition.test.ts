@@ -4,38 +4,65 @@ import {
   configureBackendConnection,
   getApiBaseUrl,
   getBackendConnectionProfile,
-  getSessionAuthHeaders,
 } from "./client";
 import {
   __resetEditionPolicyForTests,
   allowExperimentalGenerativeUi,
   allowPersonalUiFeatures,
+  BUILD_BACKEND_MODE,
+  BUILD_EDITION,
+  getActiveEditionPolicy,
+  getBuildLockedCloudUrl,
   getLockedBackendMode,
+  IS_COMMERCIAL_BUILD,
   isCommercialEditionActive,
   isRemoteOnlyBuild,
+  showCloudServerStatusUi,
+  showLanServerConfigUi,
   syncEditionPolicyFromBackend,
 } from "./edition";
 
-describe("edition policy and build-locked backend topology", () => {
+describe("unified open-source personal edition policy", () => {
   afterEach(() => {
     __resetEditionPolicyForTests();
     configureBackendConnection(null);
     __setNativeSessionBindingForTests(undefined, undefined);
   });
 
-  it("syncs commercial policy from backend and disables personal/experimental UI flags", () => {
+  it("fixes build and runtime flags to unified personal open-source local mode", () => {
+    expect(BUILD_EDITION).toBe("personal");
+    expect(IS_COMMERCIAL_BUILD).toBe(false);
+    expect(BUILD_BACKEND_MODE).toBe("local_sidecar");
+    expect(getLockedBackendMode()).toBe("local_sidecar");
+    expect(getBuildLockedCloudUrl()).toBe("");
     expect(isCommercialEditionActive()).toBe(false);
+    expect(isRemoteOnlyBuild()).toBe(false);
+    expect(showLanServerConfigUi()).toBe(false);
+    expect(showCloudServerStatusUi()).toBe(false);
     expect(allowPersonalUiFeatures()).toBe(true);
     expect(allowExperimentalGenerativeUi()).toBe(true);
-
-    syncEditionPolicyFromBackend({
-      edition: "commercial",
+    expect(getActiveEditionPolicy()).toMatchObject({
+      edition: "personal",
       locked_by_build: false,
+      commercial_only_locked: false,
+      allow_personal_routes: true,
+      allow_personal_manifests: true,
+      allow_fivek_micro_models: true,
+      allow_experimental_generative: true,
+      require_commercial_cloud_worker: false,
+      data_provenance_strict: false,
+    });
+  });
+
+  it("never locks out personal or experimental UI flags even if a legacy backend reports commercial", () => {
+    const synced = syncEditionPolicyFromBackend({
+      edition: "commercial",
+      locked_by_build: true,
       server_mode: "all-in-one",
-      version: "0.4.0",
+      version: "0.4.1",
       policy: {
         edition: "commercial",
-        locked_by_build: false,
+        locked_by_build: true,
         server_mode: "all-in-one",
         commercial_only_locked: true,
         allow_personal_routes: false,
@@ -47,65 +74,31 @@ describe("edition policy and build-locked backend topology", () => {
       },
     });
 
-    expect(isCommercialEditionActive()).toBe(true);
-    expect(allowPersonalUiFeatures()).toBe(false);
-    expect(allowExperimentalGenerativeUi()).toBe(false);
+    expect(synced.edition).toBe("personal");
+    expect(synced.commercial_only_locked).toBe(false);
+    expect(synced.server_mode).toBe("all-in-one");
+    expect(isCommercialEditionActive()).toBe(false);
+    expect(allowPersonalUiFeatures()).toBe(true);
+    expect(allowExperimentalGenerativeUi()).toBe(true);
   });
 
-  it("locks local_sidecar builds strictly to localhost and rejects cross-mode switching", () => {
+  it("keeps local_sidecar connection on localhost and ignores legacy remote topology overrides", () => {
+    __resetEditionPolicyForTests(undefined, {
+      backendMode: "lan_server",
+      cloudUrl: "https://api.portraitcraft.cloud",
+    });
+
     expect(getLockedBackendMode()).toBe("local_sidecar");
     expect(isRemoteOnlyBuild()).toBe(false);
+    expect(showLanServerConfigUi()).toBe(false);
+    expect(showCloudServerStatusUi()).toBe(false);
+    expect(getBuildLockedCloudUrl()).toBe("");
 
-    // Local builds ignore remote connection attempts
     configureBackendConnection({
       baseUrl: "http://192.168.1.50:8765",
       token: "ignored-in-local-build",
     });
     expect(getBackendConnectionProfile().mode).toBe("local_sidecar");
     expect(getApiBaseUrl()).toBe("http://127.0.0.1:8765");
-  });
-
-  it("configures LAN 5090 builds cleanly while refusing switches to cloud_saas", () => {
-    __resetEditionPolicyForTests(undefined, { backendMode: "lan_server" });
-    expect(isRemoteOnlyBuild()).toBe(true);
-
-    expect(() =>
-      configureBackendConnection({
-        mode: "cloud_saas",
-        baseUrl: "https://evil.example.com",
-      }),
-    ).toThrow(/构建期锁定/);
-
-    configureBackendConnection({
-      baseUrl: "http://192.168.1.50:8765/",
-      token: "studio-5090-secret-token",
-    });
-
-    expect(getBackendConnectionProfile()).toEqual({
-      mode: "lan_server",
-      baseUrl: "http://192.168.1.50:8765",
-      token: "studio-5090-secret-token",
-    });
-    expect(getApiBaseUrl()).toBe("http://192.168.1.50:8765");
-    expect(getSessionAuthHeaders()).toEqual({
-      Authorization: "Bearer studio-5090-secret-token",
-      "X-Review-Admin-Token": "studio-5090-secret-token",
-    });
-  });
-
-  it("locks cloud_saas build URL when VITE_API_BASE_URL is baked in at build time", () => {
-    __resetEditionPolicyForTests(undefined, {
-      backendMode: "cloud_saas",
-      cloudUrl: "https://api.portraitcraft.cloud",
-    });
-
-    configureBackendConnection({
-      baseUrl: "https://tampered.example.com",
-      token: "cloud-user-jwt-token",
-    });
-
-    expect(getApiBaseUrl()).toBe("https://api.portraitcraft.cloud");
-    expect(getBackendConnectionProfile().baseUrl).toBe("https://api.portraitcraft.cloud");
-    expect(getSessionAuthHeaders().Authorization).toBe("Bearer cloud-user-jwt-token");
   });
 });

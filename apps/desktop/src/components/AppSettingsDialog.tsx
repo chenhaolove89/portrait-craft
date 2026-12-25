@@ -54,8 +54,6 @@ import {
   openExternalReleaseUrl,
   setAutoUpdateEnabled,
 } from "../services/updater";
-import { BackendServerCard } from "./BackendServerCard";
-import { isRemoteOnlyBuild } from "../services/edition";
 import type {
   AccelerationStatus,
   HealthReport,
@@ -852,17 +850,6 @@ export function AppSettingsDialog({
             {/* ── 性能 ─────────────────────────────────────────────────── */}
             {section === "performance" && (
               <>
-                {isRemoteOnlyBuild() && (
-                  <section className="pc-settings-section">
-                    <BackendServerCard
-                      onConnected={() => {
-                        onRefreshHealth?.();
-                        void fetchAccelerationStatus().then(setLocalAccel).catch(() => {});
-                      }}
-                      onNotice={onNotice}
-                    />
-                  </section>
-                )}
                 <section className="pc-settings-section">
                   <h3 className="pc-settings-section-title">图形处理器</h3>
                   <div className="pc-settings-card">

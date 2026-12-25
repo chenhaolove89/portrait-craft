@@ -690,8 +690,8 @@ def test_api_models_and_acceleration_expose_all_seven_v42_slots(tmp_path: Path, 
     container = create_container(
         read_roots=[tmp_path],
         write_roots=[out_dir],
-        edition="commercial",
     )
+    container.local_compute.model_manager.set_runtime_config(commercial_only=True)
     app = create_app(container)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         resp = client.get("/api/models")
