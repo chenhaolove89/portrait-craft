@@ -524,13 +524,21 @@ impl DesktopP2pHostManager {
         let accept_ep = endpoint.clone();
         let expected_token = Arc::new(access_token);
         let loop_metrics = metrics.clone();
+        let follow_managed_backend = backend_addr == resolve_local_backend_addr();
         let accept_task = tokio::spawn(async move {
             while let Some(incoming) = accept_ep.accept().await {
                 let tok = expected_token.clone();
                 let m = loop_metrics.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = incoming.await {
-                        handle_host_connection(conn, backend_addr, tok, m).await;
+                        handle_host_connection(
+                            conn,
+                            backend_addr,
+                            follow_managed_backend,
+                            tok,
+                            m,
+                        )
+                        .await;
                     }
                 });
             }
@@ -629,6 +637,7 @@ impl DesktopP2pHostManager {
 async fn handle_host_connection(
     conn: Connection,
     backend_addr: SocketAddr,
+    follow_managed_backend: bool,
     expected_token: Arc<String>,
     metrics: Arc<HostMetrics>,
 ) {
@@ -636,7 +645,15 @@ async fn handle_host_connection(
         let tok = expected_token.clone();
         let m = metrics.clone();
         tokio::spawn(async move {
-            handle_host_bi_stream(send, recv, backend_addr, &tok, m).await;
+            handle_host_bi_stream(
+                send,
+                recv,
+                backend_addr,
+                follow_managed_backend,
+                &tok,
+                m,
+            )
+            .await;
         });
     }
 }
@@ -959,6 +976,7 @@ async fn handle_host_bi_stream(
     mut quic_send: iroh::endpoint::SendStream,
     mut quic_recv: iroh::endpoint::RecvStream,
     backend_addr: SocketAddr,
+    follow_managed_backend: bool,
     expected_token: &str,
     metrics: Arc<HostMetrics>,
 ) {
@@ -1022,7 +1040,7 @@ async fn handle_host_bi_stream(
         .fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveStreamGuard::enter(metrics);
 
-    let live_addr = if backend_addr.ip().is_loopback() && backend_addr.port() == 8765 {
+    let live_addr = if follow_managed_backend {
         resolve_local_backend_addr()
     } else {
         backend_addr
@@ -1341,5 +1359,116 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn follows_managed_backend_port_across_dynamic_restart() {
+        struct BindingGuard(u16, Option<String>);
+        impl Drop for BindingGuard {
+            fn drop(&mut self) {
+                set_managed_backend_binding(self.0, self.1.clone());
+            }
+        }
+        let _restore = BindingGuard(
+            ACTIVE_BACKEND_PORT.load(Ordering::SeqCst),
+            get_managed_session_token(),
+        );
+
+        // Bind a mock backend #1 and register it as the active managed backend on a dynamic port != 8765.
+        let listener1 = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock1");
+        let port1 = listener1.local_addr().expect("addr1").port();
+        let mock1 = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener1.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nold1")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        // Bind a mock backend #2 simulating a sidecar restart onto a brand-new dynamic port.
+        let listener2 = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock2");
+        let port2 = listener2.local_addr().expect("addr2").port();
+        let mock2 = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener2.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnew2")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        set_managed_backend_binding(port1, None);
+        let initial_addr = resolve_local_backend_addr();
+        assert_eq!(initial_addr.port(), port1);
+
+        let path = temp_config_path("dynamic-port");
+        let manager = DesktopP2pHostManager::default();
+        let started = manager
+            .start(
+                &path,
+                initial_addr,
+                Some(DesktopP2pStartOptions {
+                    custom_relay_url: None,
+                    auto_start: Some(false),
+                    disable_relay: Some(true),
+                }),
+            )
+            .await
+            .expect("start p2p host");
+
+        // Switch managed backend binding to port2 (simulating sidecar restart on a new dynamic port).
+        set_managed_backend_binding(port2, None);
+
+        let target_id = EndpointId::from_str(&started.endpoint_id).expect("valid endpoint id");
+        let addrs: Vec<TransportAddr> = started
+            .direct_addrs
+            .iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok().map(TransportAddr::Ip))
+            .collect();
+
+        let client_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("bind client");
+        let conn = client_ep
+            .connect(EndpointAddr::from_parts(target_id, addrs), P2P_HTTP_TUNNEL_ALPN)
+            .await
+            .expect("connect");
+
+        let cfg = load_or_create_config(&path).expect("cfg");
+        let (expected_token, _) = effective_token_for(&cfg);
+        let (mut send, mut recv) = conn.open_bi().await.expect("open bi");
+        let mut header = [0u8; 6];
+        header[0..4].copy_from_slice(STREAM_AUTH_MAGIC);
+        header[4..6].copy_from_slice(&(expected_token.len() as u16).to_be_bytes());
+        send.write_all(&header).await.expect("write header");
+        send.write_all(expected_token.as_bytes()).await.expect("write token");
+        send.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write http");
+        let _ = send.finish();
+        let resp_bytes = recv.read_to_end(4096).await.expect("read response");
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+
+        client_ep.close().await;
+        manager.shutdown().await;
+        mock1.abort();
+        mock2.abort();
+        let _ = fs::remove_file(&path);
+
+        assert!(
+            resp_text.contains("new2"),
+            "expected stream to follow restarted dynamic port {port2}, got: {resp_text}"
+        );
     }
 }

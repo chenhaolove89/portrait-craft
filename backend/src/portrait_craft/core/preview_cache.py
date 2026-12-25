@@ -126,6 +126,7 @@ class _FullResCacheEntry:
     base_face_metrics: list[SkinToneMetrics]
     original_view: Image.Image | None = None
     face_crop_cache: OrderedDict[tuple[object, ...], CachedFaceCrop] = field(default_factory=OrderedDict)
+    perception_cache: dict[tuple[object, ...], Any] = field(default_factory=dict)
     body_cache: OrderedDict[tuple[object, ...], BodyRetouchResult] = field(default_factory=OrderedDict)
     retouch_roi_cache: OrderedDict[tuple[object, ...], WorkingImage] = field(default_factory=OrderedDict)
     retouch_roi_geom_cache: OrderedDict[tuple[object, ...], dict[str, Any]] = field(default_factory=OrderedDict)

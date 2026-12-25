@@ -139,6 +139,24 @@ def _underarm_cleanup_requested(preset: PresetConfig) -> bool:
     )
 
 
+def _body_skin_requested(preset: PresetConfig) -> bool:
+    return bool(
+        preset.strengths.body_skin_smoothing or preset.strengths.body_skin_evenness
+    ) or any(
+        edit.overrides.body_skin_smoothing or edit.overrides.body_skin_evenness
+        for edit in preset.face_edits
+    )
+
+
+def _clothing_matte_needed_for_retouch(preset: PresetConfig) -> bool:
+    return (
+        _clothing_dewrinkle_requested(preset)
+        or _clothing_lint_requested(preset)
+        or _underarm_cleanup_requested(preset)
+        or _body_skin_requested(preset)
+    )
+
+
 def _outer_flyaway_requested(preset: PresetConfig) -> bool:
     outer = preset.adjustments.facial_details.outer_flyaway_removal
     return bool(outer.enabled and outer.strength > 0)
@@ -576,11 +594,7 @@ class LocalComputeProvider(ComputeProvider):
             if clothing_matte is not None
             else (
                 self.clothing_segmenter.matte(source).clothing
-                if (
-                    _clothing_dewrinkle_requested(preset)
-                    or _clothing_lint_requested(preset)
-                    or _underarm_cleanup_requested(preset)
-                )
+                if _clothing_matte_needed_for_retouch(preset)
                 and self.clothing_segmenter.available
                 else None
             )

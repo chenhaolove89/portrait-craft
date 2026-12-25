@@ -614,7 +614,17 @@ class BuiltinMicroModelSuite:
         self._meta_lock = threading.Lock()
         self._crop_cache_lock = threading.Lock()
         self._crop_infer_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-        self._crop_cache_max_entries = 24
+        self._crop_cache_max_entries = 48
+
+    @staticmethod
+    def _array_digest(arr: NDArray[Any] | None) -> tuple[Any, ...] | None:
+        if arr is None:
+            return None
+        return (
+            arr.shape,
+            str(arr.dtype),
+            hashlib.blake2b(np.ascontiguousarray(arr), digest_size=12).digest(),
+        )
 
     @staticmethod
     def _crop_cache_key(
@@ -984,9 +994,18 @@ class BuiltinMicroModelSuite:
         sess = self._get_session("pc_face_restore_unet_v1.onnx")
         if sess is None:
             return None
+        clamped_w = round(float(np.clip(fidelity_w, 0.65, 0.95)), 3)
+        cache_key = (
+            "pc_face_restore_unet_v1.onnx",
+            self._array_digest(aligned_512_rgb),
+            clamped_w,
+        )
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return cached.copy()
         h, w = aligned_512_rgb.shape[:2]
         rgb_f = aligned_512_rgb.astype(np.float32) / 255.0 - 0.5
-        fid_f = np.full((h, w, 1), float(np.clip(fidelity_w, 0.65, 0.95)), dtype=np.float32)
+        fid_f = np.full((h, w, 1), clamped_w, dtype=np.float32)
         nchw = np.concatenate([rgb_f, fid_f], axis=2).transpose(2, 0, 1)[None, ...]
         padded, ih_orig, iw_orig = _pad_multiple(np.ascontiguousarray(nchw, dtype=np.float32), 8)
         try:
@@ -996,7 +1015,9 @@ class BuiltinMicroModelSuite:
         except Exception:
             return None
         pred = out_raw[0, :, :ih_orig, :iw_orig].transpose(1, 2, 0)
-        return np.rint(np.clip(pred, 0.0, 1.0) * 255.0).astype(np.uint8)
+        res_u8 = np.rint(np.clip(pred, 0.0, 1.0) * 255.0).astype(np.uint8)
+        self._crop_cache_put(cache_key, res_u8)
+        return res_u8.copy()
 
     def predict_fivek_adaptive_3dlut(
         self,
@@ -1040,6 +1061,20 @@ class BuiltinMicroModelSuite:
             return None
 
         h, w = rgb.shape[:2]
+        valid_normals = (
+            normals_xyz if (normals_xyz is not None and normals_xyz.shape[:2] == (h, w)) else None
+        )
+        cache_key = (
+            "pc_nafnet_face_sculpt_v1.onnx",
+            self._array_digest(rgb),
+            self._array_digest(skin_mask_01),
+            self._array_digest(valid_normals),
+            max_infer_edge,
+        )
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return cached[0].copy(), cached[1].copy()
+
         rgb_01 = (
             np.clip(rgb, 0.0, 1.0).astype(np.float32)
             if rgb.dtype == np.float32
@@ -1053,15 +1088,15 @@ class BuiltinMicroModelSuite:
             rgb_s = cv2.resize(rgb_01, (iw, ih), interpolation=cv2.INTER_AREA)
             msk_s = cv2.resize(msk_01, (iw, ih), interpolation=cv2.INTER_AREA)
             norm_s = (
-                cv2.resize(normals_xyz, (iw, ih), interpolation=cv2.INTER_LINEAR)
-                if normals_xyz is not None and normals_xyz.shape[:2] == (h, w)
+                cv2.resize(valid_normals, (iw, ih), interpolation=cv2.INTER_LINEAR)
+                if valid_normals is not None
                 else None
             )
         else:
             ih, iw = h, w
             rgb_s = rgb_01
             msk_s = msk_01
-            norm_s = normals_xyz if (normals_xyz is not None and normals_xyz.shape[:2] == (h, w)) else None
+            norm_s = valid_normals
 
         if norm_s is None:
             # Smooth anatomical convexity proxy normal field when 3D Metric3D normals were not precomputed
@@ -1087,7 +1122,9 @@ class BuiltinMicroModelSuite:
         if (ih_o, iw_o) != (h, w):
             ng = cv2.resize(ng, (w, h), interpolation=cv2.INTER_LINEAR)
             fold = cv2.resize(fold, (w, h), interpolation=cv2.INTER_LINEAR)
-        return np.clip(ng, 0.34, 0.66).astype(np.float32), fold.astype(np.float32)
+        result = (np.clip(ng, 0.34, 0.66).astype(np.float32), fold.astype(np.float32))
+        self._crop_cache_put(cache_key, result)
+        return result[0].copy(), result[1].copy()
 
     def predict_nafnet_clothing_dewrinkle(
         self,
@@ -1103,6 +1140,17 @@ class BuiltinMicroModelSuite:
         sess = self._get_session("pc_nafnet_dewrinkle_v1.onnx")
         if sess is None:
             return None
+
+        cache_key = (
+            "pc_nafnet_dewrinkle_v1.onnx",
+            self._array_digest(crop_rgb),
+            self._array_digest(cloth_mask_01),
+            self._array_digest(print_guard_01),
+            max_infer_edge,
+        )
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return cached.copy()
 
         h, w = crop_rgb.shape[:2]
         rgb_01 = crop_rgb.astype(np.float32) / 255.0
@@ -1134,7 +1182,9 @@ class BuiltinMicroModelSuite:
         res = np.asarray(outs[0], dtype=np.float32)[0, :, :ih_o, :iw_o].transpose(1, 2, 0)
         if (ih_o, iw_o) != (h, w):
             res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
-        return np.clip(res, -0.20, 0.20).astype(np.float32)
+        out = np.clip(res, -0.20, 0.20).astype(np.float32)
+        self._crop_cache_put(cache_key, out)
+        return out.copy()
 
     def predict_skin_lesion_seg(
         self,
@@ -1269,6 +1319,21 @@ class BuiltinMicroModelSuite:
             return None
 
         h, w = rgb_01.shape[:2]
+        valid_depth = (
+            depth_01
+            if (depth_01 is not None and depth_01.shape[:2] == (h, w) and np.all(np.isfinite(depth_01)))
+            else None
+        )
+        cache_key = (
+            "pc_neural_dehaze_v1.onnx",
+            self._array_digest(rgb_01),
+            self._array_digest(valid_depth),
+            max_infer_edge,
+        )
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return cached[0].copy(), cached[1].copy()
+
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
         iw, ih = (max(16, round(w * scale)), max(16, round(h * scale))) if scale < 1.0 else (w, h)
         rgb_s = (
@@ -1276,11 +1341,11 @@ class BuiltinMicroModelSuite:
             if (ih, iw) != (h, w)
             else np.clip(rgb_01, 0.0, 1.0).astype(np.float32)
         )
-        if depth_01 is not None and depth_01.shape[:2] == (h, w) and np.all(np.isfinite(depth_01)):
+        if valid_depth is not None:
             dep_s = (
-                cv2.resize(np.clip(depth_01, 0.0, 1.0).astype(np.float32), (iw, ih), interpolation=cv2.INTER_AREA)
+                cv2.resize(np.clip(valid_depth, 0.0, 1.0).astype(np.float32), (iw, ih), interpolation=cv2.INTER_AREA)
                 if (ih, iw) != (h, w)
-                else np.clip(depth_01, 0.0, 1.0).astype(np.float32)
+                else np.clip(valid_depth, 0.0, 1.0).astype(np.float32)
             )
         else:
             dep_s = np.full((ih, iw), 0.5, dtype=np.float32)
@@ -1299,7 +1364,9 @@ class BuiltinMicroModelSuite:
             if (ih_o, iw_o) != (h, w)
             else t_small.astype(np.float32)
         )
-        return t_full, air.astype(np.float32)
+        result = (t_full, air.astype(np.float32))
+        self._crop_cache_put(cache_key, result)
+        return result[0].copy(), result[1].copy()
 
     def predict_auto_upright(
         self,

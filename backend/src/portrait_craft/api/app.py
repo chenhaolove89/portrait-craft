@@ -423,24 +423,28 @@ def _encoded_mask(image: Image.Image | None) -> str | None:
 class _PreviewFrameStore:
     """Bounded thread-safe binary preview frame ring buffer eliminating multi-MB Base64 JSON bloat."""
 
-    def __init__(self, max_entries: int = 96) -> None:
+    def __init__(self, max_entries: int = 96, max_sticky_entries: int = 48) -> None:
         import threading
         from collections import OrderedDict
 
         self._max_entries = max(8, max_entries)
+        self._max_sticky_entries = max(8, max_sticky_entries)
         self._items: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+        self._sticky_items: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
         self._lock = threading.Lock()
 
-    def put_bytes(self, data: bytes, media_type: str) -> str:
+    def put_bytes(self, data: bytes, media_type: str, *, sticky: bool = False) -> str:
         token = secrets.token_urlsafe(24)
         with self._lock:
-            self._items[token] = (data, media_type)
-            self._items.move_to_end(token)
-            while len(self._items) > self._max_entries:
-                self._items.popitem(last=False)
+            target = self._sticky_items if sticky else self._items
+            cap = self._max_sticky_entries if sticky else self._max_entries
+            target[token] = (data, media_type)
+            target.move_to_end(token)
+            while len(target) > cap:
+                target.popitem(last=False)
         return f"/api/preview/frame/{token}"
 
-    def put_data_url(self, data_url: str | None) -> str | None:
+    def put_data_url(self, data_url: str | None, *, sticky: bool = False) -> str | None:
         if not data_url or not data_url.startswith("data:"):
             return data_url
         try:
@@ -448,12 +452,16 @@ class _PreviewFrameStore:
 
             head, payload = data_url.split(",", 1)
             media_type = head[5:].split(";")[0] or "image/png"
-            return self.put_bytes(b64decode(payload), media_type)
+            return self.put_bytes(b64decode(payload), media_type, sticky=sticky)
         except Exception:
             return data_url
 
     def get(self, token: str) -> tuple[bytes, str] | None:
         with self._lock:
+            hit = self._sticky_items.get(token)
+            if hit is not None:
+                self._sticky_items.move_to_end(token)
+                return hit
             hit = self._items.get(token)
             if hit is not None:
                 self._items.move_to_end(token)
@@ -816,6 +824,7 @@ def create_app(
     _meta_cache_lock = _threading.Lock()
     _exif_cache: _OrderedDict[tuple[str, int, int], tuple[dict[str, Any], dict[str, Any]]] = _OrderedDict()
     _before_frame_cache: _OrderedDict[tuple[Any, ...], str] = _OrderedDict()
+    _semantic_frame_cache: _OrderedDict[str, str] = _OrderedDict()
     personal_beautygrpo_status = None
     if edition_policy.allow_personal_routes:
         from portrait_craft.api.personal_models import register_personal_model_routes
@@ -2273,7 +2282,9 @@ def create_app(
                 if cached_token is not None and preview_frames.get(cached_token) is not None:
                     before_val = f"/api/preview/frame/{cached_token}"
             if before_val is None:
-                before_val = preview_frames.put_bytes(_jpeg_preview_bytes(preview.before), "image/jpeg")
+                before_val = preview_frames.put_bytes(
+                    _jpeg_preview_bytes(preview.before), "image/jpeg", sticky=True,
+                )
                 if before_cache_key is not None:
                     token_only = before_val.rsplit("/", 1)[-1]
                     with _meta_cache_lock:
@@ -2288,11 +2299,32 @@ def create_app(
             if use_url
             else _encoded_preview(preview.after)
         )
-        sem_val = (
-            preview_frames.put_data_url(preview.semantic_mask)
-            if use_url
-            else preview.semantic_mask
-        )
+        if use_url:
+            sem_key = preview.semantic_mask_key
+            cached_sem_token: str | None = None
+            if sem_key:
+                with _meta_cache_lock:
+                    cached_sem_token = _semantic_frame_cache.get(sem_key)
+                    if cached_sem_token is not None:
+                        _semantic_frame_cache.move_to_end(sem_key)
+            if preview.semantic_mask is not None:
+                if cached_sem_token is not None and preview_frames.get(cached_sem_token) is not None:
+                    sem_val: str | None = f"/api/preview/frame/{cached_sem_token}"
+                else:
+                    sem_val = preview_frames.put_data_url(preview.semantic_mask, sticky=True)
+                    if sem_key and sem_val and sem_val.startswith("/api/preview/frame/"):
+                        sem_tok = sem_val.rsplit("/", 1)[-1]
+                        with _meta_cache_lock:
+                            _semantic_frame_cache[sem_key] = sem_tok
+                            _semantic_frame_cache.move_to_end(sem_key)
+                            while len(_semantic_frame_cache) > 32:
+                                _semantic_frame_cache.popitem(last=False)
+            else:
+                if cached_sem_token is not None:
+                    preview_frames.get(cached_sem_token)
+                sem_val = None
+        else:
+            sem_val = preview.semantic_mask
 
         def _deliver_mask(m: Image.Image | None) -> str | None:
             if m is None:

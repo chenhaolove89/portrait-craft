@@ -196,6 +196,7 @@ def _face_cache_key(
     session_target: SessionToneTarget | None = None,
     group_target_l: float | None = None,
     dodge_burn_strength: float = 0.0,
+    role_override: str | None = None,
 ) -> tuple[object, ...]:
     s = strengths
     details = preset.adjustments.facial_details
@@ -214,6 +215,7 @@ def _face_cache_key(
         face_index,
         preset.look,
         preset.child_safe,
+        role_override,
         round(face_light_strength, 4),
         round(dodge_burn_strength, 4),
         round(background_luma, 4),
@@ -633,6 +635,7 @@ class LocalRetouchEngine:
             preset.strengths.body_skin_evenness,
             preset.strengths.hand_beautify,
             preset.strengths.underarm_cleanup,
+            preset.strengths.accessory_breast_removal,
             preset.strengths.clothing_dewrinkle,
             tuple(
                 (
@@ -641,6 +644,7 @@ class LocalRetouchEngine:
                     edit.overrides.body_skin_evenness,
                     edit.overrides.hand_beautify,
                     edit.overrides.underarm_cleanup,
+                    edit.overrides.accessory_breast_removal,
                     edit.overrides.clothing_dewrinkle,
                 )
                 for edit in preset.face_edits
@@ -743,6 +747,7 @@ class LocalRetouchEngine:
                         session_target=session_target,
                         group_target_l=group_target_l,
                         dodge_burn_strength=eff_dodge_burn,
+                        role_override=role_override,
                     ),
                     False,
                     body_skin_sig,
@@ -1136,9 +1141,15 @@ class LocalRetouchEngine:
                 if self.vision_suite is not None and self.vision_suite.manager.resolve_slot_candidates("face_parsing"):
                     px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
                     if px1 > px0 and py1 > py0:
-                        wide_parsing = self.vision_suite.predict_face_parsing_for_crop(
-                            source[py0:py1, px0:px1],
-                        )
+                        fp_key = ("face_parsing_wide", face_index, px0, py0, px1, py1)
+                        if perception_cache is not None and fp_key in perception_cache:
+                            wide_parsing = perception_cache[fp_key]
+                        else:
+                            wide_parsing = self.vision_suite.predict_face_parsing_for_crop(
+                                source[py0:py1, px0:px1],
+                            )
+                            if perception_cache is not None:
+                                perception_cache[fp_key] = wide_parsing
                         if wide_parsing is not None:
                             nx0, ny0, nx1, ny1 = px0, py0, px1, py1
                             parsed_by_face[face_index] = ((nx0, ny0, nx1, ny1), wide_parsing)
@@ -1248,9 +1259,15 @@ class LocalRetouchEngine:
                 ):
                     px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
                     if px1 > px0 and py1 > py0:
-                        parsed_extra = self.vision_suite.predict_face_parsing_for_crop(
-                            source[py0:py1, px0:px1],
-                        )
+                        fp_key = ("face_parsing_wide", face_index, px0, py0, px1, py1)
+                        if perception_cache is not None and fp_key in perception_cache:
+                            parsed_extra = perception_cache[fp_key]
+                        else:
+                            parsed_extra = self.vision_suite.predict_face_parsing_for_crop(
+                                source[py0:py1, px0:px1],
+                            )
+                            if perception_cache is not None:
+                                perception_cache[fp_key] = parsed_extra
                         if parsed_extra is not None:
                             parsed_by_face[face_index] = ((px0, py0, px1, py1), parsed_extra)
                 if face_index in parsed_by_face:
@@ -1274,6 +1291,17 @@ class LocalRetouchEngine:
             has_per_person_lint = any(
                 edit.overrides.clothing_lint_removal is not None for edit in preset.face_edits
             )
+            if has_per_person_lint and faces:
+                if resolved_bodies is None:
+                    resolved_bodies = sorted(
+                        self.analyze_bodies(source),
+                        key=lambda body: body.center_x,
+                    )
+                else:
+                    resolved_bodies = sorted(
+                        resolved_bodies,
+                        key=lambda body: body.center_x,
+                    )
             if has_per_person_lint and resolved_bodies and faces:
                 if not associations:
                     associations = associate_bodies_to_faces(resolved_bodies, faces)

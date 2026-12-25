@@ -12,8 +12,8 @@ from numpy.typing import NDArray
 
 from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.compute.local_provider import (
-    _clothing_dewrinkle_requested,
-    _clothing_lint_requested,
+    _body_skin_requested,
+    _clothing_matte_needed_for_retouch,
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
     build_grade_skin_matte,
@@ -179,7 +179,11 @@ async def render_fullres_roi_preview(
 
     def cached_pre_subject_matte_full() -> NDArray[np.float32]:
         if map_entry.pre_subject_matte is None or map_entry.pre_subject_matte.shape != (h, w):
-            map_entry.pre_subject_matte = pipeline.local_compute.subject_masker.matte(map_entry.source_u8)
+            map_entry.pre_subject_matte = _invoke_subject_matte(
+                pipeline.local_compute.subject_masker,
+                map_entry.source_u8,
+                source_sha256=map_entry.source_sha256,
+            )
         return map_entry.pre_subject_matte
 
     def cached_pre_clothing_matte_full() -> SemanticMatte:
@@ -255,6 +259,8 @@ async def render_fullres_roi_preview(
                 empty_mask = np.zeros((h, w), dtype=np.float32)
                 entry.clothing_matte = SemanticMatte(
                     clothing=empty_mask,
+                    person=empty_mask.copy(),
+                    clothing_coverage=0.0,
                     body_skin=empty_mask.copy() if include_body_skin else None,
                 )
             else:
@@ -306,6 +312,7 @@ async def render_fullres_roi_preview(
         body_sig = (
             preset.strengths.body_skin_smoothing,
             preset.strengths.body_skin_evenness,
+            preset.strengths.hand_beautify,
             preset.strengths.underarm_cleanup,
             preset.strengths.accessory_breast_removal,
             preset.strengths.clothing_dewrinkle,
@@ -317,6 +324,7 @@ async def render_fullres_roi_preview(
                     e.face_index,
                     e.overrides.body_skin_smoothing,
                     e.overrides.body_skin_evenness,
+                    e.overrides.hand_beautify,
                     e.overrides.underarm_cleanup,
                     e.overrides.accessory_breast_removal,
                     e.overrides.clothing_dewrinkle,
@@ -333,15 +341,38 @@ async def render_fullres_roi_preview(
             associations = associate_bodies_to_faces(entry.bodies, entry.analyzed_faces)
             cloth_for_body = (
                 cached_pre_clothing_matte_full().clothing
-                if _underarm_cleanup_requested(preset)
+                if (_underarm_cleanup_requested(preset) or _body_skin_requested(preset))
                 and pipeline.local_compute.clothing_segmenter.available
                 else None
             )
-            human_maps = (
-                pipeline.local_compute.vision_suite.predict_human_parsing(entry.source_u8)
-                if pipeline.local_compute.vision_suite is not None
-                else None
+            if pipeline.local_compute.vision_suite is not None:
+                if ("human_parsing",) in entry.perception_cache:
+                    human_maps = entry.perception_cache[("human_parsing",)]
+                else:
+                    human_maps = pipeline.local_compute.vision_suite.predict_human_parsing(entry.source_u8)
+                    entry.perception_cache[("human_parsing",)] = human_maps
+            else:
+                human_maps = None
+            hand_beautify_req = preset.strengths.hand_beautify > 0 or any(
+                s.hand_beautify > 0 for s in local_strengths
             )
+            if hand_beautify_req and pipeline.local_compute.vision_suite is not None:
+                if ("hand_sem",) in entry.perception_cache:
+                    hand_sem = entry.perception_cache[("hand_sem",)]
+                else:
+                    hand_sem = pipeline.local_compute.vision_suite._get_hand_analyzer().build_semantic_masks(
+                        entry.source_u8
+                    )
+                    entry.perception_cache[("hand_sem",)] = hand_sem
+            else:
+                hand_sem = None
+            eff_hands_mask = human_maps.hands_skin if human_maps is not None else None
+            if hand_sem is not None and hand_sem.hands_skin.shape == entry.source_u8.shape[:2]:
+                eff_hands_mask = (
+                    np.maximum(eff_hands_mask, hand_sem.hands_skin).astype(np.float32)
+                    if eff_hands_mask is not None
+                    else hand_sem.hands_skin
+                )
             body_result_override = apply_body_retouch(
                 entry.source_u8,
                 entry.bodies,
@@ -353,7 +384,8 @@ async def render_fullres_roi_preview(
                 skin_allowed=True,
                 clothing_matte=cloth_for_body,
                 body_skin_mask=human_maps.body_skin if human_maps is not None else None,
-                hands_skin_mask=human_maps.hands_skin if human_maps is not None else None,
+                hands_skin_mask=eff_hands_mask,
+                hand_ring_nail_guard=hand_sem.nail_and_ring_guard if hand_sem is not None else None,
             )
             entry.body_cache[body_sig] = body_result_override
             while len(entry.body_cache) > 2:
@@ -467,11 +499,7 @@ async def render_fullres_roi_preview(
             )
             full_clothing_for_roi = (
                 cached_pre_clothing_matte_full().clothing
-                if (
-                    _clothing_dewrinkle_requested(preset)
-                    or _clothing_lint_requested(preset)
-                    or _underarm_cleanup_requested(preset)
-                )
+                if _clothing_matte_needed_for_retouch(preset)
                 and pipeline.local_compute.clothing_segmenter.available
                 else None
             )
@@ -490,6 +518,7 @@ async def render_fullres_roi_preview(
                 subject_matte=full_subject_for_roi,
                 clothing_matte=full_clothing_for_roi,
                 capture_geometry_outputs=geom_meta,
+                perception_cache=entry.perception_cache,
             )
             if use_cache:
                 entry.retouch_roi_cache[box_cache_key] = box_retouched

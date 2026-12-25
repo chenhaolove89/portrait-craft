@@ -38,10 +38,8 @@ except ModuleNotFoundError:
     compare_beautygrpo = None  # type: ignore[assignment]
 from portrait_craft.compute.local_provider import (
     LocalComputeProvider,
-    _clothing_dewrinkle_requested,
-    _clothing_lint_requested,
+    _clothing_matte_needed_for_retouch,
     _outer_flyaway_requested,
-    _underarm_cleanup_requested,
     build_grade_skin_matte,
 )
 from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
@@ -772,11 +770,20 @@ class RetouchPipeline:
                 or entry.subject_matte.shape != image.shape[:2]
                 or entry.subject_geometry_key != geometry_key
             ):
-                entry.subject_matte = _invoke_subject_matte(
-                    self.local_compute.subject_masker,
-                    image if geometry_active else view_arr,
-                    source_sha256=source_sha,
-                )
+                if (
+                    not geometry_active
+                    and entry.pre_subject_matte is not None
+                    and entry.pre_subject_matte.shape == image.shape[:2]
+                ):
+                    entry.subject_matte = entry.pre_subject_matte
+                else:
+                    entry.subject_matte = _invoke_subject_matte(
+                        self.local_compute.subject_masker,
+                        image if geometry_active else view_arr,
+                        source_sha256=source_sha,
+                    )
+                    if not geometry_active:
+                        entry.pre_subject_matte = entry.subject_matte
                 entry.subject_geometry_key = geometry_key
             return entry.subject_matte
 
@@ -841,11 +848,7 @@ class RetouchPipeline:
         else:
             pre_subject = None
         need_clothing_for_retouch = (
-            (
-                _clothing_dewrinkle_requested(preset)
-                or _clothing_lint_requested(preset)
-                or _underarm_cleanup_requested(preset)
-            )
+            _clothing_matte_needed_for_retouch(preset)
             and self.local_compute.clothing_segmenter.available
         )
         if need_clothing_for_retouch:
@@ -1103,7 +1106,6 @@ class RetouchPipeline:
         cached_matte_holder: list[NDArray[np.float32]] = (
             [precomputed_subject_matte] if precomputed_subject_matte is not None else []
         )
-
         def subject_matte(arr: RGBImage) -> NDArray[np.float32]:
             if cached_matte_holder and cached_matte_holder[0].shape == arr.shape[:2]:
                 return cached_matte_holder[0]
@@ -1347,14 +1349,14 @@ class RetouchPipeline:
         view_arr = np.asarray(entry.view, dtype=np.uint8)
 
         def _run_autopilot() -> AutoPilotResult:
-            matte = entry.subject_matte
-            if matte is None:
+            matte = entry.pre_subject_matte
+            if matte is None or matte.shape != view_arr.shape[:2]:
                 matte = _invoke_subject_matte(
                     self.local_compute.subject_masker,
                     view_arr,
                     source_sha256=entry.source_sha256,
                 )
-                entry.subject_matte = matte
+                entry.pre_subject_matte = matte
             return compute_autopilot(
                 entry.before.rgb,
                 entry.analyzed_faces,
@@ -1376,14 +1378,14 @@ class RetouchPipeline:
         view_arr = np.asarray(entry.view, dtype=np.uint8)
 
         def _run_upright() -> AutoUprightResult:
-            matte = entry.subject_matte
-            if matte is None:
+            matte = entry.pre_subject_matte
+            if matte is None or matte.shape != view_arr.shape[:2]:
                 matte = _invoke_subject_matte(
                     self.local_compute.subject_masker,
                     view_arr,
                     source_sha256=entry.source_sha256,
                 )
-                entry.subject_matte = matte
+                entry.pre_subject_matte = matte
             return estimate_auto_upright(entry.before.rgb, subject_matte=matte)
 
         return await asyncio.to_thread(_run_upright)

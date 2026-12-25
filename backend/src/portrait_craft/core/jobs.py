@@ -347,18 +347,33 @@ class JobManager:
             if input_seq_offsets is not None:
                 input_seq_offsets = input_seq_offsets[: request.max_images]
         edits = preset.adjustments
+        has_spatial_local_mask = any(
+            layer.mask_type in {"brush", "linear_gradient", "radial_gradient", "interactive_ai"}
+            or bool(layer.strokes)
+            or layer.interactive_prompt is not None
+            or any(
+                mod.kind in {"linear_gradient", "radial_gradient", "interactive_ai"}
+                or mod.interactive_prompt is not None
+                for mod in layer.modifiers
+            )
+            for layer in edits.local_adjustments
+        )
         if len(image_paths) > 1 and (
-            edits.repairs
+            edits.cleanup_id
+            or edits.repairs
             or edits.mask_corrections.skin
             or edits.mask_corrections.hairline
             or edits.mask_corrections.protect
             or edits.dodge_burn_strokes
             or edits.frequency_separation.low_strokes
             or edits.frequency_separation.high_strokes
+            or edits.liquify_strokes
+            or edits.liquify_freeze_strokes
+            or has_spatial_local_mask
         ):
             raise ValueError(
-                "Individual repairs, dodge/burn, frequency separation, and mask corrections "
-                "require a recipe for each photo."
+                "Individual repairs, cleanup, liquify, dodge/burn, frequency separation, "
+                "mask corrections, and coordinate-bound local masks require a recipe for each photo."
             )
         color_match = await self._prepare_color_match(request.color_match)
         session_sources = self._validate_session_source_paths(request.session_source_paths)
