@@ -21,6 +21,7 @@ export function projectPathKey(path: string): string {
 
 export function projectForFolder(projects: ProjectSummary[], inputDir: string): ProjectSummary | null {
   const key = projectPathKey(inputDir);
+  if (!key) return null;
   return projects.find((project) => projectPathKey(project.input_dir) === key) ?? null;
 }
 

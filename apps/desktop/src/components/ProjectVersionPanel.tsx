@@ -20,6 +20,7 @@ interface ProjectVersionPanelProps {
   fallbackRecipe: WorkbenchRecipe;
   previewPath: string;
   onRestore: (result: ProjectRestoreResult) => Promise<void>;
+  onProjectUpdated?: (project: ProjectSummary) => void;
   onNotice: (message: string) => void;
 }
 
@@ -38,7 +39,9 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [blocked, setBlocked] = useState<ProjectRestoreResult | null>(null);
   const [pendingRestore, setPendingRestore] = useState<ProjectRestoreResult | null>(null);
-  const selected = projects.find((project) => project.project_id === selectedId) ?? projectForFolder(projects, inputDir);
+  const selected = activeProjectId
+    ? (projects.find((project) => project.project_id === activeProjectId) ?? null)
+    : (projects.find((project) => project.project_id === selectedId) ?? projectForFolder(projects, inputDir));
 
   const refresh = useCallback(async () => {
     setBusy("refresh");
@@ -52,14 +55,50 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
     }
   }, []);
 
+  useEffect(() => {
+    setSelectedId(activeProjectId ?? null);
+    setPendingRestore(null);
+    setBlocked(null);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    if (activeProjectName) {
+      setName(activeProjectName);
+      if (activeProjectId) {
+        setProjects((current) =>
+          current.map((project) =>
+            project.project_id === activeProjectId && project.project_name !== activeProjectName
+              ? { ...project, project_name: activeProjectName }
+              : project,
+          ),
+        );
+      }
+    }
+  }, [activeProjectId, activeProjectName]);
+
   useEffect(() => { void refresh(); }, [refresh]);
 
   const save = async () => {
     if (busy) return;
+    if (!inputDir.trim()) {
+      setError("请先载入照片文件夹后再保存项目版本快照。");
+      setNotice(null);
+      setBlocked(null);
+      setPendingRestore(null);
+      return;
+    }
+    if (!outputDir.trim()) {
+      setError("请先在「交付」或「项目设置」中设置导出目录后再保存项目版本快照。");
+      setNotice(null);
+      setBlocked(null);
+      setPendingRestore(null);
+      return;
+    }
     setBusy("create");
     setError(null);
     setNotice(null);
     setBlocked(null);
+    setPendingRestore(null);
     try {
       const created = await createProjectSnapshot({
         ...(activeProjectId ? { project_id: activeProjectId } : {}),
@@ -76,6 +115,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
         ...current.filter((project) => project.project_id !== created.project.project_id),
       ]);
       setSelectedId(created.project.project_id);
+      props.onProjectUpdated?.(created.project);
       const message = `已保存第 ${created.snapshot.version} 版，包含 ${created.snapshot.image_count} 张照片的配方与选片。`;
       setNotice(message);
       props.onNotice(message);
@@ -88,6 +128,10 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
 
   const restore = async (projectId: string, versionId: string) => {
     if (busy) return;
+    if (activeProjectId && projectId !== activeProjectId) {
+      setError("仅可恢复当前项目的版本快照，请先返回项目中心切换至目标项目。");
+      return;
+    }
     setBusy(versionId);
     setError(null);
     setNotice(null);
@@ -127,13 +171,22 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   return <details className="project-versions">
     <summary><History size={14} /> 项目版本 <span>{selected?.versions.length ?? 0} 个快照</span></summary>
     <div className="project-version-toolbar">
-      {projects.length > 0 && <select aria-label="已保存项目" value={selected?.project_id ?? ""}
-        onChange={(event) => { setSelectedId(event.target.value || null); setBlocked(null); }}>
+      {!activeProjectId && projects.length > 0 && <select aria-label="已保存项目" value={selected?.project_id ?? ""}
+        onChange={(event) => {
+          setSelectedId(event.target.value || null);
+          setBlocked(null);
+          setPendingRestore(null);
+        }}>
         <option value="">选择已保存项目</option>
         {projects.map((project) => <option value={project.project_id} key={project.project_id}>
           {project.project_name} · {project.versions.length} 版
         </option>)}
       </select>}
+      {activeProjectId && (
+        <span className="project-version-active-label">
+          当前项目：{selected?.project_name || activeProjectName || "当前项目"}
+        </span>
+      )}
       <button type="button" className="project-version-refresh" aria-label="刷新项目版本"
         title="重新读取项目版本" disabled={!!busy} onClick={() => void refresh()}><RefreshCw size={13} /></button>
     </div>

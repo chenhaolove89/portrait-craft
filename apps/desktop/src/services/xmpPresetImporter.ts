@@ -54,12 +54,29 @@ function round4(value: number): number {
 }
 
 function decodeXmlEntities(text: string): string {
+  const toCodePoint = (cp: number): string =>
+    Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+      ? String.fromCodePoint(cp)
+      : "";
   return text
-    .replace(/&amp;/g, "&")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => toCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#([0-9]+);/g, (_m, dec: string) => toCodePoint(Number.parseInt(dec, 10)))
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function stripNestedCrsBlocks(xmlText: string): string {
+  return xmlText
+    .replace(/<crs:Look\b[\s\S]*?<\/crs:Look>/gi, "")
+    .replace(/<crs:Look\b[^>]*\/>/gi, "")
+    .replace(/<crs:MaskGroupBasedCorrections\b[\s\S]*?<\/crs:MaskGroupBasedCorrections>/gi, "")
+    .replace(/<crs:RetouchAreas\b[\s\S]*?<\/crs:RetouchAreas>/gi, "")
+    .replace(/<crs:CircularGradientBasedCorrections\b[\s\S]*?<\/crs:CircularGradientBasedCorrections>/gi, "")
+    .replace(/<crs:GradientBasedCorrections\b[\s\S]*?<\/crs:GradientBasedCorrections>/gi, "")
+    .replace(/<crs:PaintBasedCorrections\b[\s\S]*?<\/crs:PaintBasedCorrections>/gi, "");
 }
 
 /**
@@ -179,11 +196,12 @@ export function parseXmpPresetToRecipe(
     throw new Error("XMP 预设文件内容为空。");
   }
 
-  const scalars = extractCrsScalars(xmlText);
-  const curveLuma = extractCurvePoints(xmlText, "ToneCurvePV2012");
-  const curveRed = extractCurvePoints(xmlText, "ToneCurvePV2012Red");
-  const curveGreen = extractCurvePoints(xmlText, "ToneCurvePV2012Green");
-  const curveBlue = extractCurvePoints(xmlText, "ToneCurvePV2012Blue");
+  const topLevelXml = stripNestedCrsBlocks(xmlText);
+  const scalars = extractCrsScalars(topLevelXml);
+  const curveLuma = extractCurvePoints(topLevelXml, "ToneCurvePV2012");
+  const curveRed = extractCurvePoints(topLevelXml, "ToneCurvePV2012Red");
+  const curveGreen = extractCurvePoints(topLevelXml, "ToneCurvePV2012Green");
+  const curveBlue = extractCurvePoints(topLevelXml, "ToneCurvePV2012Blue");
 
   const mappedFields: string[] = [];
   const color: ColorAdjustments = {
@@ -423,11 +441,11 @@ export function parseXmpPresetToRecipe(
   }
 
   const resolvedName =
-    extractLocalizedContainerValue(xmlText, "Name") ||
+    extractLocalizedContainerValue(topLevelXml, "Name") ||
     scalars.Name ||
     cleanFallbackName(fallbackFilename);
   const resolvedCategory =
-    extractLocalizedContainerValue(xmlText, "Group") ||
+    extractLocalizedContainerValue(topLevelXml, "Group") ||
     scalars.Group ||
     "Lightroom 导入";
 

@@ -9,10 +9,37 @@ SPEC_DIR = Path(SPECPATH).resolve()
 SRC_DIR = SPEC_DIR / "src"
 ENTRY_SCRIPT = SRC_DIR / "portrait_craft" / "sidecar_main.py"
 BINARY_NAME = os.environ.get("PORTRAIT_CRAFT_SIDECAR_NAME", "portrait-craft-backend")
+EDITION = os.environ.get("PORTRAIT_CRAFT_EDITION", "personal").strip().lower()
+IS_COMMERCIAL_EDITION = EDITION == "commercial"
+
+COMMERCIAL_EXCLUDED_MODULES = [
+    "portrait_craft.api.personal_models",
+    "portrait_craft.ai_runtime.personal_catalog",
+    "portrait_craft.ai_runtime.personal_doctor",
+    "portrait_craft.ai_runtime.sdcpp_runner",
+    "portrait_craft.retouch.beautygrpo",
+    "portrait_craft.retouch.beautygrpo_runtime",
+    "portrait_craft.compute.beautygrpo_preview",
+]
+
+COMMERCIAL_EXCLUDED_DATA_FILES = frozenset(
+    {
+        "extended_onnx_manifest.json",
+        "personal_models_manifest.json",
+        "pc_fivek_adaptive_3dlut_v1.onnx",
+        "pc_nafnet_face_sculpt_v1.onnx",
+        "pc_nafnet_dewrinkle_v1.onnx",
+        "pc_skin_lesion_seg_v1.onnx",
+        "pc_pair_param_regressor_v1.onnx",
+        "pc_neural_dehaze_v1.onnx",
+        "pc_horizon_upright_v1.onnx",
+    }
+)
 
 datas = []
 binaries = []
 hiddenimports = [
+    "uvicorn",
     "uvicorn.logging",
     "uvicorn.loops",
     "uvicorn.loops.auto",
@@ -24,6 +51,7 @@ hiddenimports = [
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
     "portrait_craft.api.app",
+    "portrait_craft.runtime",
     "portrait_craft.core.id_photo",
     "portrait_craft.adapters.camera_profiles",
     "portrait_craft.adapters.rawpy_decoder",
@@ -41,6 +69,14 @@ for pkg in ("mediapipe", "rawpy", "imagecodecs", "pillow_heif", "cv2", "onnxrunt
     except Exception:
         datas.extend(collect_data_files(pkg))
         binaries.extend(collect_dynamic_libs(pkg))
+
+# Explicitly include build-injected official telemetry defaults (gitignored; generated only when
+# PORTRAIT_CRAFT_TELEMETRY_KEY is provided in release CI or local release builds).
+TELEMETRY_DEFAULTS_JSON = SRC_DIR / "portrait_craft" / "core" / "telemetry_defaults.json"
+if TELEMETRY_DEFAULTS_JSON.is_file():
+    _td_entry = (str(TELEMETRY_DEFAULTS_JSON), "portrait_craft/core")
+    if not any(Path(src).resolve() == TELEMETRY_DEFAULTS_JSON.resolve() for src, _ in datas):
+        datas.append(_td_entry)
 
 EXTERNAL_CUDA = os.environ.get("PORTRAIT_CRAFT_EXTERNAL_CUDA", "").strip().lower() in (
     "1",
@@ -68,6 +104,27 @@ if not EXTERNAL_CUDA:
         except Exception:
             pass
 
+if IS_COMMERCIAL_EDITION:
+    hiddenimports = [
+        mod
+        for mod in hiddenimports
+        if not any(
+            mod == blocked or mod.startswith(f"{blocked}.")
+            for blocked in COMMERCIAL_EXCLUDED_MODULES
+        )
+    ]
+    datas = [
+        entry
+        for entry in datas
+        if os.path.basename(entry[0]).lower() not in COMMERCIAL_EXCLUDED_DATA_FILES
+    ]
+
+_base_excludes = ["pytest", "ruff", "tkinter", "IPython", "jupyter"]
+if EXTERNAL_CUDA:
+    _base_excludes.append("nvidia")
+if IS_COMMERCIAL_EDITION:
+    _base_excludes.extend(COMMERCIAL_EXCLUDED_MODULES)
+
 a = Analysis(
     [str(ENTRY_SCRIPT)],
     pathex=[str(SRC_DIR)],
@@ -77,14 +134,17 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=(
-        ["pytest", "ruff", "tkinter", "IPython", "jupyter", "nvidia"]
-        if EXTERNAL_CUDA
-        else ["pytest", "ruff", "tkinter", "IPython", "jupyter"]
-    ),
+    excludes=_base_excludes,
     noarchive=False,
     optimize=0,
 )
+
+if IS_COMMERCIAL_EDITION:
+    a.datas = [
+        entry
+        for entry in a.datas
+        if os.path.basename(entry[0]).lower() not in COMMERCIAL_EXCLUDED_DATA_FILES
+    ]
 
 if EXTERNAL_CUDA:
     _cuda_dll_prefixes = (

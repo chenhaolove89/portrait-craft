@@ -28,6 +28,7 @@ export function RecipeSyncDialog({
   onSync,
 }: RecipeSyncDialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const backdropPointerDownRef = useRef(false);
   const [fields, setFields] = useState<SyncField[]>([
     "presetBase",
     "skinAndWhitening",
@@ -39,9 +40,26 @@ export function RecipeSyncDialog({
 
   useEffect(() => {
     const node = dialog.current;
-    node?.showModal();
-    return () => node?.close();
+    if (!node) return;
+    if (!node.open) {
+      try {
+        node.showModal?.();
+      } catch {
+        node.setAttribute("open", "true");
+      }
+    }
   }, []);
+
+  const isPointerOutsideDialog = (event: React.PointerEvent<HTMLDialogElement>): boolean => {
+    if (event.target !== event.currentTarget) return false;
+    const rect = event.currentTarget.getBoundingClientRect();
+    return (
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom
+    );
+  };
 
   const allSelected = SYNC_CATEGORIES.every(([key]) => fields.includes(key));
   const canSubmit = !busy && (fields.length > 0 || (matchFaceByIdentity && hasFaceEdits)) && targetCount > 0;
@@ -52,8 +70,33 @@ export function RecipeSyncDialog({
       ref={dialog}
       className="recipe-sync-dialog pc-glass-dialog"
       aria-labelledby="sync-title"
-      {...({ closedby: "any" } as Record<string, unknown>)}
+      {...({ closedby: busy ? "none" : "any" } as Record<string, unknown>)}
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = !busy && isPointerOutsideDialog(event);
+      }}
+      onPointerUp={(event) => {
+        const shouldClose = backdropPointerDownRef.current && !busy && isPointerOutsideDialog(event);
+        backdropPointerDownRef.current = false;
+        if (shouldClose) onClose();
+      }}
+      onPointerCancel={() => {
+        backdropPointerDownRef.current = false;
+      }}
+      onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
+      onClose={(event) => {
+        if (event.currentTarget.open) return;
+        if (busy) {
+          const node = event.currentTarget;
+          try {
+            node.showModal?.();
+          } catch {
+            node.setAttribute("open", "true");
+          }
+          return;
+        }
+        onClose();
+      }}
     >
       <form onSubmit={(event) => { event.preventDefault(); if (canSubmit) onSync(fields, false, runOptions); }}>
         <div className="sync-dialog-header">

@@ -17,6 +17,7 @@ export interface EditHistoryEntry {
   created_at: string;
   recipe: WorkbenchRecipe;
   preset_stack?: PresetStackState;
+  virtual_copy_id?: string;
 }
 
 export interface ImageEditHistory {
@@ -31,6 +32,7 @@ export interface PersistedWorkspace {
   version: 1;
   input_dir: string;
   output_dir: string;
+  recursive?: boolean;
   compute_mode: ComputeMode;
   preview_path: string;
   import_scope?: ImportScope;
@@ -116,7 +118,7 @@ function sanitizePresetSlot(raw: unknown, expectedKind: "portrait" | "scene"): A
   };
 }
 
-function sanitizePresetStack(raw: unknown): PresetStackState | undefined {
+export function sanitizePresetStack(raw: unknown): PresetStackState | undefined {
   if (!isRecord(raw)) return undefined;
   const portrait = sanitizePresetSlot(raw.portrait, "portrait");
   const scene = sanitizePresetSlot(raw.scene, "scene");
@@ -143,11 +145,15 @@ function parseHistories(value: unknown): Record<string, ImageEditHistory> {
     const dropped = historyWindowStart(allEntries.length, selected);
     const entries = allEntries.slice(dropped, dropped + MAX_STORED_ENTRIES).map((entry) => {
       const cleanedStack = sanitizePresetStack(entry.preset_stack);
-      const { preset_stack: _raw, ...rest } = entry;
+      const { preset_stack: _raw, virtual_copy_id: rawCopyId, ...rest } = entry;
+      const cleanedCopyId = typeof rawCopyId === "string" && rawCopyId.trim()
+        ? rawCopyId.trim().slice(0, 64)
+        : undefined;
       return {
         ...rest,
         recipe: normalizeRecipe(entry.recipe),
         ...(cleanedStack ? { preset_stack: cleanedStack } : {}),
+        ...(cleanedCopyId ? { virtual_copy_id: cleanedCopyId } : {}),
       };
     });
     if (!entries.length) continue;
@@ -182,6 +188,7 @@ export function parseWorkspace(stored: unknown): PersistedWorkspace | null {
       ? workspace.compute_mode as ComputeMode
       : "local",
     preview_path: typeof workspace.preview_path === "string" ? workspace.preview_path : "",
+    ...(workspace.recursive === true ? { recursive: true } : {}),
     ...(hasExplicitPaths ? { import_scope: "paths" as const, imported_paths: importedPaths } : {}),
     active_recipe: normalizeRecipe(workspace.active_recipe),
     histories: parseHistories(workspace.histories),
@@ -191,7 +198,7 @@ export function parseWorkspace(stored: unknown): PersistedWorkspace | null {
 
 export type WorkspaceRestoreAction =
   | { kind: "paths"; paths: string[] }
-  | { kind: "folder"; folder: string }
+  | { kind: "folder"; folder: string; recursive: boolean }
   | { kind: "none" };
 
 export function resolveWorkspaceRestoreAction(workspace: PersistedWorkspace | null): WorkspaceRestoreAction {
@@ -200,7 +207,7 @@ export function resolveWorkspaceRestoreAction(workspace: PersistedWorkspace | nu
     return { kind: "paths", paths: workspace.imported_paths };
   }
   if (workspace.input_dir) {
-    return { kind: "folder", folder: workspace.input_dir };
+    return { kind: "folder", folder: workspace.input_dir, recursive: workspace.recursive === true };
   }
   return { kind: "none" };
 }
@@ -234,7 +241,11 @@ function isDefaultRelight(value: WorkbenchRecipe["adjustments"]["relight"]): boo
     value.strength === 0 &&
     value.warmth === 0 &&
     value.shadow_lift === 0 &&
-    value.preserve_background === 85
+    value.preserve_background === 85 &&
+    (value.ambient_dim === undefined || value.ambient_dim === 0) &&
+    (value.shadow_contrast === undefined || value.shadow_contrast === 0) &&
+    !value.key_light &&
+    !value.rim_light
   );
 }
 
@@ -299,7 +310,8 @@ function isDefaultBackdrop(value: WorkbenchRecipe["adjustments"]["backdrop"]): b
     value.replace_color === "#E6E9EE" &&
     value.gradient_edge_darken === 0.25 &&
     value.decontaminate_edges === 0.65 &&
-    value.edge_match_strength === 0.3
+    value.edge_match_strength === 0.3 &&
+    (value.edge_extend === undefined || value.edge_extend === 0)
   );
 }
 

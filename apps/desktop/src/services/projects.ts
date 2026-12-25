@@ -27,6 +27,7 @@ export interface ProjectHubPreferences {
   lastProjectId: string | null;
   autoOpenLastProject: boolean;
   legacyWorkspaceMigrated: boolean;
+  modelSetupPromptHandled: boolean;
 }
 
 export class ProjectRequestError extends Error {
@@ -198,6 +199,7 @@ export function loadProjectHubPreferences(): ProjectHubPreferences {
     lastProjectId: null,
     autoOpenLastProject: false,
     legacyWorkspaceMigrated: false,
+    modelSetupPromptHandled: false,
   };
   try {
     if (typeof window === "undefined" || !window.localStorage) return defaults;
@@ -208,6 +210,7 @@ export function loadProjectHubPreferences(): ProjectHubPreferences {
       lastProjectId: typeof parsed.lastProjectId === "string" && parsed.lastProjectId ? parsed.lastProjectId : null,
       autoOpenLastProject: Boolean(parsed.autoOpenLastProject),
       legacyWorkspaceMigrated: Boolean(parsed.legacyWorkspaceMigrated),
+      modelSetupPromptHandled: Boolean(parsed.modelSetupPromptHandled),
     };
   } catch {
     return defaults;

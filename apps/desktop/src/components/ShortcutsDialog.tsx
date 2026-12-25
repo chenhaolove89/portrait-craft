@@ -8,12 +8,31 @@ interface ShortcutsDialogProps {
 
 export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const backdropPointerDownRef = useRef(false);
 
   useEffect(() => {
     const node = dialogRef.current;
-    node?.showModal();
-    return () => node?.close();
+    if (!node) return;
+    if (!node.open) {
+      try {
+        node.showModal?.();
+      } catch {
+        node.setAttribute("open", "true");
+      }
+    }
   }, []);
+
+  const isPointerOutside = (event: React.PointerEvent<HTMLDialogElement>): boolean => {
+    const node = dialogRef.current;
+    if (!node) return false;
+    const rect = node.getBoundingClientRect();
+    return (
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom
+    );
+  };
 
   return (
     <dialog
@@ -25,12 +44,28 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
         event.preventDefault();
         onClose();
       }}
+      onClose={(event) => {
+        if (event.currentTarget.open) return;
+        onClose();
+      }}
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = isPointerOutside(event);
+      }}
+      onPointerUp={(event) => {
+        if (backdropPointerDownRef.current && isPointerOutside(event)) {
+          onClose();
+        }
+        backdropPointerDownRef.current = false;
+      }}
+      onPointerCancel={() => {
+        backdropPointerDownRef.current = false;
+      }}
     >
       <div className="shortcuts-shell">
         <header className="shortcuts-header">
           <div className="shortcuts-title-wrap">
             <Keyboard size={18} className="accent-icon" aria-hidden="true" />
-            <h1 id="shortcuts-title">修图师快捷键速查</h1>
+            <h1 id="shortcuts-title">快捷键</h1>
           </div>
           <button
             type="button"

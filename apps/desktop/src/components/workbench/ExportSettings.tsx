@@ -111,7 +111,7 @@ export function ExportSettings({ recipe, onChange }: ExportSettingsProps) {
       {(recipe.export_format === "jpg" || (isWebp && !webpLossless)) && (
         <OpticalSlider
           label={isWebp ? "WebP 质量" : "JPEG 质量"}
-          value={recipe.export_quality}
+          value={recipe.export_quality ?? 95}
           min={1}
           max={100}
           step={1}

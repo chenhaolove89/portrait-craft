@@ -124,8 +124,11 @@ export function DeliveryWatermarkNamingCard({
     updateTemplate({ enabled: true, pattern: next.slice(0, 160) }, `添加命名标签 ${token}`);
   };
 
+  const cleanLogoPath = typeof watermark.logo_path === "string"
+    ? watermark.logo_path.trim().replace(/^"(.*)"$/, "$1").trim()
+    : "";
   const previewLabel = watermark.kind === "logo"
-    ? (watermark.logo_path ? watermark.logo_path.split(/[\\/]/).pop() || "LOGO.PNG" : "LOGO.PNG")
+    ? (cleanLogoPath ? cleanLogoPath.split(/[\\/]/).pop() || "LOGO.PNG" : "LOGO.PNG")
     : (watermark.text.trim() || "© PortraitCraft Studio");
 
   return (
@@ -211,7 +214,19 @@ export function DeliveryWatermarkNamingCard({
                       type="text"
                       value={watermark.logo_path ?? ""}
                       placeholder="D:\Brand\studio-logo.png"
-                      onChange={(event) => updateWatermark({ logo_path: event.target.value || null })}
+                      onChange={(event) => {
+                        const raw = event.target.value;
+                        const quoted = /^\s*"(.*)"\s*$/.exec(raw);
+                        const next = quoted ? quoted[1] : raw;
+                        updateWatermark({ logo_path: next || null });
+                      }}
+                      onBlur={(event) => {
+                        const raw = event.target.value;
+                        const cleaned = raw.trim().replace(/^"(.*)"$/, "$1").trim() || null;
+                        if (cleaned !== (watermark.logo_path ?? null)) {
+                          updateWatermark({ logo_path: cleaned });
+                        }
+                      }}
                     />
                   </label>
                   {isTauri() && (
@@ -267,7 +282,7 @@ export function DeliveryWatermarkNamingCard({
                       style={{
                         color: watermark.kind === "text" ? watermark.color : "#E4E7EC",
                         opacity: watermark.opacity,
-                        transform: `rotate(${watermark.rotation}deg)`,
+                        transform: `rotate(${-watermark.rotation}deg)`,
                       }}
                     >
                       {[0, 1, 2, 3].map((idx) => (
@@ -284,7 +299,7 @@ export function DeliveryWatermarkNamingCard({
                         fontSize: `${Math.max(8, Math.min(18, Math.round(watermark.font_scale * 260)))}px`,
                       }}
                     >
-                      <span style={{ display: "inline-block", transform: `rotate(${watermark.rotation}deg)` }}>
+                      <span style={{ display: "inline-block", transform: `rotate(${-watermark.rotation}deg)` }}>
                         {previewLabel}
                       </span>
                     </span>
@@ -370,6 +385,11 @@ export function DeliveryWatermarkNamingCard({
                 value={template.pattern}
                 placeholder="{date}_{preset}_{seq:03}_{orig}"
                 onChange={(event) => updateTemplate({ enabled: true, pattern: event.target.value })}
+                onBlur={(event) => {
+                  if (!event.target.value.trim()) {
+                    updateTemplate({ pattern: "{orig}" }, "恢复默认命名模板");
+                  }
+                }}
               />
             </label>
             <label className="field naming-seq-field">
@@ -379,9 +399,10 @@ export function DeliveryWatermarkNamingCard({
                 aria-label="起始序号"
                 min={0}
                 max={999999}
+                step={1}
                 value={template.seq_start}
                 onChange={(event) => updateTemplate({
-                  seq_start: Math.max(0, Math.min(999999, Number(event.target.value) || 0)),
+                  seq_start: Math.max(0, Math.min(999999, Math.floor(Number(event.target.value) || 0))),
                 })}
               />
             </label>

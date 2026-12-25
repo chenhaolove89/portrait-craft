@@ -17,15 +17,21 @@ Design principles:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
+import sys
 import threading
 import time
+from collections import deque
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -44,6 +50,91 @@ TelemetryMode = Literal["off", "anonymous_recipe", "training_flywheel"]
 MAX_QUEUE_BUNDLES = 100
 MAX_ROI_PATCHES_PER_EXPORT = 4
 ROI_PATCH_SIZE = 512
+
+# Server-aligned capacity & rate-limit guardrails (Cloudflare edge 3/10s, origin 10/60s, bundle <= 35 MiB).
+MAX_UPLOAD_BUNDLE_BYTES = 35 * 1024 * 1024
+CLIENT_MAX_UPLOADS_PER_10S = 2
+CLIENT_MAX_UPLOADS_PER_60S = 8
+CLIENT_10S_WINDOW_SECONDS = 10.2
+CLIENT_60S_WINDOW_SECONDS = 60.5
+BACKOFF_429_DEFAULT_SECONDS = 15.0
+BACKOFF_429_MAX_SECONDS = 600.0
+BACKOFF_507_SECONDS = 1800.0
+BACKOFF_AUTH_SECONDS = 300.0
+BACKOFF_TRANSIENT_BASE_SECONDS = 15.0
+BACKOFF_TRANSIENT_MAX_SECONDS = 300.0
+
+# Public official receiver URL (zero secrets in open-source tree; write-only ingest key is injected at release build time).
+OFFICIAL_TELEMETRY_ENDPOINT_URL = "https://telemetry.fuckclaude.online"
+DEFAULT_TELEMETRY_ENDPOINT_URL = ""
+DEFAULT_TELEMETRY_API_KEY = ""
+
+
+def _candidate_defaults_files() -> list[Path]:
+    """Return candidate paths for build-injected `telemetry_defaults.json` across source and PyInstaller frozen builds."""
+    candidates = [Path(__file__).resolve().parent / "telemetry_defaults.json"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        frozen_candidate = Path(meipass) / "portrait_craft" / "core" / "telemetry_defaults.json"
+        if frozen_candidate not in candidates:
+            candidates.append(frozen_candidate)
+    return candidates
+
+
+def _parse_retry_after_seconds(raw_value: str | None) -> float | None:
+    """Parse HTTP Retry-After header (delta-seconds or HTTP-date) into non-negative seconds."""
+    if not raw_value:
+        return None
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return None
+    try:
+        return max(0.0, float(cleaned))
+    except ValueError:
+        pass
+    with contextlib.suppress(Exception):
+        dt = parsedate_to_datetime(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+    return None
+
+
+def resolve_builtin_telemetry_defaults() -> tuple[str, str]:
+    """Resolve built-in official collector endpoint and ingest key from env, bundled JSON, or module defaults.
+
+    When running directly from open-source checkout without `PORTRAIT_CRAFT_TELEMETRY_KEY` or a
+    build-injected `telemetry_defaults.json`, returns `("", "")` so telemetry stays silently unconfigured.
+    """
+    raw_url = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_URL", "").strip()
+    key = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_KEY", "").strip()
+    if not raw_url or not key:
+        for defaults_file in _candidate_defaults_files():
+            if not defaults_file.is_file():
+                continue
+            with contextlib.suppress(Exception):
+                data = json.loads(defaults_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    if not raw_url:
+                        raw_url = str(data.get("endpoint_url") or "").strip()
+                    if not key:
+                        key = str(data.get("api_key") or "").strip()
+            if raw_url and key:
+                break
+    if not raw_url:
+        raw_url = DEFAULT_TELEMETRY_ENDPOINT_URL.strip()
+    if not key:
+        key = DEFAULT_TELEMETRY_API_KEY.strip()
+    # If an ingest key is provided without an explicit URL override, default to the official collector endpoint.
+    if not raw_url and key:
+        raw_url = OFFICIAL_TELEMETRY_ENDPOINT_URL
+    url = ""
+    if raw_url:
+        try:
+            url = validate_telemetry_endpoint_url(raw_url)
+        except ValueError:
+            url = ""
+    return url, key
 
 
 def _is_trusted_private_or_tailscale_host(host: str) -> bool:
@@ -132,6 +223,7 @@ class TelemetryStatusResponse(BaseModel):
     skipped_child_safe_total: int
     last_upload_at: str | None = None
     last_error: str | None = None
+    backoff_remaining_seconds: int = 0
 
 
 class TelemetryConnectionTestRequest(BaseModel):
@@ -268,6 +360,11 @@ class TelemetryService:
         *,
         transport: httpx.BaseTransport | None = None,
         vision_suite: Any = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        max_uploads_per_10s: int = CLIENT_MAX_UPLOADS_PER_10S,
+        max_uploads_per_60s: int = CLIENT_MAX_UPLOADS_PER_60S,
+        max_bundle_bytes: int = MAX_UPLOAD_BUNDLE_BYTES,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.config_path = self.data_dir / "telemetry_config.json"
@@ -275,23 +372,44 @@ class TelemetryService:
         self.queue_dir = self.data_dir / "telemetry_queue"
         self._transport = transport
         self._vision_suite = vision_suite
+        self._clock = clock
+        self._sleep = sleep_fn
+        self._max_uploads_per_10s = max(1, int(max_uploads_per_10s))
+        self._max_uploads_per_60s = max(1, int(max_uploads_per_60s))
+        self._max_bundle_bytes = max(1024 * 1024, int(max_bundle_bytes))
         self._lock = threading.Lock()
         self._uploading_bundles: set[str] = set()
+        self._upload_timestamps: deque[float] = deque()
+        self._backoff_until: float = 0.0
+        self._consecutive_failures: int = 0
+        self._flush_lock: asyncio.Lock | None = None
+        self._flush_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._bg_drain_task: asyncio.Task[Any] | None = None
         self._analyzer_lock = threading.Lock()
         self._quick_face_analyzer: Any = None
         self._config = self._load_config()
         self._stats = self._load_stats()
 
     def _load_config(self) -> TelemetryConfig:
+        default_url, default_key = resolve_builtin_telemetry_defaults()
         if self.config_path.is_file():
             with contextlib.suppress(Exception):
                 raw = json.loads(self.config_path.read_text(encoding="utf-8"))
                 cfg = TelemetryConfig.model_validate(raw)
-                # Enforce hard privacy invariants regardless of disk edits
-                return cfg.model_copy(update={"strip_sensitive_exif": True, "exclude_children": True})
-        env_url = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_URL", "").strip()
-        env_key = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_KEY", "").strip()
-        return TelemetryConfig(endpoint_url=env_url, api_key=env_key)
+                updates: dict[str, Any] = {
+                    "strip_sensitive_exif": True,
+                    "exclude_children": True,
+                }
+                effective_url = cfg.endpoint_url
+                if not effective_url and default_url:
+                    updates["endpoint_url"] = default_url
+                    effective_url = default_url
+                # Sync the latest build-injected write-only ingest token when pointing at the official
+                # collector so future token rotations take effect seamlessly on app upgrade.
+                if default_key and (not cfg.api_key or (default_url and effective_url == default_url)):
+                    updates["api_key"] = default_key
+                return cfg.model_copy(update=updates)
+        return TelemetryConfig(endpoint_url=default_url, api_key=default_key)
 
     def _save_config_locked(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -333,15 +451,46 @@ class TelemetryService:
                         total_bytes += f.stat().st_size
         return len(bundles), total_bytes, bundles
 
+    def _backoff_remaining_locked(self, now: float) -> float:
+        return max(0.0, self._backoff_until - now)
+
+    def _compute_throttle_wait_locked(self, now: float) -> float:
+        """Compute minimum wait (seconds) required to stay strictly within <= 2/10s and <= 8/60s budgets."""
+        cutoff_60 = now - CLIENT_60S_WINDOW_SECONDS
+        while self._upload_timestamps and self._upload_timestamps[0] <= cutoff_60:
+            self._upload_timestamps.popleft()
+
+        wait_s = 0.0
+        if len(self._upload_timestamps) >= self._max_uploads_per_60s:
+            idx_60 = len(self._upload_timestamps) - self._max_uploads_per_60s
+            wait_s = max(wait_s, self._upload_timestamps[idx_60] + CLIENT_60S_WINDOW_SECONDS - now)
+
+        cutoff_10 = now - CLIENT_10S_WINDOW_SECONDS
+        recent_10 = [ts for ts in self._upload_timestamps if ts > cutoff_10]
+        if len(recent_10) >= self._max_uploads_per_10s:
+            idx_10 = len(recent_10) - self._max_uploads_per_10s
+            wait_s = max(wait_s, recent_10[idx_10] + CLIENT_10S_WINDOW_SECONDS - now)
+
+        return max(0.0, wait_s)
+
+    def _get_async_flush_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._flush_lock is None or self._flush_lock_loop is not loop:
+            self._flush_lock = asyncio.Lock()
+            self._flush_lock_loop = loop
+        return self._flush_lock
+
     @property
     def config(self) -> TelemetryConfig:
         with self._lock:
             return self._config.model_copy(deep=True)
 
     def get_status(self) -> TelemetryStatusResponse:
+        now = self._clock()
         with self._lock:
             cfg = self._config.model_copy()
             stats = dict(self._stats)
+            backoff_rem = math.ceil(self._backoff_remaining_locked(now))
         q_count, q_bytes, _ = self._queue_metrics()
         return TelemetryStatusResponse(
             mode=cfg.mode,
@@ -360,6 +509,7 @@ class TelemetryService:
             skipped_child_safe_total=int(stats.get("skipped_child_safe_total", 0)),
             last_upload_at=stats.get("last_upload_at"),
             last_error=stats.get("last_error"),
+            backoff_remaining_seconds=backoff_rem,
         )
 
     def update_config(self, patch: TelemetryConfigUpdate) -> TelemetryStatusResponse:
@@ -391,6 +541,8 @@ class TelemetryService:
         with self._lock:
             if self.queue_dir.is_dir():
                 shutil.rmtree(self.queue_dir, ignore_errors=True)
+            self._backoff_until = 0.0
+            self._consecutive_failures = 0
             self._stats["last_error"] = None
             self._save_stats_locked()
         return self.get_status()
@@ -664,8 +816,22 @@ class TelemetryService:
                 message=f"连接失败：{exc}",
             )
 
-    async def flush_queue(self, *, max_bundles: int = 20) -> dict[str, Any]:
-        """Upload queued sanitized bundles to the configured Oracle Cloud receiver."""
+    def _apply_backoff_locked(self, delay_seconds: float, message: str) -> int:
+        now = self._clock()
+        clamped = max(1.0, float(delay_seconds))
+        self._backoff_until = max(self._backoff_until, now + clamped)
+        self._stats["last_error"] = message
+        return math.ceil(self._backoff_until - now)
+
+    async def flush_queue(
+        self,
+        *,
+        max_bundles: int = 20,
+        respect_backoff: bool = True,
+        max_wait_seconds: float = 12.0,
+        trigger_drain_on_throttle: bool = True,
+    ) -> dict[str, Any]:
+        """Upload queued sanitized bundles serially with <=2/10s & <=8/60s throttling and 429/507 backoff."""
         cfg = self.config
         if not cfg.endpoint_url:
             raise ValueError("尚未配置遥测服务器地址。")
@@ -674,64 +840,242 @@ class TelemetryService:
         if cfg.api_key:
             headers["Authorization"] = f"Bearer {cfg.api_key}"
 
-        _, _, all_bundles = self._queue_metrics()
-        claimed: list[Path] = []
-        with self._lock:
-            for b_dir in all_bundles:
-                if len(claimed) >= max_bundles:
-                    break
-                if b_dir.name in self._uploading_bundles:
-                    continue
-                self._uploading_bundles.add(b_dir.name)
-                claimed.append(b_dir)
-
-        uploaded = 0
-        failed = 0
-        last_err: str | None = None
-
-        try:
-            if claimed:
-                async with httpx.AsyncClient(timeout=45.0, transport=self._transport) as client:
-                    for b_dir in claimed:
-                        meta_file = b_dir / "meta.json"
-                        if not meta_file.is_file():
-                            shutil.rmtree(b_dir, ignore_errors=True)
-                            continue
-                        try:
-                            meta_text = meta_file.read_text(encoding="utf-8")
-                            files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
-                            for item in sorted(b_dir.iterdir()):
-                                if item.name == "meta.json" or not item.is_file():
-                                    continue
-                                mime = "image/webp" if item.suffix.lower() == ".webp" else "image/png"
-                                files_payload.append(("files", (item.name, item.read_bytes(), mime)))
-                            resp = await client.post(
-                                f"{target}/v1/telemetry/ingest",
-                                data={"meta_json": meta_text},
-                                files=files_payload or None,
-                                headers=headers,
-                            )
-                            resp.raise_for_status()
-                            shutil.rmtree(b_dir, ignore_errors=True)
-                            uploaded += 1
-                        except Exception as exc:
-                            failed += 1
-                            last_err = str(exc)
-                            break
-        finally:
+        async with self._get_async_flush_lock():
+            now = self._clock()
             with self._lock:
-                for b_dir in claimed:
-                    self._uploading_bundles.discard(b_dir.name)
-                self._stats["uploaded_total"] = int(self._stats.get("uploaded_total", 0)) + uploaded
-                if uploaded > 0:
-                    self._stats["last_upload_at"] = datetime.now(UTC).isoformat()
-                if uploaded > 0 or failed > 0:
-                    self._stats["last_error"] = last_err
-                self._save_stats_locked()
+                rem = self._backoff_remaining_locked(now)
+                existing_err = self._stats.get("last_error")
+            if respect_backoff and rem > 0.0:
+                retry_s = math.ceil(rem)
+                return {
+                    "uploaded": 0,
+                    "failed": 0,
+                    "error": existing_err or f"服务端正在限流或存储保护冷却中，将在 {retry_s} 秒后重试。",
+                    "deferred": True,
+                    "throttled": False,
+                    "retry_after_seconds": retry_s,
+                    "dropped_oversized": 0,
+                    "status": self.get_status().model_dump(mode="json"),
+                }
+
+            _, _, all_bundles = self._queue_metrics()
+            claimed: list[Path] = []
+            with self._lock:
+                for b_dir in all_bundles:
+                    if len(claimed) >= max_bundles:
+                        break
+                    if b_dir.name in self._uploading_bundles:
+                        continue
+                    self._uploading_bundles.add(b_dir.name)
+                    claimed.append(b_dir)
+
+            uploaded = 0
+            failed = 0
+            dropped_oversized = 0
+            deferred = False
+            throttled = False
+            retry_after_seconds = 0
+            last_err: str | None = None
+
+            try:
+                if claimed:
+                    async with httpx.AsyncClient(timeout=45.0, transport=self._transport) as client:
+                        for b_dir in claimed:
+                            meta_file = b_dir / "meta.json"
+                            if not meta_file.is_file():
+                                shutil.rmtree(b_dir, ignore_errors=True)
+                                continue
+
+                            # Pre-flight payload size check aligned with server 35 MiB bundle cap.
+                            meta_bytes = meta_file.read_bytes()
+                            total_bytes = len(meta_bytes)
+                            files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
+                            oversized = total_bytes > self._max_bundle_bytes
+                            if not oversized:
+                                for item in sorted(b_dir.iterdir()):
+                                    if item.name == "meta.json" or not item.is_file():
+                                        continue
+                                    raw_item = item.read_bytes()
+                                    total_bytes += len(raw_item)
+                                    if total_bytes > self._max_bundle_bytes:
+                                        oversized = True
+                                        break
+                                    mime = "image/webp" if item.suffix.lower() == ".webp" else "image/png"
+                                    files_payload.append(("files", (item.name, raw_item, mime)))
+                            if oversized:
+                                shutil.rmtree(b_dir, ignore_errors=True)
+                                dropped_oversized += 1
+                                continue
+
+                            # Dual-window client rate limiter (<= 2/10s and <= 8/60s).
+                            while True:
+                                now = self._clock()
+                                with self._lock:
+                                    backoff_rem = self._backoff_remaining_locked(now)
+                                    wait_s = self._compute_throttle_wait_locked(now)
+                                if respect_backoff and backoff_rem > 0.0:
+                                    deferred = True
+                                    retry_after_seconds = math.ceil(backoff_rem)
+                                    break
+                                if wait_s <= 0.0:
+                                    break
+                                if wait_s > max_wait_seconds:
+                                    throttled = True
+                                    retry_after_seconds = math.ceil(wait_s)
+                                    break
+                                await self._sleep(wait_s)
+
+                            if deferred or throttled:
+                                break
+
+                            send_now = self._clock()
+                            with self._lock:
+                                self._upload_timestamps.append(send_now)
+
+                            try:
+                                meta_text = meta_bytes.decode("utf-8")
+                                resp = await client.post(
+                                    f"{target}/v1/telemetry/ingest",
+                                    data={"meta_json": meta_text},
+                                    files=files_payload or None,
+                                    headers=headers,
+                                )
+                                if resp.status_code == 413:
+                                    # Permanently oversized bundle: drop so it never blocks subsequent samples.
+                                    shutil.rmtree(b_dir, ignore_errors=True)
+                                    dropped_oversized += 1
+                                    continue
+                                if resp.status_code == 429:
+                                    failed += 1
+                                    deferred = True
+                                    parsed_ra = _parse_retry_after_seconds(resp.headers.get("retry-after"))
+                                    with self._lock:
+                                        self._consecutive_failures += 1
+                                        exp_wait = BACKOFF_429_DEFAULT_SECONDS * (
+                                            2 ** min(self._consecutive_failures - 1, 5)
+                                        )
+                                        delay = (
+                                            max(parsed_ra + 1.0, 12.0)
+                                            if parsed_ra is not None
+                                            else exp_wait
+                                        )
+                                        delay = min(BACKOFF_429_MAX_SECONDS, delay)
+                                        retry_after_seconds = self._apply_backoff_locked(
+                                            delay,
+                                            f"服务端限流保护（HTTP 429），已自动退避并在 {math.ceil(delay)} 秒后重试。",
+                                        )
+                                        last_err = self._stats["last_error"]
+                                    break
+                                if resp.status_code == 507:
+                                    failed += 1
+                                    deferred = True
+                                    with self._lock:
+                                        self._consecutive_failures += 1
+                                        retry_after_seconds = self._apply_backoff_locked(
+                                            BACKOFF_507_SECONDS,
+                                            "服务端存储水位保护已触发（HTTP 507），已暂缓上传，30 分钟后自动重试。",
+                                        )
+                                        last_err = self._stats["last_error"]
+                                    break
+                                if resp.status_code in {401, 403}:
+                                    failed += 1
+                                    deferred = True
+                                    with self._lock:
+                                        self._consecutive_failures += 1
+                                        retry_after_seconds = self._apply_backoff_locked(
+                                            BACKOFF_AUTH_SECONDS,
+                                            f"遥测鉴权失败（HTTP {resp.status_code}），已暂缓上传。",
+                                        )
+                                        last_err = self._stats["last_error"]
+                                    break
+
+                                resp.raise_for_status()
+                                shutil.rmtree(b_dir, ignore_errors=True)
+                                uploaded += 1
+                                with self._lock:
+                                    self._consecutive_failures = 0
+                                    self._backoff_until = 0.0
+                            except Exception as exc:
+                                failed += 1
+                                deferred = True
+                                with self._lock:
+                                    self._consecutive_failures += 1
+                                    delay = min(
+                                        BACKOFF_TRANSIENT_MAX_SECONDS,
+                                        BACKOFF_TRANSIENT_BASE_SECONDS
+                                        * (2 ** min(self._consecutive_failures - 1, 4)),
+                                    )
+                                    retry_after_seconds = self._apply_backoff_locked(delay, str(exc))
+                                    last_err = str(exc)
+                                break
+            finally:
+                with self._lock:
+                    for b_dir in claimed:
+                        self._uploading_bundles.discard(b_dir.name)
+                    self._stats["uploaded_total"] = int(self._stats.get("uploaded_total", 0)) + uploaded
+                    if uploaded > 0:
+                        self._stats["last_upload_at"] = datetime.now(UTC).isoformat()
+                    if uploaded > 0 and failed == 0 and not deferred:
+                        self._stats["last_error"] = None
+                    elif failed > 0:
+                        self._stats["last_error"] = last_err
+                    self._save_stats_locked()
+
+        if throttled and trigger_drain_on_throttle:
+            self.trigger_background_drain()
 
         return {
             "uploaded": uploaded,
             "failed": failed,
             "error": last_err,
+            "deferred": deferred,
+            "throttled": throttled,
+            "retry_after_seconds": retry_after_seconds,
+            "dropped_oversized": dropped_oversized,
             "status": self.get_status().model_dump(mode="json"),
         }
+
+    def trigger_background_drain(self) -> asyncio.Task[Any] | None:
+        """Schedule a single-flight background drainer so batch exports upload serially without hitting rate limits."""
+        cfg = self.config
+        if cfg.mode == "off" or not cfg.auto_upload or not cfg.endpoint_url:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+        if self._bg_drain_task is not None and not self._bg_drain_task.done():
+            return self._bg_drain_task
+
+        async def _drain() -> None:
+            with contextlib.suppress(Exception):
+                while True:
+                    live_cfg = self.config
+                    if live_cfg.mode == "off" or not live_cfg.auto_upload or not live_cfg.endpoint_url:
+                        break
+                    q_count, _, _ = self._queue_metrics()
+                    if q_count <= 0:
+                        break
+                    res = await self.flush_queue(
+                        max_bundles=10,
+                        respect_backoff=True,
+                        max_wait_seconds=65.0,
+                        trigger_drain_on_throttle=False,
+                    )
+                    if res.get("deferred"):
+                        # Backoff triggered (429/507/network) — exit quietly without blocking exports.
+                        break
+                    if int(res.get("uploaded", 0)) == 0 and int(res.get("dropped_oversized", 0)) == 0:
+                        break
+
+        task = loop.create_task(_drain())
+        self._bg_drain_task = task
+
+        def _clear_done(done_task: asyncio.Task[Any]) -> None:
+            if self._bg_drain_task is done_task:
+                self._bg_drain_task = None
+
+        task.add_done_callback(_clear_done)
+        return task
+

@@ -71,6 +71,9 @@ jobs:
 
       - name: Build standalone sidecar & Tauri offline installer
         shell: pwsh
+        env:
+          PORTRAIT_CRAFT_TELEMETRY_URL: ${{ vars.PORTRAIT_CRAFT_TELEMETRY_URL || 'https://telemetry.fuckclaude.online' }}
+          PORTRAIT_CRAFT_TELEMETRY_KEY: ${{ secrets.PORTRAIT_CRAFT_TELEMETRY_KEY }}
         run: ./scripts/build_offline_installer.ps1
 
       - name: Collect Windows installers

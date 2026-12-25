@@ -1,4 +1,4 @@
-import { getApiBaseUrl } from "./client";
+import { getApiBaseUrl, getSessionAuthHeaders } from "./client";
 import type {
   AccountInput,
   CollaborationConnection,
@@ -26,7 +26,7 @@ export function normalizeCollaborationUrl(value: string): string {
   } catch {
     throw new Error("请输入完整的协作服务地址，例如 https://craft.example.com。");
   }
-  const local = ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+  const local = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
   if (!["http:", "https:"].includes(url.protocol) || (url.protocol === "http:" && !local)) {
     throw new Error("非本机协作服务必须使用 HTTPS。");
   }
@@ -158,8 +158,16 @@ export class CollaborationClient {
   }
 
   bootstrap(input: AccountInput): Promise<CollaborationSession> {
+    let isLocalDesktopApi = false;
+    try {
+      isLocalDesktopApi = this.baseUrl === normalizeCollaborationUrl(getApiBaseUrl());
+    } catch {
+      isLocalDesktopApi = false;
+    }
     return this.request("/collaboration/bootstrap", undefined, {
-      method: "POST", body: JSON.stringify(input),
+      method: "POST",
+      body: JSON.stringify(input),
+      ...(isLocalDesktopApi ? { headers: getSessionAuthHeaders() } : {}),
     });
   }
 
@@ -273,11 +281,14 @@ export function connectCollaborationSocket(options: {
   const connect = () => {
     if (stopped) return;
     options.onStatus(attempt ? "reconnecting" : "connecting");
-    socket = new WebSocket(`${base}/collaboration/ws/projects/${encodeURIComponent(options.projectId)}`);
-    socket.onopen = () => {
-      socket?.send(JSON.stringify({ type: "authenticate", token: options.token, after: revision }));
+    const ws = new WebSocket(`${base}/collaboration/ws/projects/${encodeURIComponent(options.projectId)}`);
+    socket = ws;
+    ws.onopen = () => {
+      if (stopped || socket !== ws) return;
+      ws.send(JSON.stringify({ type: "authenticate", token: options.token, after: revision }));
     };
-    socket.onmessage = (message) => {
+    ws.onmessage = (message) => {
+      if (stopped || socket !== ws) return;
       try {
         const data = JSON.parse(String(message.data)) as {
           type?: string;
@@ -300,8 +311,8 @@ export function connectCollaborationSocket(options: {
         // Ignore malformed events; the next reconnect replays the durable stream.
       }
     };
-    socket.onclose = (event) => {
-      if (stopped) return;
+    ws.onclose = (event) => {
+      if (stopped || socket !== ws) return;
       if (event.code === 1008) {
         options.onStatus("offline");
         options.onFatal("协作登录已失效或项目权限已变化，请重新登录。");
@@ -311,15 +322,25 @@ export function connectCollaborationSocket(options: {
       options.onStatus("reconnecting");
       retry = setTimeout(connect, Math.min(10_000, 500 * 2 ** Math.min(attempt, 5)));
     };
-    socket.onerror = () => options.onStatus("reconnecting");
+    ws.onerror = () => {
+      if (stopped || socket !== ws) return;
+      options.onStatus("reconnecting");
+    };
   };
   connect();
   return () => {
     stopped = true;
-    if (retry) clearTimeout(retry);
+    if (retry) {
+      clearTimeout(retry);
+      retry = null;
+    }
     if (socket) {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
       socket.onclose = null;
       socket.close();
+      socket = null;
     }
   };
 }

@@ -39,6 +39,7 @@ export interface PersonalMaxQualityPanelProps {
   onNotice?: (message: string) => void;
   syncVersion?: number;
   onCloudChanged?: () => void;
+  onCloudProbed?: () => void;
   initialCatalog?: PersonalCatalogResponse | null;
   initialCloud?: PersonalCloudStatus | null;
   loaders?: PersonalMaxQualityLoaders;
@@ -82,8 +83,9 @@ function isAnalysisSlot(slot: string) {
   return Object.hasOwn(SLOT_LABELS, slot) && slot !== "inpaint" && slot !== "restore";
 }
 
-function renderLicenseBadge(tier: LicenseTier, license: string) {
-  const meta = LICENSE_BADGE_META[tier];
+function renderLicenseBadge(tier: LicenseTier | string, license: string) {
+  const meta =
+    LICENSE_BADGE_META[tier as LicenseTier] ?? LICENSE_BADGE_META.personal_non_commercial;
   return (
     <span className={`ai-model-tag ${meta.className}`} title={`${meta.prefix} · ${license}`}>
       {meta.prefix} · {license}
@@ -97,6 +99,7 @@ export function PersonalMaxQualityPanel({
   onNotice,
   syncVersion = 0,
   onCloudChanged,
+  onCloudProbed,
   initialCatalog = null,
   initialCloud = null,
   loaders,
@@ -120,19 +123,53 @@ export function PersonalMaxQualityPanel({
   const [cloudPreview, setCloudPreview] = useState<PersonalCloudPreviewResult | null>(null);
   const [doctorReport, setDoctorReport] = useState<PersonalDoctorReport | null>(null);
   const [doctorVerifySha, setDoctorVerifySha] = useState<boolean>(false);
+  const cloudUrlDirtyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const dataSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  const onCloudProbedRef = useRef(onCloudProbed);
+  onCloudProbedRef.current = onCloudProbed;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refreshAll = useCallback(
     async (probeCloud = false) => {
+      const dataSeq = ++dataSeqRef.current;
+      if (probeCloud) {
+        const [cloudRes] = await Promise.allSettled([loadCloud(true)]);
+        if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+        if (cloudRes.status === "fulfilled") {
+          setCloud(cloudRes.value);
+          if (!cloudUrlDirtyRef.current) {
+            setCloudUrlDraft(cloudRes.value.base_url || "");
+          }
+        }
+        onCloudProbedRef.current?.();
+        const [catRes] = await Promise.allSettled([loadCatalog({ commercialOnly })]);
+        if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+        if (catRes.status === "fulfilled") {
+          setCatalog(catRes.value);
+        }
+        return;
+      }
       const [catRes, cloudRes] = await Promise.allSettled([
         loadCatalog({ commercialOnly }),
-        loadCloud(probeCloud),
+        loadCloud(false),
       ]);
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       if (catRes.status === "fulfilled") {
         setCatalog(catRes.value);
       }
       if (cloudRes.status === "fulfilled") {
         setCloud(cloudRes.value);
-        setCloudUrlDraft(cloudRes.value.base_url || "");
+        if (!cloudUrlDirtyRef.current) {
+          setCloudUrlDraft(cloudRes.value.base_url || "");
+        }
       }
     },
     [commercialOnly, loadCatalog, loadCloud],
@@ -146,25 +183,33 @@ export function PersonalMaxQualityPanel({
     }
   }, [photoPath]);
 
+  const prevSyncVersionRef = useRef<number>(syncVersion);
   useEffect(() => {
-    void refreshAll(false);
+    const syncBumped = prevSyncVersionRef.current !== syncVersion;
+    prevSyncVersionRef.current = syncVersion;
+    void refreshAll(syncBumped);
   }, [refreshAll, syncVersion]);
 
   const handleSaveCloud = async (disconnect = false) => {
+    const dataSeq = ++dataSeqRef.current;
+    const actionSeq = ++actionSeqRef.current;
     setError(null);
     setBusyAction(disconnect ? "cloud_disconnect" : "cloud_connect");
     try {
       const next = disconnect
         ? await saveCloud("", "")
         : await saveCloud(cloudUrlDraft.trim(), cloudTokenDraft.trim() || undefined);
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+      cloudUrlDirtyRef.current = false;
       setCloud(next);
+      setCloudTokenDraft("");
       onCloudChanged?.();
       if (disconnect) {
         setCloudUrlDraft("");
-        setCloudTokenDraft("");
         setCloudPreview(null);
         onNotice?.("已断开云端 GPU 算力，所有重型槽位回落本机显卡。");
       } else if (next.status === "ready" && next.capabilities) {
+        setCloudUrlDraft(next.base_url || cloudUrlDraft.trim());
         onNotice?.(
           `已连接云端 ${next.capabilities.tier_code} · ${next.capabilities.gpu_name}（${Math.round(next.capabilities.vram_total_mb / 1024)} GB）`,
         );
@@ -172,86 +217,152 @@ export function PersonalMaxQualityPanel({
         setError(`云端地址已保存，但探测失败：${next.error}`);
       }
       const nextCat = await loadCatalog({ commercialOnly });
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       setCatalog(nextCat);
     } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "保存云端算力配置失败");
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
   };
 
   const handleProbeCloud = async () => {
+    const dataSeq = ++dataSeqRef.current;
+    const actionSeq = ++actionSeqRef.current;
     setError(null);
     setBusyAction("cloud_probe");
     try {
       const next = await loadCloud(true);
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       setCloud(next);
       onCloudChanged?.();
       if (next.status === "unreachable" && next.error) {
         setError(`云端探测失败：${next.error}`);
-      } else if (next.status === "ready") {
-        const nextCat = await loadCatalog({ commercialOnly });
-        setCatalog(nextCat);
       }
+      const nextCat = await loadCatalog({ commercialOnly });
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+      setCatalog(nextCat);
     } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "云端探测失败");
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
   };
 
   const handleUnloadCloud = async () => {
+    const dataSeq = ++dataSeqRef.current;
+    const actionSeq = ++actionSeqRef.current;
     setError(null);
     setBusyAction("cloud_unload");
     try {
       const res = await unloadCloud();
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       onNotice?.(res.message ?? `已卸载 ${res.unloaded.length} 个云端模型。`);
       const next = await loadCloud(true);
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       setCloud(next);
+      if (!cloudUrlDirtyRef.current && next.base_url) {
+        setCloudUrlDraft(next.base_url);
+      }
+      (onCloudChanged ?? onCloudProbedRef.current)?.();
+      if (next.status === "unreachable" && next.error) {
+        setError(`云端探测失败：${next.error}`);
+      }
+      const nextCat = await loadCatalog({ commercialOnly });
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+      setCatalog(nextCat);
     } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "释放云端显存失败");
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
   };
 
   const handleRunDoctor = async () => {
+    const probedCloud = Boolean(cloud?.configured);
+    const dataSeq = probedCloud ? ++dataSeqRef.current : dataSeqRef.current;
+    const actionSeq = ++actionSeqRef.current;
     setError(null);
     setBusyAction("doctor");
     try {
       const report = await loadDoctor({
         verifySha256: doctorVerifySha,
-        probeCloud: Boolean(cloud?.configured),
+        probeCloud: probedCloud,
       });
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setDoctorReport(report);
       onNotice?.(
         `体检完成：${report.gpu_name}（${report.local_tier_code}）· ${report.recipes.filter((r) => r.ready).length}/${report.recipes.length} 配方就绪`,
       );
+      if (probedCloud || report.cloud_configured) {
+        const syncSeq = probedCloud ? dataSeq : ++dataSeqRef.current;
+        if (probedCloud && dataSeqRef.current !== syncSeq) return;
+        if (report.cloud_status === "unreachable") {
+          const nextBaseUrl = report.cloud_base_url || cloud?.base_url || "";
+          setCloud((prev) => ({
+            configured: true,
+            base_url: report.cloud_base_url || prev?.base_url || "",
+            has_token: prev?.has_token ?? false,
+            status: "unreachable",
+            capabilities: null,
+            error: report.cloud_error ?? prev?.error ?? null,
+          }));
+          if (!cloudUrlDirtyRef.current && nextBaseUrl) {
+            setCloudUrlDraft(nextBaseUrl);
+          }
+          if (report.cloud_error) {
+            setError(`云端探测失败：${report.cloud_error}`);
+          }
+        } else {
+          const [cloudRes] = await Promise.allSettled([loadCloud(false)]);
+          if (!mountedRef.current || dataSeqRef.current !== syncSeq) return;
+          if (cloudRes.status === "fulfilled") {
+            setCloud(cloudRes.value);
+            if (!cloudUrlDirtyRef.current && cloudRes.value.base_url) {
+              setCloudUrlDraft(cloudRes.value.base_url);
+            }
+            if (cloudRes.value.status === "unreachable" && cloudRes.value.error) {
+              setError(`云端探测失败：${cloudRes.value.error}`);
+            }
+          }
+        }
+        (onCloudChanged ?? onCloudProbedRef.current)?.();
+        const [catRes] = await Promise.allSettled([loadCatalog({ commercialOnly })]);
+        if (!mountedRef.current || dataSeqRef.current !== syncSeq) return;
+        if (catRes.status === "fulfilled") {
+          setCatalog(catRes.value);
+        }
+      }
     } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "执行环境体检失败");
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
   };
 
   const handlePreviewCloudSlot = async (slot: string, modelId?: string) => {
     if (!photoPath) return;
+    const actionSeq = ++actionSeqRef.current;
     const targetPhoto = photoPath;
     setError(null);
     setBusyAction(`cloud_preview:${slot}`);
     setCloudPreview(null);
     try {
       const res = await runCloudPreview(slot, targetPhoto, { modelId });
-      if (prevPhotoPathRef.current !== targetPhoto) return;
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq || prevPhotoPathRef.current !== targetPhoto) return;
       setCloudPreview(res);
       if (!res.applied && res.message) {
         setError(res.message);
       }
     } catch (err) {
-      if (prevPhotoPathRef.current !== targetPhoto) return;
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq || prevPhotoPathRef.current !== targetPhoto) return;
       setError(err instanceof Error ? err.message : `云端槽位 ${slot} 预览失败`);
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
   };
 
@@ -277,7 +388,7 @@ export function PersonalMaxQualityPanel({
     >
       <div className="ai-section-head">
         <h3 id="ai-personal-max-quality-title" className="ai-section-title">
-          <Sparkles size={13} aria-hidden="true" /> 云端分析与本机诊断
+          <Sparkles size={13} aria-hidden="true" /> 云端直连
         </h3>
       </div>
 
@@ -308,6 +419,8 @@ export function PersonalMaxQualityPanel({
                 </>
               ) : cloud?.status === "unreachable" ? (
                 <span className="ai-dl-error">云端连接不可达</span>
+              ) : cloud?.configured ? (
+                <span className="ai-model-tag">已配置 · 待探测算力</span>
               ) : (
                 <span className="ai-model-tag">未连接 · 仅使用本机显卡</span>
               )}
@@ -369,7 +482,10 @@ export function PersonalMaxQualityPanel({
               placeholder="https://xxxx.trycloudflare.com"
               value={cloudUrlDraft}
               disabled={busyAction !== null}
-              onChange={(e) => setCloudUrlDraft(e.currentTarget.value)}
+              onChange={(e) => {
+                cloudUrlDirtyRef.current = true;
+                setCloudUrlDraft(e.currentTarget.value);
+              }}
             />
             <input
               type="password"
@@ -459,7 +575,7 @@ export function PersonalMaxQualityPanel({
           <div className="ai-personal-model-line">
             <div className="ai-model-title-row">
               <Stethoscope size={14} aria-hidden="true" />
-              <strong>一键本机 RTX 2080 / 个人画质环境体检</strong>
+              <strong>本机环境体检</strong>
               {doctorReport && (
                 <span className="ai-verified-ok">
                   {doctorReport.gpu_name} · {doctorReport.local_tier_code}
@@ -484,7 +600,7 @@ export function PersonalMaxQualityPanel({
                 onClick={() => void handleRunDoctor()}
               >
                 <Stethoscope size={12} aria-hidden="true" />{" "}
-                {busyAction === "doctor" ? "体检扫描中…" : "一键本机 RTX 2080 体检"}
+                {busyAction === "doctor" ? "扫描中…" : "开始环境体检"}
               </button>
             </div>
           </div>

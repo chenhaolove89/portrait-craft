@@ -13,7 +13,6 @@ import uvicorn
 from PIL import Image
 
 from portrait_craft.api.app import create_app
-from portrait_craft.compute.beautygrpo_preview import compare_beautygrpo
 from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.benchmark import BenchmarkReport, run_benchmark
 from portrait_craft.core.edit_settings import EditSettings
@@ -36,7 +35,6 @@ from portrait_craft.core.security import (
 )
 from portrait_craft.culling.ai_cull import CullStrategy
 from portrait_craft.mcp_server.server import run_mcp_server
-from portrait_craft.retouch.beautygrpo_runtime import LocalBeautyGRPO
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.runtime import create_container
 
@@ -565,6 +563,12 @@ def beautygrpo_preview(
     preset: Annotated[str, typer.Option("--preset", help="Built-in retouch preset")] = "natural_portrait",
 ) -> None:
     """Render a local research comparison with the conventional result on the left."""
+    try:
+        from portrait_craft.compute.beautygrpo_preview import compare_beautygrpo
+        from portrait_craft.retouch.beautygrpo_runtime import LocalBeautyGRPO
+    except ModuleNotFoundError as exc:
+        typer.echo("BeautyGRPO research preview is excluded in Commercial Edition.", err=True)
+        raise typer.Exit(code=1) from exc
     guard = PathGuard()
     try:
         original = guard.validate_readable_path(source, must_exist=True, expect_dir=False)

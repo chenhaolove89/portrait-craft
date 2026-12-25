@@ -335,7 +335,7 @@ export function useSmartCullingWorkflow({
   const handleSendAiKeptToEdit = useCallback((onFocusPhoto: (path: string) => void) => {
     const aiKept = (images ?? []).filter((img) => {
       const a = aiByPath[img.path];
-      return a && a.recommended_flag === "keep" && !dismissedAiPaths.has(img.path);
+      return a && a.recommended_flag === "keep" && (a.manual_best || !dismissedAiPaths.has(img.path));
     });
     if (!aiKept.length) return;
     setCulling((current) => batchFlagPhotos(current, aiKept.map((i) => i.path), "keep"));
@@ -351,14 +351,18 @@ export function useSmartCullingWorkflow({
       (img) => img.path !== path && getCulling(culling, img.path).flag === "keep",
     );
     setCulling((current) => updateCulling(current, path, { flag: "none" }));
-    if (remaining.length > 0) {
+    if (path === previewSource && remaining.length > 0) {
       const idx = (images ?? []).findIndex((img) => img.path === path);
       const next = remaining.find((img) => (images ?? []).findIndex((x) => x.path === img.path) > idx) ?? remaining[0];
       onFocusPhoto(next.path);
     }
     const name = path.split(/[\\/]/).pop() ?? path;
     setEditorFeedback(`已将 ${name} 移出精修池（原片仍保留在图库中，未删除）。`);
-  }, [culling, images, setEditorFeedback]);
+  }, [culling, images, previewSource, setEditorFeedback]);
+
+  useEffect(() => () => {
+    cullAbortRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     if (!persistToGlobalStorage) return;

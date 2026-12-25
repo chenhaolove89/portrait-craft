@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import {
   Check,
@@ -15,6 +15,7 @@ import { OpticalSlider } from "./OpticalSlider";
 export interface CropStraightenOverlayProps {
   sourceSize: [number, number];
   draftFraming: Framing;
+  suspended?: boolean;
   onDraftChange: (framing: Framing) => void;
 }
 
@@ -50,6 +51,7 @@ const MIN_SIZE = 0.04;
 export function CropStraightenOverlay({
   sourceSize,
   draftFraming,
+  suspended = false,
   onDraftChange,
 }: CropStraightenOverlayProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -79,28 +81,49 @@ export function CropStraightenOverlay({
 
   const dragStateRef = useRef<{
     kind: HandleKind;
+    pointerId: number;
     startClientX: number;
     startClientY: number;
     origBox: [number, number, number, number];
   } | null>(null);
 
+  useEffect(() => {
+    const cancelDrag = () => {
+      if (!dragStateRef.current) return;
+      dragStateRef.current = null;
+      setDraggingHandle(null);
+    };
+    window.addEventListener("blur", cancelDrag);
+    return () => {
+      window.removeEventListener("blur", cancelDrag);
+      dragStateRef.current = null;
+    };
+  }, []);
+
   function startDrag(kind: HandleKind, event: ReactPointerEvent<HTMLElement>) {
+    if (suspended || event.button !== 0 || !event.isPrimary || dragStateRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     dragStateRef.current = {
       kind,
+      pointerId: event.pointerId,
       startClientX: event.clientX,
       startClientY: event.clientY,
       origBox: [...cropBox] as [number, number, number, number],
     };
     setDraggingHandle(kind);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic events in tests may not support pointer capture.
+    }
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLElement>) {
     const drag = dragStateRef.current;
     const rect = containerRef.current?.getBoundingClientRect();
-    if (!drag || !rect || rect.width <= 0 || rect.height <= 0) return;
+    if (!drag || event.pointerId !== drag.pointerId || !rect || rect.width <= 0 || rect.height <= 0) return;
+    event.stopPropagation();
 
     const dx = (event.clientX - drag.startClientX) / rect.width;
     const dy = (event.clientY - drag.startClientY) / rect.height;
@@ -164,11 +187,17 @@ export function CropStraightenOverlay({
   }
 
   function endDrag(event: ReactPointerEvent<HTMLElement>) {
-    if (!dragStateRef.current) return;
+    const drag = dragStateRef.current;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    event.stopPropagation();
     dragStateRef.current = null;
     setDraggingHandle(null);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
   }
 
@@ -182,7 +211,8 @@ export function CropStraightenOverlay({
   return (
     <div
       ref={containerRef}
-      className={`crop-overlay-stage ${draggingHandle ? "is-dragging" : ""}`}
+      className={`crop-overlay-stage ${draggingHandle ? "is-dragging" : ""} ${suspended ? "is-suspended" : ""}`}
+      style={suspended ? { pointerEvents: "none" } : undefined}
       aria-label="九宫格裁切框"
     >
       <div
@@ -192,6 +222,7 @@ export function CropStraightenOverlay({
         onPointerMove={handlePointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
+        onLostPointerCapture={endDrag}
       >
         <div className="crop-thirds-grid" aria-hidden="true">
           <span className="crop-grid-v crop-grid-v1" />
@@ -209,6 +240,7 @@ export function CropStraightenOverlay({
             onPointerMove={handlePointerMove}
             onPointerUp={endDrag}
             onPointerCancel={endDrag}
+            onLostPointerCapture={endDrag}
           />
         ))}
       </div>
@@ -228,9 +260,23 @@ export function CropFloatingBar({
   const [rulerDragging, setRulerDragging] = useState(false);
 
   const rulerDragRef = useRef<{
+    pointerId: number;
     startClientX: number;
     startAngle: number;
   } | null>(null);
+
+  useEffect(() => {
+    const cancelRulerDrag = () => {
+      if (!rulerDragRef.current) return;
+      rulerDragRef.current = null;
+      setRulerDragging(false);
+    };
+    window.addEventListener("blur", cancelRulerDrag);
+    return () => {
+      window.removeEventListener("blur", cancelRulerDrag);
+      rulerDragRef.current = null;
+    };
+  }, []);
 
   const cropBox = useMemo<[number, number, number, number]>(
     () => resolveNormalizedCropBox(sourceSize, normalized),
@@ -247,31 +293,53 @@ export function CropFloatingBar({
     onDraftChange({ ...base, crop_box: newBox });
   }
 
+  function applyQuarterRotation(deltaDeg: 90 | 270) {
+    const nextRotation = ((normalized.rotation + deltaDeg) % 360) as Framing["rotation"];
+    if (normalized.aspect_ratio === "free") {
+      onDraftChange({ ...normalized, rotation: nextRotation });
+      return;
+    }
+    const base: Framing = { ...normalized, rotation: nextRotation, crop_box: null };
+    const newBox = resolveNormalizedCropBox(sourceSize, base);
+    onDraftChange({ ...base, crop_box: newBox });
+  }
+
   function handleRulerPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || !event.isPrimary || rulerDragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     rulerDragRef.current = {
+      pointerId: event.pointerId,
       startClientX: event.clientX,
       startAngle: normalized.straighten_angle ?? 0,
     };
     setRulerDragging(true);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic events in tests may not support pointer capture.
+    }
   }
 
   function handleRulerPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     const drag = rulerDragRef.current;
-    if (!drag) return;
+    if (!drag || event.pointerId !== drag.pointerId) return;
     const deltaDeg = -(event.clientX - drag.startClientX) * 0.16;
     const nextAngle = Math.round(Math.max(-45, Math.min(45, drag.startAngle + deltaDeg)) * 10) / 10;
     onDraftChange({ ...normalized, straighten_angle: nextAngle });
   }
 
   function handleRulerPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!rulerDragRef.current) return;
+    const drag = rulerDragRef.current;
+    if (!drag || event.pointerId !== drag.pointerId) return;
     rulerDragRef.current = null;
     setRulerDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
   }
 
@@ -298,6 +366,7 @@ export function CropFloatingBar({
           onPointerMove={handleRulerPointerMove}
           onPointerUp={handleRulerPointerUp}
           onPointerCancel={handleRulerPointerUp}
+          onLostPointerCapture={handleRulerPointerUp}
           onDoubleClick={() => onDraftChange({ ...normalized, straighten_angle: 0 })}
           onKeyDown={(event) => {
             if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -345,10 +414,7 @@ export function CropFloatingBar({
             className="pill-btn pill-icon-btn"
             title="逆时针旋转 90°"
             aria-label="逆时针旋转 90 度"
-            onClick={() => onDraftChange({
-              ...normalized,
-              rotation: ((normalized.rotation + 270) % 360) as Framing["rotation"],
-            })}
+            onClick={() => applyQuarterRotation(270)}
           >
             <RotateCcw size={13} aria-hidden="true" />
           </button>
@@ -357,10 +423,7 @@ export function CropFloatingBar({
             className="pill-btn pill-icon-btn"
             title="顺时针旋转 90°"
             aria-label="顺时针旋转 90 度"
-            onClick={() => onDraftChange({
-              ...normalized,
-              rotation: ((normalized.rotation + 90) % 360) as Framing["rotation"],
-            })}
+            onClick={() => applyQuarterRotation(90)}
           >
             <RotateCw size={13} aria-hidden="true" />
           </button>

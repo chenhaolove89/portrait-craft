@@ -39,6 +39,7 @@ import type {
   SemanticLocalMaskType,
 } from "../types/api";
 import { OpticalSlider } from "./OpticalSlider";
+import { CollapsibleDetails } from "./workbench/CollapsibleDetails";
 
 export interface LocalEditorState {
   layerId: string | null;
@@ -318,13 +319,13 @@ export function LocalBrushControls({
                 key={spec.id}
                 type="button"
                 className="btn btn-glass btn-xs local-semantic-btn"
-                title={spec.hint}
+                title={`${spec.label}：${spec.hint}`}
                 aria-label={`新增${spec.label}AI语义蒙版`}
                 disabled={layers.length >= 8}
                 onClick={() => addLayer(spec.id)}
               >
                 {semanticIcon(spec.id)}
-                <span>{spec.label}</span>
+                <span>{spec.shortLabel}</span>
               </button>
             ))}
           </div>
@@ -377,7 +378,7 @@ export function LocalBrushControls({
                 className={`btn btn-xs ${(state.interactivePointLabel ?? 1) === 1 && !brushRefineActive ? "btn-accent" : "btn-glass"}`}
                 aria-pressed={(state.interactivePointLabel ?? 1) === 1 && !brushRefineActive}
                 disabled={!previewReady}
-                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, interactivePointLabel: 1 })}
+                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, colorRangePicker: false, interactivePointLabel: 1 })}
               >
                 ＋ 正向点选
               </button>
@@ -386,7 +387,7 @@ export function LocalBrushControls({
                 className={`btn btn-xs ${state.interactivePointLabel === 0 && !brushRefineActive ? "btn-accent" : "btn-glass"}`}
                 aria-pressed={state.interactivePointLabel === 0 && !brushRefineActive}
                 disabled={!previewReady}
-                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, interactivePointLabel: 0 })}
+                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, colorRangePicker: false, interactivePointLabel: 0 })}
               >
                 − 排除点选
               </button>
@@ -513,7 +514,13 @@ export function LocalBrushControls({
             min={0}
             max={1}
             step={0.01}
-            defaultValue={0.08}
+            defaultValue={
+              maskType === "subject" || maskType === "background"
+                ? 0
+                : maskType === "interactive_ai"
+                  ? 0.04
+                  : 0.08
+            }
             value={layer.feather ?? 0}
             onChange={(val) => update("语义蒙版羽化", (current) => ({ ...current, feather: val }))}
           />
@@ -608,10 +615,11 @@ export function LocalBrushControls({
               }}><Trash2 size={12} aria-hidden="true" /> 删除</button>
           </div>
 
-          <details className="edit-subdetails local-range-details" open={modifiers.length > 0}>
-            <summary>
-              复合布尔蒙版（{modifiers.length > 0 ? `已叠加 ${modifiers.length} 项` : "加选 / 扣除 / 相交"}）
-            </summary>
+          <CollapsibleDetails
+            className="edit-subdetails local-range-details"
+            autoOpen={modifiers.length > 0}
+            summary={`复合布尔蒙版（${modifiers.length > 0 ? `已叠加 ${modifiers.length} 项` : "加选 / 扣除 / 相交"}）`}
+          >
             <div className="local-range-body">
               <div className="local-modifier-add-row">
                 <select
@@ -664,12 +672,13 @@ export function LocalBrushControls({
                 </div>
               )}
             </div>
-          </details>
+          </CollapsibleDetails>
 
-          <details className="edit-subdetails local-range-details" open={rangeMask.mode !== "none"}>
-            <summary>
-              范围限定（{rangeMask.mode === "luminance" ? "明度范围" : rangeMask.mode === "color" ? "颜色范围" : "无"}）
-            </summary>
+          <CollapsibleDetails
+            className="edit-subdetails local-range-details"
+            autoOpen={rangeMask.mode !== "none"}
+            summary={`范围限定（${rangeMask.mode === "luminance" ? "明度范围" : rangeMask.mode === "color" ? "颜色范围" : "无"}）`}
+          >
             <div className="local-range-body">
               <div className="local-range-modes" role="group" aria-label="范围蒙版模式">
                 {RANGE_MODE_OPTIONS.map((opt) => (
@@ -780,7 +789,7 @@ export function LocalBrushControls({
                 </div>
               )}
             </div>
-          </details>
+          </CollapsibleDetails>
 
           <div className="local-slider-section">
             <span className="local-section-tag">局部光影与色彩</span>

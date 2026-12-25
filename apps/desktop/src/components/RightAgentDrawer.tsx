@@ -17,6 +17,7 @@ interface ChatEntry {
 }
 
 interface RightAgentDrawerProps {
+  open?: boolean;
   health: HealthReport | null;
   healthError: string | null;
   onRefreshHealth: () => void;
@@ -27,6 +28,7 @@ interface RightAgentDrawerProps {
 }
 
 export function RightAgentDrawer({
+  open = true,
   health,
   healthError,
   onRefreshHealth,
@@ -36,6 +38,7 @@ export function RightAgentDrawer({
   onApplyEdit,
 }: RightAgentDrawerProps) {
   const [connected, setConnected] = useState(false);
+  const [reconnectTick, setReconnectTick] = useState(0);
   const [input, setInput] = useState("");
   const [entries, setEntries] = useState<ChatEntry[]>([
     {
@@ -46,72 +49,131 @@ export function RightAgentDrawer({
   ]);
   const wsRef = useRef<WebSocket | null>(null);
   const [renderingId, setRenderingId] = useState<string | null>(null);
-  const [appliedId, setAppliedId] = useState<string | null>(null);
+  const [appliedIds, setAppliedIds] = useState<Set<string>>(() => new Set());
   const contextRef = useRef({ input_path: inputPath, recipe });
   contextRef.current = { input_path: inputPath, recipe };
   const prepareRef = useRef(onPrepareEdit);
   prepareRef.current = onPrepareEdit;
+  const healthReady = Boolean(health && !healthError);
 
   useEffect(() => {
-    const ws = connectAgentWebSocket({
-      onOpen: () => setConnected(true),
-      onClose: () => setConnected(false),
-      onError: () => setConnected(false),
-      onEvent: (event: AgentEvent) => {
-        if (event.event_type === "assistant_delta" || event.event_type === "error") {
-          setEntries((prev) => [
-            ...prev,
-            {
-              id: `${Date.now()}-${Math.random()}`,
-              role: "assistant",
-              text: event.content,
-            },
-          ]);
-        } else if (event.event_type === "tool_call") {
-          setEntries((prev) => [
-            ...prev,
-            {
-              id: `${Date.now()}-${Math.random()}`,
-              role: "tool",
-              toolName: event.tool_name || "tool",
-              text: `正在调用 ${event.tool_name}`,
-              payload: event.tool_args,
-            },
-          ]);
-        } else if (event.event_type === "tool_result") {
-          const proposal = event.tool_name === "prepare_edit"
-            ? parseAgentEditProposal(event.tool_result) : null;
-          const id = `${Date.now()}-${Math.random()}`;
-          if (!proposal) {
-            setEntries((prev) => [...prev, {
-              id, role: "tool", toolName: event.tool_name || "tool",
-              text: `${event.tool_name} 执行完成`, payload: event.tool_result,
-            }]);
+    if (!open || (!healthReady && reconnectTick === 0)) {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      setConnected(false);
+      return;
+    }
+
+    let disposed = false;
+    let activeWs: WebSocket | null = null;
+    let retryTimer: number | null = null;
+    let attempt = 0;
+
+    const connectNow = () => {
+      if (disposed) return;
+      const ws = connectAgentWebSocket({
+        onOpen: () => {
+          if (disposed) {
+            ws.close();
             return;
           }
-          setRenderingId(proposal.id);
-          setEntries((prev) => [...prev, {
-            id, role: "tool", toolName: "prepare_edit",
-            text: "正在生成精修预览…", proposal, previewState: "rendering",
-          }]);
-          void prepareRef.current(proposal).then(() => {
-            setEntries((prev) => prev.map((entry) => entry.id === id
-              ? { ...entry, text: "预览已生成，确认效果后即可应用。", previewState: "ready" }
-              : entry));
-          }).catch((problem: unknown) => {
-            setEntries((prev) => prev.map((entry) => entry.id === id ? {
-              ...entry, text: "预览生成未完成。", previewState: "error",
-              actionError: problem instanceof Error ? problem.message : "预览生成失败",
-            } : entry));
-          }).finally(() => setRenderingId(null));
-        }
-      },
-    });
-    wsRef.current = ws;
-    return () => {
-      ws.close();
+          attempt = 0;
+          setConnected(true);
+        },
+        onClose: () => {
+          if (wsRef.current === ws) wsRef.current = null;
+          if (disposed) return;
+          setConnected(false);
+          if (healthReady && attempt < 4) {
+            const delayMs = Math.min(8000, 1000 * 2 ** attempt);
+            attempt += 1;
+            retryTimer = window.setTimeout(connectNow, delayMs);
+          }
+        },
+        onError: () => {
+          if (!disposed) setConnected(false);
+        },
+        onEvent: (event: AgentEvent) => {
+          if (disposed) return;
+          if (event.event_type === "assistant_delta" || event.event_type === "error") {
+            setEntries((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-${Math.random()}`,
+                role: "assistant",
+                text: event.content,
+              },
+            ]);
+          } else if (event.event_type === "tool_call") {
+            setEntries((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-${Math.random()}`,
+                role: "tool",
+                toolName: event.tool_name || "tool",
+                text: `正在调用 ${event.tool_name}`,
+                payload: event.tool_args,
+              },
+            ]);
+          } else if (event.event_type === "tool_result") {
+            const proposal = event.tool_name === "prepare_edit"
+              ? parseAgentEditProposal(event.tool_result) : null;
+            const id = `${Date.now()}-${Math.random()}`;
+            if (!proposal) {
+              setEntries((prev) => [...prev, {
+                id, role: "tool", toolName: event.tool_name || "tool",
+                text: `${event.tool_name} 执行完成`, payload: event.tool_result,
+              }]);
+              return;
+            }
+            setRenderingId(proposal.id);
+            setEntries((prev) => [...prev, {
+              id, role: "tool", toolName: "prepare_edit",
+              text: "正在生成精修预览…", proposal, previewState: "rendering",
+            }]);
+            void prepareRef.current(proposal).then(() => {
+              setEntries((prev) => prev.map((entry) => entry.id === id
+                ? { ...entry, text: "预览已生成，确认效果后即可应用。", previewState: "ready" }
+                : entry));
+            }).catch((problem: unknown) => {
+              setEntries((prev) => prev.map((entry) => entry.id === id ? {
+                ...entry, text: "预览生成未完成。", previewState: "error",
+                actionError: problem instanceof Error ? problem.message : "预览生成失败",
+              } : entry));
+            }).finally(() => setRenderingId((current) => (current === proposal.id ? null : current)));
+          }
+        },
+      });
+      activeWs = ws;
+      wsRef.current = ws;
     };
-  }, []);
+
+    // Defer socket creation by one tick so React StrictMode's immediate dev unmount-remount
+    // cancels cleanly without logging a spurious "closed before connection established" warning.
+    const openTimer = window.setTimeout(connectNow, 0);
+
+    return () => {
+      disposed = true;
+      window.clearTimeout(openTimer);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (activeWs) {
+        if (activeWs.readyState === WebSocket.OPEN) {
+          activeWs.close();
+        } else if (activeWs.readyState === WebSocket.CONNECTING) {
+          activeWs.onopen = () => activeWs?.close();
+        }
+        if (wsRef.current === activeWs) wsRef.current = null;
+      }
+      setConnected(false);
+    };
+  }, [open, healthReady, reconnectTick]);
+
+  const handleRefreshConnection = () => {
+    onRefreshHealth();
+    setReconnectTick((n) => n + 1);
+  };
 
   const sendMessage = (textOverride?: string) => {
     const prompt = (textOverride ?? input).trim();
@@ -123,14 +185,17 @@ export function RightAgentDrawer({
     ]);
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ message: prompt, context: contextRef.current }));
+      const payload = contextRef.current.input_path.trim()
+        ? { message: prompt, context: contextRef.current }
+        : { message: prompt };
+      wsRef.current.send(JSON.stringify(payload));
     } else {
       setEntries((prev) => [
         ...prev,
         {
           id: `${Date.now()}-err`,
           role: "assistant",
-          text: "修图助手连接已断开，请确认本地后端服务正在运行。",
+          text: "修图助手连接已断开，请确认本地后端服务正在运行，或点击上方「刷新连接」重连。",
         },
       ]);
     }
@@ -156,7 +221,7 @@ export function RightAgentDrawer({
           <div className="section-label">
             <Activity size={13} /> 后端与工具
           </div>
-          <button type="button" className="link-btn" onClick={onRefreshHealth}>
+          <button type="button" className="link-btn" onClick={handleRefreshConnection}>
             刷新连接
           </button>
         </div>
@@ -226,14 +291,17 @@ export function RightAgentDrawer({
                 <div className="tool-card-title"><Wrench size={12} /><span>{entry.text}</span></div>
                 <ul>{entry.proposal.changes.map((change) => <li key={change}>{change}</li>)}</ul>
                 <button type="button" className="btn btn-secondary" aria-label="应用 AI 调节"
-                  disabled={entry.previewState !== "ready" || appliedId === entry.proposal.id}
+                  disabled={entry.previewState !== "ready" || appliedIds.has(entry.proposal.id)}
                   onClick={() => {
-                    if (onApplyEdit(entry.proposal!)) setAppliedId(entry.proposal!.id);
-                    else setEntries((prev) => prev.map((candidate) => candidate.id === entry.id ? {
-                      ...candidate, actionError: "该预览已过期，请选回对应照片后重新生成。",
-                    } : candidate));
+                    if (onApplyEdit(entry.proposal!)) {
+                      setAppliedIds((prev) => new Set(prev).add(entry.proposal!.id));
+                    } else {
+                      setEntries((prev) => prev.map((candidate) => candidate.id === entry.id ? {
+                        ...candidate, actionError: "该预览已过期，请选回对应照片后重新生成。",
+                      } : candidate));
+                    }
                   }}>
-                  {appliedId === entry.proposal.id ? "已应用" : "应用调节"}
+                  {appliedIds.has(entry.proposal.id) ? "已应用" : "应用调节"}
                 </button>
                 {entry.actionError && <div className="text-warn" role="alert">{entry.actionError}</div>}
               </div>

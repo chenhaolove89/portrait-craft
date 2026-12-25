@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import type { PresetStackState, SessionFaceIdentity, WorkbenchRecipe } from "../types/api";
-import { createEmptyPresetStack, reconcileManualEdit } from "./presetStack";
+import { createEmptyPresetStack, reconcileStackForRecipeChange } from "./presetStack";
 import { syncRecipeFields, undoSelectiveRecipeSync } from "./recipeSync";
 import type { RecipeSyncBatch, SyncField } from "./recipeSync";
 import type { EditHistoryEntry, ImageEditHistory } from "./workspace";
@@ -14,6 +14,7 @@ function snapshot(
   label: string,
   createdAt: string,
   presetStack?: PresetStackState,
+  virtualCopyId?: string,
 ): EditHistoryEntry {
   return {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`,
@@ -23,6 +24,7 @@ function snapshot(
     ...(presetStack && (presetStack.portrait || presetStack.scene)
       ? { preset_stack: structuredClone(presetStack) }
       : {}),
+    ...(virtualCopyId ? { virtual_copy_id: virtualCopyId } : {}),
   };
 }
 
@@ -30,8 +32,9 @@ export function createHistory(
   recipe: WorkbenchRecipe,
   createdAt = new Date().toISOString(),
   presetStack?: PresetStackState,
+  virtualCopyId = "master",
 ): ImageEditHistory {
-  return { entries: [snapshot(recipe, "Initial state", createdAt, presetStack)], index: 0, updated_at: createdAt };
+  return { entries: [snapshot(recipe, "Initial state", createdAt, presetStack, virtualCopyId)], index: 0, updated_at: createdAt };
 }
 
 export function appendHistory(
@@ -41,12 +44,19 @@ export function appendHistory(
   createdAt = new Date().toISOString(),
   coalesce = true,
   presetStack?: PresetStackState,
+  virtualCopyId?: string,
 ): ImageEditHistory {
   const entries = history.entries.slice(0, history.index + 1);
   const previous = entries[entries.length - 1];
-  const next = snapshot(recipe, label, createdAt, presetStack);
+  const next = snapshot(recipe, label, createdAt, presetStack, virtualCopyId ?? previous?.virtual_copy_id);
   const elapsed = previous ? Date.parse(createdAt) - Date.parse(previous.created_at) : Infinity;
-  const collapse = coalesce && previous && previous.label === label && elapsed >= 0 && elapsed <= COLLAPSE_WINDOW_MS;
+  const collapse =
+    coalesce &&
+    previous &&
+    previous.label === label &&
+    previous.virtual_copy_id === next.virtual_copy_id &&
+    elapsed >= 0 &&
+    elapsed <= COLLAPSE_WINDOW_MS;
   if (collapse) entries[entries.length - 1] = next;
   else entries.push(next);
   const trimmed = entries.slice(-MAX_HISTORY_ENTRIES);
@@ -107,9 +117,13 @@ export function syncPhotoHistories(histories: Histories, request: PhotoSyncReque
     };
     const synced = syncRecipeFields(previous.recipe, recipe, fields, undefined, syncOptions);
     if (saved && synced === previous.recipe) continue;
-    const syncedStack = previous.preset_stack
-      ? reconcileManualEdit(previous.recipe, synced, previous.preset_stack)
+    const reconciledSyncedStack = previous.preset_stack
+      ? reconcileStackForRecipeChange(previous.recipe, synced, previous.preset_stack)
       : undefined;
+    const syncedStack =
+      reconciledSyncedStack && (reconciledSyncedStack.portrait || reconciledSyncedStack.scene)
+        ? reconciledSyncedStack
+        : undefined;
     const updated = appendHistory(before, synced, "分项同步", now, false, syncedStack);
     next[path] = updated;
     entries.push({ path, beforeId: previous.id, afterId: updated.entries[updated.index].id });
@@ -162,9 +176,13 @@ export function undoPhotoSync(
       );
       if (restored === active) continue;
       const activeEntry = current.entries[current.index];
-      const restoredStack = activeEntry.preset_stack
-        ? reconcileManualEdit(active, restored, activeEntry.preset_stack)
+      const reconciledRestoredStack = activeEntry.preset_stack
+        ? reconcileStackForRecipeChange(active, restored, activeEntry.preset_stack)
         : undefined;
+      const restoredStack =
+        reconciledRestoredStack && (reconciledRestoredStack.portrait || reconciledRestoredStack.scene)
+          ? reconciledRestoredStack
+          : undefined;
       next[path] = appendHistory(current, restored, "撤销分项同步", now, false, restoredStack);
     }
     reverted += 1;
@@ -177,19 +195,20 @@ export function useEditHistory(
   fallbackRecipe: WorkbenchRecipe,
   initialHistories: Histories,
   initialBatch: RecipeSyncBatch | null = null,
+  activeVirtualCopyIdRef?: { readonly current: string | undefined },
 ) {
   const [state, setState] = useState({
     histories: initialHistories,
     lastSync: initialBatch,
     syncNotice: null as { text: string } | null,
+    trial: null as {
+      key: string;
+      recipe: WorkbenchRecipe;
+      presetStack: PresetStackState;
+      label: string;
+    } | null,
   });
-  const [trial, setTrial] = useState<{
-    key: string;
-    recipe: WorkbenchRecipe;
-    presetStack: PresetStackState;
-    label: string;
-  } | null>(null);
-  const { histories, lastSync, syncNotice } = state;
+  const { histories, lastSync, syncNotice, trial } = state;
   const key = imageKey || "__workspace__";
   const active = histories[key];
   const activeEntry = active?.entries[active.index];
@@ -201,24 +220,34 @@ export function useEditHistory(
 
   const setTrialPreview = useCallback(
     (nextRecipe: WorkbenchRecipe, nextStack: PresetStackState, label = "社区试看") => {
-      setTrial({
-        key,
-        recipe: structuredClone(nextRecipe),
-        presetStack: structuredClone(nextStack),
-        label,
-      });
+      setState((current) => ({
+        ...current,
+        trial: {
+          key,
+          recipe: structuredClone(nextRecipe),
+          presetStack: structuredClone(nextStack),
+          label,
+        },
+      }));
     },
     [key],
   );
 
   const clearTrialPreview = useCallback(() => {
-    setTrial(null);
+    setState((current) => (current.trial === null ? current : { ...current, trial: null }));
   }, []);
 
   const replaceHistories = useCallback((update: Histories | ((current: Histories) => Histories)) => {
     setState((current) => {
       const next = typeof update === "function" ? update(current.histories) : update;
-      return next === current.histories ? current : { ...current, histories: next };
+      if (next === current.histories) return current;
+      const shouldClearTrial =
+        current.trial !== null && next[current.trial.key] !== current.histories[current.trial.key];
+      return {
+        ...current,
+        histories: next,
+        trial: shouldClearTrial ? null : current.trial,
+      };
     });
   }, []);
 
@@ -227,48 +256,88 @@ export function useEditHistory(
     label = "Adjustments",
     coalesce = true,
     nextStack?: PresetStackState,
+    copyMeta?: { activeCopyId?: string; prevCopyId?: string },
   ) => {
-    setTrial(null);
-    replaceHistories((current) => {
+    setState((current) => {
       const createdAt = new Date().toISOString();
-      const history = current[key] ?? createHistory(fallbackRecipe, createdAt);
-      const prevEntry = history.entries[history.index];
+      const initialCopyId = copyMeta?.prevCopyId ?? activeVirtualCopyIdRef?.current ?? "master";
+      const baseHistory = current.histories[key] ?? createHistory(fallbackRecipe, createdAt, undefined, initialCopyId);
+      const prevEntry = baseHistory.entries[baseHistory.index];
+      const history =
+        copyMeta?.prevCopyId && prevEntry && !prevEntry.virtual_copy_id
+          ? {
+              ...baseHistory,
+              entries: baseHistory.entries.map((entry, idx) =>
+                idx === baseHistory.index
+                  ? { ...entry, virtual_copy_id: copyMeta.prevCopyId }
+                  : entry,
+              ),
+            }
+          : baseHistory;
+      const reconciledCommitStack = prevEntry?.preset_stack
+        ? reconcileStackForRecipeChange(prevEntry.recipe, updated, prevEntry.preset_stack)
+        : undefined;
       const effectiveStack = nextStack !== undefined
         ? nextStack
-        : (prevEntry?.preset_stack
-          ? reconcileManualEdit(prevEntry.recipe, updated, prevEntry.preset_stack)
+        : (reconciledCommitStack && (reconciledCommitStack.portrait || reconciledCommitStack.scene)
+          ? reconciledCommitStack
           : undefined);
-      return { ...current, [key]: appendHistory(history, updated, label, createdAt, coalesce, effectiveStack) };
+      const effectiveCopyId =
+        copyMeta?.activeCopyId ?? activeVirtualCopyIdRef?.current ?? prevEntry?.virtual_copy_id ?? "master";
+      return {
+        ...current,
+        histories: {
+          ...current.histories,
+          [key]: appendHistory(history, updated, label, createdAt, coalesce, effectiveStack, effectiveCopyId),
+        },
+        trial: null,
+      };
     });
-  }, [fallbackRecipe, key, replaceHistories]);
+  }, [activeVirtualCopyIdRef, fallbackRecipe, key]);
 
   const jump = useCallback((index: number) => {
-    setTrial(null);
-    replaceHistories((current) => {
-      const history = current[key];
-      if (!history) return current;
+    setState((current) => {
+      const history = current.histories[key];
+      if (!history) {
+        return current.trial === null ? current : { ...current, trial: null };
+      }
       const updated = jumpHistory(history, index);
-      return updated === history ? current : { ...current, [key]: updated };
+      if (updated === history && current.trial === null) return current;
+      return {
+        ...current,
+        histories: updated === history ? current.histories : { ...current.histories, [key]: updated },
+        trial: null,
+      };
     });
-  }, [key, replaceHistories]);
+  }, [key]);
 
   const undo = useCallback(() => {
-    setTrial(null);
-    replaceHistories((current) => {
-      const history = current[key];
-      if (!history || history.index <= 0) return current;
-      return { ...current, [key]: jumpHistory(history, history.index - 1) };
+    setState((current) => {
+      const history = current.histories[key];
+      if (!history || history.index <= 0) {
+        return current.trial === null ? current : { ...current, trial: null };
+      }
+      return {
+        ...current,
+        histories: { ...current.histories, [key]: jumpHistory(history, history.index - 1) },
+        trial: null,
+      };
     });
-  }, [key, replaceHistories]);
+  }, [key]);
 
   const redo = useCallback(() => {
-    setTrial(null);
-    replaceHistories((current) => {
-      const history = current[key];
-      if (!history || history.index >= history.entries.length - 1) return current;
-      return { ...current, [key]: jumpHistory(history, history.index + 1) };
+    setState((current) => {
+      const history = current.histories[key];
+      if (!history || history.index >= history.entries.length - 1) {
+        return current.trial === null ? current : { ...current, trial: null };
+      }
+      return {
+        ...current,
+        histories: { ...current.histories, [key]: jumpHistory(history, history.index + 1) },
+        trial: null,
+      };
     });
-  }, [key, replaceHistories]);
+  }, [key]);
 
   const lastChildSafePresetsRef = useRef<ReadonlySet<string> | undefined>(undefined);
 
@@ -276,9 +345,13 @@ export function useEditHistory(
     lastChildSafePresetsRef.current = request.childSafePresets;
     setState((current) => {
       const { histories, batch } = syncPhotoHistories(current.histories, request);
+      const shouldClearTrial =
+        current.trial !== null && histories[current.trial.key] !== current.histories[current.trial.key];
       return {
-        histories, lastSync: batch ?? current.lastSync,
+        histories,
+        lastSync: batch ?? current.lastSync,
         syncNotice: { text: batch ? `已同步 ${batch.entries.length} 张照片。` : "所选参数已一致。" },
+        trial: shouldClearTrial ? null : current.trial,
       };
     });
   }, []);
@@ -292,7 +365,14 @@ export function useEditHistory(
       const text = unavailable > 0
         ? `已撤销 ${reverted} 张照片的同步。${unavailable} 张照片的同步记录已失效。`
         : reverted > 0 ? `已撤销 ${reverted} 张照片的同步。` : "同步参数已修改或撤销。";
-      return { histories, lastSync: null, syncNotice: { text } };
+      const shouldClearTrial =
+        current.trial !== null && histories[current.trial.key] !== current.histories[current.trial.key];
+      return {
+        histories,
+        lastSync: null,
+        syncNotice: { text },
+        trial: shouldClearTrial ? null : current.trial,
+      };
     });
   }, []);
 

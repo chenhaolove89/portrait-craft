@@ -210,7 +210,7 @@ class AgentRunner:
         elif "hybrid" in lower:
             compute_mode = "hybrid"
 
-        if "preset" in lower and not batch_request:
+        if ("preset" in lower or "预设" in lower) and not batch_request:
             result, events = await self._execute_tool_and_emit("list_presets", {}, session_id)
             for ev in events:
                 yield ev

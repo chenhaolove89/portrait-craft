@@ -1,7 +1,8 @@
 import {
-  CHILD_SAFE_MAX_SKIN_SMOOTHING,
-  CHILD_SAFE_MAX_WHITENING,
-  CHILD_SAFE_MAX_WRINKLE_SCULPT,
+  CHILD_SAFE_CAPPED_FIELDS,
+  CHILD_SAFE_LOCKED_FIELDS,
+  CHILD_SAFE_MAX_BY_FIELD,
+  CHILD_SAFE_MAX_OUTER_FLYAWAY,
   PORTRAIT_KEYS,
   RESHAPE_GROUP_KEYS,
   SKIN_KEYS,
@@ -21,17 +22,12 @@ const CHILD_SAFE_STRENGTH_KEYS = [
   "allow_liquify",
   "allow_face_reshape",
   "allow_body_reshape",
-  "smooth_face_contour",
-  "skin_smoothing",
-  "fine_wrinkle_removal",
-  "smile_line_sculpt",
-  "skin_whitening",
+  ...CHILD_SAFE_LOCKED_FIELDS,
+  ...CHILD_SAFE_CAPPED_FIELDS,
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const CHILD_SAFE_FACE_OVERRIDE_KEYS = [
-  "skin_smoothing",
-  "fine_wrinkle_removal",
-  "smile_line_sculpt",
-  "skin_whitening",
+  ...CHILD_SAFE_LOCKED_FIELDS,
+  ...CHILD_SAFE_CAPPED_FIELDS,
 ] as const satisfies readonly (keyof FaceRetouchOverrides)[];
 const DEFAULT_CHILD_SAFE_PRESETS = new Set(["child_safe"]);
 
@@ -75,62 +71,68 @@ function enforceChildSafeConstraints(
   strengthOverrides: RetouchStrengths,
   faceEdits: FaceEdit[],
   childSafePresets?: ReadonlySet<string>,
-): { strengthOverrides: RetouchStrengths; faceEdits: FaceEdit[] } {
+): { strengthOverrides: RetouchStrengths; faceEdits: FaceEdit[]; isChildSafe: boolean } {
   const isChildSafe = childSafePresets
     ? childSafePresets.has(presetName)
     : DEFAULT_CHILD_SAFE_PRESETS.has(presetName);
   if (!isChildSafe) {
-    return { strengthOverrides, faceEdits };
+    return { strengthOverrides, faceEdits, isChildSafe: false };
   }
 
   let nextStrengths = strengthOverrides;
-  const clampedSmoothing = Math.min(strengthOverrides.skin_smoothing, CHILD_SAFE_MAX_SKIN_SMOOTHING);
-  const clampedWrinkle = Math.min(strengthOverrides.fine_wrinkle_removal, CHILD_SAFE_MAX_WRINKLE_SCULPT);
-  const clampedSmile = Math.min(strengthOverrides.smile_line_sculpt, CHILD_SAFE_MAX_WRINKLE_SCULPT);
-  const clampedWhitening = Math.min(strengthOverrides.skin_whitening, CHILD_SAFE_MAX_WHITENING);
+  const hasNonZeroLocked = CHILD_SAFE_LOCKED_FIELDS.some(
+    (field) => (strengthOverrides[field] ?? 0) !== 0,
+  );
+  const hasUncappedField = CHILD_SAFE_CAPPED_FIELDS.some((field) => {
+    const cap = CHILD_SAFE_MAX_BY_FIELD[field];
+    return cap !== undefined && (strengthOverrides[field] ?? 0) > cap;
+  });
   if (
     strengthOverrides.allow_liquify ||
     strengthOverrides.allow_face_reshape ||
     strengthOverrides.allow_body_reshape ||
-    (strengthOverrides.smooth_face_contour ?? 0) !== 0 ||
-    clampedSmoothing !== strengthOverrides.skin_smoothing ||
-    clampedWrinkle !== strengthOverrides.fine_wrinkle_removal ||
-    clampedSmile !== strengthOverrides.smile_line_sculpt ||
-    clampedWhitening !== strengthOverrides.skin_whitening
+    hasNonZeroLocked ||
+    hasUncappedField
   ) {
     nextStrengths = {
       ...strengthOverrides,
       allow_liquify: false,
       allow_face_reshape: false,
       allow_body_reshape: false,
-      smooth_face_contour: 0,
-      skin_smoothing: clampedSmoothing,
-      fine_wrinkle_removal: clampedWrinkle,
-      smile_line_sculpt: clampedSmile,
-      skin_whitening: clampedWhitening,
     };
+    const nextRec = nextStrengths as unknown as Record<string, unknown>;
+    for (const field of CHILD_SAFE_LOCKED_FIELDS) {
+      nextRec[field] = 0;
+    }
+    for (const field of CHILD_SAFE_CAPPED_FIELDS) {
+      const cap = CHILD_SAFE_MAX_BY_FIELD[field];
+      const cur = nextRec[field];
+      if (cap !== undefined && typeof cur === "number" && cur > cap) {
+        nextRec[field] = cap;
+      }
+    }
   }
 
   let faceEditsChanged = false;
   const nextFaceEdits = faceEdits.map((edit) => {
     const o = edit.overrides;
     const nextOverrides: FaceRetouchOverrides = { ...o };
+    const nextRec = nextOverrides as unknown as Record<string, unknown>;
     let changed = false;
-    if (o.skin_smoothing !== undefined && o.skin_smoothing > CHILD_SAFE_MAX_SKIN_SMOOTHING) {
-      nextOverrides.skin_smoothing = CHILD_SAFE_MAX_SKIN_SMOOTHING;
-      changed = true;
+    for (const field of CHILD_SAFE_CAPPED_FIELDS) {
+      const cap = CHILD_SAFE_MAX_BY_FIELD[field];
+      const value = (o as unknown as Record<string, unknown>)[field];
+      if (cap !== undefined && typeof value === "number" && value > cap) {
+        nextRec[field] = cap;
+        changed = true;
+      }
     }
-    if (o.fine_wrinkle_removal !== undefined && o.fine_wrinkle_removal > CHILD_SAFE_MAX_WRINKLE_SCULPT) {
-      nextOverrides.fine_wrinkle_removal = CHILD_SAFE_MAX_WRINKLE_SCULPT;
-      changed = true;
-    }
-    if (o.smile_line_sculpt !== undefined && o.smile_line_sculpt > CHILD_SAFE_MAX_WRINKLE_SCULPT) {
-      nextOverrides.smile_line_sculpt = CHILD_SAFE_MAX_WRINKLE_SCULPT;
-      changed = true;
-    }
-    if (o.skin_whitening !== undefined && o.skin_whitening > CHILD_SAFE_MAX_WHITENING) {
-      nextOverrides.skin_whitening = CHILD_SAFE_MAX_WHITENING;
-      changed = true;
+    for (const field of CHILD_SAFE_LOCKED_FIELDS) {
+      const value = (o as unknown as Record<string, unknown>)[field];
+      if (value !== undefined && value !== 0) {
+        nextRec[field] = 0;
+        changed = true;
+      }
     }
     if (!changed) return edit;
     faceEditsChanged = true;
@@ -140,8 +142,11 @@ function enforceChildSafeConstraints(
   return {
     strengthOverrides: nextStrengths,
     faceEdits: faceEditsChanged ? nextFaceEdits : faceEdits,
+    isChildSafe: true,
   };
 }
+
+export { CHILD_SAFE_MAX_OUTER_FLYAWAY };
 
 export const SYNC_FIELDS = [
   ["presetBase", "预设基底"],
@@ -190,10 +195,29 @@ const ALL_COLOR_KEYS = ["exposure", ...TONE_KEYS, ...COLOR_KEYS] as const satisf
 function equalValue(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) return false;
-  const entries = Object.entries(left);
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, idx) => equalValue(item, right[idx]));
+  }
+  const leftEntries = Object.entries(left).filter(([, value]) => value !== undefined);
   const other = right as Record<string, unknown>;
-  return entries.length === Object.keys(other).length &&
-    entries.every(([key, value]) => Object.hasOwn(other, key) && equalValue(value, other[key]));
+  const rightCount = Object.values(other).filter((value) => value !== undefined).length;
+  return leftEntries.length === rightCount &&
+    leftEntries.every(([key, value]) => equalValue(value, other[key]));
+}
+
+function canonicalOptionalBlockValue(key: string, value: unknown): unknown {
+  if (key === "relight" && value && typeof value === "object" && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    if (rec.preset !== "custom" && (rec.key_light == null || rec.rim_light == null)) {
+      const cleaned: Record<string, unknown> = { ...rec };
+      if (cleaned.key_light == null) delete cleaned.key_light;
+      if (cleaned.rim_light == null) delete cleaned.rim_light;
+      return cleaned;
+    }
+  }
+  return value;
 }
 
 function copyValues<T extends object>(
@@ -224,6 +248,40 @@ export function syncRecipeFields(
   let color = before.color;
   let strength_overrides = target.strength_overrides;
   const patches: Partial<typeof before> = {};
+  const deletions = new Set<keyof typeof before>();
+  const syncOptionalBlock = <K extends "color_grading" | "camera_calibration" | "defringe" | "relight" | "restore" | "backdrop">(key: K) => {
+    if (
+      !expectedAdjustments ||
+      equalValue(
+        canonicalOptionalBlockValue(key, before[key]),
+        canonicalOptionalBlockValue(key, expectedAdjustments[key]),
+      )
+    ) {
+      if (from[key] !== undefined) {
+        patches[key] = structuredClone(from[key]);
+      } else if (key in before) {
+        deletions.add(key);
+      }
+    }
+  };
+  const syncDepthFields = () => {
+    const depthKeys = [
+      "background_blur",
+      "background_blur_mode",
+      "depth_focal_plane",
+      "depth_auto_focus",
+      "depth_aperture",
+    ] as const;
+    for (const key of depthKeys) {
+      if (!expectedAdjustments || before[key] === expectedAdjustments[key]) {
+        if (from[key] !== undefined) {
+          (patches as Record<string, unknown>)[key] = from[key];
+        } else if (key in before) {
+          deletions.add(key);
+        }
+      }
+    }
+  };
 
   for (const field of fields) {
     switch (field) {
@@ -257,6 +315,16 @@ export function syncRecipeFields(
           facial_details[key] = copyValues(facial_details[key], from.facial_details[key],
             ["enabled", "strength"], expectedAdjustments?.facial_details[key]);
         }
+        if (
+          !expectedAdjustments ||
+          before.facial_details.catchlight_style === expectedAdjustments.facial_details.catchlight_style
+        ) {
+          if (from.facial_details.catchlight_style !== undefined) {
+            facial_details.catchlight_style = from.facial_details.catchlight_style;
+          } else {
+            delete facial_details.catchlight_style;
+          }
+        }
         patches.facial_details = facial_details;
         break;
       }
@@ -269,6 +337,16 @@ export function syncRecipeFields(
           facial_details[key] = copyValues(facial_details[key], from.facial_details[key],
             ["enabled", "strength"], expectedAdjustments?.facial_details[key]);
         }
+        if (
+          !expectedAdjustments ||
+          before.facial_details.catchlight_style === expectedAdjustments.facial_details.catchlight_style
+        ) {
+          if (from.facial_details.catchlight_style !== undefined) {
+            facial_details.catchlight_style = from.facial_details.catchlight_style;
+          } else {
+            delete facial_details.catchlight_style;
+          }
+        }
         patches.facial_details = facial_details;
         break;
       }
@@ -276,15 +354,9 @@ export function syncRecipeFields(
       case "background":
       case "clothing":
         patches[field] = copyValues(before[field], from[field], ALL_COLOR_KEYS, expectedAdjustments?.[field]);
-        if (field === "background" && (!expectedAdjustments || before.background_blur === expectedAdjustments.background_blur)) {
-          patches.background_blur = from.background_blur;
-          patches.background_blur_mode = from.background_blur_mode;
-          patches.depth_focal_plane = from.depth_focal_plane;
-          patches.depth_auto_focus = from.depth_auto_focus;
-          patches.depth_aperture = from.depth_aperture;
-        }
-        if (field === "background" && (!expectedAdjustments || equalValue(before.backdrop, expectedAdjustments.backdrop))) {
-          if (from.backdrop) patches.backdrop = structuredClone(from.backdrop);
+        if (field === "background") {
+          syncDepthFields();
+          syncOptionalBlock("backdrop");
         }
         break;
       case "detail":
@@ -296,13 +368,7 @@ export function syncRecipeFields(
         for (const scope of ["subject", "background", "clothing"] as const) {
           patches[scope] = copyValues(before[scope], from[scope], ALL_COLOR_KEYS, expectedAdjustments?.[scope]);
         }
-        if (!expectedAdjustments || before.background_blur === expectedAdjustments.background_blur) {
-          patches.background_blur = from.background_blur;
-          patches.background_blur_mode = from.background_blur_mode;
-          patches.depth_focal_plane = from.depth_focal_plane;
-          patches.depth_auto_focus = from.depth_auto_focus;
-          patches.depth_aperture = from.depth_aperture;
-        }
+        syncDepthFields();
         if (!expectedAdjustments || equalValue(before.lut, expectedAdjustments.lut)) {
           patches.lut = from.lut ? { ...from.lut } : null;
         }
@@ -310,32 +376,26 @@ export function syncRecipeFields(
           expectedAdjustments?.detail);
         for (const extraKey of ["dehaze", "vignette_amount", "vignette_midpoint", "vignette_feather"] as const) {
           if (!expectedAdjustments || before[extraKey] === expectedAdjustments[extraKey]) {
-            if (from[extraKey] !== undefined) patches[extraKey] = from[extraKey];
+            if (from[extraKey] !== undefined) {
+              patches[extraKey] = from[extraKey];
+            } else if (extraKey in before) {
+              deletions.add(extraKey);
+            }
           }
         }
-        if (!expectedAdjustments || equalValue(before.color_grading, expectedAdjustments.color_grading)) {
-          if (from.color_grading) patches.color_grading = structuredClone(from.color_grading);
-        }
-        if (!expectedAdjustments || equalValue(before.camera_calibration, expectedAdjustments.camera_calibration)) {
-          if (from.camera_calibration) patches.camera_calibration = structuredClone(from.camera_calibration);
-        }
-        if (!expectedAdjustments || equalValue(before.defringe, expectedAdjustments.defringe)) {
-          if (from.defringe) patches.defringe = structuredClone(from.defringe);
-        }
-        if (!expectedAdjustments || equalValue(before.relight, expectedAdjustments.relight)) {
-          if (from.relight) patches.relight = structuredClone(from.relight);
-        }
-        if (!expectedAdjustments || equalValue(before.restore, expectedAdjustments.restore)) {
-          if (from.restore) patches.restore = structuredClone(from.restore);
-        }
-        if (!expectedAdjustments || equalValue(before.backdrop, expectedAdjustments.backdrop)) {
-          if (from.backdrop) patches.backdrop = structuredClone(from.backdrop);
-        }
-        if (
-          from.framing?.lens_distortion !== undefined &&
-          (!expectedAdjustments || before.framing?.lens_distortion === expectedAdjustments.framing?.lens_distortion)
-        ) {
-          patches.framing = { ...before.framing, lens_distortion: from.framing.lens_distortion };
+        syncOptionalBlock("color_grading");
+        syncOptionalBlock("camera_calibration");
+        syncOptionalBlock("defringe");
+        syncOptionalBlock("relight");
+        syncOptionalBlock("restore");
+        syncOptionalBlock("backdrop");
+        if (!expectedAdjustments || before.framing?.lens_distortion === expectedAdjustments.framing?.lens_distortion) {
+          if (from.framing?.lens_distortion !== undefined) {
+            patches.framing = { ...before.framing, lens_distortion: from.framing.lens_distortion };
+          } else if (before.framing && "lens_distortion" in before.framing) {
+            const { lens_distortion: _removedLensDistortion, ...restFraming } = before.framing;
+            patches.framing = restFraming;
+          }
         }
         if (!expected || equalValue(target.color_match, expected.color_match)) {
           colorMatch = source.color_match ? { ...source.color_match } : null;
@@ -367,8 +427,41 @@ export function syncRecipeFields(
       }
       rawFaceEdits = [...merged.values()].sort((left, right) => left.face_index - right.face_index);
     }
-  } else if (expected && options?.matchFaceByIdentity && equalValue(target.face_edits, expected.face_edits)) {
-    rawFaceEdits = source.face_edits;
+  } else if (expected && options?.matchFaceByIdentity) {
+    const faceIndices = new Set<number>();
+    for (const item of target.face_edits) faceIndices.add(item.face_index);
+    for (const item of expected.face_edits) faceIndices.add(item.face_index);
+    for (const item of source.face_edits) faceIndices.add(item.face_index);
+
+    const targetByFace = new Map(target.face_edits.map((item) => [item.face_index, item.overrides]));
+    const expectedByFace = new Map(expected.face_edits.map((item) => [item.face_index, item.overrides]));
+    const sourceByFace = new Map(source.face_edits.map((item) => [item.face_index, item.overrides]));
+
+    const nextFaceEdits: FaceEdit[] = [];
+    for (const faceIndex of [...faceIndices].sort((a, b) => a - b)) {
+      const tOv = targetByFace.get(faceIndex) ?? {};
+      const eOv = expectedByFace.get(faceIndex) ?? {};
+      const sOv = sourceByFace.get(faceIndex) ?? {};
+      const keys = new Set([
+        ...Object.keys(tOv),
+        ...Object.keys(eOv),
+        ...Object.keys(sOv),
+      ]) as Set<keyof FaceRetouchOverrides>;
+      const merged: FaceRetouchOverrides = { ...tOv };
+      for (const key of keys) {
+        if (!equalValue(sOv[key], eOv[key]) && equalValue(tOv[key], eOv[key])) {
+          if (sOv[key] === undefined) {
+            delete merged[key];
+          } else {
+            (merged as Record<string, unknown>)[key] = sOv[key];
+          }
+        }
+      }
+      if (Object.keys(merged).length > 0) {
+        nextFaceEdits.push({ face_index: faceIndex, overrides: merged });
+      }
+    }
+    rawFaceEdits = nextFaceEdits;
   }
 
   const reconciled = enforceChildSafeConstraints(
@@ -378,6 +471,22 @@ export function syncRecipeFields(
   const face_edits = reconciled.faceEdits;
 
   const adjustments = { ...before, ...patches, color };
+  for (const key of deletions) {
+    delete (adjustments as Record<string, unknown>)[key];
+  }
+  if (
+    reconciled.isChildSafe &&
+    adjustments.facial_details?.outer_flyaway_removal &&
+    adjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
+  ) {
+    adjustments.facial_details = {
+      ...adjustments.facial_details,
+      outer_flyaway_removal: {
+        ...adjustments.facial_details.outer_flyaway_removal,
+        strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+      },
+    };
+  }
   return (
     presetName === target.preset &&
     equalValue(colorMatch, target.color_match) &&
@@ -446,6 +555,29 @@ export function undoSelectiveRecipeSync(
     }
   }
 
+  let nextAdjustments = restored.adjustments;
+  const beforeOuter = before.adjustments.facial_details?.outer_flyaway_removal?.strength;
+  const appliedOuter = applied.adjustments.facial_details?.outer_flyaway_removal?.strength;
+  const activeOuter = active.adjustments.facial_details?.outer_flyaway_removal?.strength;
+  const restoredOuter = nextAdjustments.facial_details?.outer_flyaway_removal?.strength;
+  if (
+    beforeOuter !== undefined &&
+    beforeOuter !== appliedOuter &&
+    activeOuter === appliedOuter &&
+    restoredOuter !== beforeOuter
+  ) {
+    nextAdjustments = {
+      ...nextAdjustments,
+      facial_details: {
+        ...nextAdjustments.facial_details,
+        outer_flyaway_removal: {
+          ...nextAdjustments.facial_details.outer_flyaway_removal,
+          strength: beforeOuter,
+        },
+      },
+    };
+  }
+
   const reconciled = enforceChildSafeConstraints(
     restored.preset,
     nextStrengths,
@@ -454,14 +586,36 @@ export function undoSelectiveRecipeSync(
   );
   nextStrengths = reconciled.strengthOverrides;
   nextFaceEdits = reconciled.faceEdits;
+  if (
+    reconciled.isChildSafe &&
+    nextAdjustments.facial_details?.outer_flyaway_removal &&
+    nextAdjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
+  ) {
+    nextAdjustments = {
+      ...nextAdjustments,
+      facial_details: {
+        ...nextAdjustments.facial_details,
+        outer_flyaway_removal: {
+          ...nextAdjustments.facial_details.outer_flyaway_removal,
+          strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+        },
+      },
+    };
+  }
 
   if (
     equalValue(nextStrengths, restored.strength_overrides) &&
-    equalValue(nextFaceEdits, restored.face_edits)
+    equalValue(nextFaceEdits, restored.face_edits) &&
+    equalValue(nextAdjustments, restored.adjustments)
   ) {
     return restored;
   }
-  restored = { ...restored, strength_overrides: nextStrengths, face_edits: nextFaceEdits };
+  restored = {
+    ...restored,
+    strength_overrides: nextStrengths,
+    face_edits: nextFaceEdits,
+    adjustments: nextAdjustments,
+  };
   return (
     restored.preset === active.preset &&
     equalValue(restored.color_match, active.color_match) &&
@@ -476,8 +630,15 @@ export function undoSelectiveRecipeSync(
 export function parseRecipeSyncBatch(value: unknown): RecipeSyncBatch | null {
   if (!value || typeof value !== "object") return null;
   const batch = value as Partial<RecipeSyncBatch>;
-  if (typeof batch.sourcePath !== "string" || !Array.isArray(batch.fields) ||
-    !Array.isArray(batch.entries) || !batch.fields.length || !batch.entries.length) return null;
+  if (
+    typeof batch.sourcePath !== "string" ||
+    !Array.isArray(batch.fields) ||
+    !Array.isArray(batch.entries) ||
+    (!batch.fields.length && !batch.matchFaceByIdentity) ||
+    !batch.entries.length
+  ) {
+    return null;
+  }
   if (!batch.fields.every((field) => SYNC_FIELDS.some(([key]) => field === key))) return null;
   if (!batch.entries.every((entry) => entry && typeof entry.path === "string" &&
     typeof entry.beforeId === "string" && typeof entry.afterId === "string")) return null;

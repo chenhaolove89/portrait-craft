@@ -117,7 +117,16 @@ export function EyeLoupePanel({
 }: EyeLoupePanelProps) {
   if (!photoPath) return null;
 
-  const canSplit = Boolean(group && group.photo_paths.length > 1 && onSplitFromGroup);
+  const isMultiPhotoBurst = Boolean(
+    group && group.group_id !== "ungrouped" && group.photo_paths.length > 1,
+  );
+  const canSplit = Boolean(isMultiPhotoBurst && onSplitFromGroup);
+  const canSetBest = Boolean(
+    isMultiPhotoBurst && group!.best_path !== photoPath && onSetManualBest,
+  );
+  const showBestChip = Boolean(
+    isManualBest || (isMultiPhotoBurst && group!.best_path === photoPath),
+  );
   const matchedAnalysis = analysis && isSamePhotoPath(analysis.path, photoPath) ? analysis : undefined;
 
   if (!matchedAnalysis) {
@@ -128,6 +137,12 @@ export function EyeLoupePanel({
             <Eye size={15} className="accent-icon" aria-hidden="true" />
             <span>人物眼部 100% 检视</span>
           </h2>
+          {showBestChip && (
+            <span className="loupe-role-chip role-recommended_best">
+              {group?.is_burst ? `${group.label} · ` : ""}
+              {isManualBest ? "手工最佳" : "本组最佳"}
+            </span>
+          )}
         </div>
         <p className="eye-loupe-empty-note">
           尚未对当前照片执行 AI 智能选片。点击下方按钮自动评估睁眼度、眼部合焦锐度、表情与连拍组冠军；也可直接使用快捷键或色标手工选片。
@@ -142,6 +157,16 @@ export function EyeLoupePanel({
             >
               <Sparkles size={13} aria-hidden="true" />
               <span>{analyzing ? "正在分析图库…" : "开始 AI 智能选片"}</span>
+            </button>
+          )}
+          {canSetBest && (
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              onClick={onSetManualBest}
+              title="将当前照片人工设为连拍组最佳"
+            >
+              <Crown size={12} aria-hidden="true" /> 设为组内最佳
             </button>
           )}
           {canSplit && (
@@ -214,7 +239,7 @@ export function EyeLoupePanel({
 
       {/* Human takeover override controls */}
       <div className="loupe-manual-actions" role="group" aria-label="人工接管与覆盖">
-        {onSetManualBest && matchedAnalysis.burst_role !== "recommended_best" && (
+        {onSetManualBest && isMultiPhotoBurst && !isManualBest && matchedAnalysis.burst_role !== "recommended_best" && (
           <button
             type="button"
             className="btn btn-glass-accent btn-xs"

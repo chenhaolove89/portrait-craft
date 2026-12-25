@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle, Check, Cloud, Download, FolderInput, LogIn, LogOut, RefreshCw,
   Save, Upload, UserPlus, Users,
@@ -13,6 +13,10 @@ const CONNECTION_NAMES = {
   connecting: "正在连接", online: "实时在线", reconnecting: "正在重连", offline: "未连接",
 };
 
+function normalizeServerInput(raw: string): string {
+  return raw.trim().replace(/\/+$/, "");
+}
+
 export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceController }) {
   const [serverInput, setServerInput] = useState(workspace.serverUrl);
   const [account, setAccount] = useState(EMPTY_ACCOUNT);
@@ -21,15 +25,27 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
   const [selectedId, setSelectedId] = useState("");
   const [inviteName, setInviteName] = useState("");
   const [inviteRole, setInviteRole] = useState<"editor" | "viewer">("editor");
-  const [confirmOverwriteId, setConfirmOverwriteId] = useState<string | null>(null);
+  const [confirmOverwrite, setConfirmOverwrite] = useState<{ imageId: string; revision: number } | null>(null);
   const [confirmRemoveMemberId, setConfirmRemoveMemberId] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const disabled = !!workspace.busy;
   const active = workspace.project;
   const canEdit = active?.role === "owner" || active?.role === "editor";
 
+  useEffect(() => {
+    setServerInput(workspace.serverUrl);
+  }, [workspace.serverUrl]);
+
+  useEffect(() => {
+    setConfirmOverwrite(null);
+    setConfirmRemoveMemberId(null);
+  }, [active?.project_id, workspace.session?.token]);
+
   const signIn = (bootstrap: boolean) => {
-    if (!account.username.trim() || !account.password || disabled) return;
+    const canBootstrap = Boolean(workspace.status?.needs_bootstrap);
+    const canLogin = Boolean(workspace.status?.enabled);
+    if (bootstrap ? !canBootstrap : !canLogin) return;
+    if (!account.username.trim() || account.password.length < 12 || disabled) return;
     workspace.login({
       username: account.username.trim(),
       display_name: account.display_name.trim() || account.username.trim(),
@@ -49,9 +65,16 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
       <input value={serverInput} spellCheck={false} disabled={disabled}
         placeholder="http://127.0.0.1:8765"
         onChange={(event) => setServerInput(event.target.value)}
-        onBlur={() => { if (serverInput.trim() !== workspace.serverUrl) workspace.changeServer(serverInput); }}
+        onBlur={() => {
+          if (normalizeServerInput(serverInput) !== normalizeServerInput(workspace.serverUrl)) {
+            workspace.changeServer(serverInput);
+          }
+        }}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && serverInput.trim() !== workspace.serverUrl) {
+          if (
+            event.key === "Enter" &&
+            normalizeServerInput(serverInput) !== normalizeServerInput(workspace.serverUrl)
+          ) {
             workspace.changeServer(serverInput);
           }
         }} />
@@ -70,7 +93,9 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
         <input aria-label="协作密码" type="password" autoComplete="current-password" value={account.password}
           maxLength={128} disabled={disabled} placeholder="至少 12 个字符"
           onChange={(event) => setAccount({ ...account, password: event.target.value })}
-          onKeyDown={(event) => { if (event.key === "Enter") signIn(false); }} />
+          onKeyDown={(event) => {
+            if (event.key === "Enter") signIn(Boolean(workspace.status?.needs_bootstrap));
+          }} />
       </label>
       <button type="button" className="btn btn-secondary collaboration-main-action"
         disabled={disabled || !account.username.trim() || account.password.length < 12 || !workspace.status?.enabled}
@@ -130,7 +155,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
           onClick={() => workspace.createProject(projectName.trim())}>创建</button>
       </div>
       {workspace.projects.length > 0 && <select aria-label="共享项目" className="collaboration-project-select"
-        value={active?.project_id ?? selectedId} disabled={disabled}
+        value={active?.project_id ?? (workspace.busy === "open" ? selectedId : "")} disabled={disabled}
         onChange={(event) => {
           setSelectedId(event.target.value);
           if (event.target.value) workspace.openProject(event.target.value);
@@ -199,17 +224,20 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
                     onClick={workspace.matchOriginals}>重新匹配</button>
                 </>
                 : <button type="button" className="btn btn-secondary" disabled={disabled || !localPath}
-                  onClick={() => workspace.acceptPending(image.image_id)}><Check size={12} />接收更新</button>}
+                  onClick={() => {
+                    if (confirmOverwrite?.imageId === image.image_id) setConfirmOverwrite(null);
+                    workspace.acceptPending(image.image_id);
+                  }}><Check size={12} />接收更新</button>}
               {reason === "local_changes" && canEdit && (
-                confirmOverwriteId === image.image_id ? (
+                confirmOverwrite?.imageId === image.image_id && confirmOverwrite.revision === image.revision ? (
                   <>
                     <button
                       type="button"
                       className="collaboration-overwrite"
                       disabled={disabled || !localPath}
                       onClick={() => {
-                        setConfirmOverwriteId(null);
-                        workspace.saveImage(image.image_id, true);
+                        setConfirmOverwrite(null);
+                        workspace.saveImage(image.image_id, true, image.revision);
                       }}
                     >
                       确认覆盖第 {image.revision} 版
@@ -218,7 +246,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
                       type="button"
                       className="btn btn-secondary"
                       disabled={disabled}
-                      onClick={() => setConfirmOverwriteId(null)}
+                      onClick={() => setConfirmOverwrite(null)}
                     >
                       取消
                     </button>
@@ -229,7 +257,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
                     className="collaboration-overwrite"
                     disabled={disabled || !localPath}
                     title={`保留本地修改并覆盖 ${image.filename} 的服务器第 ${image.revision} 版（本地与服务器历史均会保留）`}
-                    onClick={() => setConfirmOverwriteId(image.image_id)}
+                    onClick={() => setConfirmOverwrite({ imageId: image.image_id, revision: image.revision })}
                   >
                     保留本地并覆盖
                   </button>
@@ -252,7 +280,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
           </select>
           {active.role === "owner" && member.role !== "owner" && (
             confirmRemoveMemberId === member.user_id ? (
-              <>
+              <span className="collaboration-member-confirm">
                 <button
                   type="button"
                   className="collaboration-remove"
@@ -272,7 +300,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
                 >
                   取消
                 </button>
-              </>
+              </span>
             ) : (
               <button
                 type="button"

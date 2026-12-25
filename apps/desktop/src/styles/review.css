@@ -10,8 +10,17 @@
   --review-gold: oklch(0.84 0.13 83);
 }
 
-html, body, #root { height: auto; min-height: 100%; overflow-x: hidden; }
-body:has(.public-review), body:has(.review-state-page) {
+html:has(.public-review, .review-state-page),
+body:has(.public-review, .review-state-page),
+#root:has(.public-review, .review-state-page) {
+  height: auto;
+  min-height: 100%;
+  overflow-x: clip;
+}
+body:has(.public-review),
+body:has(.review-state-page),
+#root:has(.public-review),
+#root:has(.review-state-page) {
   background: var(--review-ground);
   color: var(--review-ink);
   font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;

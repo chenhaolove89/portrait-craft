@@ -36,7 +36,7 @@ pub fn get_managed_session_token() -> Option<String> {
     let slot = LOCAL_SESSION_TOKEN.get_or_init(|| StdMutex::new(None));
     slot.lock().ok().and_then(|g| g.clone())
 }
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -144,6 +144,7 @@ struct ActiveDesktopHost {
 /// Thread-safe Tauri managed state controlling the desktop P2P hole-punching host.
 #[derive(Default)]
 pub struct DesktopP2pHostManager {
+    lifecycle: Mutex<()>,
     inner: Mutex<Option<ActiveDesktopHost>>,
 }
 
@@ -428,6 +429,16 @@ impl DesktopP2pHostManager {
         backend_addr: SocketAddr,
         options: Option<DesktopP2pStartOptions>,
     ) -> Result<DesktopP2pHostStatus, String> {
+        let _lifecycle_guard = self.lifecycle.lock().await;
+        self.start_locked(config_path, backend_addr, options).await
+    }
+
+    async fn start_locked(
+        &self,
+        config_path: &Path,
+        backend_addr: SocketAddr,
+        options: Option<DesktopP2pStartOptions>,
+    ) -> Result<DesktopP2pHostStatus, String> {
         let mut cfg = load_or_create_config(config_path)?;
         let opts = options.unwrap_or_default();
 
@@ -451,7 +462,7 @@ impl DesktopP2pHostManager {
         let (access_token, using_env_token) = effective_token_for(&cfg);
 
         // Cleanly stop any previous host instance before binding a fresh endpoint.
-        self.shutdown().await;
+        self.shutdown_locked().await;
 
         let secret_key = SecretKey::from_bytes(&secret_bytes);
         let endpoint = if disable_relay {
@@ -534,9 +545,13 @@ impl DesktopP2pHostManager {
             accept_task,
             metrics,
         };
-        {
+        let replaced = {
             let mut guard = self.inner.lock().await;
-            *guard = Some(active);
+            guard.replace(active)
+        };
+        if let Some(prev) = replaced {
+            prev.accept_task.abort();
+            prev.endpoint.close().await;
         }
 
         Ok(DesktopP2pHostStatus {
@@ -563,11 +578,14 @@ impl DesktopP2pHostManager {
         backend_addr: SocketAddr,
         disable_auto_start: Option<bool>,
     ) -> Result<DesktopP2pHostStatus, String> {
-        self.shutdown().await;
-        if disable_auto_start == Some(true) {
-            let mut cfg = load_or_create_config(config_path)?;
-            cfg.auto_start = false;
-            save_config(config_path, &cfg)?;
+        {
+            let _lifecycle_guard = self.lifecycle.lock().await;
+            self.shutdown_locked().await;
+            if disable_auto_start == Some(true) {
+                let mut cfg = load_or_create_config(config_path)?;
+                cfg.auto_start = false;
+                save_config(config_path, &cfg)?;
+            }
         }
         self.status(config_path, backend_addr).await
     }
@@ -577,18 +595,26 @@ impl DesktopP2pHostManager {
         config_path: &Path,
         backend_addr: SocketAddr,
     ) -> Result<DesktopP2pHostStatus, String> {
-        let mut cfg = load_or_create_config(config_path)?;
-        cfg.access_token = generate_random_token(48);
-        save_config(config_path, &cfg)?;
+        {
+            let _lifecycle_guard = self.lifecycle.lock().await;
+            let mut cfg = load_or_create_config(config_path)?;
+            cfg.access_token = generate_random_token(48);
+            save_config(config_path, &cfg)?;
 
-        let was_running = self.inner.lock().await.is_some();
-        if was_running {
-            return self.start(config_path, backend_addr, None).await;
+            let was_running = self.inner.lock().await.is_some();
+            if was_running {
+                return self.start_locked(config_path, backend_addr, None).await;
+            }
         }
         self.status(config_path, backend_addr).await
     }
 
     pub async fn shutdown(&self) {
+        let _lifecycle_guard = self.lifecycle.lock().await;
+        self.shutdown_locked().await;
+    }
+
+    async fn shutdown_locked(&self) {
         let previous = {
             let mut guard = self.inner.lock().await;
             guard.take()
@@ -710,42 +736,132 @@ fn is_allowed_mobile_p2p_route(method: &str, path: &str, is_ws_upgrade: bool) ->
 /// Rewrites non-WebSocket connections to `Connection: close` so a single authenticated
 /// stream cannot smuggle a second out-of-scope management request over keep-alive, and
 /// stamps `X-Portrait-Craft-Client: mobile-p2p` for defense-in-depth on the backend.
-fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn sanitize_and_authorize_p2p_http_head(
+    head_bytes: &[u8],
+) -> Result<(Vec<u8>, bool), &'static [u8]> {
     let head_str = std::str::from_utf8(head_bytes).map_err(|_| BAD_REQUEST_HTTP_RESPONSE)?;
-    let mut lines = head_str.split("\r\n");
+    let trimmed_head = head_str
+        .strip_suffix("\r\n\r\n")
+        .ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
+    let mut lines = trimmed_head.split("\r\n");
     let request_line = lines.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
-    let mut parts = request_line.split_whitespace();
+    if request_line.is_empty()
+        || request_line
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(BAD_REQUEST_HTTP_RESPONSE);
+    }
+    let mut parts = request_line.split(' ');
     let method = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
     let target = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
     let version = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+    if parts.next().is_some()
+        || method.is_empty()
+        || !method.bytes().all(is_http_tchar)
+        || target.is_empty()
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
         return Err(BAD_REQUEST_HTTP_RESPONSE);
     }
 
     let path = target.split('?').next().unwrap_or(target);
     let mut header_lines: Vec<&str> = Vec::new();
-    let mut is_ws_upgrade = false;
+    let mut upgrade_count: usize = 0;
+    let mut upgrade_is_websocket = false;
+    let mut connection_has_upgrade = false;
+    let mut ws_key_count: usize = 0;
+    let mut has_ws_key = false;
+    let mut ws_version_count: usize = 0;
+    let mut ws_version_13 = false;
+    let mut has_body_framing = false;
+
     for line in lines {
         if line.is_empty() {
-            break;
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
         }
         let Some((name, value)) = line.split_once(':') else {
             return Err(BAD_REQUEST_HTTP_RESPONSE);
         };
-        let name_lower = name.trim().to_ascii_lowercase();
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
+        }
+        if value
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
+        }
+        let name_lower = name.to_ascii_lowercase();
         let value_trim = value.trim();
-        if name_lower == "upgrade" && value_trim.eq_ignore_ascii_case("websocket") {
-            is_ws_upgrade = true;
-        }
-        if name_lower == "x-portrait-craft-client" {
-            // Strip any client-spoofed scope header before injecting our trusted marker.
-            continue;
-        }
-        if name_lower == "x-review-admin-token" && get_managed_session_token().is_some() {
-            continue;
+        match name_lower.as_str() {
+            "upgrade" => {
+                upgrade_count += 1;
+                if upgrade_count > 1 || !value_trim.eq_ignore_ascii_case("websocket") {
+                    return Err(BAD_REQUEST_HTTP_RESPONSE);
+                }
+                upgrade_is_websocket = true;
+                // Strip client Upgrade lines and emit a single canonical Upgrade header below.
+                continue;
+            }
+            "connection" => {
+                if value_trim
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                {
+                    connection_has_upgrade = true;
+                }
+                // Always strip client Connection headers so keep-alive can never be smuggled.
+                continue;
+            }
+            "sec-websocket-key" => {
+                ws_key_count += 1;
+                if ws_key_count > 1 || value_trim.is_empty() {
+                    return Err(BAD_REQUEST_HTTP_RESPONSE);
+                }
+                has_ws_key = true;
+            }
+            "sec-websocket-version" => {
+                ws_version_count += 1;
+                if ws_version_count > 1 || value_trim != "13" {
+                    return Err(BAD_REQUEST_HTTP_RESPONSE);
+                }
+                ws_version_13 = true;
+            }
+            "content-length" | "transfer-encoding" => {
+                has_body_framing = true;
+            }
+            "x-portrait-craft-client" => {
+                // Strip any client-spoofed scope header before injecting our trusted marker.
+                continue;
+            }
+            "x-review-admin-token" if get_managed_session_token().is_some() => {
+                continue;
+            }
+            _ => {}
         }
         header_lines.push(line);
     }
+
+    let is_ws_upgrade = if upgrade_count > 0 {
+        if version != "HTTP/1.1"
+            || method != "GET"
+            || !upgrade_is_websocket
+            || !connection_has_upgrade
+            || !has_ws_key
+            || !ws_version_13
+            || has_body_framing
+        {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
+        }
+        true
+    } else {
+        false
+    };
 
     if !is_allowed_mobile_p2p_route(method, path, is_ws_upgrade) {
         return Err(FORBIDDEN_ROUTE_HTTP_RESPONSE);
@@ -755,17 +871,13 @@ fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'
     out.extend_from_slice(request_line.as_bytes());
     out.extend_from_slice(b"\r\n");
     for line in header_lines {
-        if !is_ws_upgrade {
-            if let Some((name, _)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("connection") {
-                    continue;
-                }
-            }
-        }
         out.extend_from_slice(line.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if !is_ws_upgrade {
+    if is_ws_upgrade {
+        out.extend_from_slice(b"Upgrade: websocket\r\n");
+        out.extend_from_slice(b"Connection: Upgrade\r\n");
+    } else {
         out.extend_from_slice(b"Connection: close\r\n");
     }
     if let Some(tok) = get_managed_session_token() {
@@ -774,7 +886,45 @@ fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"X-Portrait-Craft-Client: mobile-p2p\r\n\r\n");
-    Ok(out)
+    Ok((out, is_ws_upgrade))
+}
+
+fn is_http_101_response_head(head_bytes: &[u8]) -> bool {
+    let Ok(head_str) = std::str::from_utf8(head_bytes) else {
+        return false;
+    };
+    let Some(status_line) = head_str.split("\r\n").next() else {
+        return false;
+    };
+    let mut parts = status_line.split(' ');
+    let version = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    version.eq_ignore_ascii_case("HTTP/1.1") && code == "101"
+}
+
+async fn read_http_head_from_tcp(
+    tcp_read: &mut tokio::net::tcp::OwnedReadHalf,
+) -> Result<(Vec<u8>, Vec<u8>), ()> {
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    let mut chunk = [0u8; 2048];
+    let header_end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(pos + 4);
+            }
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                return Err(());
+            }
+            match tcp_read.read(&mut chunk).await {
+                Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                _ => return Err(()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| ())??;
+    let trailing = buf.split_off(header_end);
+    Ok((buf, trailing))
 }
 
 async fn read_http_head_from_quic(
@@ -850,8 +1000,8 @@ async fn handle_host_bi_stream(
         }
     };
 
-    let sanitized_head = match sanitize_and_authorize_p2p_http_head(&raw_head) {
-        Ok(bytes) => bytes,
+    let (sanitized_head, is_ws_upgrade) = match sanitize_and_authorize_p2p_http_head(&raw_head) {
+        Ok(parsed) => parsed,
         Err(err_resp) => {
             metrics.rejected_attempts.fetch_add(1, Ordering::Relaxed);
             let _ = quic_send.write_all(err_resp).await;
@@ -859,6 +1009,13 @@ async fn handle_host_bi_stream(
             return;
         }
     };
+
+    if is_ws_upgrade && !trailing_body.is_empty() {
+        metrics.rejected_attempts.fetch_add(1, Ordering::Relaxed);
+        let _ = quic_send.write_all(BAD_REQUEST_HTTP_RESPONSE).await;
+        let _ = quic_send.finish();
+        return;
+    }
 
     metrics
         .authenticated_requests
@@ -886,7 +1043,32 @@ async fn handle_host_bi_stream(
         let _ = quic_send.finish();
         return;
     }
-    if !trailing_body.is_empty() && backend_write.write_all(&trailing_body).await.is_err() {
+
+    if is_ws_upgrade {
+        let (resp_head, resp_trailing) = match read_http_head_from_tcp(&mut backend_read).await {
+            Ok(parts) => parts,
+            Err(_) => {
+                let _ = quic_send.write_all(BAD_GATEWAY_HTTP_RESPONSE).await;
+                let _ = quic_send.finish();
+                return;
+            }
+        };
+        if quic_send.write_all(&resp_head).await.is_err() {
+            let _ = quic_send.finish();
+            return;
+        }
+        if !resp_trailing.is_empty() && quic_send.write_all(&resp_trailing).await.is_err() {
+            let _ = quic_send.finish();
+            return;
+        }
+        if !is_http_101_response_head(&resp_head) {
+            // Upgrade was refused by backend: never forward any client bytes on this connection.
+            let _ = backend_write.shutdown().await;
+            let _ = tokio::io::copy(&mut backend_read, &mut quic_send).await;
+            let _ = quic_send.finish();
+            return;
+        }
+    } else if !trailing_body.is_empty() && backend_write.write_all(&trailing_body).await.is_err() {
         let _ = quic_send.write_all(BAD_GATEWAY_HTTP_RESPONSE).await;
         let _ = quic_send.finish();
         return;
@@ -910,7 +1092,6 @@ mod tests {
     use super::*;
     use iroh::{EndpointAddr, EndpointId, TransportAddr};
     use std::path::PathBuf;
-    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     fn temp_config_path(tag: &str) -> PathBuf {
@@ -1103,29 +1284,56 @@ mod tests {
 
     #[test]
     fn enforces_mobile_p2p_route_allowlist_and_forces_connection_close() {
-        let allowed = sanitize_and_authorize_p2p_http_head(
+        let (allowed, allowed_ws) = sanitize_and_authorize_p2p_http_head(
             b"POST /api/remote/preview-webp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
         )
         .expect("mobile preview route allowed");
+        assert!(!allowed_ws);
         let allowed_str = String::from_utf8_lossy(&allowed);
         assert!(allowed_str.contains("Connection: close\r\n"));
         assert!(!allowed_str.to_ascii_lowercase().contains("keep-alive"));
         assert!(allowed_str.contains("X-Portrait-Craft-Client: mobile-p2p\r\n"));
 
-        let ws_ok = sanitize_and_authorize_p2p_http_head(
-            b"GET /ws/tether/sess_01?admin_token=abc HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        let (ws_ok, is_ws) = sanitize_and_authorize_p2p_http_head(
+            b"GET /ws/tether/sess_01?admin_token=abc HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         )
         .expect("mobile tether websocket allowed");
-        assert!(String::from_utf8_lossy(&ws_ok).contains("Connection: Upgrade\r\n"));
+        assert!(is_ws);
+        let ws_ok_str = String::from_utf8_lossy(&ws_ok);
+        assert!(ws_ok_str.contains("Upgrade: websocket\r\n"));
+        assert!(ws_ok_str.contains("Connection: Upgrade\r\n"));
+        assert!(!ws_ok_str.to_ascii_lowercase().contains("keep-alive"));
 
-        // Out-of-scope management endpoints, agent WS, pairing-info, and traversal must be rejected.
+        assert!(is_http_101_response_head(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        ));
+        assert!(!is_http_101_response_head(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(!is_http_101_response_head(
+            b"HTTP/1.0 101 Switching Protocols\r\n\r\n"
+        ));
+
+        // Out-of-scope management endpoints, agent WS, pairing-info, traversal, and WS/HTTP keep-alive smuggling must be rejected.
         for bad in [
             &b"POST /editor/open HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
             &b"GET /api/remote/pairing-info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
-            &b"GET /ws/agent HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n"[..],
+            &b"GET /ws/agent HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 2\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.0\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n\r\n"[..],
             &b"GET /api/remote/../editor/open HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
             &b"DELETE /api/remote/tether/sessions/../../etc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
             &b"POST /batch HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: 1\n\nDELETE /projects/p1 HTTP/1.1\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Foo\nConnection: keep-alive\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: 1\rConnection: keep-alive\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection : keep-alive\r\n\r\n"[..],
+            &b"GET\t/health\tHTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
         ] {
             assert!(
                 sanitize_and_authorize_p2p_http_head(bad).is_err(),

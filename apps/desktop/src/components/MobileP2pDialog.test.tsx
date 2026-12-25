@@ -109,8 +109,8 @@ describe("Desktop Mobile P2P + Embedded Tailscale UI & IPC client", () => {
       />,
     );
 
-    expect(html).toContain("手机异地互联 (内嵌 Tailscale · 多通道)");
-    expect(html).toContain("Tailscale 在线");
+    expect(html).toContain("手机互联");
+    expect(html).toContain("已连接");
     expect(html).toContain(SAMPLE_TSNET_RUNNING.unifiedQrSvgDataUrl!);
     expect(html).toContain(SAMPLE_TSNET_RUNNING.unifiedPairingCode!);
     expect(html).toContain("100.88.12.34");
@@ -138,7 +138,7 @@ describe("Desktop Mobile P2P + Embedded Tailscale UI & IPC client", () => {
       />,
     );
 
-    expect(html).toContain("等待扫码授权登录");
+    expect(html).toContain("等待授权");
     expect(html).toContain("前往浏览器授权登录 Tailscale");
     expect(html).toContain("复制授权链接");
   });

@@ -1417,8 +1417,34 @@ export interface RuntimeAccelerationConfig {
   commercial_only?: boolean;
 }
 
+export type EditionKind = "commercial" | "personal";
+export type BackendServerMode = "local" | "all-in-one" | "api" | "worker";
+
+export interface EditionPolicy {
+  edition: EditionKind;
+  locked_by_build: boolean;
+  server_mode: BackendServerMode;
+  commercial_only_locked: boolean;
+  allow_personal_routes: boolean;
+  allow_personal_manifests: boolean;
+  allow_fivek_micro_models: boolean;
+  allow_experimental_generative: boolean;
+  require_commercial_cloud_worker: boolean;
+  data_provenance_strict: boolean;
+}
+
+export interface EditionInfoResponse {
+  edition: EditionKind;
+  locked_by_build: boolean;
+  server_mode: BackendServerMode;
+  version: string;
+  policy: EditionPolicy;
+}
+
 export interface ComplianceAudit {
+  edition?: EditionKind;
   commercial_only: boolean;
+  commercial_only_locked?: boolean;
   catalog_commercial_compliant: boolean;
   active_policy_compliant: boolean;
   catalog_model_count: number;
@@ -1431,6 +1457,8 @@ export interface AccelerationStatus {
   hardware: HardwareSnapshot;
   runtime_config: RuntimeAccelerationConfig;
   models_dir: string;
+  disk_free_bytes?: number | null;
+  disk_total_bytes?: number | null;
   slots: Record<CapabilitySlot, SlotStatus>;
   pool: PoolStats;
   compliance?: ComplianceAudit;
@@ -2208,6 +2236,14 @@ export interface LutDecomposeResponse {
 
 export type PairInferMode = "both" | "portrait" | "scene";
 
+export type PairInferMetricLeaf = number | boolean | string | null;
+
+export interface PairInferMetrics {
+  portrait?: Record<string, PairInferMetricLeaf>;
+  scene?: Record<string, PairInferMetricLeaf>;
+  [key: string]: PairInferMetricLeaf | Record<string, PairInferMetricLeaf> | undefined;
+}
+
 export interface PairInferResponse {
   saved: boolean;
   face_detected_before: boolean;
@@ -2216,7 +2252,7 @@ export interface PairInferResponse {
   scene_preset: PresetV2 | null;
   portrait_draft: PresetV2CreatePayload | null;
   scene_draft: PresetV2CreatePayload | null;
-  metrics: Record<string, number | boolean | string | null>;
+  metrics: PairInferMetrics;
   warnings: string[];
 }
 
@@ -2234,12 +2270,20 @@ export interface PanelMappedRow {
   note?: string | null;
 }
 
+export interface PanelUnmatchedItem {
+  source_label?: string;
+  source_value?: number;
+  label?: string;
+  value?: number;
+  reason?: string;
+}
+
 export interface PanelParseResponse {
   software: CommercialSoftwareProfile;
   ocr_engine: string;
   extracted_text: string;
   mapped_rows: PanelMappedRow[];
-  unmatched_items: Array<{ label: string; value: number; reason?: string }>;
+  unmatched_items: PanelUnmatchedItem[];
   detected_slider_bars: number;
   warnings: string[];
   draft_preset: PresetV2CreatePayload | null;
@@ -2248,20 +2292,23 @@ export interface PanelParseResponse {
 }
 
 export interface CommercialParamRule {
+  id?: string;
+  software?: CommercialSoftwareProfile[];
   aliases: string[];
   target_domain: string;
   target_field: string;
   target_label: string;
   scope: PresetScope;
-  src_range: [number, number];
-  dst_range: [number, number];
+  source_range: [number, number];
+  target_range: [number, number];
   gamma: number;
+  child_safe_sensitive?: boolean;
   note?: string;
 }
 
 export interface CommercialParamMap {
   schema: string;
-  version: string;
+  version: number | string;
   description: string;
   rules: CommercialParamRule[];
 }
@@ -2285,6 +2332,7 @@ export interface TelemetryStatusResponse {
   skipped_child_safe_total: number;
   last_upload_at: string | null;
   last_error: string | null;
+  backoff_remaining_seconds?: number;
 }
 
 export interface TelemetryConfigUpdate {

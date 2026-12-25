@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
-import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
+import { brushDisplaySize, toFramedPointUnclamped, toSourcePoint } from "../services/framing";
 import {
   appendInterpolatedStrokePoint,
   compactStrokePressures,
@@ -24,6 +24,7 @@ interface LocalMaskCanvasProps {
   pressureSensitivity?: number;
   active: boolean;
   showMask: boolean;
+  hasExternalMask?: boolean;
   onStroke: (stroke: BrushStroke) => void;
   cloneSource?: SourcePoint | null;
   onPickSource?: (source: SourcePoint) => void;
@@ -31,9 +32,8 @@ interface LocalMaskCanvasProps {
 }
 
 interface Cursor {
-  x: number;
-  y: number;
-  size: number;
+  nx: number;
+  ny: number;
   isPen?: boolean;
   pressure?: number;
 }
@@ -45,17 +45,20 @@ function paintStroke(
   framing: Framing,
   opacity: number,
   maskColor = "#f0a15c",
+  standaloneDraft = false,
 ) {
   const size: [number, number] = [context.canvas.width, context.canvas.height];
   const diameter = brushDisplaySize(stroke.size, sourceSize, framing, size);
   const points = stroke.points.map((point) => {
-    const framed = toFramedPoint(point, sourceSize, framing);
+    const framed = toFramedPointUnclamped(point, sourceSize, framing);
     return [framed[0] * size[0], framed[1] * size[1]];
   });
   const baseAlpha = stroke.flow * opacity * 0.55;
-  context.globalCompositeOperation = stroke.mode === "erase" ? "destination-out" : "source-over";
-  context.strokeStyle = maskColor;
-  context.fillStyle = maskColor;
+  const eraseAsOverlay = standaloneDraft && stroke.mode === "erase";
+  const drawColor = eraseAsOverlay ? "#6eb9ff" : maskColor;
+  context.globalCompositeOperation = stroke.mode === "erase" && !eraseAsOverlay ? "destination-out" : "source-over";
+  context.strokeStyle = drawColor;
+  context.fillStyle = drawColor;
   context.lineWidth = diameter;
   context.lineCap = "round";
   context.lineJoin = "round";
@@ -101,15 +104,35 @@ function paintStroke(
 
 export function LocalMaskCanvas({
   preview, framing, strokes, opacity = 1, maskColor = "#f0a15c", brush,
-  pressureSensitivity = 0.85, active, showMask, onStroke,
+  pressureSensitivity = 0.85, active, showMask, hasExternalMask = false, onStroke,
   cloneSource, onPickSource, label = "Local mask painting canvas",
 }: LocalMaskCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draftRef = useRef<BrushStroke | null>(null);
   const draftPressuresRef = useRef<number[]>([]);
+  const activePointerIdRef = useRef<number | null>(null);
   const [draft, setDraft] = useState<BrushStroke | null>(null);
   const [cursor, setCursor] = useState<Cursor | null>(null);
-  const samplePosition = cloneSource ? toFramedPoint(cloneSource, preview.source_size, framing) : null;
+  const [canvasSize, setCanvasSize] = useState<[number, number]>([0, 0]);
+  const samplePosition = cloneSource ? toFramedPointUnclamped(cloneSource, preview.source_size, framing) : null;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const syncSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const nw = Math.round(rect.width);
+      const nh = Math.round(rect.height);
+      if (nw > 0 && nh > 0) {
+        setCanvasSize((prev) => (prev[0] === nw && prev[1] === nh ? prev : [nw, nh]));
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -120,11 +143,15 @@ export function LocalMaskCanvas({
       canvas.width = image.naturalWidth;
       canvas.height = image.naturalHeight;
       const context = canvas.getContext("2d");
-      if (!context || !showMask) return;
-      const visibleStrokes = [...(strokes ?? [])];
-      if (draft) visibleStrokes.push(draft);
+      if (!context || (!showMask && !draft)) return;
+      const hasClientPaint = Boolean(strokes?.some((s) => s.mode !== "erase"));
+      const eraseDraftAsOverlay = !showMask || (hasExternalMask && !hasClientPaint);
+      const visibleStrokes = showMask
+        ? [...(strokes ?? []), ...(draft ? [draft] : [])]
+        : (draft ? [draft] : []);
       visibleStrokes.forEach((stroke) => paintStroke(
         context, stroke, preview.source_size, framing, opacity, maskColor,
+        stroke === draft ? eraseDraftAsOverlay : false,
       ));
       context.filter = "none";
       context.globalAlpha = 1;
@@ -133,28 +160,34 @@ export function LocalMaskCanvas({
     draw();
     image.addEventListener("load", draw);
     return () => image.removeEventListener("load", draw);
-  }, [draft, framing, maskColor, opacity, preview.source_size, showMask, strokes]);
+  }, [draft, framing, hasExternalMask, maskColor, opacity, preview.source_size, showMask, strokes]);
 
   const locate = (event: PointerEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
-    const point: SourcePoint = [
-      (event.clientX - rect.left) / rect.width,
-      (event.clientY - rect.top) / rect.height,
-    ];
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const nw = Math.round(rect.width);
+    const nh = Math.round(rect.height);
+    if (nw > 0 && nh > 0) {
+      setCanvasSize((prev) => (prev[0] === nw && prev[1] === nh ? prev : [nw, nh]));
+    }
+    const rawX = (event.clientX - rect.left) / rect.width;
+    const rawY = (event.clientY - rect.top) / rect.height;
+    const point: SourcePoint = [rawX, rawY];
     return {
       source: toSourcePoint(point, preview.source_size, framing),
       cursor: {
-        x: event.clientX - rect.left,
-        y: event.clientY - rect.top,
-        size: brushDisplaySize(brush.size, preview.source_size, framing, [rect.width, rect.height]),
+        nx: Math.max(0, Math.min(1, rawX)),
+        ny: Math.max(0, Math.min(1, rawY)),
       },
     };
   };
 
   const pointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
-    if (!active || event.button !== 0 || !event.isPrimary) return;
+    if (!active || event.button !== 0 || !event.isPrimary || draftRef.current) return;
     event.preventDefault();
-    const { source, cursor: nextCursor } = locate(event);
+    const located = locate(event);
+    if (!located) return;
+    const { source, cursor: nextCursor } = located;
     if (onPickSource && (event.altKey || !cloneSource)) {
       onPickSource(source);
       return;
@@ -169,17 +202,26 @@ export function LocalMaskCanvas({
     };
     draftRef.current = stroke;
     draftPressuresRef.current = pressures;
+    activePointerIdRef.current = event.pointerId;
     setDraft(stroke);
     setCursor({ ...nextCursor, isPen: dyn.isPen, pressure: dyn.effectivePressure });
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
   };
 
   const pointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
-    const { source, cursor: nextCursor } = locate(event);
-    const dyn = resolvePointerDynamics(event, pressureSensitivity);
-    setCursor({ ...nextCursor, isPen: dyn.isPen, pressure: dyn.effectivePressure });
     const current = draftRef.current;
-    if (!current) return;
+    if (current && activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    const located = locate(event);
+    if (!located) return;
+    const { source, cursor: nextCursor } = located;
+    const prevP = draftPressuresRef.current.at(-1);
+    const dyn = resolvePointerDynamics(event, pressureSensitivity, prevP);
+    setCursor({ ...nextCursor, isPen: dyn.isPen, pressure: dyn.effectivePressure });
+    if (!current || !active) return;
     event.preventDefault();
     const appended = appendInterpolatedStrokePoint(
       current.points,
@@ -201,47 +243,91 @@ export function LocalMaskCanvas({
   };
 
   const pointerUp = (event: PointerEvent<HTMLCanvasElement>) => {
-    const draft = draftRef.current;
-    if (!draft) return;
-    const dyn = resolvePointerDynamics(event, pressureSensitivity);
+    const currentDraft = draftRef.current;
+    if (!currentDraft) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    const savedPressures = draftPressuresRef.current;
+    draftRef.current = null;
+    draftPressuresRef.current = [];
+    activePointerIdRef.current = null;
+    setDraft(null);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
+    const located = locate(event);
+    const endPoint = located ? located.source : currentDraft.points[currentDraft.points.length - 1];
+    const dyn = resolvePointerDynamics(event, pressureSensitivity, savedPressures.at(-1));
     const appended = appendInterpolatedStrokePoint(
-      draft.points,
-      draftPressuresRef.current,
-      locate(event).source,
+      currentDraft.points,
+      savedPressures,
+      endPoint,
       dyn.effectivePressure,
       { radiusNorm: brush.size * 0.5, maxPoints: 1024, force: true },
     );
     const compactP = compactStrokePressures(appended.pressures, appended.points.length);
     const stroke: BrushStroke = {
-      ...draft,
+      ...currentDraft,
       points: appended.points,
       ...(compactP ? { pressures: compactP } : {}),
     };
     if (active) onStroke(stroke);
-    draftRef.current = null;
-    draftPressuresRef.current = [];
-    setDraft(null);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
   };
 
-  const cancel = () => {
+  useEffect(() => {
+    const onWindowBlur = () => {
+      if (!draftRef.current && activePointerIdRef.current === null) return;
+      draftRef.current = null;
+      draftPressuresRef.current = [];
+      activePointerIdRef.current = null;
+      setDraft(null);
+      setCursor(null);
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      draftRef.current = null;
+      draftPressuresRef.current = [];
+      activePointerIdRef.current = null;
+    };
+  }, []);
+
+  const cancelDraftOnly = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     draftRef.current = null;
     draftPressuresRef.current = [];
+    activePointerIdRef.current = null;
     setDraft(null);
+  };
+
+  const cancelPointer = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    cancelDraftOnly(event);
     setCursor(null);
   };
+
+  const displayDiameter = resolveLocalMaskCursorDiameter(
+    brush.size,
+    preview.source_size,
+    framing,
+    canvasSize,
+  );
 
   return (
     <>
       <canvas ref={canvasRef} className={`local-mask-canvas ${active ? "painting" : ""}`}
         aria-label={label} data-local-mask={active ? "active" : "inactive"}
         onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp}
-        onPointerCancel={cancel} onLostPointerCapture={cancel}
+        onPointerCancel={cancelPointer} onLostPointerCapture={cancelDraftOnly}
         onPointerLeave={() => { if (!draftRef.current) setCursor(null); }} />
       {active && cursor && <div className={`brush-cursor ${brush.mode}`} aria-hidden="true" style={{
-        left: cursor.x, top: cursor.y, width: cursor.size, height: cursor.size,
+        left: `${cursor.nx * 100}%`,
+        top: `${cursor.ny * 100}%`,
+        width: `${displayDiameter}px`,
+        height: `${displayDiameter}px`,
       }} />}
       {active && onPickSource && samplePosition && samplePosition.every((value) => value >= 0 && value <= 1) && (
         <div className="clone-sample" aria-hidden="true" style={{
@@ -250,4 +336,15 @@ export function LocalMaskCanvas({
       )}
     </>
   );
+}
+
+export function resolveLocalMaskCursorDiameter(
+  brushSize: number,
+  sourceSize: [number, number],
+  framing: Framing,
+  canvasSize: [number, number],
+): number {
+  return canvasSize[0] > 0 && canvasSize[1] > 0
+    ? brushDisplaySize(brushSize, sourceSize, framing, canvasSize)
+    : Math.max(10, brushSize * 420);
 }

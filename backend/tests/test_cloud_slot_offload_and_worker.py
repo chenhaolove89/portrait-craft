@@ -348,8 +348,11 @@ def test_cloud_slot_bridge_wires_heavy_ai_vision_suite_with_cache_and_fallback(
     bridge = CloudSlotBridge(provider, failure_cooldown_seconds=60.0)
     manager = ModelManager(models_dir=tmp_path / "models")
     suite = HeavyAIVisionSuite(manager, cloud_bridge=bridge)
+    # Default personal mode unlocks full extended weights (`commercial_only=False`)
+    assert manager.config.commercial_only is False
 
-    # Default commercial_only=True strictly selects commercial_safe MIT cloud model
+    # Commercial mode strictly selects commercial_safe MIT cloud model
+    manager.set_runtime_config(commercial_only=True)
     default_matte = bridge.resolve_slot_model("matte", commercial_only=manager.config.commercial_only)
     assert default_matte is not None and default_matte.model_id == "birefnet-hr-matting-cloud"
 

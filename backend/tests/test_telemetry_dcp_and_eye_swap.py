@@ -113,7 +113,12 @@ async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(
 
     transport = httpx.ASGITransport(app=oracle_app)
     tel_dir = tmp_path / "client_telemetry"
-    service = TelemetryService(tel_dir, transport=transport)
+    sim_now = [0.0]
+
+    async def _fast_sleep(seconds: float) -> None:
+        sim_now[0] += seconds
+
+    service = TelemetryService(tel_dir, transport=transport, clock=lambda: sim_now[0], sleep_fn=_fast_sleep)
 
     # 1. Strictly OFF by default -> zero capture
     assert service.get_status().mode == "off"
@@ -792,6 +797,8 @@ def test_tier1_neural_flyaways_backdrop_ppocr_siglip2_iqa_and_commercial_vitpose
         session_factory=lambda p, _provs: _FakePoseAndDinoSession(str(p)),
     )
     mgr = ModelManager(models_dir=m_dir, cache_dir=tmp_path / "c", pool=pool)
+    assert mgr.config.commercial_only is False
+    mgr.set_runtime_config(commercial_only=True)
     assert mgr.config.commercial_only is True
     for sp, payload in ((vitpose_spec, b"fake_vitpose_onnx"), (dinov2_spec, b"fake_dinov2_onnx")):
         dest = mgr.resolve_model_path(sp)
@@ -907,3 +914,365 @@ def test_tier2_fivek_3dlut_autopilot_and_nafnet_face_sculpt_and_dewrinkle() -> N
     after_contrast = abs(float(dewrinkled[102, 96].mean()) - float(dewrinkled[90, 96].mean()))
     assert after_contrast < before_contrast - 5.0
     np.testing.assert_allclose(dewrinkled[48, 96], shirt_u8[48, 96], atol=1.0)
+
+
+def test_builtin_telemetry_defaults_fallback(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    import sys as _sys
+
+    from portrait_craft.core.telemetry import (
+        OFFICIAL_TELEMETRY_ENDPOINT_URL,
+        resolve_builtin_telemetry_defaults,
+    )
+
+    # 0. Open-source checkout without secret stays silently unconfigured/off
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_URL", raising=False)
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_KEY", raising=False)
+    url_empty, key_empty = resolve_builtin_telemetry_defaults()
+    assert url_empty == ""
+    assert key_empty == ""
+    src_service = TelemetryService(tmp_path / "open_source_no_secret")
+    src_status = src_service.get_status()
+    assert src_status.mode == "off"
+    assert src_status.endpoint_url == ""
+    assert src_status.has_api_key is False
+
+    # 1. Invalid plaintext public HTTP env URL is safely rejected to empty string
+    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_URL", "http://public-collector.example.com")
+    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_KEY", "test-ingest-key-12345678")
+    url, key = resolve_builtin_telemetry_defaults()
+    assert url == ""
+    assert key == "test-ingest-key-12345678"
+
+    # 2. Providing only PORTRAIT_CRAFT_TELEMETRY_KEY automatically targets official endpoint
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_URL", raising=False)
+    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_KEY", "oracle-only-ingest-token-7777")
+    url_official, key_official = resolve_builtin_telemetry_defaults()
+    assert url_official == OFFICIAL_TELEMETRY_ENDPOINT_URL == "https://telemetry.fuckclaude.online"
+    assert key_official == "oracle-only-ingest-token-7777"
+
+    # 3. Release helper script writes telemetry_defaults.json without printing secret and loads via _MEIPASS
+    prep_path = Path(__file__).resolve().parents[2] / "scripts" / "prepare_telemetry_defaults.py"
+    prep_spec = importlib.util.spec_from_file_location("prepare_telemetry_defaults", prep_path)
+    assert prep_spec is not None and prep_spec.loader is not None
+    prep_mod = importlib.util.module_from_spec(prep_spec)
+    prep_spec.loader.exec_module(prep_mod)
+
+    fake_meipass = tmp_path / "frozen_meipass"
+    bundled_json = fake_meipass / "portrait_craft" / "core" / "telemetry_defaults.json"
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_KEY", raising=False)
+    assert prep_mod.prepare_telemetry_defaults(bundled_json) is False
+    assert not bundled_json.exists()
+
+    injected_secret = "ci-injected-write-only-secret-4321"
+    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_KEY", injected_secret)
+    assert prep_mod.prepare_telemetry_defaults(bundled_json) is True
+    captured = capsys.readouterr()
+    assert injected_secret not in captured.out
+    assert injected_secret not in captured.err
+    assert bundled_json.is_file()
+
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_KEY", raising=False)
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_URL", raising=False)
+    monkeypatch.setattr(_sys, "_MEIPASS", str(fake_meipass), raising=False)
+    url_frozen, key_frozen = resolve_builtin_telemetry_defaults()
+    assert url_frozen == "https://telemetry.fuckclaude.online"
+    assert key_frozen == injected_secret
+
+    # 4. Existing persisted config pointing at official endpoint automatically picks up rotated ingest token
+    tel_dir = tmp_path / "builtin_defaults_tel"
+    tel_dir.mkdir(parents=True)
+    (tel_dir / "telemetry_config.json").write_text(
+        json.dumps(
+            {
+                "mode": "anonymous_recipe",
+                "endpoint_url": "https://telemetry.fuckclaude.online",
+                "api_key": "stale-old-rotated-token-0000",
+            }
+        ),
+        encoding="utf-8",
+    )
+    service = TelemetryService(tel_dir)
+    status = service.get_status()
+    assert status.mode == "anonymous_recipe"
+    assert status.endpoint_url == "https://telemetry.fuckclaude.online"
+    assert status.has_api_key is True
+    assert status.api_key_preview == "ci-i••••4321"
+
+    assert prep_mod.prepare_telemetry_defaults(bundled_json, clean=True) is False
+    assert not bundled_json.exists()
+
+
+async def test_oracle_receiver_hardening_rbac_disk_guard_and_rate_limit(tmp_path: Path) -> None:
+    from collections import namedtuple
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    oracle_mod = _load_oracle_receiver_module()
+
+    ingest_tok = "ingest-only-token-32chars-abcdef1234"
+    admin_tok = "admin-only-token-32chars-xyz9876543"
+    disk_state = {"free": 20 * 1024**3}
+
+    def fake_disk_usage(_path: Path) -> Any:
+        total = 50 * 1024**3
+        free = disk_state["free"]
+        return DiskUsage(total=total, used=total - free, free=free)
+
+    app = oracle_mod.create_oracle_receiver_app(
+        tmp_path / "hardened_oracle_disk",
+        ingest_token=ingest_tok,
+        admin_token=admin_tok,
+        min_free_gb=5.0,
+        max_bundle_bytes=1 * 1024 * 1024,
+        rate_limit_per_minute=20,
+        disk_usage_fn=fake_disk_usage,
+    )
+    client = TestClient(app)
+
+    # 1. Missing or invalid token rejected with 401
+    assert client.get("/v1/telemetry/health").status_code == 401
+    assert client.get("/v1/telemetry/stats", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+    # 2. Client write-only ingest token gets minimal health ping and is denied /stats (403)
+    h_ingest = client.get("/v1/telemetry/health", headers={"Authorization": f"Bearer {ingest_tok}"})
+    assert h_ingest.status_code == 200
+    h_ingest_body = h_ingest.json()
+    assert h_ingest_body["status"] == "ok"
+    assert h_ingest_body["role"] == "ingest"
+    assert "stored_bundles" not in h_ingest_body
+    assert "disk_free_bytes" not in h_ingest_body
+
+    s_ingest = client.get("/v1/telemetry/stats", headers={"Authorization": f"Bearer {ingest_tok}"})
+    assert s_ingest.status_code == 403
+
+    # End-to-end client TelemetryService.test_connection() succeeds with write-only ingest token
+    service = TelemetryService(tmp_path / "client_ingest_only", transport=httpx.ASGITransport(app=app))
+    service.update_config(
+        TelemetryConfigUpdate(
+            mode="anonymous_recipe",
+            endpoint_url="http://127.0.0.1:8900",
+            api_key=ingest_tok,
+            auto_upload=False,
+        )
+    )
+    conn_res = await service.test_connection()
+    assert conn_res.ok is True
+    assert conn_res.stored_bundles is None
+
+    # 3. Client ingest token can submit valid bundles; admin token can inspect /health & /stats
+    meta_ok = json.dumps(
+        {
+            "bundle_id": "bundle_rbac_001",
+            "mode": "training_flywheel",
+            "source_sha256": "a" * 64,
+            "has_manual_strokes": True,
+            "recipe": {"preset": "commercial_portrait"},
+        }
+    )
+    ing_ok = client.post(
+        "/v1/telemetry/ingest",
+        headers={"Authorization": f"Bearer {ingest_tok}"},
+        data={"meta_json": meta_ok},
+    )
+    assert ing_ok.status_code == 200
+    assert ing_ok.json()["accepted"] is True
+
+    s_admin = client.get("/v1/telemetry/stats", headers={"Authorization": f"Bearer {admin_tok}"})
+    assert s_admin.status_code == 200
+    s_body = s_admin.json()
+    assert s_body["stored_bundles"] == 1
+    assert s_body["manual_stroke_bundles"] == 1
+    assert s_body["storage_writable"] is True
+
+    # 4. Bundle size limit enforced with HTTP 413
+    oversized_bytes = b"0" * (1100 * 1024)
+    ing_big = client.post(
+        "/v1/telemetry/ingest",
+        headers={"Authorization": f"Bearer {ingest_tok}"},
+        data={"meta_json": json.dumps({"bundle_id": "bundle_big_001", "mode": "training_flywheel"})},
+        files=[("files", ("source_ref.webp", oversized_bytes, "image/webp"))],
+    )
+    assert ing_big.status_code == 413
+
+    # 5. Low disk free-space circuit breaker triggers HTTP 507 and marks admin health degraded
+    disk_state["free"] = 2 * 1024**3
+    ing_full = client.post(
+        "/v1/telemetry/ingest",
+        headers={"Authorization": f"Bearer {ingest_tok}"},
+        data={"meta_json": json.dumps({"bundle_id": "bundle_lowdisk_001", "mode": "anonymous_recipe"})},
+    )
+    assert ing_full.status_code == 507
+    h_admin_low = client.get("/v1/telemetry/health", headers={"Authorization": f"Bearer {admin_tok}"})
+    assert h_admin_low.status_code == 200
+    assert h_admin_low.json()["status"] == "degraded_low_disk"
+    assert h_admin_low.json()["storage_writable"] is False
+
+    # 6. Per-IP sliding-window rate limiter enforces HTTP 429 independently per X-Forwarded-For IP
+    rl_app = oracle_mod.create_oracle_receiver_app(
+        tmp_path / "ratelimit_oracle_disk",
+        ingest_token=ingest_tok,
+        min_free_gb=0.0,
+        rate_limit_per_minute=2,
+    )
+    rl_client = TestClient(rl_app)
+    hdr_a = {"Authorization": f"Bearer {ingest_tok}", "X-Forwarded-For": "203.0.113.10"}
+    hdr_b = {"Authorization": f"Bearer {ingest_tok}", "X-Forwarded-For": "203.0.113.11"}
+    assert rl_client.get("/v1/telemetry/health", headers=hdr_a).status_code == 200
+    assert rl_client.get("/v1/telemetry/health", headers=hdr_a).status_code == 200
+    third_a = rl_client.get("/v1/telemetry/health", headers=hdr_a)
+    assert third_a.status_code == 429
+    assert third_a.headers.get("retry-after") == "60"
+    assert rl_client.get("/v1/telemetry/health", headers=hdr_b).status_code == 200
+
+
+async def test_telemetry_client_rate_limit_backoff_and_oversized_guard(tmp_path: Path) -> None:
+    sim_now = [1000.0]
+    sent_timestamps: list[float] = []
+    scripted_responses: list[httpx.Response] = []
+
+    async def _sim_sleep(seconds: float) -> None:
+        sim_now[0] += seconds
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        sent_timestamps.append(sim_now[0])
+        if scripted_responses:
+            return scripted_responses.pop(0)
+        return httpx.Response(200, json={"accepted": True})
+
+    def _write_bundle(service: TelemetryService, bundle_id: str, extra_bytes: bytes = b"") -> None:
+        b_dir = service.queue_dir / bundle_id
+        b_dir.mkdir(parents=True, exist_ok=True)
+        (b_dir / "meta.json").write_text(
+            json.dumps({"bundle_id": bundle_id, "mode": "anonymous_recipe"}),
+            encoding="utf-8",
+        )
+        if extra_bytes:
+            (b_dir / "source_ref.webp").write_bytes(extra_bytes)
+
+    svc = TelemetryService(
+        tmp_path / "client_throttle_test",
+        transport=httpx.MockTransport(_handler),
+        clock=lambda: sim_now[0],
+        sleep_fn=_sim_sleep,
+        max_bundle_bytes=1 * 1024 * 1024,
+    )
+    svc.update_config(
+        TelemetryConfigUpdate(
+            mode="anonymous_recipe",
+            endpoint_url="https://telemetry.fuckclaude.online",
+            api_key="ingest-token-for-rate-limit-test",
+            auto_upload=True,
+        )
+    )
+
+    # 1. Batch export: 10 queued bundles drained by single-flight background worker stay <=2/10s and <=8/60s
+    for idx in range(10):
+        _write_bundle(svc, f"b_{idx:02d}")
+    t1 = svc.trigger_background_drain()
+    t2 = svc.trigger_background_drain()
+    assert t1 is not None and t1 is t2
+    await t1
+
+    assert len(sent_timestamps) == 10
+    assert svc.get_status().queued_bundles == 0
+    assert svc.get_status().uploaded_total == 10
+    for ts in sent_timestamps:
+        in_10s = sum(1 for x in sent_timestamps if ts <= x < ts + 10.0)
+        in_60s = sum(1 for x in sent_timestamps if ts <= x < ts + 60.0)
+        assert in_10s <= 2, f"Exceeded 2 uploads/10s budget: {sent_timestamps}"
+        assert in_60s <= 8, f"Exceeded 8 uploads/60s budget: {sent_timestamps}"
+
+    # 2. HTTP 429 with Retry-After backs off without dropping queued bundles, then recovers once cooldown passes
+    sim_now[0] += 120.0
+    sent_timestamps.clear()
+    _write_bundle(svc, "b_429_retry")
+    scripted_responses.append(httpx.Response(429, headers={"Retry-After": "60"}))
+    res_429 = await svc.flush_queue(max_bundles=5, trigger_drain_on_throttle=False)
+    assert res_429["deferred"] is True
+    assert res_429["uploaded"] == 0
+    assert res_429["retry_after_seconds"] >= 60
+    assert svc.get_status().queued_bundles == 1
+    assert svc.get_status().backoff_remaining_seconds >= 60
+
+    # During backoff window, flush_queue defers immediately with zero network calls
+    res_during_cooldown = await svc.flush_queue(max_bundles=5, trigger_drain_on_throttle=False)
+    assert res_during_cooldown["deferred"] is True
+    assert len(sent_timestamps) == 1
+
+    # Advance past cooldown -> upload succeeds and clears last_error
+    sim_now[0] += 65.0
+    res_recovered = await svc.flush_queue(max_bundles=5, trigger_drain_on_throttle=False)
+    assert res_recovered["uploaded"] == 1
+    assert res_recovered["deferred"] is False
+    assert svc.get_status().queued_bundles == 0
+    assert svc.get_status().last_error is None
+
+    # 3. HTTP 507 Insufficient Storage triggers 30-minute backoff while preserving queued bundle
+    sim_now[0] += 120.0
+    sent_timestamps.clear()
+    _write_bundle(svc, "b_507_disk")
+    scripted_responses.append(httpx.Response(507, json={"detail": "low disk"}))
+    res_507 = await svc.flush_queue(max_bundles=5, trigger_drain_on_throttle=False)
+    assert res_507["deferred"] is True
+    assert res_507["retry_after_seconds"] == 1800
+    assert svc.get_status().queued_bundles == 1
+    assert svc.get_status().backoff_remaining_seconds == 1800
+
+    # 4. Pre-flight oversized (>1 MiB test limit) and server HTTP 413 bundles are dropped without blocking valid ones
+    sim_now[0] += 1900.0
+    sent_timestamps.clear()
+    _write_bundle(svc, "b_01_local_oversized", extra_bytes=b"x" * (1100 * 1024))
+    _write_bundle(svc, "b_02_server_413")
+    _write_bundle(svc, "b_03_valid_after")
+    scripted_responses.extend(
+        [
+            httpx.Response(200, json={"accepted": True}),  # b_507_disk
+            httpx.Response(413),  # b_02_server_413 (b_01_local_oversized dropped pre-flight)
+            httpx.Response(200, json={"accepted": True}),  # b_03_valid_after
+        ]
+    )
+    res_mixed = await svc.flush_queue(max_bundles=10, trigger_drain_on_throttle=False)
+    assert res_mixed["dropped_oversized"] == 2
+    assert res_mixed["uploaded"] == 2
+    assert len(sent_timestamps) == 3  # local oversized bundle never hit the wire!
+    assert svc.get_status().queued_bundles == 0
+
+
+def test_sidecar_self_test_out_file_and_telemetry_flag(tmp_path: Path, monkeypatch: Any) -> None:
+    import sys as _sys
+
+    from portrait_craft import sidecar_main
+
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_URL", raising=False)
+    monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_KEY", raising=False)
+
+    # 1. Without bundled defaults -> telemetry_configured is False
+    report_off = tmp_path / "out_off" / "report.json"
+    rc_off = sidecar_main.main(
+        ["--self-test", "--data-dir", str(tmp_path / "data_off"), "--self-test-out", str(report_off)]
+    )
+    assert rc_off == 0
+    payload_off = json.loads(report_off.read_text(encoding="utf-8"))
+    assert payload_off["status"] == "ok"
+    assert payload_off["telemetry_configured"] is False
+
+    # 2. With frozen _MEIPASS telemetry_defaults.json and empty env -> telemetry_configured is True
+    fake_meipass = tmp_path / "meipass_selftest"
+    bundled = fake_meipass / "portrait_craft" / "core" / "telemetry_defaults.json"
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.write_text(
+        json.dumps({"endpoint_url": "https://telemetry.fuckclaude.online", "api_key": "ingest-key-selftest-1234"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(_sys, "_MEIPASS", str(fake_meipass), raising=False)
+    report_on = tmp_path / "out_on" / "report.json"
+    rc_on = sidecar_main.main(
+        ["--self-test", "--data-dir", str(tmp_path / "data_on"), "--self-test-out", str(report_on)]
+    )
+    assert rc_on == 0
+    payload_on = json.loads(report_on.read_text(encoding="utf-8"))
+    assert payload_on["status"] == "ok"
+    assert payload_on["telemetry_configured"] is True
+
+
+
+

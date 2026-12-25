@@ -187,7 +187,7 @@ export function resolveEditorKeyDown(
 
 export const SHORTCUT_GROUPS = [
   {
-    title: "画布与比对",
+    title: "画布视图",
     items: [
       { keys: ["\\"], desc: "按住瞬间对比原图，松手恢复" },
       { keys: ["Space", "拖拽"], desc: "抓手平移放大画布（双屏联动）" },
@@ -204,7 +204,7 @@ export const SHORTCUT_GROUPS = [
     ],
   },
   {
-    title: "选片与精修",
+    title: "选片精修",
     items: [
       { keys: ["P"], desc: "图库中快速标为留片（再次按下取消）" },
       { keys: ["X"], desc: "图库中快速标为弃片（再次按下取消）" },

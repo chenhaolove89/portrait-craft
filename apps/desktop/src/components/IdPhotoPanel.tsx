@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Printer, ScanFace, Sparkles } from "lucide-react";
@@ -6,6 +6,7 @@ import { autoFrameIdPhoto, exportIdPhotoSheet, fetchIdPhotoSpecs } from "../serv
 import { normalizeFraming } from "../services/framing";
 import type {
   BackdropSettings,
+  Framing,
   IdBackdropPreset,
   IdPhotoExportFormat,
   IdPhotoExportResult,
@@ -209,8 +210,12 @@ export function estimateSheetLayout(spec: IdPhotoSpec, sheet: PrintSheetSpec): {
 export interface IdPhotoPanelProps {
   recipe: WorkbenchRecipe;
   inputPath?: string;
+  activeVirtualCopyId?: string;
   outputDir?: string;
   previewReady: boolean;
+  cropMode?: boolean;
+  draftFraming?: Framing | null;
+  onDraftFramingChange?: (framing: Framing) => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   onNotice?: (message: string) => void;
 }
@@ -218,8 +223,12 @@ export interface IdPhotoPanelProps {
 export function IdPhotoPanel({
   recipe,
   inputPath,
+  activeVirtualCopyId,
   outputDir,
   previewReady,
+  cropMode = false,
+  draftFraming = null,
+  onDraftFramingChange,
   onChange,
   onNotice,
 }: IdPhotoPanelProps) {
@@ -237,12 +246,26 @@ export function IdPhotoPanel({
   const [exportBusy, setExportBusy] = useState<boolean>(false);
   const [exportResult, setExportResult] = useState<IdPhotoExportResult | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
+  const preBackdropCleanupRef = useRef<number | null>(null);
 
+  const prevOutputDirRef = useRef(outputDir ?? "");
   useEffect(() => {
-    if (outputDir && !localOutputDir) {
-      setLocalOutputDir(outputDir);
+    const nextProp = outputDir ?? "";
+    if (nextProp !== prevOutputDirRef.current) {
+      if (nextProp && (!localOutputDir || localOutputDir === prevOutputDirRef.current)) {
+        setLocalOutputDir(nextProp);
+      }
+      prevOutputDirRef.current = nextProp;
     }
   }, [localOutputDir, outputDir]);
+
+  const recipeBackdropHex =
+    recipe.adjustments.backdrop?.replace_mode === "solid"
+      ? (recipe.adjustments.backdrop.replace_color ?? "").toUpperCase()
+      : "";
+  useEffect(() => {
+    setBackdropHex(recipeBackdropHex);
+  }, [recipeBackdropHex]);
 
   useEffect(() => {
     let active = true;
@@ -274,14 +297,23 @@ export function IdPhotoPanel({
     [activeSheet, activeSpec],
   );
 
-  const effectiveOutputDir = (localOutputDir.trim() || (outputDir ?? "").trim());
+  const cleanLocalOutputDir = localOutputDir.trim().replace(/^"(.*)"$/, "$1").trim();
+  const cleanFallbackOutputDir = (outputDir ?? "").trim().replace(/^"(.*)"$/, "$1").trim();
+  const effectiveOutputDir = cleanLocalOutputDir || cleanFallbackOutputDir;
 
   function handleSelectBackdrop(hex: string, label: string) {
-    setBackdropHex(hex);
+    setBackdropHex(hex.toUpperCase());
     const currentBackdrop: BackdropSettings = {
       ...DEFAULT_BACKDROP,
       ...(recipe.adjustments.backdrop ?? {}),
     };
+    if (hex && currentBackdrop.replace_mode !== "solid" && preBackdropCleanupRef.current === null) {
+      preBackdropCleanupRef.current = currentBackdrop.cleanup_strength;
+    }
+    const restoredCleanup = preBackdropCleanupRef.current ?? currentBackdrop.cleanup_strength;
+    if (!hex) {
+      preBackdropCleanupRef.current = null;
+    }
     const nextBackdrop: BackdropSettings = hex
       ? {
           ...currentBackdrop,
@@ -293,6 +325,7 @@ export function IdPhotoPanel({
         }
       : {
           ...currentBackdrop,
+          cleanup_strength: restoredCleanup,
           replace_mode: "none",
         };
     onChange(
@@ -307,6 +340,37 @@ export function IdPhotoPanel({
     );
   }
 
+  const frameAbortRef = useRef<AbortController | null>(null);
+  const latestIdPhotoRef = useRef({
+    inputPath,
+    activeVirtualCopyId,
+    recipe,
+    cropMode,
+    onDraftFramingChange,
+    onChange,
+    onNotice,
+  });
+  latestIdPhotoRef.current = {
+    inputPath,
+    activeVirtualCopyId,
+    recipe,
+    cropMode,
+    onDraftFramingChange,
+    onChange,
+    onNotice,
+  };
+
+  useEffect(() => {
+    setExportResult(null);
+    setPanelError(null);
+    preBackdropCleanupRef.current = null;
+    return () => {
+      frameAbortRef.current?.abort();
+      frameAbortRef.current = null;
+      setFramingBusy(false);
+    };
+  }, [inputPath, activeVirtualCopyId]);
+
   async function handleSmartAutoFrame() {
     if (!inputPath) {
       const msg = "请先在工作台载入一张人像照片后再执行智能瞳孔构图。";
@@ -314,33 +378,70 @@ export function IdPhotoPanel({
       onNotice?.(msg);
       return;
     }
+    const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
+    frameAbortRef.current?.abort();
+    const controller = new AbortController();
+    frameAbortRef.current = controller;
     setFramingBusy(true);
     setPanelError(null);
     try {
-      const res = await autoFrameIdPhoto({
-        input_path: inputPath,
-        spec_id: specId,
-        auto_straighten: autoStraighten,
-        backdrop_color: backdropHex || null,
-      });
-      onChange(
+      const res = await autoFrameIdPhoto(
         {
-          ...recipe,
-          adjustments: {
-            ...recipe.adjustments,
-            framing: normalizeFraming(res.framing),
-            ...(res.backdrop ? { backdrop: res.backdrop } : {}),
-          },
+          input_path: reqPath,
+          spec_id: specId,
+          auto_straighten: autoStraighten,
+          backdrop_color: backdropHex || null,
         },
-        `证件照构图：${res.spec.name}`,
+        controller.signal,
       );
-      onNotice?.(res.notes);
+      const current = latestIdPhotoRef.current;
+      if (
+        controller.signal.aborted ||
+        current.inputPath !== reqPath ||
+        current.activeVirtualCopyId !== reqCopyId
+      ) {
+        return;
+      }
+      const nextFraming = normalizeFraming(res.framing);
+      if (current.cropMode && current.onDraftFramingChange) {
+        current.onDraftFramingChange(nextFraming);
+        if (res.backdrop) {
+          current.onChange(
+            {
+              ...current.recipe,
+              adjustments: {
+                ...current.recipe.adjustments,
+                backdrop: res.backdrop,
+              },
+            },
+            `证件照背景：${res.spec.name}`,
+          );
+        }
+      } else {
+        current.onChange(
+          {
+            ...current.recipe,
+            adjustments: {
+              ...current.recipe.adjustments,
+              framing: nextFraming,
+              ...(res.backdrop ? { backdrop: res.backdrop } : {}),
+            },
+          },
+          `证件照构图：${res.spec.name}`,
+        );
+      }
+      current.onNotice?.(res.notes);
     } catch (err) {
+      if (controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : "智能瞳孔构图失败";
       setPanelError(msg);
-      onNotice?.(msg);
+      latestIdPhotoRef.current.onNotice?.(msg);
     } finally {
-      setFramingBusy(false);
+      if (frameAbortRef.current === controller) {
+        frameAbortRef.current = null;
+        setFramingBusy(false);
+      }
     }
   }
 
@@ -357,6 +458,7 @@ export function IdPhotoPanel({
   }
 
   async function handleExportSheet() {
+    if (exportBusy) return;
     if (!inputPath) {
       const msg = "请先打开待导出的人像照片。";
       setPanelError(msg);
@@ -369,26 +471,48 @@ export function IdPhotoPanel({
       onNotice?.(msg);
       return;
     }
+    const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
+    const exportRecipe: WorkbenchRecipe =
+      cropMode && draftFraming
+        ? {
+            ...recipe,
+            adjustments: {
+              ...recipe.adjustments,
+              framing: normalizeFraming(draftFraming),
+            },
+          }
+        : recipe;
     setExportBusy(true);
     setPanelError(null);
     try {
       const res = await exportIdPhotoSheet({
-        input_path: inputPath,
+        input_path: reqPath,
         output_dir: effectiveOutputDir,
-        recipe,
+        recipe: exportRecipe,
         spec_id: specId,
         sheet_id: sheetId,
         cut_guides: cutGuides,
         export_format: exportFormat,
       });
-      setExportResult(res);
-      onNotice?.(
+      if (
+        latestIdPhotoRef.current.inputPath === reqPath &&
+        latestIdPhotoRef.current.activeVirtualCopyId === reqCopyId
+      ) {
+        setExportResult(res);
+      }
+      latestIdPhotoRef.current.onNotice?.(
         `已导出 300DPI「${res.spec.name}」单张与${res.layout.sheet_name}（${res.layout.columns}×${res.layout.rows} 共 ${res.layout.photo_count} 张）`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "证件照冲印排版导出失败";
-      setPanelError(msg);
-      onNotice?.(msg);
+      if (
+        latestIdPhotoRef.current.inputPath === reqPath &&
+        latestIdPhotoRef.current.activeVirtualCopyId === reqCopyId
+      ) {
+        setPanelError(msg);
+      }
+      latestIdPhotoRef.current.onNotice?.(msg);
     } finally {
       setExportBusy(false);
     }
@@ -448,8 +572,8 @@ export function IdPhotoPanel({
           <button
             key={item.id}
             type="button"
-            className={`btn btn-xs id-backdrop-chip ${backdropHex === item.hex ? "btn-accent" : "btn-glass"}`}
-            aria-pressed={backdropHex === item.hex}
+            className={`btn btn-xs id-backdrop-chip ${backdropHex.toUpperCase() === item.hex.toUpperCase() ? "btn-accent" : "btn-glass"}`}
+            aria-pressed={backdropHex.toUpperCase() === item.hex.toUpperCase()}
             title={`${item.name} (${item.hex})`}
             onClick={() => handleSelectBackdrop(item.hex, item.name)}
           >

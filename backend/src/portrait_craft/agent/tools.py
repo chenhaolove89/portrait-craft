@@ -50,12 +50,24 @@ class PortraitTools:
         inspection = inspect_directory(resolved, recursive=recursive)
         return inspection.model_dump(mode="json")
 
-    async def inspect_paths(self, paths: list[str], recursive: bool = False) -> dict[str, Any]:
+    async def inspect_paths(
+        self,
+        paths: list[str],
+        recursive: bool = False,
+        allow_missing: bool = False,
+    ) -> dict[str, Any]:
         """Inspect dropped files and/or folders read-only."""
-        resolved = [
-            self.path_guard.validate_readable_path(item, must_exist=True)
-            for item in paths
-        ]
+        if allow_missing:
+            resolved = [
+                path
+                for item in paths
+                if (path := self.path_guard.validate_readable_path(item, must_exist=False)).exists()
+            ]
+        else:
+            resolved = [
+                self.path_guard.validate_readable_path(item, must_exist=True)
+                for item in paths
+            ]
         inspection = inspect_paths(resolved, recursive=recursive)
         return inspection.model_dump(mode="json")
 

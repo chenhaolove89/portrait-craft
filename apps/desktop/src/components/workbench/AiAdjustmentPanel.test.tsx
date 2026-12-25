@@ -92,4 +92,16 @@ describe("AI tools", () => {
     expect(mock.mock.calls[1][0]).toMatch(/generative\/select$/);
     expect(mock.mock.calls[2][0]).toMatch(/generative\/select$/);
   });
+
+  it("assigns distinct sibling keys to AiAdjustmentPanel and GenerativeStudioPanel across photos and cleanups", async () => {
+    const { buildGenerativePanelKeys } = await import("../EditWorkbench");
+    const photoA = buildGenerativePanelKeys("D:/a.jpg", undefined);
+    const photoB = buildGenerativePanelKeys("D:/b.jpg", undefined);
+    const photoACleanup = buildGenerativePanelKeys("D:/a.jpg", "cid-1");
+    expect(photoA.quick).not.toBe(photoA.cleanup);
+    expect(photoB.quick).not.toBe(photoB.cleanup);
+    expect(photoA.quick).not.toBe(photoB.quick);
+    expect(photoA.quick).not.toBe(photoACleanup.quick);
+    expect(photoA.cleanup).not.toBe(photoACleanup.cleanup);
+  });
 });

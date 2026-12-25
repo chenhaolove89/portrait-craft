@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
@@ -50,14 +50,19 @@ export function PublicReviewApp({ token }: { token: string }) {
   const [storageWarning, setStorageWarning] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
+  const loadSeqRef = useRef(0);
+  const draftRevRef = useRef(0);
 
   const load = useCallback(async (replaceDraft = false) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     setConflict(false);
     try {
       const result = await fetchPublicReview(token, clientId);
+      if (loadSeqRef.current !== seq) return;
       setGallery(result);
+      draftRevRef.current += 1;
       setDraft(replaceDraft
         ? initialReviewDraft(result)
         : loadReviewDraft(token, clientId, result));
@@ -66,13 +71,17 @@ export function PublicReviewApp({ token }: { token: string }) {
       setImageFailed(false);
       if (replaceDraft) setNotice(result.submission ? "已读取服务器上的最新提交。" : "已恢复摄影师的初始标记。");
     } catch (reason) {
+      if (loadSeqRef.current !== seq) return;
       setError(friendlyError(reason));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   }, [clientId, token]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    return () => { loadSeqRef.current += 1; };
+  }, [load]);
 
   useEffect(() => {
     if (!gallery) return;
@@ -101,6 +110,7 @@ export function PublicReviewApp({ token }: { token: string }) {
   ).length : 0, [draft]);
 
   const updateSelection = (patch: Partial<Omit<ReviewSelection, "image_id">>) => {
+    draftRevRef.current += 1;
     setDraft((current) => current && active ? {
       ...current,
       selections: {
@@ -124,6 +134,8 @@ export function PublicReviewApp({ token }: { token: string }) {
       document.getElementById("review-client-name")?.focus();
       return;
     }
+    const submitSeq = loadSeqRef.current;
+    const submittedRev = draftRevRef.current;
     setSubmitting(true);
     setError(null);
     setNotice(null);
@@ -135,15 +147,25 @@ export function PublicReviewApp({ token }: { token: string }) {
         base_version: draft.baseVersion,
         selections: gallery.images.map((image) => draft.selections[image.image_id]),
       });
+      if (loadSeqRef.current !== submitSeq) return;
       setGallery((current) => current ? { ...current, submission } : current);
-      setDraft({ clientName: submission.client_name, baseVersion: submission.version,
-        selections: Object.fromEntries(submission.selections.map((item) => [item.image_id, item])) });
-      setNotice(`提交成功，摄影师现在可以读取你的第 ${submission.version} 版选片与意见。`);
+      if (draftRevRef.current === submittedRev) {
+        setDraft({
+          clientName: submission.client_name,
+          baseVersion: submission.version,
+          selections: Object.fromEntries(submission.selections.map((item) => [item.image_id, item])),
+        });
+        setNotice(`提交成功，摄影师现在可以读取你的第 ${submission.version} 版选片与意见。`);
+      } else {
+        setDraft((current) => current ? { ...current, baseVersion: submission.version } : current);
+        setNotice(`第 ${submission.version} 版已提交成功；检测到提交期间有新修改，已为你保留，可再次点击提交。`);
+      }
     } catch (reason) {
+      if (loadSeqRef.current !== submitSeq) return;
       setConflict(reason instanceof ReviewRequestError && reason.status === 409);
       setError(friendlyError(reason));
     } finally {
-      setSubmitting(false);
+      if (loadSeqRef.current === submitSeq) setSubmitting(false);
     }
   };
 
@@ -179,7 +201,12 @@ export function PublicReviewApp({ token }: { token: string }) {
           <label className="review-name-label" htmlFor="review-client-name">你的称呼
             <input id="review-client-name" value={draft.clientName} required maxLength={80}
               autoComplete="name" placeholder="例如：陈女士"
-              onChange={(event) => setDraft({ ...draft, clientName: event.target.value })} />
+              onChange={(event) => {
+                draftRevRef.current += 1;
+                const value = event.target.value;
+                setDraft((current) => current ? { ...current, clientName: value } : current);
+                setNotice(null);
+              }} />
             <small>用于区分不同客户的反馈，不会公开给其他客户。</small>
           </label>
         </section>

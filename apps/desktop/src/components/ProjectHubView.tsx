@@ -163,10 +163,27 @@ export interface ProjectHubViewProps {
   onDeleteProject: (project: ProjectSummary) => Promise<void>;
   onOpenMobileP2p: () => void;
   onOpenAiToolbox?: () => void;
+  onOpenModelSetup?: () => void;
   onOpenAppSettings?: () => void;
   onOpenAiAssistant?: () => void;
   onQuickDropImport?: (paths: string[]) => Promise<void>;
   onOpenQuickDraft?: () => void;
+  engineStatus?: {
+    state: "ready" | "starting" | "offline";
+    version?: string | null;
+    accelerator?: string | null;
+    endpoint?: string | null;
+    isRemote?: boolean;
+  };
+  onRetryEngineStartup?: () => void;
+  modelPackProgress?: {
+    activeCount: number;
+    failedCount: number;
+    overallProgress: number;
+    installedCount: number;
+    totalCount: number;
+    speedBytesPerSec: number;
+  } | null;
 }
 
 function formatUpdatedTimestamp(iso: string): string {
@@ -227,10 +244,14 @@ export function ProjectHubView({
   onDeleteProject,
   onOpenMobileP2p,
   onOpenAiToolbox,
+  onOpenModelSetup,
   onOpenAppSettings,
   onOpenAiAssistant,
   onQuickDropImport,
   onOpenQuickDraft,
+  engineStatus,
+  onRetryEngineStartup,
+  modelPackProgress = null,
 }: ProjectHubViewProps) {
   const [sidebarSection, setSidebarSection] = useState<HubSidebarSection>("home");
   const [statusFilter, setStatusFilter] = useState<"all" | ProjectStatus>("all");
@@ -335,6 +356,8 @@ export function ProjectHubView({
       await onDeleteProject(project);
       setConfirmDeleteId(null);
       setMenuProjectId(null);
+    } catch {
+      // Error banner is managed by DesktopProjectShell; keep confirmation open so user sees context.
     } finally {
       setBusyActionId(null);
     }
@@ -345,6 +368,8 @@ export function ProjectHubView({
     try {
       await onChangeStatus(projectId, nextStatus);
       setMenuProjectId(null);
+    } catch {
+      // Error banner is managed by DesktopProjectShell.
     } finally {
       setBusyActionId(null);
     }
@@ -478,7 +503,7 @@ export function ProjectHubView({
               style={{ marginBottom: "8px", width: "100%" }}
             >
               <Settings2 size={15} aria-hidden="true" />
-              <span>系统设置与遥测</span>
+              <span>设置</span>
             </button>
           )}
           <label className="hub-pref-toggle">
@@ -539,6 +564,75 @@ export function ProjectHubView({
           </div>
 
           <div className="hub-topbar-right">
+            {engineStatus && (
+              <button
+                type="button"
+                className={`hub-engine-pill is-${engineStatus.state}`}
+                onClick={() => {
+                  if (engineStatus.state === "offline" && onRetryEngineStartup) {
+                    onRetryEngineStartup();
+                  } else if (onOpenAppSettings) {
+                    onOpenAppSettings();
+                  }
+                }}
+                title={
+                  engineStatus.state === "ready"
+                    ? `${engineStatus.isRemote ? "远端" : "本地"} AI 引擎已就绪${engineStatus.version ? ` · v${engineStatus.version}` : ""}${engineStatus.accelerator ? ` · ${engineStatus.accelerator}` : ""}${engineStatus.endpoint ? ` (${engineStatus.endpoint})` : ""}`
+                    : engineStatus.state === "starting"
+                      ? "本地 AI 引擎正在后台启动中…"
+                      : "引擎尚未连接，点击重新启动并检测连接"
+                }
+                aria-label={
+                  engineStatus.state === "ready"
+                    ? engineStatus.isRemote
+                      ? "远端引擎已就绪"
+                      : "本地引擎已就绪"
+                    : engineStatus.state === "starting"
+                      ? "引擎启动中"
+                      : "引擎未连接，点击重试"
+                }
+              >
+                <span className="hub-engine-pill-dot" aria-hidden="true" />
+                <span>
+                  {engineStatus.state === "ready"
+                    ? engineStatus.isRemote
+                      ? "远端就绪"
+                      : "引擎就绪"
+                    : engineStatus.state === "starting"
+                      ? "启动中…"
+                      : "引擎未连接"}
+                </span>
+              </button>
+            )}
+
+            {modelPackProgress && modelPackProgress.activeCount > 0 && (
+              <button
+                type="button"
+                className="hub-model-progress-pill tnum"
+                onClick={onOpenModelSetup ?? onOpenAiToolbox}
+                title={`AI 模型后台下载中（已就绪 ${modelPackProgress.installedCount}/${modelPackProgress.totalCount} 项），点击查看进度或暂停`}
+                aria-label={`AI 模型下载进度 ${Math.round(modelPackProgress.overallProgress * 100)}%`}
+              >
+                <Loader2 size={12} className="spin" aria-hidden="true" />
+                <span>AI {Math.round(modelPackProgress.overallProgress * 100)}%</span>
+                <span className="hub-model-progress-bar" aria-hidden="true">
+                  <span style={{ width: `${Math.max(4, Math.round(modelPackProgress.overallProgress * 100))}%` }} />
+                </span>
+              </button>
+            )}
+
+            {modelPackProgress && modelPackProgress.activeCount === 0 && modelPackProgress.failedCount > 0 && (
+              <button
+                type="button"
+                className="hub-model-progress-pill is-failed"
+                onClick={onOpenModelSetup ?? onOpenAiToolbox}
+                title={`有 ${modelPackProgress.failedCount} 个 AI 模型下载中断，点击重试`}
+                aria-label={`AI 模型有 ${modelPackProgress.failedCount} 项下载中断，点击重试`}
+              >
+                <span>AI 下载中断</span>
+              </button>
+            )}
+
             <button
               type="button"
               className={`hub-icon-btn ${mobileP2pActive ? "is-online" : ""}`}
@@ -579,7 +673,12 @@ export function ProjectHubView({
               <div className="project-hub-alert" role="alert">
                 <span>{error}</span>
                 {onOpenQuickDraft && (
-                  <button type="button" className="btn btn-glass btn-xs" onClick={onOpenQuickDraft}>
+                  <button
+                    type="button"
+                    className="btn btn-glass btn-xs"
+                    disabled={Boolean(openingProjectId)}
+                    onClick={onOpenQuickDraft}
+                  >
                     进入离线临时工作台
                   </button>
                 )}
@@ -656,6 +755,7 @@ export function ProjectHubView({
                     <button
                       type="button"
                       className="hub-hero-card"
+                      disabled={Boolean(openingProjectId)}
                       onClick={() => (onOpenAiAssistant ? onOpenAiAssistant() : onOpenCreate())}
                     >
                       <span className="hub-hero-icon-box">
@@ -770,7 +870,12 @@ export function ProjectHubView({
                       <span>新建第一个修图项目</span>
                     </button>
                     {onOpenQuickDraft && (
-                      <button type="button" className="btn btn-glass" onClick={onOpenQuickDraft}>
+                      <button
+                        type="button"
+                        className="btn btn-glass"
+                        disabled={Boolean(openingProjectId)}
+                        onClick={onOpenQuickDraft}
+                      >
                         临时快速修单张
                       </button>
                     )}
@@ -901,6 +1006,7 @@ export function ProjectHubView({
                                   type="button"
                                   className="hub-popover-item"
                                   role="menuitem"
+                                  disabled={Boolean(openingProjectId)}
                                   onClick={() => {
                                     setMenuProjectId(null);
                                     onOpenProject(project);
@@ -920,7 +1026,7 @@ export function ProjectHubView({
                                   }}
                                 >
                                   <Settings2 size={13} aria-hidden="true" />
-                                  <span>项目设置与重定位</span>
+                                  <span>项目设置</span>
                                 </button>
 
                                 <div className="hub-popover-divider" />

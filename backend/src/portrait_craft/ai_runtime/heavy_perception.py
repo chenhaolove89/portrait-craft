@@ -13,7 +13,7 @@ from numpy.typing import NDArray
 from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import ModelSpec
-from portrait_craft.ai_runtime.pool import LoadedSession
+from portrait_craft.ai_runtime.pool import LoadedSession, NonFiniteOutputError
 from portrait_craft.retouch.face import RGBImage
 
 FloatMap = NDArray[np.float32]
@@ -190,10 +190,15 @@ def _unletterbox_mask(
 
 
 def _guided_snap(guide_gray: FloatMap, mask: FloatMap, *, radius: int, eps: float = 1e-3) -> FloatMap:
+    safe_mask = mask.astype(np.float32, copy=False)
+    if not np.all(np.isfinite(safe_mask)):
+        safe_mask = np.nan_to_num(safe_mask, nan=0.0, posinf=1.0, neginf=0.0)
     if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
-        refined = cv2.ximgproc.guidedFilter(guide_gray, mask.astype(np.float32), radius, eps)
+        refined = cv2.ximgproc.guidedFilter(guide_gray, safe_mask, radius, eps)
+        if not np.all(np.isfinite(refined)):
+            refined = np.nan_to_num(refined, nan=0.0, posinf=1.0, neginf=0.0)
         return np.ascontiguousarray(np.clip(refined, 0.0, 1.0), dtype=np.float32)
-    return np.ascontiguousarray(np.clip(mask, 0.0, 1.0), dtype=np.float32)
+    return np.ascontiguousarray(np.clip(safe_mask, 0.0, 1.0), dtype=np.float32)
 
 
 def _imagenet_nchw_from_canvas(
@@ -279,6 +284,10 @@ def predict_human_parsing(
         logits = np.asarray(outputs[0], dtype=np.float32).squeeze()
         if logits.ndim == 4:
             logits = logits[0]
+        if logits.size == 0 or not np.all(np.isfinite(logits)):
+            raise NonFiniteOutputError(
+                f"Non-finite human_parsing logits from {loaded.model_id} ({loaded.provider})"
+            )
 
         is_schp_atr = style == "schp_atr_18" or (logits.ndim == 3 and logits.shape[0] == 18)
         if is_schp_atr:
@@ -828,7 +837,7 @@ def predict_face_demographics(
     sha = crop_sha256 or compute_array_sha256(face_crop_rgb)
     primary_id = candidates[0][0].id
     cached = manager.map_cache.get(sha, "demographics", primary_id, "v1")
-    if cached is not None and "pred" in cached and cached["pred"].size >= 2:
+    if cached is not None and "pred" in cached and cached["pred"].size >= 2 and np.all(np.isfinite(cached["pred"])):
         return _decode_demographics_logits(cached["pred"].astype(np.float32), model_id=primary_id)
 
     snap = manager.snapshot
@@ -847,6 +856,10 @@ def predict_face_demographics(
         tensor = _imagenet_nchw_from_canvas(resized, dtype, mean=mean, std=std)
         outputs = loaded.session.run(None, {input_meta.name: tensor})
         raw_out = np.asarray(outputs[0], dtype=np.float32)
+        if raw_out.size == 0 or not np.all(np.isfinite(raw_out)):
+            raise NonFiniteOutputError(
+                f"Non-finite demographics output from {loaded.model_id} ({loaded.provider})"
+            )
 
         if style == "fairface_age_9" or raw_out.reshape(-1).size == 9:
             gender_out: NDArray[np.float32] | None = None
@@ -862,7 +875,9 @@ def predict_face_demographics(
                     g_dtype = _input_numpy_dtype(g_meta)
                     g_tensor = tensor if g_dtype == dtype else np.ascontiguousarray(tensor.astype(g_dtype))
                     g_outputs = gender_sess.run(None, {g_meta.name: g_tensor})
-                    gender_out = np.asarray(g_outputs[0], dtype=np.float32)
+                    cand_gender = np.asarray(g_outputs[0], dtype=np.float32)
+                    if cand_gender.size > 0 and np.all(np.isfinite(cand_gender)):
+                        gender_out = cand_gender
                 except Exception:
                     gender_out = None
             return _decode_fairface_demographics(
@@ -941,6 +956,10 @@ def predict_scene_parsing(
         logits = np.asarray(outputs[0], dtype=np.float32).squeeze()
         if logits.ndim == 4:
             logits = logits[0]
+        if logits.size == 0 or not np.all(np.isfinite(logits)):
+            raise NonFiniteOutputError(
+                f"Non-finite scene_parsing logits from {loaded.model_id} ({loaded.provider})"
+            )
         if logits.ndim != 3 or logits.shape[0] < 50:
             raise ValueError(f"Expected 150-class ADE20K logits, got shape {logits.shape}")
 

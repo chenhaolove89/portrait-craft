@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Cloud, CloudOff, PlugZap } from "lucide-react";
 import {
   fetchCloudComputeConfig,
@@ -63,27 +63,48 @@ export function CloudGpuCard({
   );
   const [baseUrl, setBaseUrl] = useState(initialStatus?.base_url ?? "");
   const [tokenDraft, setTokenDraft] = useState("");
-  const [busy, setBusy] = useState<"load" | "save" | "test" | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [actionBusy, setActionBusy] = useState<"save" | "test" | null>(null);
+  const busy: "load" | "save" | "test" | null = actionBusy ?? (loading ? "load" : null);
   const [testResult, setTestResult] = useState<CloudComputeTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const formDirtyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const dataSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
 
   useEffect(() => {
-    if (initialStatus) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (initialStatus) {
+      setLoading(false);
+      return;
+    }
     let active = true;
-    setBusy("load");
+    const seq = ++dataSeqRef.current;
+    setLoading(true);
     void fetchCloudComputeConfig()
       .then((next) => {
-        if (!active) return;
+        if (!active || !mountedRef.current || dataSeqRef.current !== seq) return;
         setStatus(next);
-        setProviderKind(next.provider_kind);
-        setBaseUrl(next.base_url);
+        if (!formDirtyRef.current) {
+          setProviderKind(next.provider_kind);
+          setBaseUrl(next.base_url);
+        }
         if (next.enabled && !defaultCollapsed) setExpanded(true);
       })
       .catch(() => {
         // Optional feature; ignore errors when running against remote/non-local host
       })
       .finally(() => {
-        if (active) setBusy(null);
+        if (active && mountedRef.current && dataSeqRef.current === seq) {
+          setLoading(false);
+        }
       });
     return () => {
       active = false;
@@ -94,17 +115,28 @@ export function CloudGpuCard({
     PROVIDER_OPTIONS.find((item) => item.value === providerKind) ?? PROVIDER_OPTIONS[0];
 
   const handleSave = async (enable: boolean) => {
-    setBusy("save");
+    const dataSeq = ++dataSeqRef.current;
+    const actionSeq = ++actionSeqRef.current;
+    setActionBusy("save");
     setError(null);
+    setTestResult(null);
     try {
-      const next = await updateCloudComputeConfig({
-        enabled: enable,
-        provider_kind: providerKind,
-        base_url: baseUrl.trim(),
-        ...(tokenDraft.trim() ? { token: tokenDraft.trim() } : {}),
-        fallback_to_local: true,
-      });
+      const next = await updateCloudComputeConfig(
+        enable
+          ? {
+              enabled: true,
+              provider_kind: providerKind,
+              base_url: baseUrl.trim(),
+              ...(tokenDraft.trim() ? { token: tokenDraft.trim() } : {}),
+              fallback_to_local: true,
+            }
+          : { enabled: false },
+      );
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+      formDirtyRef.current = false;
       setStatus(next);
+      setProviderKind(next.provider_kind);
+      setBaseUrl(next.base_url);
       setTokenDraft("");
       onCloudChanged?.();
       onNotice?.(
@@ -113,26 +145,36 @@ export function CloudGpuCard({
           : "已关闭云端算力，保持 100% 本机离线推理",
       );
     } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "保存云算力配置失败");
     } finally {
-      setBusy(null);
+      if (mountedRef.current && actionSeqRef.current === actionSeq) setActionBusy(null);
     }
   };
 
   const handleTest = async () => {
-    setBusy("test");
+    const actionSeq = ++actionSeqRef.current;
+    const trimmedDraft = baseUrl.trim();
+    const savedBase = (status?.base_url ?? "").trim().replace(/\/+$/, "");
+    const testingSavedEndpoint = !trimmedDraft || trimmedDraft.replace(/\/+$/, "") === savedBase;
+    setActionBusy("test");
     setError(null);
     setTestResult(null);
     try {
       const result = await testCloudComputeConnection({
-        base_url: baseUrl.trim() || undefined,
+        base_url: trimmedDraft || undefined,
         token: tokenDraft.trim() || undefined,
       });
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setTestResult(result);
+      if (result.ok && status?.enabled && testingSavedEndpoint) {
+        onCloudChanged?.();
+      }
     } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "云算力连通性测试失败");
     } finally {
-      setBusy(null);
+      if (mountedRef.current && actionSeqRef.current === actionSeq) setActionBusy(null);
     }
   };
 
@@ -151,8 +193,8 @@ export function CloudGpuCard({
         <span id="ai-cloud-gpu-title" className="ai-section-title">
           {status?.enabled ? <Cloud size={13} aria-hidden="true" /> : <CloudOff size={13} aria-hidden="true" />}{" "}
           {sharedWithPersonal
-            ? "高级云节点选项（Google Cloud Run / GCE SSH 隧道 · 与上方共享配置）"
-            : "可选：自带云算力（Google Cloud GPU / 私有节点）"}
+            ? "私有云节点（Cloud Run / SSH 隧道）"
+            : "自带云算力（Google Cloud GPU / 私有节点）"}
         </span>
         <button
           type="button"
@@ -160,23 +202,23 @@ export function CloudGpuCard({
           onClick={() => setExpanded((prev) => !prev)}
           aria-expanded={expanded}
         >
-          {expanded ? "收起配置" : status?.enabled ? "已连接 · 编辑" : "默认关闭（纯本地） · 配置"}
+          {expanded ? "收起" : status?.enabled ? "已连接 · 编辑" : "纯本地 · 配置"}
         </button>
       </div>
 
       {!expanded && (
         <p className="ai-personal-message">
           {status?.enabled
-            ? `当前已接入云节点 (${status.base_url})${sharedWithPersonal ? "，与上方个人 Colab 卡片实时同步" : ""}；异常时无缝回退本机 GPU，随时可关闭切回纯本地。`
+            ? `当前已接入云节点 (${status.base_url})${sharedWithPersonal ? "，与上方 Colab 节点同步" : ""}；异常时自动回退本机显卡。`
             : sharedWithPersonal
-              ? "与上方 Google AI Ultra Colab 节点共用同一份云端配置（cloud_compute_config.json）；如改用 Cloud Run L4 或 SSH 隧道可展开切换。"
-              : "本机 GPU（如 RTX 2080 8GB）在严格串行模式下即可独立完成全部 AI 精修，无需任何云端服务器。如需接入自己的 Google Cloud L4 / GCE GPU，可展开配置。"}
+              ? "与上方 Colab 节点共用云端配置，如需切换为 Cloud Run L4 或 SSH 隧道可展开配置。"
+              : "本机显卡在严格串行模式下即可独立完成全部 AI 精修；如需接入自有 Google Cloud L4 / GCE GPU 可展开配置。"}
         </p>
       )}
 
       {expanded && (
         <div className="ai-model-row ai-personal-model">
-          <div className="ai-tier-pills" role="group" aria-label="云 GPU 节点类型">
+          <div className="ai-tier-pills ai-pills-3" role="group" aria-label="云 GPU 节点类型">
             {PROVIDER_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
@@ -184,7 +226,10 @@ export function CloudGpuCard({
                 className={`ai-tier-pill ${providerKind === opt.value ? "selected" : ""}`}
                 aria-pressed={providerKind === opt.value}
                 disabled={busy !== null}
-                onClick={() => setProviderKind(opt.value)}
+                onClick={() => {
+                  formDirtyRef.current = true;
+                  setProviderKind(opt.value);
+                }}
               >
                 <span className="ai-tier-pill-code">{opt.code}</span>
                 <span className="ai-tier-pill-name">{opt.label}</span>
@@ -199,7 +244,10 @@ export function CloudGpuCard({
               placeholder={activeProvider.placeholder}
               value={baseUrl}
               disabled={busy !== null}
-              onChange={(event) => setBaseUrl(event.currentTarget.value)}
+              onChange={(event) => {
+                formDirtyRef.current = true;
+                setBaseUrl(event.currentTarget.value);
+              }}
             />
           </div>
 

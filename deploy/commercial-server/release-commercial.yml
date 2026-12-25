@@ -1,0 +1,215 @@
+# Standalone Commercial Private Repository Release Workflow
+# Auto-copied to `.github/workflows/release.yml` by `scripts/export_commercial_repo.py`.
+# Builds ONLY commercial deliverables (zero personal edition artifacts):
+#   1. Commercial Compliance Gate
+#   2. Commercial Thin Desktop Clients (Studio LAN 5090 + Cloud SaaS × Windows/macOS)
+#   3. Commercial Closed-Source Server Docker Image check (RTX 5090 CUDA 12.8+)
+
+name: Release Commercial Edition Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      cloud_api_url:
+        description: "Locked HTTPS API URL baked into Commercial Cloud packages (defaults to vars.COMMERCIAL_CLOUD_API_URL)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  commercial-compliance-gate:
+    name: Commercial Compliance Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout commercial repository
+        uses: actions/checkout@v4
+
+      - name: Install uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install system imaging libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+
+      - name: Sync backend & run compliance gate
+        working-directory: backend
+        run: |
+          uv python install 3.12
+          uv sync --dev
+          uv run python ../scripts/commercial_compliance_gate.py --json-out ../commercial-compliance-report.json
+
+      - name: Upload compliance audit receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: commercial-compliance-report
+          path: commercial-compliance-report.json
+          retention-days: 30
+
+  build-commercial-clients:
+    name: Commercial Client (${{ matrix.label }})
+    needs: [commercial-compliance-gate]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows · Studio LAN 5090
+            os: windows-latest
+            backend_mode: lan_server
+            flavor_tag: Commercial-LAN
+            artifact_name: commercial-lan-windows
+          - label: Windows · Cloud SaaS
+            os: windows-latest
+            backend_mode: cloud_saas
+            flavor_tag: Commercial-Cloud
+            artifact_name: commercial-cloud-windows
+          - label: macOS · Studio LAN 5090
+            os: macos-latest
+            backend_mode: lan_server
+            flavor_tag: Commercial-LAN
+            artifact_name: commercial-lan-macos
+          - label: macOS · Cloud SaaS
+            os: macos-latest
+            backend_mode: cloud_saas
+            flavor_tag: Commercial-Cloud
+            artifact_name: commercial-cloud-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout commercial repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install desktop dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Build Windows Commercial Package (${{ matrix.flavor_tag }})
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CLOUD_API_URL: ${{ inputs.cloud_api_url || vars.COMMERCIAL_CLOUD_API_URL || '' }}
+        run: |
+          $argsList = @("-Edition", "commercial", "-ThinClient", "-BackendMode", "${{ matrix.backend_mode }}")
+          if ("${{ matrix.backend_mode }}" -eq "cloud_saas" -and $env:CLOUD_API_URL) {
+            $argsList += @("-BackendUrl", $env:CLOUD_API_URL)
+          }
+          ./scripts/build_offline_installer.ps1 @argsList
+
+      - name: Build macOS Commercial DMG (${{ matrix.flavor_tag }})
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CLOUD_API_URL: ${{ inputs.cloud_api_url || vars.COMMERCIAL_CLOUD_API_URL || '' }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build_offline_installer_macos.sh
+          EXTRA_ARGS=()
+          if [ "${{ matrix.backend_mode }}" = "cloud_saas" ] && [ -n "${CLOUD_API_URL:-}" ]; then
+            EXTRA_ARGS+=(--backend-url "$CLOUD_API_URL")
+          fi
+          ./scripts/build_offline_installer_macos.sh \
+            --edition commercial \
+            --thin-client \
+            --backend-mode "${{ matrix.backend_mode }}" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Collect Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $OutDir = "release-commercial"
+          New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+          $BundleDir = "apps/desktop/src-tauri/target/release/bundle"
+          $Files = Get-ChildItem -Path $BundleDir -Recurse -File -Include *.msi, *.exe
+          if (-not $Files) { throw "No installers found under $BundleDir" }
+          foreach ($f in $Files) {
+            Copy-Item -Path $f.FullName -Destination (Join-Path $OutDir $f.Name) -Force
+          }
+
+      - name: Collect macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="release-commercial"
+          mkdir -p "$OUT_DIR"
+          find apps/desktop/src-tauri/target/release/bundle -type f -name '*.dmg' -exec cp {} "$OUT_DIR/" \;
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: release-commercial/*
+          retention-days: 14
+          if-no-files-found: error
+
+  publish-commercial-release:
+    name: Assemble SHA256SUMS & Publish Commercial Release
+    needs: [commercial-compliance-gate, build-commercial-clients]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: commercial-compliance-report
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: commercial-lan-windows
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: commercial-cloud-windows
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: commercial-lan-macos
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: commercial-cloud-macos
+          path: release-artifacts
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          shopt -s nullglob
+          FILES=(*.msi *.exe *.dmg)
+          sha256sum "${FILES[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Private Commercial Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
+          files: |
+            release-artifacts/*.msi
+            release-artifacts/*.exe
+            release-artifacts/*.dmg
+            release-artifacts/SHA256SUMS.txt
+            release-artifacts/commercial-compliance-report.json

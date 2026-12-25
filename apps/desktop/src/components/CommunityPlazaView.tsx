@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CloudOff,
   Download,
@@ -100,15 +100,31 @@ export function CommunityPlazaView({
   const [feedUrl, setFeedUrl] = useState("");
   const [feedName, setFeedName] = useState("");
   const [subscribing, setSubscribing] = useState(false);
-  const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
+  const [removingFeedId, setRemovingFeedId] = useState<string | null>(null);
+  const [trialBusyEntryId, setTrialBusyEntryId] = useState<string | null>(null);
+  const [installingEntryId, setInstallingEntryId] = useState<string | null>(null);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+  const catalogSeqRef = useRef(0);
+  const trialSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      catalogSeqRef.current += 1;
+      trialSeqRef.current += 1;
+    };
+  }, []);
 
   const loadCatalog = useCallback(async (refresh = false) => {
+    const seq = ++catalogSeqRef.current;
     setLoading(true);
     setError("");
     try {
       const data = await fetchCommunityCatalogV2(refresh);
+      if (!mountedRef.current || catalogSeqRef.current !== seq) return;
       setCatalog(data);
       if (refresh) {
         setStatus(
@@ -118,10 +134,13 @@ export function CommunityPlazaView({
         );
       }
     } catch {
+      if (!mountedRef.current || catalogSeqRef.current !== seq) return;
       setCatalog(buildOfflineCatalogFallback());
       setStatus("本地引擎或网络离线，已优雅降级展示官方离线精选预设。");
     } finally {
-      setLoading(false);
+      if (mountedRef.current && catalogSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -173,27 +192,38 @@ export function CommunityPlazaView({
   }
 
   async function handleToggleTrial(entry: CommunityFeedEntry) {
+    if (installingEntryId !== null) return;
     setError("");
     if (activeTrialId === entry.id) {
+      trialSeqRef.current += 1;
+      setTrialBusyEntryId(null);
       onCancelTrial();
       setStatus("已退出试看并完整还原原照片参数。");
       return;
     }
-    setBusyEntryId(entry.id);
+    const seq = ++trialSeqRef.current;
+    setTrialBusyEntryId(entry.id);
     try {
       const trialPreset = await resolveEntryForTrial(entry);
+      if (!mountedRef.current || trialSeqRef.current !== seq) return;
       onStartTrial(entry.id, trialPreset);
       setStatus(`正在免安装实时试看「${entry.name}」（退出试看不会污染当前配方）。`);
     } catch (problem) {
+      if (!mountedRef.current || trialSeqRef.current !== seq) return;
       setError(problem instanceof Error ? problem.message : "无法加载该预设进行试看。");
     } finally {
-      setBusyEntryId(null);
+      if (mountedRef.current && trialSeqRef.current === seq) {
+        setTrialBusyEntryId(null);
+      }
     }
   }
 
   async function handleInstall(entry: CommunityFeedEntry) {
+    if (installingEntryId !== null) return;
+    trialSeqRef.current += 1;
+    setTrialBusyEntryId(null);
     setError("");
-    setBusyEntryId(entry.id);
+    setInstallingEntryId(entry.id);
     try {
       let installed: PresetV2;
       if (entry.share_code || entry.preset_url) {
@@ -208,43 +238,53 @@ export function CommunityPlazaView({
       } else {
         throw new Error("该条目缺少有效的安装源。");
       }
+      if (!mountedRef.current) return;
       onInstalledPreset(installed);
       setStatus(`已安装开放预设「${installed.name}」并叠加到对应槽位，右侧滑块可直接微调。`);
     } catch (problem) {
+      if (!mountedRef.current) return;
       setError(problem instanceof Error ? problem.message : "安装社区预设失败。");
     } finally {
-      setBusyEntryId(null);
+      if (mountedRef.current) setInstallingEntryId(null);
     }
   }
 
   async function handleSubscribeFeed(event: React.FormEvent) {
     event.preventDefault();
     const url = feedUrl.trim();
-    if (!url) return;
+    if (!url || subscribing) return;
     setSubscribing(true);
     setError("");
     setStatus("");
     try {
       const res = await subscribeCommunityFeedV2(url, feedName.trim() || undefined);
+      if (!mountedRef.current) return;
       setFeedUrl("");
       setFeedName("");
       setStatus(`已订阅开放预设源「${res.feed.name}」（载入 ${res.entries_count} 套预设）。`);
       await loadCatalog(false);
     } catch (problem) {
+      if (!mountedRef.current) return;
       setError(problem instanceof Error ? problem.message : "订阅第三方 feed.json 失败。");
     } finally {
-      setSubscribing(false);
+      if (mountedRef.current) setSubscribing(false);
     }
   }
 
   async function handleRemoveFeed(feedId: string, name: string) {
+    if (removingFeedId || subscribing) return;
+    setRemovingFeedId(feedId);
     setError("");
     try {
       await unsubscribeCommunityFeedV2(feedId);
+      if (!mountedRef.current) return;
       setStatus(`已取消订阅「${name}」。`);
       await loadCatalog(false);
     } catch (problem) {
+      if (!mountedRef.current) return;
       setError(problem instanceof Error ? problem.message : "取消订阅失败。");
+    } finally {
+      if (mountedRef.current) setRemovingFeedId(null);
     }
   }
 
@@ -302,7 +342,9 @@ export function CommunityPlazaView({
       <div className="community-card-list" role="list">
         {visibleEntries.map((entry) => {
           const isTrial = activeTrialId === entry.id;
-          const isBusy = busyEntryId === entry.id;
+          const isTrialLoading = trialBusyEntryId === entry.id;
+          const isInstalling = installingEntryId === entry.id;
+          const anyInstalling = installingEntryId !== null;
           return (
             <article
               key={`${entry.feed_id || "feed"}-${entry.id}`}
@@ -345,19 +387,19 @@ export function CommunityPlazaView({
                 <button
                   type="button"
                   className={`btn btn-xs ${isTrial ? "btn-secondary" : "btn-glass"}`}
-                  disabled={isBusy}
+                  disabled={isTrialLoading || anyInstalling}
                   onClick={() => void handleToggleTrial(entry)}
                 >
                   {isTrial ? <EyeOff size={11} aria-hidden="true" /> : <Eye size={11} aria-hidden="true" />}
-                  {isTrial ? "退出试看" : "免安装试看"}
+                  {isTrial ? "退出试看" : isTrialLoading ? "加载中…" : "免安装试看"}
                 </button>
                 <button
                   type="button"
                   className="btn btn-primary btn-xs"
-                  disabled={isBusy}
+                  disabled={anyInstalling}
                   onClick={() => void handleInstall(entry)}
                 >
-                  <Download size={11} aria-hidden="true" /> {isBusy ? "处理中…" : "安装"}
+                  <Download size={11} aria-hidden="true" /> {isInstalling ? "处理中…" : "安装"}
                 </button>
               </div>
             </article>
@@ -423,6 +465,7 @@ export function CommunityPlazaView({
                       className="preset-v2-mini-btn"
                       title="取消订阅该源"
                       aria-label={`取消订阅 ${feed.name}`}
+                      disabled={Boolean(removingFeedId) || subscribing}
                       onClick={() => void handleRemoveFeed(feed.id, feed.name)}
                     >
                       <Trash2 size={11} />

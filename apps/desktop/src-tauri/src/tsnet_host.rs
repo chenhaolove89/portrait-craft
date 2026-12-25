@@ -197,10 +197,14 @@ struct SidecarProcess {
     control_addr: SocketAddr,
     control_secret: String,
     binary_path: PathBuf,
+    access_token: String,
+    backend_addr: SocketAddr,
+    upstream_admin_token: Option<String>,
 }
 
 #[derive(Default)]
 pub struct DesktopTsnetHostManager {
+    lifecycle: Mutex<()>,
     inner: Mutex<Option<SidecarProcess>>,
 }
 
@@ -483,15 +487,97 @@ fn sync_shared_token_to_tsnet_config(tsnet_config_path: &Path, shared_token: &st
     }
 }
 
-pub fn should_autostart_tsnet_from_disk(tsnet_config_path: &Path) -> bool {
+#[derive(Debug, Default)]
+struct PersistedTsnetConfig {
+    hostname: Option<String>,
+    control_url: Option<String>,
+    listen_port: Option<u16>,
+    auto_start: bool,
+}
+
+fn load_persisted_tsnet_config(tsnet_config_path: &Path) -> PersistedTsnetConfig {
     if !tsnet_config_path.is_file() {
-        return false;
+        return PersistedTsnetConfig::default();
     }
-    std::fs::read_to_string(tsnet_config_path)
+    let Some(val) = std::fs::read_to_string(tsnet_config_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("autoStart").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
+    else {
+        return PersistedTsnetConfig::default();
+    };
+    let hostname = val
+        .get("hostname")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let control_url = val
+        .get("controlUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let listen_port = val
+        .get("listenPort")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&p| p > 0);
+    let auto_start = val
+        .get("autoStart")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    PersistedTsnetConfig {
+        hostname,
+        control_url,
+        listen_port,
+        auto_start,
+    }
+}
+
+pub fn should_autostart_tsnet_from_disk(tsnet_config_path: &Path) -> bool {
+    load_persisted_tsnet_config(tsnet_config_path).auto_start
+}
+
+fn is_chunked_transfer_encoding(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    })
+}
+
+fn decode_chunked_body(bytes: &[u8]) -> Result<String, String> {
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(bytes.len());
+    loop {
+        let rest = &bytes[pos..];
+        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Err("tsnet 控制面 chunked 响应缺少块长度行结尾".to_string());
+        };
+        let size_line = std::str::from_utf8(&rest[..crlf])
+            .map_err(|_| "tsnet 控制面 chunked 长度行不是有效 UTF-8".to_string())?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16)
+            .map_err(|_| format!("无法解析 tsnet 控制面 chunked 块长度：{hex}"))?;
+        pos += crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let Some(chunk_end) = pos.checked_add(chunk_len) else {
+            return Err("tsnet 控制面 chunked 响应体被截断".to_string());
+        };
+        let Some(next_pos) = chunk_end.checked_add(2) else {
+            return Err("tsnet 控制面 chunked 响应体被截断".to_string());
+        };
+        if next_pos > bytes.len() {
+            return Err("tsnet 控制面 chunked 响应体被截断".to_string());
+        }
+        out.extend_from_slice(&bytes[pos..chunk_end]);
+        if &bytes[chunk_end..next_pos] != b"\r\n" {
+            return Err("tsnet 控制面 chunked 块结尾格式损坏".to_string());
+        }
+        pos = next_pos;
+    }
+    String::from_utf8(out).map_err(|_| "tsnet 控制面解码后响应不是有效 UTF-8".to_string())
 }
 
 async fn local_control_request(
@@ -533,10 +619,12 @@ async fn local_control_request(
         .map_err(|_| "读取 tsnet 控制面响应超时".to_string())?
         .map_err(|e| format!("读取 tsnet 控制面响应失败：{e}"))?;
 
-    let text = String::from_utf8(raw).map_err(|_| "tsnet 控制面响应不是有效 UTF-8".to_string())?;
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("tsnet 控制面返回格式损坏".to_string());
     };
+    let head = std::str::from_utf8(&raw[..sep])
+        .map_err(|_| "tsnet 控制面响应头不是有效 UTF-8".to_string())?;
+    let body_bytes = &raw[sep + 4..];
     let status_line = head.lines().next().unwrap_or("");
     let code = status_line
         .split_whitespace()
@@ -544,11 +632,19 @@ async fn local_control_request(
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| format!("无法解析 tsnet 控制面状态行：{status_line}"))?;
 
-    Ok((code, body.to_string()))
+    let decoded_body = if is_chunked_transfer_encoding(head) {
+        decode_chunked_body(body_bytes)?
+    } else {
+        String::from_utf8(body_bytes.to_vec())
+            .map_err(|_| "tsnet 控制面响应体不是有效 UTF-8".to_string())?
+    };
+
+    Ok((code, decoded_body))
 }
 
 fn build_unified_pairing(
     token: &str,
+    backend_port: u16,
     lan_urls: &[String],
     tsnet_status: Option<&SidecarHostStatus>,
     sys_ts: &SystemTailscaleInfo,
@@ -577,7 +673,7 @@ fn build_unified_pairing(
                     .unwrap_or_else(|| "portrait-craft-pc".to_string()),
                 dns_name: sys_ts.dns_name.clone(),
                 ips: sys_ts.ips.clone(),
-                port: DEFAULT_TSNET_LISTEN_PORT,
+                port: backend_port,
                 control_url: None,
                 embedded_tsnet: false,
             })
@@ -593,7 +689,7 @@ fn build_unified_pairing(
                 .unwrap_or_else(|| "portrait-craft-pc".to_string()),
             dns_name: sys_ts.dns_name.clone(),
             ips: sys_ts.ips.clone(),
-            port: DEFAULT_TSNET_LISTEN_PORT,
+            port: backend_port,
             control_url: None,
             embedded_tsnet: false,
         })
@@ -646,11 +742,22 @@ impl DesktopTsnetHostManager {
         state_dir: &Path,
         tsnet_config_path: &Path,
         backend_addr: SocketAddr,
+        shared_token: &str,
+        upstream_admin_token: Option<&str>,
     ) -> Result<(SocketAddr, String), String> {
         let mut guard = self.inner.lock().await;
         if let Some(proc_ref) = guard.as_mut() {
-            if proc_ref.child.try_wait().ok().flatten().is_none() {
+            let still_alive = proc_ref.child.try_wait().ok().flatten().is_none();
+            if still_alive
+                && proc_ref.access_token == shared_token
+                && proc_ref.backend_addr == backend_addr
+                && proc_ref.upstream_admin_token.as_deref() == upstream_admin_token
+            {
                 return Ok((proc_ref.control_addr, proc_ref.control_secret.clone()));
+            }
+            if still_alive {
+                let _ = proc_ref.child.kill();
+                let _ = proc_ref.child.wait();
             }
             *guard = None;
         }
@@ -670,6 +777,11 @@ impl DesktopTsnetHostManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(tok) = upstream_admin_token {
+            cmd.env("PORTRAIT_CRAFT_UPSTREAM_ADMIN_TOKEN", tok);
+        } else {
+            cmd.env_remove("PORTRAIT_CRAFT_UPSTREAM_ADMIN_TOKEN");
+        }
         #[cfg(target_os = "windows")]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
@@ -679,13 +791,17 @@ impl DesktopTsnetHostManager {
             .spawn()
             .map_err(|e| format!("启动 portrait-craft-tsnet 侧车失败：{e}"))?;
         let stdin_keepalive = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "无法读取 portrait-craft-tsnet 侧车输出管道".to_string())?;
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("无法读取 portrait-craft-tsnet 侧车输出管道".to_string());
+            }
+        };
 
         // Read single handshake JSON line off blocking pool with timeout.
-        let handshake_line = tokio::time::timeout(
+        let handshake_line = match tokio::time::timeout(
             Duration::from_secs(8),
             tokio::task::spawn_blocking(move || {
                 let mut reader = BufReader::new(stdout);
@@ -697,28 +813,50 @@ impl DesktopTsnetHostManager {
             }),
         )
         .await
-        .map_err(|_| {
-            let _ = child.kill();
-            "等待 portrait-craft-tsnet 侧车初始化超时（8秒）".to_string()
-        })?
-        .map_err(|e| format!("侧车握手任务异常：{e}"))??;
+        {
+            Ok(Ok(Ok(line))) => line,
+            Ok(Ok(Err(err))) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+            Ok(Err(err)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("侧车握手任务异常：{err}"));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("等待 portrait-craft-tsnet 侧车初始化超时（8秒）".to_string());
+            }
+        };
 
-        let handshake: SidecarHandshake = serde_json::from_str(handshake_line.trim()).map_err(|e| {
-            let _ = child.kill();
-            format!("解析 tsnet 侧车握手 JSON 失败：{e}")
-        })?;
+        let handshake: SidecarHandshake = match serde_json::from_str(handshake_line.trim()) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("解析 tsnet 侧车握手 JSON 失败：{e}"));
+            }
+        };
 
         let host_port = handshake
             .control_url
             .trim()
             .trim_start_matches("http://")
             .trim_end_matches('/');
-        let control_addr: SocketAddr = host_port.parse().map_err(|e| {
-            let _ = child.kill();
-            format!("tsnet 侧车返回了非法控制面地址 ({host_port})：{e}")
-        })?;
+        let control_addr: SocketAddr = match host_port.parse() {
+            Ok(addr) => addr,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("tsnet 侧车返回了非法控制面地址 ({host_port})：{e}"));
+            }
+        };
         if !control_addr.ip().is_loopback() {
             let _ = child.kill();
+            let _ = child.wait();
             return Err("tsnet 侧车控制面必须绑定 127.0.0.1 回环地址".to_string());
         }
 
@@ -728,12 +866,15 @@ impl DesktopTsnetHostManager {
             control_addr,
             control_secret: secret.clone(),
             binary_path: binary_path.to_path_buf(),
+            access_token: shared_token.to_string(),
+            backend_addr,
+            upstream_admin_token: upstream_admin_token.map(ToOwned::to_owned),
         });
 
         Ok((control_addr, secret))
     }
 
-    pub async fn status(
+    async fn read_status_locked(
         &self,
         resource_dir: Option<&Path>,
         triple: &str,
@@ -744,6 +885,7 @@ impl DesktopTsnetHostManager {
     ) -> Result<DesktopTsnetHostStatus, String> {
         let p2p_cfg = load_or_create_config(p2p_config_path)?;
         let (shared_token, using_env_token) = effective_token_for(&p2p_cfg);
+        let upstream_admin_token = crate::p2p_host::get_managed_session_token();
         let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");
         sync_shared_token_to_tsnet_config(&tsnet_cfg_path, &shared_token);
 
@@ -754,13 +896,22 @@ impl DesktopTsnetHostManager {
         let active_ctrl = {
             let mut guard = self.inner.lock().await;
             if let Some(proc_ref) = guard.as_mut() {
-                if proc_ref.child.try_wait().ok().flatten().is_none() {
+                let still_alive = proc_ref.child.try_wait().ok().flatten().is_none();
+                if still_alive
+                    && proc_ref.access_token == shared_token
+                    && proc_ref.backend_addr == backend_addr
+                    && proc_ref.upstream_admin_token == upstream_admin_token
+                {
                     Some((
                         proc_ref.control_addr,
                         proc_ref.control_secret.clone(),
                         proc_ref.binary_path.clone(),
                     ))
                 } else {
+                    if still_alive {
+                        let _ = proc_ref.child.kill();
+                        let _ = proc_ref.child.wait();
+                    }
                     *guard = None;
                     None
                 }
@@ -781,6 +932,7 @@ impl DesktopTsnetHostManager {
                         .unwrap_or(&shared_token);
                     let (unified_code, unified_qr) = build_unified_pairing(
                         effective_tok,
+                        backend_addr.port(),
                         &lan_urls,
                         Some(&sidecar),
                         &sys_ts,
@@ -816,9 +968,15 @@ impl DesktopTsnetHostManager {
             }
         }
 
-        let auto_start = should_autostart_tsnet_from_disk(&tsnet_cfg_path);
-        let (unified_code, unified_qr) =
-            build_unified_pairing(&shared_token, &lan_urls, None, &sys_ts, iroh_status);
+        let persisted = load_persisted_tsnet_config(&tsnet_cfg_path);
+        let (unified_code, unified_qr) = build_unified_pairing(
+            &shared_token,
+            backend_addr.port(),
+            &lan_urls,
+            None,
+            &sys_ts,
+            iroh_status,
+        );
 
         Ok(DesktopTsnetHostStatus {
             sidecar_available: binary_opt.is_some(),
@@ -827,16 +985,18 @@ impl DesktopTsnetHostManager {
             backend_state: "Stopped".to_string(),
             needs_login: false,
             auth_url: None,
-            hostname: current_hostname()
-                .map(|h| format!("portrait-{}", h.to_ascii_lowercase()))
-                .unwrap_or_else(|| "portrait-craft-pc".to_string()),
+            hostname: persisted.hostname.unwrap_or_else(|| {
+                current_hostname()
+                    .map(|h| format!("portrait-{}", h.to_ascii_lowercase()))
+                    .unwrap_or_else(|| "portrait-craft-pc".to_string())
+            }),
             dns_name: None,
             tailscale_ips: Vec::new(),
-            listen_port: DEFAULT_TSNET_LISTEN_PORT,
-            control_url: None,
+            listen_port: persisted.listen_port.unwrap_or(DEFAULT_TSNET_LISTEN_PORT),
+            control_url: persisted.control_url,
             backend_addr: backend_addr.to_string(),
             backend_reachable: check_backend_reachable(backend_addr),
-            auto_start,
+            auto_start: persisted.auto_start,
             using_env_token,
             active_streams: 0,
             authenticated_requests: 0,
@@ -850,7 +1010,108 @@ impl DesktopTsnetHostManager {
         })
     }
 
-    pub async fn start(
+    async fn status_locked(
+        &self,
+        resource_dir: Option<&Path>,
+        triple: &str,
+        state_dir: &Path,
+        p2p_config_path: &Path,
+        backend_addr: SocketAddr,
+        iroh_status: Option<&DesktopP2pHostStatus>,
+    ) -> Result<DesktopTsnetHostStatus, String> {
+        let p2p_cfg = load_or_create_config(p2p_config_path)?;
+        let (shared_token, _) = effective_token_for(&p2p_cfg);
+        let upstream_admin_token = crate::p2p_host::get_managed_session_token();
+
+        let drifted_ctrl = {
+            let mut guard = self.inner.lock().await;
+            if let Some(proc_ref) = guard.as_mut() {
+                let still_alive = proc_ref.child.try_wait().ok().flatten().is_none();
+                let binding_matches = proc_ref.access_token == shared_token
+                    && proc_ref.backend_addr == backend_addr
+                    && proc_ref.upstream_admin_token == upstream_admin_token;
+                if still_alive && !binding_matches {
+                    Some((proc_ref.control_addr, proc_ref.control_secret.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((ctrl_addr, ctrl_secret)) = drifted_ctrl {
+            let was_running = local_control_request(
+                ctrl_addr,
+                &ctrl_secret,
+                "GET",
+                "/control/status",
+                None,
+            )
+            .await
+            .ok()
+            .and_then(|(code, body)| {
+                if code == 200 {
+                    serde_json::from_str::<SidecarHostStatus>(&body).ok()
+                } else {
+                    None
+                }
+            })
+            .map(|st| st.running)
+            .unwrap_or(false);
+
+            self.shutdown_locked().await;
+            if was_running && discover_tsnet_sidecar_binary(resource_dir, triple).is_some() {
+                if let Ok(rebound) = self
+                    .start_locked(
+                        resource_dir,
+                        triple,
+                        state_dir,
+                        p2p_config_path,
+                        backend_addr,
+                        None,
+                        iroh_status,
+                    )
+                    .await
+                {
+                    return Ok(rebound);
+                }
+            }
+        }
+
+        self.read_status_locked(
+            resource_dir,
+            triple,
+            state_dir,
+            p2p_config_path,
+            backend_addr,
+            iroh_status,
+        )
+        .await
+    }
+
+    pub async fn status(
+        &self,
+        resource_dir: Option<&Path>,
+        triple: &str,
+        state_dir: &Path,
+        p2p_config_path: &Path,
+        backend_addr: SocketAddr,
+        iroh_status: Option<&DesktopP2pHostStatus>,
+    ) -> Result<DesktopTsnetHostStatus, String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.status_locked(
+            resource_dir,
+            triple,
+            state_dir,
+            p2p_config_path,
+            backend_addr,
+            iroh_status,
+        )
+        .await
+    }
+
+    async fn start_locked(
         &self,
         resource_dir: Option<&Path>,
         triple: &str,
@@ -865,20 +1126,50 @@ impl DesktopTsnetHostManager {
         })?;
         let p2p_cfg = load_or_create_config(p2p_config_path)?;
         let (shared_token, _) = effective_token_for(&p2p_cfg);
+        let upstream_admin_token = crate::p2p_host::get_managed_session_token();
         let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");
         sync_shared_token_to_tsnet_config(&tsnet_cfg_path, &shared_token);
 
         let (ctrl_addr, ctrl_secret) = self
-            .ensure_sidecar_spawned(&binary_path, state_dir, &tsnet_cfg_path, backend_addr)
+            .ensure_sidecar_spawned(
+                &binary_path,
+                state_dir,
+                &tsnet_cfg_path,
+                backend_addr,
+                &shared_token,
+                upstream_admin_token.as_deref(),
+            )
             .await?;
 
-        let opts = options.unwrap_or_default();
+        let persisted = load_persisted_tsnet_config(&tsnet_cfg_path);
+        let listen_port = persisted.listen_port.unwrap_or(DEFAULT_TSNET_LISTEN_PORT);
+        let (hostname, control_url, auth_key, auto_start) = match options {
+            Some(opts) => (
+                opts.hostname
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or(persisted.hostname)
+                    .unwrap_or_default(),
+                opts.control_url
+                    .map(|s| s.trim().to_string())
+                    .or(persisted.control_url)
+                    .unwrap_or_default(),
+                opts.auth_key.unwrap_or_default(),
+                opts.auto_start,
+            ),
+            None => (
+                persisted.hostname.unwrap_or_default(),
+                persisted.control_url.unwrap_or_default(),
+                String::new(),
+                Some(persisted.auto_start),
+            ),
+        };
         let req_json = serde_json::json!({
-            "hostname": opts.hostname.unwrap_or_default(),
-            "controlUrl": opts.control_url.unwrap_or_default(),
-            "authKey": opts.auth_key.unwrap_or_default(),
-            "listenPort": DEFAULT_TSNET_LISTEN_PORT,
-            "autoStart": opts.auto_start,
+            "hostname": hostname,
+            "controlUrl": control_url,
+            "authKey": auth_key,
+            "listenPort": listen_port,
+            "autoStart": auto_start,
         })
         .to_string();
 
@@ -898,12 +1189,35 @@ impl DesktopTsnetHostManager {
             return Err(detail);
         }
 
-        self.status(
+        self.read_status_locked(
             resource_dir,
             triple,
             state_dir,
             p2p_config_path,
             backend_addr,
+            iroh_status,
+        )
+        .await
+    }
+
+    pub async fn start(
+        &self,
+        resource_dir: Option<&Path>,
+        triple: &str,
+        state_dir: &Path,
+        p2p_config_path: &Path,
+        backend_addr: SocketAddr,
+        options: Option<DesktopTsnetStartOptions>,
+        iroh_status: Option<&DesktopP2pHostStatus>,
+    ) -> Result<DesktopTsnetHostStatus, String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.start_locked(
+            resource_dir,
+            triple,
+            state_dir,
+            p2p_config_path,
+            backend_addr,
+            options,
             iroh_status,
         )
         .await
@@ -919,27 +1233,50 @@ impl DesktopTsnetHostManager {
         disable_auto_start: Option<bool>,
         iroh_status: Option<&DesktopP2pHostStatus>,
     ) -> Result<DesktopTsnetHostStatus, String> {
+        let _lifecycle = self.lifecycle.lock().await;
         let active_ctrl = {
             let guard = self.inner.lock().await;
             guard
                 .as_ref()
                 .map(|p| (p.control_addr, p.control_secret.clone()))
         };
+        let mut stopped_via_control = false;
         if let Some((ctrl_addr, ctrl_secret)) = active_ctrl {
             let body = serde_json::json!({
                 "disableAutoStart": disable_auto_start.unwrap_or(false),
             })
             .to_string();
-            let _ = local_control_request(
+            if let Ok((status_code, _)) = local_control_request(
                 ctrl_addr,
                 &ctrl_secret,
                 "POST",
                 "/control/stop",
                 Some(&body),
             )
-            .await;
+            .await
+            {
+                stopped_via_control = (200..300).contains(&status_code);
+            }
+            if !stopped_via_control {
+                self.shutdown_locked().await;
+            }
         }
-        self.status(
+        if disable_auto_start == Some(true) && !stopped_via_control {
+            let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");
+            if tsnet_cfg_path.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&tsnet_cfg_path) {
+                    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(obj) = parsed.as_object_mut() {
+                            obj.insert("autoStart".to_string(), serde_json::Value::Bool(false));
+                            if let Ok(serialized) = serde_json::to_string_pretty(&parsed) {
+                                let _ = std::fs::write(&tsnet_cfg_path, serialized);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.status_locked(
             resource_dir,
             triple,
             state_dir,
@@ -959,25 +1296,44 @@ impl DesktopTsnetHostManager {
         backend_addr: SocketAddr,
         iroh_status: Option<&DesktopP2pHostStatus>,
     ) -> Result<DesktopTsnetHostStatus, String> {
+        let _lifecycle = self.lifecycle.lock().await;
         let active_ctrl = {
-            let guard = self.inner.lock().await;
-            guard
-                .as_ref()
-                .map(|p| (p.control_addr, p.control_secret.clone()))
+            let mut guard = self.inner.lock().await;
+            if let Some(proc_ref) = guard.as_mut() {
+                if proc_ref.child.try_wait().ok().flatten().is_none() {
+                    Some((proc_ref.control_addr, proc_ref.control_secret.clone()))
+                } else {
+                    *guard = None;
+                    None
+                }
+            } else {
+                None
+            }
         };
+        let mut logged_out_via_control = false;
         if let Some((ctrl_addr, ctrl_secret)) = active_ctrl {
-            let _ = local_control_request(
+            if let Ok((status_code, _)) = local_control_request(
                 ctrl_addr,
                 &ctrl_secret,
                 "POST",
                 "/control/logout",
                 Some("{}"),
             )
-            .await;
-        } else {
-            let _ = std::fs::remove_dir_all(state_dir.join("tailscale-state"));
+            .await
+            {
+                logged_out_via_control = (200..300).contains(&status_code);
+            }
         }
-        self.status(
+        if !logged_out_via_control {
+            self.shutdown_locked().await;
+            let ts_state_dir = state_dir.join("tailscale-state");
+            if let Err(err) = std::fs::remove_dir_all(&ts_state_dir) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("清理本地 Tailscale 登录凭证失败：{err}"));
+                }
+            }
+        }
+        self.status_locked(
             resource_dir,
             triple,
             state_dir,
@@ -999,6 +1355,38 @@ impl DesktopTsnetHostManager {
         backend_addr: SocketAddr,
         p2p_manager: &p2p_host::DesktopP2pHostManager,
     ) -> Result<DesktopTsnetHostStatus, String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        // Observe live running state BEFORE rotating the on-disk token.
+        let active_ctrl = {
+            let mut guard = self.inner.lock().await;
+            if let Some(proc_ref) = guard.as_mut() {
+                if proc_ref.child.try_wait().ok().flatten().is_none() {
+                    Some((proc_ref.control_addr, proc_ref.control_secret.clone()))
+                } else {
+                    *guard = None;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let was_running_tsnet = if let Some((ctrl_addr, ctrl_secret)) = active_ctrl {
+            local_control_request(ctrl_addr, &ctrl_secret, "GET", "/control/status", None)
+                .await
+                .ok()
+                .and_then(|(code, body)| {
+                    if (200..300).contains(&code) {
+                        serde_json::from_str::<SidecarHostStatus>(&body).ok()
+                    } else {
+                        None
+                    }
+                })
+                .map(|st| st.running)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
         // Rotate iroh's persisted config & live host if running.
         let iroh_after = p2p_manager.rotate_token(p2p_config_path, backend_addr).await?;
         let mut p2p_cfg = load_or_create_config(p2p_config_path)?;
@@ -1010,25 +1398,10 @@ impl DesktopTsnetHostManager {
         let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");
         sync_shared_token_to_tsnet_config(&tsnet_cfg_path, &shared_token);
 
-        // If sidecar is already running, restart it cleanly so it picks up the synced token immediately.
-        let was_running_tsnet = {
-            let guard = self.inner.lock().await;
-            if let Some(p) = guard.as_ref() {
-                local_control_request(p.control_addr, &p.control_secret, "GET", "/control/status", None)
-                    .await
-                    .ok()
-                    .and_then(|(_, body)| serde_json::from_str::<SidecarHostStatus>(&body).ok())
-                    .map(|st| st.running)
-                    .unwrap_or(false)
-            } else {
-                false
-            }
-        };
-
-        self.shutdown().await;
+        self.shutdown_locked().await;
         if was_running_tsnet {
             return self
-                .start(
+                .start_locked(
                     resource_dir,
                     triple,
                     state_dir,
@@ -1040,7 +1413,7 @@ impl DesktopTsnetHostManager {
                 .await;
         }
 
-        self.status(
+        self.status_locked(
             resource_dir,
             triple,
             state_dir,
@@ -1051,7 +1424,7 @@ impl DesktopTsnetHostManager {
         .await
     }
 
-    pub async fn shutdown(&self) {
+    async fn shutdown_locked(&self) {
         let prev = {
             let mut guard = self.inner.lock().await;
             guard.take()
@@ -1069,6 +1442,11 @@ impl DesktopTsnetHostManager {
             let _ = proc_ref.child.kill();
             let _ = proc_ref.child.wait();
         }
+    }
+
+    pub async fn shutdown(&self) {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.shutdown_locked().await;
     }
 }
 
@@ -1164,10 +1542,20 @@ mod tests {
         let p2p_cfg = temp_dir.join("p2p.json");
         let tsnet_cfg = temp_dir.join("portrait-tsnet-host.json");
         let backend_addr: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let p2p_state = load_or_create_config(&p2p_cfg).expect("create test p2p config");
+        let (shared_token, _) = effective_token_for(&p2p_state);
+        sync_shared_token_to_tsnet_config(&tsnet_cfg, &shared_token);
 
         let mgr = DesktopTsnetHostManager::default();
         let (ctrl_addr, ctrl_secret) = mgr
-            .ensure_sidecar_spawned(&bin, &temp_dir, &tsnet_cfg, backend_addr)
+            .ensure_sidecar_spawned(
+                &bin,
+                &temp_dir,
+                &tsnet_cfg,
+                backend_addr,
+                &shared_token,
+                None,
+            )
             .await
             .expect("spawn real tsnet sidecar");
         assert!(ctrl_addr.ip().is_loopback());
@@ -1190,5 +1578,23 @@ mod tests {
 
         mgr.shutdown().await;
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn decodes_http_chunked_control_response_body() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked";
+        assert!(is_chunked_transfer_encoding(head));
+        let body = b"b\r\n{\"running\":\r\n5\r\ntrue}\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(body).unwrap(), "{\"running\":true}");
+
+        // Split 3-byte UTF-8 Chinese character ("影" = E5 BD B1) across two chunk boundaries.
+        let mut split_utf8 = Vec::new();
+        split_utf8.extend_from_slice(b"b\r\n{\"host\":\"\xE5\xBD\r\n");
+        split_utf8.extend_from_slice(b"3\r\n\xB1\"}\r\n0\r\n\r\n");
+        assert_eq!(decode_chunked_body(&split_utf8).unwrap(), "{\"host\":\"影\"}");
+
+        // Huge hex chunk length must fail cleanly without arithmetic overflow.
+        let overflow = b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n";
+        assert!(decode_chunked_body(overflow).is_err());
     }
 }

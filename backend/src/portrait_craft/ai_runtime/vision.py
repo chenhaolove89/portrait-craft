@@ -29,7 +29,7 @@ from portrait_craft.ai_runtime.heavy_perception import (
 )
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import ModelSpec
-from portrait_craft.ai_runtime.pool import LoadedSession
+from portrait_craft.ai_runtime.pool import LoadedSession, NonFiniteOutputError
 from portrait_craft.ai_runtime.tiled import (
     run_tiled_rgb_inference,
     select_adaptive_tile_size,
@@ -188,6 +188,11 @@ def _prepare_imagenet_nchw(
     return np.ascontiguousarray(norm.astype(dtype))
 
 
+def _ensure_finite_output(arr: NDArray[Any], *, label: str, model_id: str, provider: str) -> None:
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        raise NonFiniteOutputError(f"Non-finite {label} output from {model_id} ({provider})")
+
+
 def _softmax_logits(logits: NDArray[np.float32]) -> NDArray[np.float32]:
     shifted = logits - np.max(logits, axis=0, keepdims=True)
     exp = np.exp(np.clip(shifted, -30.0, 30.0))
@@ -208,6 +213,8 @@ def _build_face_parsing_maps(
         logits = logits[0]
     if logits.ndim != 3 or logits.shape[0] != 19:
         raise ValueError(f"Expected 19-class face-parsing logits, got shape {logits.shape}")
+    if not np.all(np.isfinite(logits)):
+        raise NonFiniteOutputError(f"Non-finite face_parsing logits from {model_id}")
 
     probs_small = _softmax_logits(logits)
     src_map = _BISENET_IDS if scheme == "celeba_bisenet" else _SEGFORMER_IDS
@@ -450,11 +457,16 @@ def _snap_supported_size(target: int, supported_sizes: Sequence[int]) -> int:
 
 def _edge_refine_matte(image: RGBImage, matte: FloatMap) -> FloatMap:
     """Edge-guided matte snapping that preserves hair strands while stripping outer shoulder halos."""
-    clipped = np.clip(matte.astype(np.float32), 0.0, 1.0)
+    safe_matte = matte.astype(np.float32, copy=False)
+    if not np.all(np.isfinite(safe_matte)):
+        safe_matte = np.nan_to_num(safe_matte, nan=0.0, posinf=1.0, neginf=0.0)
+    clipped = np.clip(safe_matte, 0.0, 1.0)
     if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
         guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
         r = max(2, min(16, round(min(image.shape[:2]) / 220)))
         refined = cv2.ximgproc.guidedFilter(guide, clipped, r, 5e-4)
+        if not np.all(np.isfinite(refined)):
+            refined = np.nan_to_num(refined, nan=0.0, posinf=1.0, neginf=0.0)
         # Blend edge-snapped matte and gently suppress faint outer background mist (< 0.08) that
         # causes bright halos around shoulders and arms when grading background vs subject.
         blended = 0.42 * clipped + 0.58 * np.clip(refined, 0.0, 1.0)
@@ -517,9 +529,11 @@ class HeavyAIVisionSuite:
                 cloud_id = f"cloud:{cloud_spec.model_id}"
                 cached_cloud = self.manager.map_cache.get(sha, "matte", cloud_id, variant)
                 if cached_cloud is not None and "matte" in cached_cloud:
-                    return cached_cloud["matte"].astype(np.float32), cloud_id
+                    cached_arr = cached_cloud["matte"].astype(np.float32)
+                    if cached_arr.shape == (h, w) and np.all(np.isfinite(cached_arr)):
+                        return cached_arr, cloud_id
                 cloud_out = self.cloud_bridge.predict_matte(image, commercial_only=comm_only)
-                if cloud_out is not None:
+                if cloud_out is not None and np.all(np.isfinite(cloud_out[0])):
                     refined = _edge_refine_matte(image, cloud_out[0])
                     self.manager.map_cache.put(sha, "matte", cloud_out[1], {"matte": refined}, variant)
                     return refined, cloud_out[1]
@@ -529,10 +543,13 @@ class HeavyAIVisionSuite:
             return None
 
         primary_id = candidates[0][0].id
-        # Older previews could cache edited pixels under the original image hash.
+        # Older previews could cache edited pixels under the original image hash; also discard any
+        # stale non-finite matte entries written by an older GPU FP16 run.
         cached = self.manager.map_cache.get(sha, "matte", primary_id, variant)
         if cached is not None and "matte" in cached:
-            return cached["matte"].astype(np.float32), primary_id
+            cached_arr = cached["matte"].astype(np.float32)
+            if cached_arr.shape == (h, w) and np.all(np.isfinite(cached_arr)):
+                return cached_arr, primary_id
 
         snap = self.manager.snapshot
 
@@ -564,10 +581,13 @@ class HeavyAIVisionSuite:
             raw = chosen if chosen is not None else np.asarray(outputs[-1], dtype=np.float32).squeeze()
             if raw.ndim == 3:
                 raw = raw[-1]
+            _ensure_finite_output(raw, label="matte", model_id=loaded.model_id, provider=loaded.provider)
             if float(raw.min()) < 0.0 or float(raw.max()) > 1.0:
                 raw = 1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
             resized = cv2.resize(np.clip(raw, 0.0, 1.0), (w, h), interpolation=cv2.INTER_LINEAR)
-            return _edge_refine_matte(image, resized)
+            refined = _edge_refine_matte(image, resized)
+            _ensure_finite_output(refined, label="matte", model_id=loaded.model_id, provider=loaded.provider)
+            return refined
 
         res = self.manager.pool.run_with_oom_guard(
             candidates,
@@ -598,9 +618,11 @@ class HeavyAIVisionSuite:
                 cloud_id = f"cloud:{cloud_spec.model_id}"
                 cached_cloud = self.manager.map_cache.get(sha, "depth", cloud_id, variant)
                 if cached_cloud is not None and "depth" in cached_cloud:
-                    return cached_cloud["depth"].astype(np.float32), cloud_id
+                    cached_arr = cached_cloud["depth"].astype(np.float32)
+                    if cached_arr.shape == (h, w) and np.all(np.isfinite(cached_arr)):
+                        return cached_arr, cloud_id
                 cloud_out = self.cloud_bridge.predict_depth(image, commercial_only=comm_only)
-                if cloud_out is not None:
+                if cloud_out is not None and np.all(np.isfinite(cloud_out[0])):
                     self.manager.map_cache.put(sha, "depth", cloud_out[1], {"depth": cloud_out[0]}, variant)
                     return cloud_out
 
@@ -611,7 +633,9 @@ class HeavyAIVisionSuite:
         primary_id = candidates[0][0].id
         cached = self.manager.map_cache.get(sha, "depth", primary_id, variant)
         if cached is not None and "depth" in cached:
-            return cached["depth"].astype(np.float32), primary_id
+            cached_arr = cached["depth"].astype(np.float32)
+            if cached_arr.shape == (h, w) and np.all(np.isfinite(cached_arr)):
+                return cached_arr, primary_id
 
         snap = self.manager.snapshot
 
@@ -656,7 +680,10 @@ class HeavyAIVisionSuite:
             raw = np.asarray(outputs[0], dtype=np.float32).squeeze()
             if raw.ndim == 3:
                 raw = raw[0]
-            raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
+            if not np.all(np.isfinite(raw)):
+                if loaded.provider != "CPUExecutionProvider" or float(np.mean(~np.isfinite(raw))) > 0.01:
+                    _ensure_finite_output(raw, label="depth", model_id=loaded.model_id, provider=loaded.provider)
+                raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
             if rotated_portrait:
                 raw = cv2.rotate(raw, cv2.ROTATE_90_COUNTERCLOCKWISE)
             if style == "da3_relative_depth" or bool(spec.preprocess.get("invert_depth", False)):
@@ -706,7 +733,7 @@ class HeavyAIVisionSuite:
         primary_id = candidates[0][0].id
         ch, cw = crop_rgb.shape[:2]
         cached = self.manager.map_cache.get(sha, "face_parsing", primary_id, f"{ch}x{cw}")
-        if cached is not None and "logits_small" in cached:
+        if cached is not None and "logits_small" in cached and np.all(np.isfinite(cached["logits_small"])):
             scheme = candidates[0][0].preprocess.get("label_scheme", "celeba_segformer")
             return _build_face_parsing_maps(
                 crop_rgb, cached["logits_small"], scheme=scheme, model_id=primary_id,
@@ -727,6 +754,7 @@ class HeavyAIVisionSuite:
             logits = np.asarray(outputs[0], dtype=np.float32).squeeze()
             if logits.ndim == 4:
                 logits = logits[0]
+            _ensure_finite_output(logits, label="face_parsing", model_id=loaded.model_id, provider=loaded.provider)
             return logits, spec
 
         res = self.manager.pool.run_with_oom_guard(
@@ -791,6 +819,7 @@ class HeavyAIVisionSuite:
                     pred_rgb = out_raw.transpose(1, 2, 0)
                 else:
                     arr = np.asarray(out_raw, dtype=np.float32)
+                    _ensure_finite_output(arr, label="inpaint", model_id=loaded.model_id, provider=loaded.provider)
                     if arr.max() <= 1.5:
                         arr = arr * 255.0
                     pred_rgb = np.rint(np.clip(arr.transpose(1, 2, 0), 0.0, 255.0)).astype(np.uint8)
@@ -806,6 +835,7 @@ class HeavyAIVisionSuite:
                     loaded.session.run(None, {inputs[0].name: img_t, inputs[1].name: msk_t})[0][0],
                     dtype=np.float32,
                 )
+                _ensure_finite_output(pred, label="inpaint", model_id=loaded.model_id, provider=loaded.provider)
                 if float(pred.max()) <= 1.5:
                     pred = pred * 255.0
                 pred_rgb = np.rint(np.clip(pred.transpose(1, 2, 0), 0.0, 255.0)).astype(np.uint8)
@@ -855,9 +885,11 @@ class HeavyAIVisionSuite:
                 cloud_id = f"cloud:{cloud_spec.model_id}"
                 cached_cloud = self.manager.map_cache.get(sha, "relight", cloud_id, variant)
                 if cached_cloud is not None and "normals" in cached_cloud:
-                    return cached_cloud["normals"].astype(np.float32), cloud_id
+                    cached_arr = cached_cloud["normals"].astype(np.float32)
+                    if cached_arr.shape[:2] == (h, w) and np.all(np.isfinite(cached_arr)):
+                        return cached_arr, cloud_id
                 cloud_out = self.cloud_bridge.predict_surface_normals(image, commercial_only=comm_only)
-                if cloud_out is not None:
+                if cloud_out is not None and np.all(np.isfinite(cloud_out[0])):
                     self.manager.map_cache.put(
                         sha, "relight", cloud_out[1], {"normals": cloud_out[0].astype(np.float16)}, variant
                     )
@@ -870,7 +902,9 @@ class HeavyAIVisionSuite:
         primary_id = candidates[0][0].id
         cached = self.manager.map_cache.get(sha, "relight", primary_id, variant)
         if cached is not None and "normals" in cached:
-            return cached["normals"].astype(np.float32), primary_id
+            cached_arr = cached["normals"].astype(np.float32)
+            if cached_arr.shape[:2] == (h, w) and np.all(np.isfinite(cached_arr)):
+                return cached_arr, primary_id
 
         snap = self.manager.snapshot
 
@@ -953,7 +987,10 @@ class HeavyAIVisionSuite:
                 raise ValueError(f"Unexpected normal map output shape: {arr.shape}")
             if arr.shape[0] == 3 and arr.shape[2] != 3:
                 arr = arr.transpose(1, 2, 0)
-            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+            if not np.all(np.isfinite(arr)):
+                if loaded.provider != "CPUExecutionProvider" or float(np.mean(~np.isfinite(arr))) > 0.01:
+                    _ensure_finite_output(arr, label="normals", model_id=loaded.model_id, provider=loaded.provider)
+                arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
             # Some normal models output [0, 1] encoded normals; remap if strictly non-negative
             if (
                 style != "metric3d_normal"
@@ -1156,7 +1193,7 @@ class HeavyAIVisionSuite:
         # Reuse input_sha/sha/variant computed above so cold and warm outputs stay lossless.
         primary_id = candidates[0][0].id
         cached = self.manager.map_cache.get(sha, "restore", primary_id, variant)
-        if cached is not None and "restored_rgb" in cached:
+        if cached is not None and "restored_rgb" in cached and np.all(np.isfinite(cached["restored_rgb"])):
             return cached["restored_rgb"], primary_id, self.manager.snapshot.active_profile.tile_size
 
         snap = self.manager.snapshot
@@ -1205,6 +1242,7 @@ class HeavyAIVisionSuite:
                     work = cv2.resize(patch_float, (fixed_hw[1], fixed_hw[0]), interpolation=cv2.INTER_LINEAR)
                 nchw = np.ascontiguousarray(work.transpose(2, 0, 1)[None, ...].astype(dtype))
                 out_raw = np.asarray(loaded.session.run(None, {input_meta.name: nchw})[0], dtype=np.float32)
+                _ensure_finite_output(out_raw, label="restore", model_id=loaded.model_id, provider=loaded.provider)
                 if out_raw.ndim == 4:
                     out_raw = out_raw[0]
                 pred = out_raw.transpose(1, 2, 0) if out_raw.shape[0] == 3 else out_raw
@@ -1313,6 +1351,7 @@ class HeavyAIVisionSuite:
                     (small.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...].astype(dtype)
                 )
                 sr_raw = np.asarray(loaded.session.run(None, {img_meta.name: tensor_sr})[0], dtype=np.float32)
+                _ensure_finite_output(sr_raw, label="face_restore", model_id=loaded.model_id, provider=loaded.provider)
                 if sr_raw.ndim == 4:
                     sr_raw = sr_raw[0]
                 sr_rgb = sr_raw.transpose(1, 2, 0) if sr_raw.shape[0] == 3 else sr_raw
@@ -1363,6 +1402,7 @@ class HeavyAIVisionSuite:
                     feeds[w_meta.name] = np.array(w_clamped, dtype=w_dtype)
 
             out_raw = np.asarray(loaded.session.run(None, feeds)[0], dtype=np.float32)
+            _ensure_finite_output(out_raw, label="face_restore", model_id=loaded.model_id, provider=loaded.provider)
             if out_raw.ndim == 4:
                 out_raw = out_raw[0]
             pred = out_raw.transpose(1, 2, 0) if out_raw.shape[0] == 3 else out_raw

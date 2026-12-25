@@ -1,5 +1,6 @@
 import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
+import { EngineStartupSplash } from "./components/EngineStartupSplash";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { PublicReviewApp } from "./PublicReviewApp";
 import { initializeNativeBackend } from "./services/client";
@@ -14,6 +15,7 @@ import "./styles/studio.css";
 import "./styles/workbench.css";
 import "./styles/culling.css";
 import "./styles/projectHub.css";
+import "./styles/startupSplash.css";
 
 const initialReducedTransparency = prefersReducedTransparency();
 applyGlassMaterialToDocument(
@@ -50,7 +52,9 @@ if (shareToken) {
   root.render(
     <StrictMode>
       <ErrorBoundary title="PortraitCraft 工作台遇到意外异常">
-        <Suspense fallback={null}><Workbench /></Suspense>
+        <Suspense fallback={<EngineStartupSplash stage="loading_ui" />}>
+          <Workbench />
+        </Suspense>
       </ErrorBoundary>
     </StrictMode>,
   );

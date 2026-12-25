@@ -49,7 +49,11 @@ export function CreateProjectDialog({
     const node = dialogRef.current;
     if (!node) return;
     if (open && !node.open) {
-      node.showModal?.();
+      try {
+        node.showModal?.();
+      } catch {
+        node.setAttribute("open", "true");
+      }
     } else if (!open && node.open) {
       node.close?.();
     }
@@ -128,10 +132,23 @@ export function CreateProjectDialog({
       ref={dialogRef}
       className="project-modal-dialog pc-glass-dialog"
       aria-labelledby="create-project-title"
-      {...({ closedby: "any" } as Record<string, unknown>)}
+      {...({ closedby: busy ? "none" : "any" } as Record<string, unknown>)}
+      onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) onClose();
+      }}
+      onClose={(event) => {
+        if (open && busy) {
+          const node = event.currentTarget;
+          try {
+            node.showModal?.();
+          } catch {
+            node.setAttribute("open", "true");
+          }
+          return;
+        }
+        if (open && !busy) onClose();
       }}
     >
       <form className="project-modal-shell" onSubmit={(e) => void handleSubmit(e)}>

@@ -17,6 +17,7 @@ import type { Framing, FreqSepSoloView, PresetConfig, WorkbenchRecipe } from "..
 
 export interface UseWorkbenchShortcutsParams {
   mode: WorkbenchMode;
+  editPoolEmptyGate?: boolean;
   syncScopeOpen: boolean;
   shortcutsOpen: boolean;
   setShortcutsOpen: Dispatch<SetStateAction<boolean>>;
@@ -56,6 +57,8 @@ export interface UseWorkbenchShortcutsParams {
   repairTool: RepairEditorState["tool"];
   setRepairEditor: Dispatch<SetStateAction<RepairEditorState>>;
   localToolActive: boolean;
+  localColorRangePicker?: boolean;
+  localBrushRefine?: boolean;
   setLocalEditorState: Dispatch<SetStateAction<LocalEditorState>>;
   wbEyedropperActive: boolean;
   setWbEyedropperActive: Dispatch<SetStateAction<boolean>>;
@@ -64,6 +67,7 @@ export interface UseWorkbenchShortcutsParams {
 
 export function useWorkbenchShortcuts({
   mode,
+  editPoolEmptyGate = false,
   syncScopeOpen,
   shortcutsOpen,
   setShortcutsOpen,
@@ -103,22 +107,42 @@ export function useWorkbenchShortcuts({
   repairTool,
   setRepairEditor,
   localToolActive,
+  localColorRangePicker = false,
+  localBrushRefine = false,
   setLocalEditorState,
   wbEyedropperActive,
   setWbEyedropperActive,
   setBrushFocusRequest,
 }: UseWorkbenchShortcutsParams) {
   useEffect(() => {
+    const isTextEntryTarget = (el: HTMLElement): boolean => {
+      if (el.isContentEditable) return true;
+      if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
+      if (el.tagName === "INPUT") {
+        const type = (el as HTMLInputElement).type?.toLowerCase() || "text";
+        return !["range", "checkbox", "radio", "button", "submit", "reset", "color"].includes(type);
+      }
+      return false;
+    };
+
+    const hasAnyOpenModal = (): boolean => {
+      if (syncScopeOpen || shortcutsOpen) return true;
+      if (typeof document === "undefined") return false;
+      return Boolean(document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]'));
+    };
+
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target;
       const inAssistant = target instanceof HTMLElement && !!target.closest("#workbench-assistant");
+      const modalOpen = hasAnyOpenModal();
       const key = event.key.toLowerCase();
+      const editGateBlocked = mode === "edit" && editPoolEmptyGate;
 
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !syncScopeOpen && !shortcutsOpen) {
-        if (target instanceof HTMLElement && (target.isContentEditable ||
-          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !modalOpen && !editGateBlocked) {
+        if (target instanceof HTMLElement && isTextEntryTarget(target)) return;
         if (inAssistant) return;
         if (key === "a" && !event.shiftKey && mode !== "delivery" && visiblePaths.length) {
+          if (target instanceof HTMLElement && target.tagName === "INPUT") return;
           event.preventDefault();
           setSelection({ paths: visiblePaths, anchor: previewSource || visiblePaths[0] });
           return;
@@ -161,12 +185,14 @@ export function useWorkbenchShortcuts({
       }
 
       if (inAssistant) return;
-      const ctx = extractShortcutContext(target, Boolean(syncScopeOpen || shortcutsOpen), mode);
+      const otherModalOpen = modalOpen && !shortcutsOpen;
+      const ctx = extractShortcutContext(target, modalOpen, mode);
       if (mode === "library") {
         const libAction = resolveLibraryKeyDown(event, ctx);
         if (!libAction) return;
         switch (libAction.type) {
           case "toggle_shortcuts_help":
+            if (otherModalOpen) return;
             event.preventDefault();
             setShortcutsOpen((open) => !open);
             break;
@@ -208,6 +234,7 @@ export function useWorkbenchShortcuts({
             if (nextPath && nextPath !== previewSource) {
               setSelection(null);
               setPreviewPath(nextPath);
+              discardPreview();
             }
             break;
           }
@@ -217,8 +244,10 @@ export function useWorkbenchShortcuts({
 
       const action = resolveEditorKeyDown(event, ctx);
       if (!action) return;
+      if (editGateBlocked && action.type !== "toggle_shortcuts_help") return;
       switch (action.type) {
         case "toggle_shortcuts_help":
+          if (otherModalOpen) return;
           event.preventDefault();
           setShortcutsOpen((open) => !open);
           break;
@@ -248,9 +277,9 @@ export function useWorkbenchShortcuts({
             setDraftFraming(null);
             setWbEyedropperActive(false);
             setDodgeBurnState((current) => ({ ...current, active: false }));
-            setFreqSepState((current) => ({ ...current, active: false }));
+            setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
             setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
             setLiquifyState((current) => ({ ...current, active: !current.active }));
           } else if (action.tool === "frequency_separation") {
             setCropMode(false);
@@ -259,7 +288,7 @@ export function useWorkbenchShortcuts({
             setLiquifyState((current) => ({ ...current, active: false }));
             setDodgeBurnState((current) => ({ ...current, active: false }));
             setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
             setFreqSepState((current) => ({
               ...current,
               active: !current.active,
@@ -271,9 +300,9 @@ export function useWorkbenchShortcuts({
             setDraftFraming(null);
             setLiquifyState((current) => ({ ...current, active: false }));
             setDodgeBurnState((current) => ({ ...current, active: false }));
-            setFreqSepState((current) => ({ ...current, active: false }));
+            setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
             setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
             setWbEyedropperActive((active) => !active);
           }
           break;
@@ -332,7 +361,7 @@ export function useWorkbenchShortcuts({
           } else if (wbEyedropperActive) {
             event.preventDefault();
             setWbEyedropperActive(false);
-          } else if (repairTool || localToolActive) {
+          } else if (repairTool || localToolActive || localColorRangePicker || localBrushRefine) {
             event.preventDefault();
             setRepairEditor((current) => ({ ...current, tool: null }));
             setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
@@ -391,11 +420,14 @@ export function useWorkbenchShortcuts({
     culling,
     discardPreview,
     dodgeBurnActive,
+    editPoolEmptyGate,
     enterCropMode,
     freqSepActive,
     freqSepSoloView,
     handleCull,
     liquifyActive,
+    localBrushRefine,
+    localColorRangePicker,
     localToolActive,
     mode,
     presets,

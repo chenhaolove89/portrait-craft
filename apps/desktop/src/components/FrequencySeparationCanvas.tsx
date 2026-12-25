@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
+import { brushDisplaySize, toFramedPointUnclamped, toSourcePoint } from "../services/framing";
 import {
   appendInterpolatedStrokePoint,
   compactStrokePressures,
@@ -100,8 +100,8 @@ function drawFreqSepStroke(
   ctx.globalCompositeOperation = "source-over";
   for (let i = 0; i < points.length; i += 1) {
     const nextIdx = Math.min(i + 1, points.length - 1);
-    const a = toFramedPoint(points[i], preview.source_size, framing);
-    const b = toFramedPoint(points[nextIdx], preview.source_size, framing);
+    const a = toFramedPointUnclamped(points[i], preview.source_size, framing);
+    const b = toFramedPointUnclamped(points[nextIdx], preview.source_size, framing);
     const p0 = hasPressure ? pressures[i] : 1;
     const p1 = hasPressure ? pressures[nextIdx] : 1;
     const ax = a[0] * width;
@@ -128,6 +128,17 @@ function drawFreqSepStroke(
   ctx.restore();
 }
 
+const MAX_FS_BACKING_EDGE = 2048;
+
+function capBackingSize(cssW: number, cssH: number, maxEdge: number): [number, number] {
+  const w = Math.max(1, Math.round(cssW));
+  const h = Math.max(1, Math.round(cssH));
+  const longest = Math.max(w, h);
+  if (longest <= maxEdge) return [w, h];
+  const scale = maxEdge / longest;
+  return [Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale))];
+}
+
 export function FrequencySeparationCanvas({
   preview,
   framing,
@@ -143,8 +154,10 @@ export function FrequencySeparationCanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draftRef = useRef<DraftStroke | null>(null);
   const draftPressuresRef = useRef<number[]>([]);
+  const activePointerIdRef = useRef<number | null>(null);
   const [draft, setDraft] = useState<DraftStroke | null>(null);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
+  const [canvasSize, setCanvasSize] = useState<[number, number]>([0, 0]);
 
   const effectiveActive = state.active && !suspended;
   const highLayer = isHighFreqTool(state.tool);
@@ -154,9 +167,28 @@ export function FrequencySeparationCanvas({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const syncSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const nw = Math.round(rect.width);
+      const nh = Math.round(rect.height);
+      if (nw > 0 && nh > 0) {
+        setCanvasSize((prev) => (prev[0] === nw && prev[1] === nh ? prev : [nw, nh]));
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width || canvas.width || 600));
-    const h = Math.max(1, Math.round(rect.height || canvas.height || 600));
+    const rawW = canvasSize[0] || rect.width || canvas.width || 600;
+    const rawH = canvasSize[1] || rect.height || canvas.height || 600;
+    const [w, h] = capBackingSize(rawW, rawH, MAX_FS_BACKING_EDGE);
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -191,10 +223,10 @@ export function FrequencySeparationCanvas({
         draft.stroke.pressures,
       );
     }
-  }, [draft, framing, highStrokes, lowStrokes, preview, state.showOverlay]);
+  }, [canvasSize, draft, framing, highStrokes, lowStrokes, preview, state.showOverlay]);
 
   function handlePointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
-    if (!effectiveActive || event.button !== 0 || !event.isPrimary) return;
+    if (!effectiveActive || event.button !== 0 || !event.isPrimary || draftRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     const normPt = pointerToNormalized(event);
@@ -230,6 +262,7 @@ export function FrequencySeparationCanvas({
       const next: DraftStroke = { kind: "high", stroke };
       draftRef.current = next;
       draftPressuresRef.current = pressures;
+      activePointerIdRef.current = event.pointerId;
       setDraft(next);
     } else {
       const stroke: FreqSepLowStroke = {
@@ -244,19 +277,25 @@ export function FrequencySeparationCanvas({
       const next: DraftStroke = { kind: "low", stroke };
       draftRef.current = next;
       draftPressuresRef.current = pressures;
+      activePointerIdRef.current = event.pointerId;
       setDraft(next);
     }
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const current = draftRef.current;
+    if (current && activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const normPt = pointerToNormalized(event);
     setCursor(normPt);
-    const current = draftRef.current;
     if (!current || !effectiveActive) return;
     event.preventDefault();
     const srcPt = toSourcePoint(normPt, preview.source_size, framing);
-    const dyn = resolvePointerDynamics(event, sensitivity);
+    const dyn = resolvePointerDynamics(event, sensitivity, draftPressuresRef.current.at(-1));
     const appended = appendInterpolatedStrokePoint(
       current.stroke.points,
       draftPressuresRef.current,
@@ -284,14 +323,20 @@ export function FrequencySeparationCanvas({
   function finishStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
     const current = draftRef.current;
     if (!current) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const savedPressures = draftPressuresRef.current;
     draftRef.current = null;
     draftPressuresRef.current = [];
+    activePointerIdRef.current = null;
     setDraft(null);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
     }
-    const dyn = resolvePointerDynamics(event, sensitivity);
+    const dyn = resolvePointerDynamics(event, sensitivity, savedPressures.at(-1));
     const appended = appendInterpolatedStrokePoint(
       current.stroke.points,
       savedPressures,
@@ -316,16 +361,41 @@ export function FrequencySeparationCanvas({
     }
   }
 
-  const canvasRect = canvasRef.current?.getBoundingClientRect();
-  const displayDiameter = canvasRect && canvasRect.width > 0
-    ? brushDisplaySize(state.radius * 2, preview.source_size, framing, [canvasRect.width, canvasRect.height])
+  useEffect(() => {
+    const onWindowBlur = () => {
+      if (!draftRef.current && activePointerIdRef.current === null) return;
+      draftRef.current = null;
+      draftPressuresRef.current = [];
+      activePointerIdRef.current = null;
+      setDraft(null);
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      draftRef.current = null;
+      draftPressuresRef.current = [];
+      activePointerIdRef.current = null;
+    };
+  }, []);
+
+  function cancelStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (!draftRef.current) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    draftRef.current = null;
+    draftPressuresRef.current = [];
+    activePointerIdRef.current = null;
+    setDraft(null);
+  }
+
+  const displayDiameter = canvasSize[0] > 0 && canvasSize[1] > 0
+    ? brushDisplaySize(state.radius * 2, preview.source_size, framing, canvasSize)
     : Math.max(16, state.radius * 420);
 
   const cloneSourceFramed = state.tool === "high_clone" && state.cloneSource
-    ? toFramedPoint(state.cloneSource, preview.source_size, framing)
+    ? toFramedPointUnclamped(state.cloneSource, preview.source_size, framing)
     : null;
   const lowSampleFramed = state.tool === "low_sample_paint" && state.lowSamplePoint
-    ? toFramedPoint(state.lowSamplePoint, preview.source_size, framing)
+    ? toFramedPointUnclamped(state.lowSamplePoint, preview.source_size, framing)
     : null;
 
   const cursorBadge = state.tool === "high_clone"
@@ -345,7 +415,8 @@ export function FrequencySeparationCanvas({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishStroke}
-        onPointerCancel={finishStroke}
+        onPointerCancel={cancelStroke}
+        onLostPointerCapture={cancelStroke}
         onPointerLeave={() => {
           if (!draftRef.current) setCursor(null);
         }}

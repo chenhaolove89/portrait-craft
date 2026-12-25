@@ -100,5 +100,9 @@ export function rememberReviewLink(reviewId: string, shareUrl: string | null): v
   const links = loadReviewLinks();
   if (shareUrl) links[reviewId] = shareUrl;
   else delete links[reviewId];
-  localStorage.setItem(LINKS_KEY, JSON.stringify(links));
+  try {
+    localStorage.setItem(LINKS_KEY, JSON.stringify(links));
+  } catch {
+    // Ignore storage quota or privacy-mode errors so the caller still renders the one-time share URL.
+  }
 }

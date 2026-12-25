@@ -140,7 +140,7 @@ SCOPE_STRENGTH_FIELDS: dict[PresetScope, tuple[str, ...]] = {
     "portrait.face_reshape": (
         "allow_face_reshape",
         "allow_liquify",
-        *FACE_GEOMETRY_FIELDS,
+        *(f for f in FACE_GEOMETRY_FIELDS if f != "double_chin_removal"),
     ),
     "portrait.body_reshape": (
         "allow_body_reshape",

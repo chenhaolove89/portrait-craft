@@ -251,7 +251,7 @@ def _resolve_project_default_recipe_and_stack(
         if v2_resolved is not None:
             v2_cfg, portrait_item, scene_item = v2_resolved
             recipe = ExportRecipe(
-                preset=defaults.legacy_preset or "natural_family",
+                preset="child_safe" if v2_cfg.child_safe else (defaults.legacy_preset or "natural_family"),
                 strength_overrides=v2_cfg.strengths.model_dump(mode="json"),
                 adjustments=v2_cfg.adjustments,
             ).model_dump(mode="json")
@@ -716,6 +716,10 @@ class ProjectStore:
                     record.output_dir = str(out_dir)
                 else:
                     record.output_dir = ""
+                ws = self._load_workspace_unlocked(record)
+                ws.output_dir = record.output_dir
+                ws.updated_at = now
+                self._save_workspace_unlocked(ws)
             if request.default_presets is not None:
                 record.default_presets = request.default_presets
             if request.cover_image_path is not None:
@@ -785,10 +789,11 @@ class ProjectStore:
             self._save_workspace_unlocked(ws)
 
             record.input_dir = ws.input_dir or record.input_dir
-            if source_dirs:
+            if ws.import_scope == "folder" and ws.input_dir:
+                record.source_dirs = [ws.input_dir]
+            elif source_dirs:
                 record.source_dirs = _dedup_paths([*record.source_dirs, *source_dirs])
-            if ws.output_dir:
-                record.output_dir = ws.output_dir
+            record.output_dir = ws.output_dir
             record.stats = _compute_stats(ws.photos)
             if record.status == "draft" and record.stats.total_images > 0:
                 record.status = "culling"
@@ -1130,6 +1135,29 @@ class ProjectStore:
                 preserved_desktop = True
                 photo_entry = existing_photo
             else:
+                updated_history: dict[str, Any] | None = None
+                if existing_photo and isinstance(existing_photo.history, dict):
+                    raw_entries = existing_photo.history.get("entries")
+                    if isinstance(raw_entries, list) and raw_entries:
+                        entries_copy = list(raw_entries)
+                        new_entry: dict[str, Any] = {
+                            "id": f"mobile_sync_{len(entries_copy)}_{int(now.timestamp())}",
+                            "label": "手机同步更新",
+                            "created_at": now.isoformat(),
+                            "recipe": desktop_recipe,
+                            "virtual_copy_id": "master",
+                        }
+                        if preset_stack is not None:
+                            new_entry["preset_stack"] = preset_stack
+                        entries_copy.append(new_entry)
+                        updated_history = {
+                            **existing_photo.history,
+                            "entries": entries_copy,
+                            "index": len(entries_copy) - 1,
+                            "updated_at": now.isoformat(),
+                        }
+                    else:
+                        updated_history = existing_photo.history
                 photo_entry = ProjectWorkspacePhoto(
                     source_path=staged_str,
                     filename=(request.filename or staged.name).strip() or staged.name,
@@ -1141,17 +1169,20 @@ class ProjectStore:
                     culling=dict(request.culling) if request.culling else (
                         dict(existing_photo.culling) if existing_photo else {}
                     ),
-                    history=existing_photo.history if existing_photo else None,
+                    history=updated_history,
                     mobile_synced_at=now,
                     updated_at=now,
                 )
                 ws.photos[staged_str] = photo_entry
+                if ws.selected_path == staged_str:
+                    ws.active_recipe = desktop_recipe
 
             ws.source_dirs = _dedup_paths([*ws.source_dirs, staged_dir])
             if not ws.input_dir:
                 ws.input_dir = staged_dir
             if not ws.selected_path:
                 ws.selected_path = staged_str
+                ws.active_recipe = photo_entry.recipe
             if ws.imported_paths is not None and existing_photo is None:
                 ws.imported_paths.append(staged_str)
             ws.updated_at = now
@@ -1270,7 +1301,7 @@ class ProjectStore:
             version = ProjectVersion(
                 version_id=uuid4().hex[:16],
                 project_id=project_id,
-                version=(existing.versions[-1].version + 1) if existing else 1,
+                version=(existing.versions[-1].version + 1) if (existing and existing.versions) else 1,
                 project_name=project_name,
                 note=note,
                 created_at=now,

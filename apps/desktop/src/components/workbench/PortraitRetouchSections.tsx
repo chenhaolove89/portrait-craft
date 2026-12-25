@@ -5,11 +5,14 @@ import {
   BODY_RESHAPE_SPECS,
   BLUSH_SHADE_OPTIONS,
   CATCHLIGHT_STYLE_OPTIONS,
+  CHILD_SAFE_LOCKED_FIELD_SET,
   CHILD_SAFE_MAX_BY_FIELD,
+  CHILD_SAFE_MAX_OUTER_FLYAWAY,
   CLOTHING_RETOUCH_SPECS,
   CONTACT_LENS_SHADE_OPTIONS,
   FACE_RESHAPE_SPECS,
   FACIAL_DETAILS,
+  hasEffectiveFaceOverride,
   LIPSTICK_FINISH_OPTIONS,
   LIPSTICK_SHADE_OPTIONS,
   MAKEUP_STRENGTH_SPECS,
@@ -19,8 +22,14 @@ import {
   WRINKLE_MAKEUP_SPECS,
 } from "../../services/parameterRegistry";
 import type { PortraitField, PortraitRangeSpec } from "../../services/parameterRegistry";
-import { clearFaceStrengthField, clearFaceStrengths, setFaceStrength } from "../../services/recipes";
+import {
+  clearFaceStrengthField,
+  clearFaceStrengths,
+  DEFAULT_FACIAL_DETAIL_STRENGTHS,
+  setFaceStrength,
+} from "../../services/recipes";
 import { OpticalSlider } from "../OpticalSlider";
+import { CollapsibleDetails } from "./CollapsibleDetails";
 import type {
   BlushShade,
   CatchlightStyle,
@@ -211,7 +220,19 @@ export function PortraitRetouchSections({
     label: string,
   ) => {
     if (selectedFace !== null) {
-      onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+      const globalDefault =
+        field === "lipstick_shade"
+          ? (recipe.strength_overrides.lipstick_shade ?? "bean_paste")
+          : field === "lipstick_finish"
+            ? (recipe.strength_overrides.lipstick_finish ?? "satin")
+            : field === "blush_shade"
+              ? (recipe.strength_overrides.blush_shade ?? "peach")
+              : (recipe.strength_overrides.contact_lens_shade ?? "natural");
+      if (value === globalDefault) {
+        onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
+      } else {
+        onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+      }
     } else {
       onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
     }
@@ -219,7 +240,12 @@ export function PortraitRetouchSections({
 
   const updatePortrait = (field: PortraitField, value: number, label: string) => {
     if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
-      onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+      const globalVal = recipe.strength_overrides[field] ?? 0;
+      if (Math.abs(value - globalVal) <= 1e-6) {
+        onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
+      } else {
+        onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+      }
     } else {
       onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
     }
@@ -227,31 +253,46 @@ export function PortraitRetouchSections({
 
   const resetPortraitField = (field: PortraitField, label: string) => {
     if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
+      const currentFace = recipe.face_edits.find((item) => item.face_index === selectedFace);
+      if (!currentFace || currentFace.overrides[field] === undefined) return;
       onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
     } else {
       const def = presetDefaults.strength_overrides[field];
+      const cur = recipe.strength_overrides[field];
+      if (cur === def || (typeof cur === "number" && typeof def === "number" && Math.abs(cur - def) <= 1e-6)) {
+        return;
+      }
       onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: def } }, `恢复默认 ${label}`);
     }
   };
 
   const renderPortraitSpecs = (specs: ReadonlyArray<PortraitRangeSpec<PortraitField>>) =>
     specs.map(({ field, max, ...range }) => {
-      const childSafeCap = !geometryAvailable ? CHILD_SAFE_MAX_BY_FIELD[field] : undefined;
+      const lockedByChildSafe = !geometryAvailable && CHILD_SAFE_LOCKED_FIELD_SET.has(field);
+      const childSafeCap = !geometryAvailable && !lockedByChildSafe ? CHILD_SAFE_MAX_BY_FIELD[field] : undefined;
       const boundedMax = childSafeCap !== undefined ? Math.min(max, childSafeCap) : max;
       const cappedByChildSafe = childSafeCap !== undefined && childSafeCap < max;
       const disabled =
-        field === "body_skin_tone" ? bodyToneDisabled
-          : BODY_DEPENDENT_PORTRAIT_FIELDS.has(field) ? bodyUnavailable
-            : false;
-      const defaultVal = Math.min(boundedMax, portraitDefault(field));
-      const val = Math.min(boundedMax, portraitValue(field));
+        lockedByChildSafe
+          ? true
+          : field === "body_skin_tone" ? bodyToneDisabled
+            : BODY_DEPENDENT_PORTRAIT_FIELDS.has(field) ? bodyUnavailable
+              : false;
+      const defaultVal = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitDefault(field));
+      const val = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitValue(field));
       const displayScale = range.scale ?? 100;
       return (
         <OpticalSlider
           key={field}
           {...range}
           max={boundedMax}
-          capLabel={cappedByChildSafe ? `护童 ≤${Math.round(boundedMax * displayScale)}` : undefined}
+          capLabel={
+            lockedByChildSafe
+              ? "护童锁定"
+              : cappedByChildSafe
+                ? `护童 ≤${Math.round(boundedMax * displayScale)}`
+                : undefined
+          }
           defaultValue={defaultVal}
           value={val}
           disabled={disabled}
@@ -264,22 +305,84 @@ export function PortraitRetouchSections({
   const countModified = (specs: ReadonlyArray<{ field: PortraitField; step?: number }>) => {
     let modified = 0;
     for (const spec of specs) {
+      if (!geometryAvailable && CHILD_SAFE_LOCKED_FIELD_SET.has(spec.field)) continue;
+      const cap = !geometryAvailable ? CHILD_SAFE_MAX_BY_FIELD[spec.field] : undefined;
+      const rawVal = portraitValue(spec.field);
+      const rawDef = portraitDefault(spec.field);
+      const val = cap !== undefined ? Math.min(rawVal, cap) : rawVal;
+      const def = cap !== undefined ? Math.min(rawDef, cap) : rawDef;
       const tol = (spec.step ?? 0.01) * 0.45;
-      if (Math.abs(portraitValue(spec.field) - portraitDefault(spec.field)) > tol) {
+      if (Math.abs(val - def) > tol) {
         modified += 1;
       }
     }
     return modified;
   };
 
+  const defaultLipstickShade: LipstickShade =
+    (selectedFace !== null ? recipe.strength_overrides.lipstick_shade : presetDefaults.strength_overrides.lipstick_shade)
+    ?? "bean_paste";
+  const defaultLipstickFinish: LipstickFinish =
+    (selectedFace !== null ? recipe.strength_overrides.lipstick_finish : presetDefaults.strength_overrides.lipstick_finish)
+    ?? "satin";
+  const defaultBlushShade: BlushShade =
+    (selectedFace !== null ? recipe.strength_overrides.blush_shade : presetDefaults.strength_overrides.blush_shade)
+    ?? "peach";
+  const defaultContactLensShade: ContactLensShade =
+    (selectedFace !== null ? recipe.strength_overrides.contact_lens_shade : presetDefaults.strength_overrides.contact_lens_shade)
+    ?? "natural";
+
+  const facialDetailModCount =
+    FACIAL_DETAILS.reduce((acc, { field }) => {
+      const curMod = settings.facial_details[field];
+      const defMod = defaultSettings.facial_details[field];
+      const cap = !geometryAvailable && field === "outer_flyaway_removal" ? CHILD_SAFE_MAX_OUTER_FLYAWAY : 1;
+      const curStr = Math.min(curMod.strength, cap);
+      const defStr = Math.min(defMod.strength, cap);
+      const curActive = curMod.enabled && curStr > 0.0045;
+      const defActive = defMod.enabled && defStr > 0.0045;
+      const changed =
+        curActive !== defActive ||
+        (curActive && Math.abs(curStr - defStr) > 0.0045);
+      return acc + (changed ? 1 : 0);
+    }, 0) +
+    (settings.facial_details.catchlight.enabled &&
+    settings.facial_details.catchlight.strength > 0.0045 &&
+    (settings.facial_details.catchlight_style ?? "natural") !==
+      (defaultSettings.facial_details.catchlight_style ?? "natural")
+      ? 1
+      : 0);
+
+  const lipstickShadeActive = portraitValue("lipstick") > 1e-4 || portraitDefault("lipstick") > 1e-4;
+  const blushShadeActive = portraitValue("blush") > 1e-4 || portraitDefault("blush") > 1e-4;
+  const lensShadeActive =
+    geometryAvailable &&
+    (portraitValue("contact_lens_tint") > 1e-4 || portraitDefault("contact_lens_tint") > 1e-4);
+  const makeupShadeModCount =
+    (lipstickShadeActive && currentLipstickShade !== defaultLipstickShade ? 1 : 0) +
+    (lipstickShadeActive && currentLipstickFinish !== defaultLipstickFinish ? 1 : 0) +
+    (blushShadeActive && currentBlushShade !== defaultBlushShade ? 1 : 0) +
+    (lensShadeActive && currentContactLensShade !== defaultContactLensShade ? 1 : 0);
+
   const skinModCount =
     countModified(SKIN_WHITENING_SPECS) +
     (selectedFace === null ? countModified(SKIN_GLOBAL_TONE_SPECS) : 0);
-  const detailModCount = countModified(WRINKLE_MAKEUP_SPECS);
-  const makeupModCount = countModified(MAKEUP_STRENGTH_SPECS);
+  const detailModCount = countModified(WRINKLE_MAKEUP_SPECS) + facialDetailModCount;
+  const makeupModCount = countModified(MAKEUP_STRENGTH_SPECS) + makeupShadeModCount;
   const clothingModCount = countModified(CLOTHING_RETOUCH_SPECS);
-  const faceReshapeModCount = countModified(FACE_RESHAPE_SPECS);
-  const bodyReshapeModCount = countModified(BODY_RESHAPE_SPECS);
+  const faceReshapeModCount =
+    (geometryEnabled ? countModified(FACE_RESHAPE_SPECS) : 0) +
+    (geometryEnabled !== (geometryAvailable && Boolean(presetDefaults.strength_overrides.allow_face_reshape))
+      ? 1
+      : 0);
+  const bodyWarpSpecs = BODY_RESHAPE_SPECS.filter((spec) => spec.field !== "accessory_breast_removal");
+  const bodyCleanupSpecs = BODY_RESHAPE_SPECS.filter((spec) => spec.field === "accessory_breast_removal");
+  const bodyReshapeModCount =
+    (bodyGeometryEnabled ? countModified(bodyWarpSpecs) : 0) +
+    countModified(bodyCleanupSpecs) +
+    (bodyGeometryEnabled !== (geometryAvailable && Boolean(presetDefaults.strength_overrides.allow_body_reshape))
+      ? 1
+      : 0);
 
   const diagMap = useMemo(() => {
     const map = new Map<number, FaceDiagnostic>();
@@ -334,7 +437,8 @@ export function PortraitRetouchSections({
 
       {faceRegions.map((region) => {
         const diag = diagMap.get(region.face_index);
-        const hasOverride = recipe.face_edits.some((edit) => edit.face_index === region.face_index);
+        const faceEdit = recipe.face_edits.find((edit) => edit.face_index === region.face_index);
+        const hasOverride = Boolean(faceEdit && hasEffectiveFaceOverride(recipe, faceEdit));
         return (
           <button
             type="button"
@@ -359,14 +463,16 @@ export function PortraitRetouchSections({
       {/* ================= 大类：人像美化（分人 + 肤质 / 祛瑕 / 面部 / 美型） ================= */}
       <div className="inspector-category-pane" hidden={!showPortraitPane}>
         {/* 人脸识别与分人精修 */}
-        <details
+        <CollapsibleDetails
           className="edit-details panel-section face-switcher-card"
-          open={faceRegions.length > 0 || selectedFace !== null}
+          autoOpen={faceRegions.length > 0 || selectedFace !== null}
+          summary={
+            <>
+              <span className="summary-title-text">人像对象与智能识别</span>
+              <small className="tnum">{faceSummaryText}</small>
+            </>
+          }
         >
-          <summary>
-            <span className="summary-title-text">人像对象与智能识别</span>
-            <small className="tnum">{faceSummaryText}</small>
-          </summary>
 
           {renderFaceQuickBar()}
 
@@ -433,7 +539,7 @@ export function PortraitRetouchSections({
             </label>
           )}
 
-          {selectedFace !== null && currentFaceEdit && (
+          {selectedFace !== null && currentFaceEdit && hasEffectiveFaceOverride(recipe, currentFaceEdit) && (
             <div className="face-override-actions">
               <span className="person-hint">当前调节仅针对人物 {selectedFace + 1} 生效</span>
               <button
@@ -445,7 +551,7 @@ export function PortraitRetouchSections({
               </button>
             </div>
           )}
-        </details>
+        </CollapsibleDetails>
 
         {/* 人像美化 4 项清晰子分类标签 */}
         <div className="atelier-subtabs" role="tablist" aria-label="人像精修子分类">
@@ -504,25 +610,48 @@ export function PortraitRetouchSections({
             {renderPortraitSpecs(WRINKLE_MAKEUP_SPECS)}
             <div className="edit-subdivider">五官精修与眼神光开关</div>
             <div className="facial-detail-pack">
-              {FACIAL_DETAILS.map(({ field, label }) => (
-                <div className="facial-detail-control" key={field}>
-                  <label className="detail-toggle atelier-switch-row">
-                    <span>{label}</span>
-                    <input
-                      type="checkbox"
-                      checked={settings.facial_details[field].enabled}
-                      onChange={(event) => updateFacial(field, { enabled: event.target.checked })}
+              {FACIAL_DETAILS.map(({ field, label }) => {
+                const outerCap = !geometryAvailable && field === "outer_flyaway_removal" ? CHILD_SAFE_MAX_OUTER_FLYAWAY : 1;
+                const rawFallback =
+                  defaultSettings.facial_details[field].strength > 1e-4
+                    ? defaultSettings.facial_details[field].strength
+                    : DEFAULT_FACIAL_DETAIL_STRENGTHS[field];
+                const fallbackStrength = Math.min(outerCap, rawFallback);
+                const curStrength = Math.min(outerCap, settings.facial_details[field].strength);
+                return (
+                  <div className="facial-detail-control" key={field}>
+                    <label className="detail-toggle atelier-switch-row">
+                      <span>{label}</span>
+                      <input
+                        type="checkbox"
+                        checked={settings.facial_details[field].enabled}
+                        onChange={(event) => {
+                          const enabled = event.target.checked;
+                          const needsStrengthSeed =
+                            enabled && settings.facial_details[field].strength <= 1e-4;
+                          updateFacial(
+                            field,
+                            needsStrengthSeed
+                              ? { enabled: true, strength: fallbackStrength }
+                              : { enabled },
+                          );
+                        }}
+                      />
+                    </label>
+                    <OpticalSlider
+                      label={`${label}强度`}
+                      min={0}
+                      max={outerCap}
+                      capLabel={outerCap < 1 ? `护童 ≤${Math.round(outerCap * 100)}` : undefined}
+                      defaultValue={
+                        settings.facial_details[field].enabled
+                          ? fallbackStrength
+                          : curStrength
+                      }
+                      value={curStrength}
+                      disabled={!settings.facial_details[field].enabled}
+                      onChange={(value) => updateFacial(field, { strength: Math.min(outerCap, value) })}
                     />
-                  </label>
-                  <OpticalSlider
-                    label={`${label}强度`}
-                    min={0}
-                    max={1}
-                    defaultValue={defaultSettings.facial_details[field].strength}
-                    value={settings.facial_details[field].strength}
-                    disabled={!settings.facial_details[field].enabled}
-                    onChange={(value) => updateFacial(field, { strength: value })}
-                  />
                   {field === "catchlight" && settings.facial_details.catchlight.enabled && (
                     <div className="makeup-shade-row" role="group" aria-label="眼神光形态">
                       <span className="makeup-shade-label">眼神光形态</span>
@@ -542,7 +671,8 @@ export function PortraitRetouchSections({
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -616,6 +746,7 @@ export function PortraitRetouchSections({
                 </div>
               </div>
             )}
+            {renderPortraitSpecs(bodyCleanupSpecs)}
             <label className="geometry-toggle atelier-switch-row" title="常规预设可用，幼童柔护预设默认锁定。">
               <span>开启全身美型</span>
               <input
@@ -630,7 +761,7 @@ export function PortraitRetouchSections({
             </label>
             {bodyGeometryEnabled && (
               <div className="slider-stack">
-                {renderPortraitSpecs(BODY_RESHAPE_SPECS)}
+                {renderPortraitSpecs(bodyWarpSpecs)}
               </div>
             )}
           </div>
@@ -653,16 +784,30 @@ export function PortraitRetouchSections({
         <div className="slider-stack">
           {MAKEUP_STRENGTH_SPECS.map((spec) => {
             const historyLabel = spec.historyLabel ?? spec.label;
+            const lockedByChildSafe = !geometryAvailable && CHILD_SAFE_LOCKED_FIELD_SET.has(spec.field);
+            const childSafeCap = !geometryAvailable && !lockedByChildSafe ? CHILD_SAFE_MAX_BY_FIELD[spec.field] : undefined;
+            const boundedMax = childSafeCap !== undefined ? Math.min(spec.max, childSafeCap) : spec.max;
+            const cappedByChildSafe = childSafeCap !== undefined && childSafeCap < spec.max;
+            const defaultVal = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitDefault(spec.field));
+            const val = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitValue(spec.field));
             return (
               <Fragment key={spec.field}>
                 <OpticalSlider
                   label={spec.label}
                   hint={spec.hint}
                   min={spec.min}
-                  max={spec.max}
-                  defaultValue={portraitDefault(spec.field)}
-                  value={portraitValue(spec.field)}
-                  onChange={(val) => updatePortrait(spec.field, val, historyLabel)}
+                  max={boundedMax}
+                  capLabel={
+                    lockedByChildSafe
+                      ? "护童锁定"
+                      : cappedByChildSafe
+                        ? `护童 ≤${Math.round(boundedMax * 100)}`
+                        : undefined
+                  }
+                  defaultValue={defaultVal}
+                  value={val}
+                  disabled={lockedByChildSafe}
+                  onChange={(nextVal) => updatePortrait(spec.field, nextVal, historyLabel)}
                   onResetDefault={() => resetPortraitField(spec.field, historyLabel)}
                 />
                 {spec.field === "lipstick" && (
@@ -730,6 +875,7 @@ export function PortraitRetouchSections({
                         <button
                           key={opt.id}
                           type="button"
+                          disabled={lockedByChildSafe}
                           className={`makeup-shade-chip ${currentContactLensShade === opt.id ? "active" : ""}`}
                           aria-pressed={currentContactLensShade === opt.id}
                           onClick={() => updateShade("contact_lens_shade", opt.id, `美瞳 ${opt.label}`)}

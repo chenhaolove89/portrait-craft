@@ -3,8 +3,14 @@ import type { ReactNode } from "react";
 import { Check, Copy, RotateCcw, Sparkles, Undo2, Upload } from "lucide-react";
 import { resolveLocalBrushToolActive } from "../services/local";
 import type { LocalBrushSyncState } from "../services/local";
-import { isRecipeUnretouched } from "../services/presetStack";
-import { localizePresetName } from "../services/recipes";
+import {
+  isRecipeUnretouched,
+  isSceneDomainNeutral,
+  neutralizeUntouchedPortraitScopes,
+  resetScopesToNeutral,
+  SCENE_SCOPES,
+} from "../services/presetStack";
+import { createNeutralRecipe, localizePresetName } from "../services/recipes";
 import type { VirtualCopy } from "../services/virtualCopies";
 import type { EditHistoryEntry } from "../services/workspace";
 import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
@@ -22,6 +28,7 @@ import type { DarkroomColorScope } from "./workbench/DarkroomTonePanel";
 import { ExportSettings } from "./workbench/ExportSettings";
 import { AiAdjustmentPanel } from "./workbench/AiAdjustmentPanel";
 import { GenerativeStudioPanel } from "./workbench/GenerativeStudioPanel";
+import { allowExperimentalGenerativeUi } from "../services/edition";
 import {
   computeCategoryDirtyMap,
   INSPECTOR_CATEGORIES,
@@ -55,6 +62,19 @@ type PresetTierFilter = "all" | "flagship" | "studio" | "outdoor" | "film" | "na
 function getPresetTitle(preset?: PresetConfig | null, fallbackName?: string): string {
   if (!preset) return localizePresetName(fallbackName, fallbackName);
   return localizePresetName(preset.name, preset.display_name);
+}
+
+/** Ensures sibling AI tool panels never share identical React keys across tab/photo switches. */
+export function buildGenerativePanelKeys(
+  inputPath?: string,
+  cleanupId?: string | null,
+  virtualCopyId?: string,
+): { quick: string; cleanup: string } {
+  const scope = JSON.stringify([inputPath ?? null, cleanupId ?? null, virtualCopyId ?? null]);
+  return {
+    quick: `ai-quick:${scope}`,
+    cleanup: `cleanup:${scope}`,
+  };
 }
 
 const HUES: { key: Hue; label: string; color: string }[] = [
@@ -165,6 +185,8 @@ export interface EditWorkbenchProps {
   autoPilotBusy?: boolean;
   onRunAutoPilot?: () => void;
   cropMode?: boolean;
+  draftFraming?: Framing | null;
+  onDraftFramingChange?: (framing: Framing) => void;
   onToggleCropMode?: () => void;
   liquifyState?: LiquifyEditorState;
   onLiquifyState?: (patch: Partial<LiquifyEditorState>) => void;
@@ -245,6 +267,8 @@ export function EditWorkbench({
   autoPilotBusy = false,
   onRunAutoPilot,
   cropMode = false,
+  draftFraming = null,
+  onDraftFramingChange,
   onToggleCropMode,
   liquifyState = DEFAULT_LIQUIFY_STATE,
   onLiquifyState,
@@ -292,22 +316,62 @@ export function EditWorkbench({
 
   const selectCategory = (next: InspectorCategoryKey) => {
     setActiveCategory(next);
-    if (next !== "local" && manualRepair.state.tool) {
-      manualRepair.onState({ tool: null });
+    if (next !== "crop" && cropMode) {
+      onToggleCropMode?.();
+    }
+    if (next !== "color") {
+      if (wbEyedropperActive) {
+        onToggleWbEyedropper?.();
+      }
+      if (relightGizmoVisible) {
+        onToggleRelightGizmo?.(false);
+      }
+    }
+    if (next !== "local") {
+      if (manualRepair.state.tool) {
+        manualRepair.onState({ tool: null });
+      }
+      if (localEditorState.colorRangePicker || localEditorState.brushRefine) {
+        onLocalEditorState({ toolActive: false, brushRefine: false, colorRangePicker: false });
+      }
+      if (liquifyState.active) {
+        onLiquifyState?.({ active: false });
+      }
+      if (dodgeBurnState.active) {
+        onDodgeBurnState?.({ active: false });
+      }
+      if (freqSepState.active || freqSepState.soloView !== "composite") {
+        onFreqSepState?.({ active: false, soloView: "composite" });
+      }
     }
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0;
     }
   };
 
+  const relightControlRef = useRef({ relightGizmoVisible, onToggleRelightGizmo });
+  relightControlRef.current = { relightGizmoVisible, onToggleRelightGizmo };
+  const lastBrushFocusRequestRef = useRef(0);
+  const prevCropModeRef = useRef(false);
+
   useEffect(() => {
-    if (brushFocusRequest <= 0) return;
+    if (brushFocusRequest <= lastBrushFocusRequestRef.current) return;
+    lastBrushFocusRequestRef.current = brushFocusRequest;
     setActiveCategory("local");
+    if (relightControlRef.current.relightGizmoVisible) {
+      relightControlRef.current.onToggleRelightGizmo?.(false);
+    }
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [brushFocusRequest]);
 
   useEffect(() => {
-    if (cropMode) setActiveCategory("crop");
+    const enteringCrop = cropMode && !prevCropModeRef.current;
+    prevCropModeRef.current = cropMode;
+    if (!enteringCrop) return;
+    setActiveCategory("crop");
+    if (relightControlRef.current.relightGizmoVisible) {
+      relightControlRef.current.onToggleRelightGizmo?.(false);
+    }
   }, [cropMode]);
 
   const prevLocalSyncRef = useRef<LocalBrushSyncState>({
@@ -346,19 +410,30 @@ export function EditWorkbench({
   ]);
 
   const settings = recipe.adjustments;
-  const defaultSettings = presetDefaults.adjustments;
-  const color = settings[scope];
-  const defaultColor = defaultSettings[scope];
-  const band = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...color.hsl[hue] };
-  const defaultBand = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...defaultColor.hsl[hue] };
-
   const filteredPresets = useMemo(
     () => presets.filter((preset) => tierFilter === "all" || classifyPresetTier(preset).id === tierFilter),
     [presets, tierFilter],
   );
   const activePresetMeta = presets.find((preset) => preset.name === recipe.preset);
   const unretouched = useMemo(() => isRecipeUnretouched(recipe), [recipe]);
-  const activePresetTitle = unretouched ? "原图" : getPresetTitle(activePresetMeta, recipe.preset);
+  const effectivePresetDefaults = useMemo(() => {
+    if (unretouched) return createNeutralRecipe(recipe);
+    if (activeSlotSummary) return presetDefaults;
+    let base = neutralizeUntouchedPortraitScopes(presetDefaults, recipe);
+    if (isSceneDomainNeutral(recipe)) {
+      base = resetScopesToNeutral(base, SCENE_SCOPES);
+    }
+    return base;
+  }, [activeSlotSummary, presetDefaults, recipe, unretouched]);
+  const defaultSettings = effectivePresetDefaults.adjustments;
+  const color = settings[scope];
+  const defaultColor = defaultSettings[scope];
+  const band = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...color.hsl[hue] };
+  const defaultBand = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...defaultColor.hsl[hue] };
+
+  const isChildSafePreset = recipe.preset === "child_safe";
+  const activePresetTitle =
+    unretouched && !isChildSafePreset ? "原图" : getPresetTitle(activePresetMeta, recipe.preset);
   const canStepBack = canUndo ?? historyIndex > 0;
   const handleStepBack = () => {
     if (onUndo) {
@@ -370,20 +445,25 @@ export function EditWorkbench({
   const activeCategoryMeta = INSPECTOR_CATEGORIES.find((c) => c.key === activeCategory) ?? INSPECTOR_CATEGORIES[0];
 
   const categoryDirtyMap = useMemo(
-    () => computeCategoryDirtyMap(recipe, presetDefaults, { activeSlotSummary, showClothingMask }),
-    [activeSlotSummary, presetDefaults, recipe, showClothingMask],
+    () => computeCategoryDirtyMap(recipe, effectivePresetDefaults, { activeSlotSummary, showClothingMask }),
+    [activeSlotSummary, effectivePresetDefaults, recipe, showClothingMask],
   );
 
   const updateColor = (partial: Partial<ColorAdjustments>, label = "Color") =>
     onChange({ ...recipe, adjustments: { ...settings, [scope]: { ...color, ...partial } } }, label);
-  const updateFraming = (partial: Partial<Framing>, label = "Framing") =>
+  const updateFraming = (partial: Partial<Framing>, label = "Framing") => {
+    if (cropMode && onDraftFramingChange) {
+      onDraftFramingChange({ ...(draftFraming ?? settings.framing), ...partial });
+      return;
+    }
     onChange({ ...recipe, adjustments: { ...settings, framing: { ...settings.framing, ...partial } } }, label);
+  };
   const updateBand = (key: keyof typeof band, value: number) =>
     updateColor({ hsl: { ...color.hsl, [hue]: { ...band, [key]: value } } }, `HSL ${hue} ${key}`);
 
   const sharedBrushFramingProps = {
     recipe,
-    presetDefaults,
+    presetDefaults: effectivePresetDefaults,
     previewReady,
     faceCount: faceRegions.length,
     localEditorState,
@@ -391,6 +471,8 @@ export function EditWorkbench({
     onLocalSettings,
     manualRepair,
     cropMode,
+    draftFraming,
+    onDraftFramingChange,
     onToggleCropMode,
     liquifyState,
     onLiquifyState,
@@ -412,6 +494,7 @@ export function EditWorkbench({
     onChange,
     updateFraming,
     inputPath,
+    activeVirtualCopyId,
     outputDir,
     onNotice,
   };
@@ -443,7 +526,7 @@ export function EditWorkbench({
       <div className="preset-text-list" role="group" aria-label="内置人像预设">
         {filteredPresets.map((preset) => {
           const tier = classifyPresetTier(preset);
-          const isCurrent = !unretouched && recipe.preset === preset.name;
+          const isCurrent = (!unretouched || isChildSafePreset) && recipe.preset === preset.name;
           const title = getPresetTitle(preset);
           return (
             <div key={preset.name} className={`preset-list-row ${isCurrent ? "is-active" : ""}`}>
@@ -512,7 +595,7 @@ export function EditWorkbench({
               <button
                 type="button"
                 className="btn btn-glass btn-xs atelier-history-btn"
-                disabled={unretouched}
+                disabled={unretouched && !activeSlotSummary && !isChildSafePreset}
                 onClick={onReset}
                 title="取消全部修图效果，恢复原图"
                 aria-label="重置全部参数"
@@ -538,6 +621,7 @@ export function EditWorkbench({
 
           {virtualCopies && virtualCopies.length > 0 && onCreateVirtualCopy && onSelectVirtualCopy && (
             <VirtualCopiesStrip
+              inputPath={inputPath}
               virtualCopies={virtualCopies}
               activeVirtualCopyId={activeVirtualCopyId}
               onCreateVirtualCopy={onCreateVirtualCopy}
@@ -571,7 +655,7 @@ export function EditWorkbench({
                 : "none"
             }
             recipe={recipe}
-            presetDefaults={presetDefaults}
+            presetDefaults={effectivePresetDefaults}
             onSelectPreset={onSelectPreset}
             onChange={onChange}
             previewImage={previewImage}
@@ -653,7 +737,7 @@ export function EditWorkbench({
               <div hidden={colorSubTab !== "tone"}>
                 <DarkroomTonePanel
                   recipe={recipe}
-                  presetDefaults={presetDefaults}
+                  presetDefaults={effectivePresetDefaults}
                   scope={scope}
                   histogram={histogram}
                   previewReady={previewReady}
@@ -663,6 +747,10 @@ export function EditWorkbench({
                   onRunAutoPilot={onRunAutoPilot}
                   autoLensProfile={autoLensProfile}
                   inputPath={inputPath}
+                  activeVirtualCopyId={activeVirtualCopyId}
+                  cropMode={cropMode}
+                  draftFraming={draftFraming}
+                  onDraftFramingChange={onDraftFramingChange}
                   onNotice={onNotice}
                   acceleration={acceleration}
                   relightGizmoVisible={relightGizmoVisible}
@@ -730,6 +818,9 @@ export function EditWorkbench({
                 <div className="slider-stack">
                   <LutLibrary
                     settings={settings.lut}
+                    defaultSettings={defaultSettings.lut}
+                    inputPath={inputPath}
+                    activeVirtualCopyId={activeVirtualCopyId}
                     onChange={(lut, label) => onLocalSettings({ ...settings, lut }, label)}
                   />
                   <div className="edit-subdivider">AI 追色</div>
@@ -750,25 +841,34 @@ export function EditWorkbench({
           </div>
 
           <div className="inspector-category-pane" hidden={activeCategory !== "generative"}>
-            {activeCategory === "generative" && <AiAdjustmentPanel
-              key={JSON.stringify([inputPath, settings.cleanup_id])}
-              inputPath={inputPath} recipe={recipe} disabled={cleanupDisabled} onChange={onChange}
-            />}
-            {activeCategory === "generative" && <GenerativeStudioPanel
-              key={JSON.stringify([inputPath, settings.cleanup_id])}
-              inputPath={inputPath}
-              cleanupId={settings.cleanup_id}
-              disabled={cleanupDisabled}
-              onOpenModelCenter={onOpenModelCenter}
-              faceEdits={recipe.face_edits}
-              onApply={(id, edits) => {
-                onSelectFace(null);
-                onChange(
-                  { ...recipe, face_edits: edits, adjustments: { ...settings, cleanup_id: id ?? undefined } },
-                  id ? "AI 局部消除" : "移除 AI 消除图层",
-                );
-              }}
-            />}
+            {activeCategory === "generative" && (() => {
+              const keys = buildGenerativePanelKeys(inputPath, settings.cleanup_id, activeVirtualCopyId);
+              return (
+                <>
+                  <AiAdjustmentPanel
+                    key={keys.quick}
+                    inputPath={inputPath} recipe={recipe} disabled={cleanupDisabled} onChange={onChange}
+                  />
+                  {allowExperimentalGenerativeUi() && (
+                    <GenerativeStudioPanel
+                      key={keys.cleanup}
+                      inputPath={inputPath}
+                      cleanupId={settings.cleanup_id}
+                      disabled={cleanupDisabled}
+                      onOpenModelCenter={onOpenModelCenter}
+                      faceEdits={recipe.face_edits}
+                      onApply={(id, edits) => {
+                        onSelectFace(null);
+                        onChange(
+                          { ...recipe, face_edits: edits, adjustments: { ...settings, cleanup_id: id ?? undefined } },
+                          id ? "AI 局部消除" : "移除 AI 消除图层",
+                        );
+                      }}
+                    />
+                  )}
+                </>
+              );
+            })()}
           </div>
         </div>
 

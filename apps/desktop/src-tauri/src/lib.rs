@@ -1,5 +1,11 @@
+pub mod local_media;
 pub mod p2p_host;
 pub mod tsnet_host;
+
+use local_media::{
+    compute_local_file_sha256, extract_local_raw_preview, scan_local_media_folder,
+    upload_local_asset_chunked,
+};
 
 use p2p_host::{DesktopP2pHostManager, DesktopP2pHostStatus, DesktopP2pStartOptions};
 use tsnet_host::{DesktopTsnetHostManager, DesktopTsnetHostStatus, DesktopTsnetStartOptions};
@@ -92,6 +98,9 @@ fn take_pending_deep_links(state: tauri::State<'_, PendingDeepLinks>) -> Vec<Str
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -109,7 +118,10 @@ fn generate_ephemeral_session_token() -> String {
 
 fn negotiate_available_loopback_port(preferred: u16) -> u16 {
     if !is_port_reachable(preferred) {
-        return preferred;
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred)) {
+            drop(listener);
+            return preferred;
+        }
     }
     if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
         if let Ok(addr) = listener.local_addr() {
@@ -119,14 +131,41 @@ fn negotiate_available_loopback_port(preferred: u16) -> u16 {
     preferred
 }
 
+fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("[tauri]"))
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(4);
+    let joined = lines[start..].join(" | ");
+    let char_count = joined.chars().count();
+    if char_count <= max_chars {
+        Some(joined)
+    } else {
+        let skip = char_count.saturating_sub(max_chars);
+        let tail: String = joined.chars().skip(skip).collect();
+        Some(format!("…{tail}"))
+    }
+}
+
 struct ManagedBackend {
     child: Mutex<Option<Child>>,
     auto_started: Mutex<bool>,
     starting: AtomicBool,
     exiting: AtomicBool,
+    sidecar_found: AtomicBool,
+    startup_notify: tokio::sync::Notify,
     launch_mode: Mutex<&'static str>,
     port: AtomicU16,
     session_token: Mutex<Option<String>>,
+    last_exit_code: Mutex<Option<i32>>,
+    log_path: Mutex<Option<PathBuf>>,
+    last_error: Mutex<Option<String>>,
 }
 
 impl ManagedBackend {
@@ -136,10 +175,53 @@ impl ManagedBackend {
             auto_started: Mutex::new(false),
             starting: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
+            sidecar_found: AtomicBool::new(false),
+            startup_notify: tokio::sync::Notify::new(),
             launch_mode: Mutex::new("none"),
             port: AtomicU16::new(LOCAL_BACKEND_PORT),
             session_token: Mutex::new(None),
+            last_exit_code: Mutex::new(None),
+            log_path: Mutex::new(None),
+            last_error: Mutex::new(None),
         }
+    }
+
+    fn set_sidecar_found(&self, found: bool) {
+        self.sidecar_found.store(found, Ordering::SeqCst);
+    }
+
+    fn is_sidecar_found(&self) -> bool {
+        self.sidecar_found.load(Ordering::SeqCst)
+    }
+
+    fn set_last_exit_code(&self, code: Option<i32>) {
+        if let Ok(mut guard) = self.last_exit_code.lock() {
+            *guard = code;
+        }
+    }
+
+    fn get_last_exit_code(&self) -> Option<i32> {
+        self.last_exit_code.lock().ok().and_then(|g| *g)
+    }
+
+    fn set_log_path(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.log_path.lock() {
+            *guard = path;
+        }
+    }
+
+    fn get_log_path(&self) -> Option<PathBuf> {
+        self.log_path.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set_last_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = err;
+        }
+    }
+
+    fn get_last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
     }
 
     fn active_port(&self) -> u16 {
@@ -172,14 +254,46 @@ impl ManagedBackend {
 
     fn set_starting(&self, value: bool) {
         self.starting.store(value, Ordering::SeqCst);
+        if !value {
+            self.startup_notify.notify_waiters();
+        }
     }
 
     fn is_starting(&self) -> bool {
         self.starting.load(Ordering::SeqCst)
     }
 
+    fn try_begin_starting(&self) -> bool {
+        if self.is_exiting() {
+            return false;
+        }
+        self.starting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
     fn is_exiting(&self) -> bool {
         self.exiting.load(Ordering::SeqCst)
+    }
+
+    async fn wait_until_startup_settled(&self, max_wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            let notified = self.startup_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_exiting() {
+                return false;
+            }
+            if !self.is_starting() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return !self.is_starting() && !self.is_exiting();
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
     }
 
     fn shutdown(&self) {
@@ -204,6 +318,33 @@ fn terminate_process_tree(child: &mut Child) {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
         let _ = cmd.status();
+    }
+    #[cfg(unix)]
+    {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // Signal the child's isolated process group (-pgid) directly via POSIX
+        // kill(2) so uvicorn and PyInstaller's onefile bootloader can clean up
+        // /tmp/_MEI* dirs and child workers without relying on external `kill`
+        // CLI flag parsing (procps-ng truncates `-<pid>` without `--`).
+        let pid = child.id();
+        if pid > 1 && pid <= i32::MAX as u32 {
+            let pgid = -(pid as libc::pid_t);
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGKILL);
+            }
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -268,12 +409,15 @@ fn discover_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
+            search_dirs.push(parent.join("backend-sidecar"));
             search_dirs.push(parent.to_path_buf());
             search_dirs.push(parent.join("binaries"));
             search_dirs.push(parent.join("resources"));
+            search_dirs.push(parent.join("resources").join("backend-sidecar"));
         }
     }
     if let Ok(res_dir) = app.path().resource_dir() {
+        search_dirs.push(res_dir.join("backend-sidecar"));
         search_dirs.push(res_dir.clone());
         search_dirs.push(res_dir.join("binaries"));
     }
@@ -400,6 +544,7 @@ fn stop_existing_local_backend_processes() {
     {
         // Step 1: Silently stop any running Portrait Craft sidecar processes (including PyInstaller
         // bootloader + child Python process trees, even if still unpacking and not yet listening).
+        let mut killed_any_sidecar = false;
         for image_name in sidecar_candidate_filenames(current_target_triple(), true) {
             let mut cmd = Command::new("taskkill");
             cmd.args(["/F", "/T", "/IM", &image_name])
@@ -407,7 +552,12 @@ fn stop_existing_local_backend_processes() {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW);
-            let _ = cmd.status();
+            if matches!(cmd.status(), Ok(st) if st.success()) {
+                killed_any_sidecar = true;
+            }
+        }
+        if killed_any_sidecar && is_local_backend_reachable() {
+            wait_for_local_port_release(Duration::from_millis(1500));
         }
 
         // Step 2: If port 8765 is still occupied by a Portrait Craft backend (e.g. uv/python dev
@@ -525,23 +675,66 @@ fn discover_backend_dir() -> Option<PathBuf> {
     None
 }
 
+fn open_sidecar_log_stdio(
+    data_dir: Option<&Path>,
+    mode: &str,
+    binary_display: &str,
+    port: u16,
+) -> (Stdio, Stdio, Option<PathBuf>) {
+    if let Some(dir) = data_dir {
+        let _ = fs::create_dir_all(dir);
+        let log_path = dir.join("sidecar.log");
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+        {
+            let _ = writeln!(
+                file,
+                "[tauri] launching mode={mode} bin={binary_display} port={port}"
+            );
+            let _ = file.flush();
+            if let Ok(stderr_file) = file.try_clone() {
+                return (
+                    Stdio::from(file),
+                    Stdio::from(stderr_file),
+                    Some(log_path),
+                );
+            }
+        }
+        return (Stdio::null(), Stdio::null(), Some(log_path));
+    }
+    (Stdio::null(), Stdio::null(), None)
+}
+
 fn spawn_backend_process(
     sidecar_bin: Option<&Path>,
     backend_dir: Option<&Path>,
     data_dir: Option<&Path>,
     port: u16,
     session_token: &str,
-) -> Option<(Child, &'static str)> {
+) -> Result<(Child, &'static str, Option<PathBuf>), (String, Option<PathBuf>)> {
     let port_str = port.to_string();
+    let mut last_spawn_err: Option<String> = None;
+    let mut last_log_path: Option<PathBuf> = data_dir.map(|d| d.join("sidecar.log"));
+
     if let Some(sidecar) = sidecar_bin {
+        let sidecar_display = sidecar.to_string_lossy().to_string();
+        let (stdout_io, stderr_io, log_path) =
+            open_sidecar_log_stdio(data_dir, "sidecar", &sidecar_display, port);
+        last_log_path = log_path.clone();
         let mut command = Command::new(sidecar);
         command
             .args(["--host", "127.0.0.1", "--port", &port_str])
             .env("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN", session_token)
             .env("PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN", "1")
+            .env("PYTHONUNBUFFERED", "1")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONFAULTHANDLER", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(stdout_io)
+            .stderr(stderr_io);
         if let Some(dir) = data_dir {
             let _ = fs::create_dir_all(dir);
             command
@@ -553,12 +746,25 @@ fn spawn_backend_process(
         {
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        if let Ok(child) = command.spawn() {
-            return Some((child, "sidecar"));
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+        }
+        match command.spawn() {
+            Ok(child) => return Ok((child, "sidecar", log_path)),
+            Err(err) => {
+                last_spawn_err = Some(format!(
+                    "无法拉起本地引擎进程 ({sidecar_display})：{err}"
+                ));
+            }
         }
     }
 
     if let Some(dir) = backend_dir {
+        let dir_display = dir.to_string_lossy().to_string();
+        let (stdout_io, stderr_io, log_path) =
+            open_sidecar_log_stdio(data_dir, "uv_dev", &dir_display, port);
+        last_log_path = log_path.clone();
         let mut command = Command::new("uv");
         command
             .current_dir(dir)
@@ -573,24 +779,47 @@ fn spawn_backend_process(
             ])
             .env("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN", session_token)
             .env("PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN", "1")
+            .env("PYTHONUNBUFFERED", "1")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONFAULTHANDLER", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(stdout_io)
+            .stderr(stderr_io);
+        if let Some(app_data_dir) = data_dir {
+            let _ = fs::create_dir_all(app_data_dir);
+            command.env("PORTRAIT_CRAFT_DATA_DIR", app_data_dir);
+        }
         #[cfg(target_os = "windows")]
         {
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        if let Ok(child) = command.spawn() {
-            return Some((child, "uv_dev"));
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+        }
+        match command.spawn() {
+            Ok(child) => return Ok((child, "uv_dev", log_path)),
+            Err(err) => {
+                if last_spawn_err.is_none() {
+                    last_spawn_err = Some(format!("无法启动开发态本地后端 (uv)：{err}"));
+                }
+            }
         }
     }
 
-    None
+    Err((
+        last_spawn_err.unwrap_or_else(|| "未找到可用的本地后端引擎程序。".to_string()),
+        last_log_path,
+    ))
 }
 
 fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     if let Ok(url) = std::env::var("PORTRAIT_CRAFT_API_URL") {
-        if !url.is_empty() && !url.contains("127.0.0.1:8765") && !url.contains("localhost:8765") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty()
+            && !trimmed.contains("127.0.0.1:8765")
+            && !trimmed.contains("localhost:8765")
+        {
             state.set_launch_mode("external");
             return;
         }
@@ -601,9 +830,16 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
 
     let sidecar_bin = discover_sidecar_binary(app);
     let backend_dir = discover_backend_dir();
-    if sidecar_bin.is_none() && backend_dir.is_none() {
+    let has_local_engine = sidecar_bin.is_some() || backend_dir.is_some();
+    state.set_sidecar_found(has_local_engine);
+    if !has_local_engine {
         if is_local_backend_reachable() {
             state.set_launch_mode("external");
+        } else {
+            state.set_last_error(Some(
+                "未找到本地引擎程序 portrait-craft-backend.exe（可能被安全软件隔离或安装包不完整）。"
+                    .to_string(),
+            ));
         }
         return;
     }
@@ -614,16 +850,21 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
         "uv_dev"
     };
     let data_dir = app.path().app_local_data_dir().ok();
-    state.set_starting(true);
+    if !state.try_begin_starting() {
+        return;
+    }
     state.set_auto_started(true);
     state.set_launch_mode(initial_mode);
+    state.set_last_exit_code(None);
+    state.set_last_error(None);
+    state.set_log_path(data_dir.as_ref().map(|d| d.join("sidecar.log")));
 
     let app_handle = app.clone();
     std::thread::spawn(move || {
         let managed = app_handle.state::<ManagedBackend>();
 
-        // Always stop any stale local Portrait Craft backend first, then negotiate an available
-        // loopback port (falling back seamlessly to an OS-assigned port if 8765 is held by another app)
+        // Always stop any stale local Portrait Craft backend first, then negotiate a verified
+        // bindable loopback port (avoiding occupied ports & Windows Hyper-V excluded port ranges)
         // and generate a fresh 256-bit ephemeral session token handshake.
         stop_existing_local_backend_processes();
 
@@ -643,22 +884,35 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
             chosen_port,
             &ephemeral_token,
         ) {
-            Some((mut child, mode)) => {
-                if managed.is_exiting() {
-                    terminate_process_tree(&mut child);
+            Ok((child, mode, log_path)) => {
+                managed.set_log_path(log_path);
+                let (prev_to_terminate, orphan_to_terminate) = {
+                    if let Ok(mut guard) = managed.child.lock() {
+                        if managed.is_exiting() {
+                            (None, Some(child))
+                        } else {
+                            let prev = guard.take();
+                            *guard = Some(child);
+                            (prev, None)
+                        }
+                    } else {
+                        (None, Some(child))
+                    }
+                };
+                if let Some(mut prev) = prev_to_terminate {
+                    terminate_process_tree(&mut prev);
+                }
+                if let Some(mut orphan) = orphan_to_terminate {
+                    terminate_process_tree(&mut orphan);
                     managed.set_starting(false);
                     return;
-                }
-                if let Ok(mut guard) = managed.child.lock() {
-                    if let Some(mut prev) = guard.take() {
-                        terminate_process_tree(&mut prev);
-                    }
-                    *guard = Some(child);
                 }
                 managed.set_auto_started(true);
                 managed.set_launch_mode(mode);
             }
-            None => {
+            Err((err_msg, log_path)) => {
+                managed.set_log_path(log_path);
+                managed.set_last_error(Some(err_msg));
                 managed.set_binding(LOCAL_BACKEND_PORT, None);
                 managed.set_auto_started(false);
                 managed.set_launch_mode(if is_local_backend_reachable() {
@@ -674,10 +928,13 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
 
 #[tauri::command]
 fn get_backend_url(state: tauri::State<'_, ManagedBackend>) -> Option<String> {
-    if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_API_URL") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+    let launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
+    if launch_mode == "external" || launch_mode == "none" {
+        if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_API_URL") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
     Some(format!("http://127.0.0.1:{}", state.active_port()))
@@ -686,17 +943,68 @@ fn get_backend_url(state: tauri::State<'_, ManagedBackend>) -> Option<String> {
 #[tauri::command]
 fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Value {
     let starting = state.is_starting();
-    let auto_started = state.auto_started.lock().map(|v| *v).unwrap_or(false);
-    let launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
     let port = state.active_port();
     let token = state.get_session_token();
+    let mut child_exited = false;
+    let mut child_exit_code: Option<i32> = None;
     let running_child = state
         .child
         .lock()
         .ok()
-        .and_then(|mut g| g.as_mut().map(|c| c.try_wait().ok().flatten().is_none()))
+        .map(|mut g| match g.as_mut() {
+            Some(c) => match c.try_wait() {
+                Ok(None) => true,
+                Ok(Some(status)) => {
+                    child_exit_code = status.code();
+                    *g = None;
+                    child_exited = true;
+                    false
+                }
+                Err(_) => false,
+            },
+            None => false,
+        })
         .unwrap_or(false);
-    let reachable = !starting && is_port_reachable(port);
+    if !starting && child_exited {
+        if let Ok(mut auto) = state.auto_started.lock() {
+            *auto = false;
+        }
+        state.set_last_exit_code(child_exit_code);
+        if state.get_last_error().is_none() {
+            if let Some(lp) = state.get_log_path() {
+                if let Some(tail) = read_log_tail(&lp, 480) {
+                    state.set_last_error(Some(tail));
+                }
+            }
+        }
+    }
+    let auto_started = state.auto_started.lock().map(|v| *v).unwrap_or(false);
+    let mut launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
+    let explicit_url = std::env::var("PORTRAIT_CRAFT_API_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let reachable = if explicit_url.is_some() && launch_mode == "external" {
+        !starting
+    } else {
+        !starting && is_port_reachable(port)
+    };
+    if !starting && child_exited && !reachable {
+        if let Ok(mut mode) = state.launch_mode.lock() {
+            *mode = "none";
+            launch_mode = "none";
+        }
+    }
+    let url = if launch_mode == "external" || launch_mode == "none" {
+        explicit_url
+            .clone()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
+    } else {
+        format!("http://127.0.0.1:{port}")
+    };
+    let log_path = state
+        .get_log_path()
+        .map(|p| p.to_string_lossy().to_string());
     serde_json::json!({
         "auto_started": auto_started,
         "managed_running": running_child,
@@ -704,10 +1012,25 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
         "reachable": reachable,
         "launch_mode": launch_mode,
         "port": port,
-        "url": format!("http://127.0.0.1:{port}"),
+        "url": url,
         "session_token": token,
         "token_protected": token.is_some(),
+        "sidecar_found": state.is_sidecar_found(),
+        "last_exit_code": state.get_last_exit_code(),
+        "log_path": log_path,
+        "last_error": state.get_last_error(),
     })
+}
+
+#[tauri::command]
+fn restart_backend(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ManagedBackend>,
+) -> serde_json::Value {
+    if !state.is_starting() && !state.is_exiting() {
+        try_autostart_backend(&app, &state);
+    }
+    get_backend_status(state)
 }
 
 fn workspace_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -774,12 +1097,16 @@ fn validate_external_https_url(raw: &str) -> Result<String, String> {
     if trimmed.chars().any(|c| {
         c.is_whitespace()
             || c.is_control()
-            || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '&' | ';' | '\\')
+            || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | ';' | '\\')
     }) {
         return Err("URL contains forbidden characters.".to_string());
     }
     let after_scheme = &trimmed["https://".len()..];
-    let host = after_scheme.split('/').next().unwrap_or("");
+    let before_query = after_scheme.split(['?', '#']).next().unwrap_or("");
+    if before_query.contains('&') {
+        return Err("URL contains forbidden characters.".to_string());
+    }
+    let host = before_query.split('/').next().unwrap_or("");
     if host.is_empty() || !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
         return Err("URL host is invalid.".to_string());
     }
@@ -997,10 +1324,13 @@ async fn mobile_p2p_stop(
 async fn mobile_p2p_rotate_token(
     app: tauri::AppHandle,
     manager: tauri::State<'_, DesktopP2pHostManager>,
+    tsnet_manager: tauri::State<'_, DesktopTsnetHostManager>,
 ) -> Result<DesktopP2pHostStatus, String> {
     let cfg_path = p2p_host_config_path(&app)?;
     let backend_addr = p2p_host::resolve_local_backend_addr();
-    manager.rotate_token(&cfg_path, backend_addr).await
+    let status = manager.rotate_token(&cfg_path, backend_addr).await?;
+    tsnet_manager.shutdown().await;
+    Ok(status)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1058,11 +1388,12 @@ pub fn run() {
                 if p2p_host::should_autostart_from_disk(&cfg_path) {
                     let handle = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        for _ in 0..120 {
-                            if !handle.state::<ManagedBackend>().is_starting() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        if !handle
+                            .state::<ManagedBackend>()
+                            .wait_until_startup_settled(Duration::from_secs(15))
+                            .await
+                        {
+                            return;
                         }
                         let backend_addr = p2p_host::resolve_local_backend_addr();
                         let p2p_state = handle.state::<DesktopP2pHostManager>();
@@ -1079,16 +1410,20 @@ pub fn run() {
                     let handle = app.handle().clone();
                     let res_dir = app.path().resource_dir().ok();
                     tauri::async_runtime::spawn(async move {
-                        for _ in 0..120 {
-                            if !handle.state::<ManagedBackend>().is_starting() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        if !handle
+                            .state::<ManagedBackend>()
+                            .wait_until_startup_settled(Duration::from_secs(15))
+                            .await
+                        {
+                            return;
                         }
                         let backend_addr = p2p_host::resolve_local_backend_addr();
                         let tsnet_state = handle.state::<DesktopTsnetHostManager>();
                         let p2p_state = handle.state::<DesktopP2pHostManager>();
                         let iroh_status = p2p_state.status(&p2p_cfg_path, backend_addr).await.ok();
+                        if handle.state::<ManagedBackend>().is_exiting() {
+                            return;
+                        }
                         let _ = tsnet_state
                             .start(
                                 res_dir.as_deref(),
@@ -1108,10 +1443,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_backend_url,
             get_backend_status,
+            restart_backend,
             load_editor_workspace,
             save_editor_workspace,
             open_external_url,
             take_pending_deep_links,
+            scan_local_media_folder,
+            extract_local_raw_preview,
+            compute_local_file_sha256,
+            upload_local_asset_chunked,
             mobile_p2p_status,
             mobile_p2p_start,
             mobile_p2p_stop,
@@ -1127,12 +1467,12 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
+            let state = app_handle.state::<ManagedBackend>();
+            state.shutdown();
             let tsnet_state = app_handle.state::<DesktopTsnetHostManager>();
             tauri::async_runtime::block_on(tsnet_state.shutdown());
             let p2p_state = app_handle.state::<DesktopP2pHostManager>();
             tauri::async_runtime::block_on(p2p_state.shutdown());
-            let state = app_handle.state::<ManagedBackend>();
-            state.shutdown();
         }
     });
 }
@@ -1205,9 +1545,14 @@ mod tests {
             "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.2.0"
         )
         .is_ok());
+        assert!(validate_external_https_url(
+            "https://github.com/chenhaolove89/portrait-craft/issues/new?title=bug&body=details"
+        )
+        .is_ok());
         assert!(validate_external_https_url("http://github.com/chenhaolove89/portrait-craft").is_err());
         assert!(validate_external_https_url("file:///C:/Windows/System32/calc.exe").is_err());
         assert!(validate_external_https_url("https://github.com/a & calc.exe").is_err());
+        assert!(validate_external_https_url("https://github.com/a&b").is_err());
         assert!(validate_external_https_url("https://github.com/a;calc").is_err());
         assert!(validate_external_https_url("https://localhost/test").is_err());
     }

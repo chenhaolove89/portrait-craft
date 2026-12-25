@@ -89,7 +89,9 @@ class OptionalOnnxMattingSegmenter:
         with self._lock:
             raw = self._session.run(None, {input_name: tensor})[-1]
         pred = np.asarray(raw, dtype=np.float32).squeeze()
-        if pred.min() < 0.0 or pred.max() > 1.0:
+        if pred.size == 0 or not np.all(np.isfinite(pred)):
+            return None
+        if float(pred.min()) < 0.0 or float(pred.max()) > 1.0:
             pred = 1.0 / (1.0 + np.exp(-np.clip(pred, -20.0, 20.0)))
         resized_alpha = cv2.resize(np.clip(pred, 0.0, 1.0), (width, height), interpolation=cv2.INTER_LINEAR)
         return np.ascontiguousarray(np.clip(resized_alpha, 0.0, 1.0), dtype=np.float32)

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { predictInteractiveMask } from "../services/client";
-import { toFramedPoint, toSourcePoint } from "../services/framing";
+import { toFramedPointUnclamped, toSourcePoint } from "../services/framing";
 import type {
   EditPreview,
   Framing,
@@ -95,24 +95,51 @@ export function LocalInteractiveOverlay({
     return () => ctrl.abort();
   }, [framing, layer.feather, layer.invert, prompt.box, prompt.labels, prompt.points, promptKey, showMask, sourcePath]);
 
+  const activePointerIdRef = useRef<number | null>(null);
+  const dragBoxRef = useRef<{ start: SourcePoint; current: SourcePoint; canBoxDrag: boolean; isNegative: boolean } | null>(null);
+
+  useEffect(() => {
+    const onWindowBlur = () => {
+      if (activePointerIdRef.current === null && dragBoxRef.current === null) return;
+      activePointerIdRef.current = null;
+      dragBoxRef.current = null;
+      setDragBox(null);
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      activePointerIdRef.current = null;
+      dragBoxRef.current = null;
+    };
+  }, []);
+
   const framedPoints = useMemo(
     () =>
       prompt.points.map((pt, idx) => ({
-        framed: toFramedPoint(pt, preview.source_size, framing),
+        framed: toFramedPointUnclamped(pt, preview.source_size, framing),
         label: prompt.labels[idx] ?? 1,
+        origIdx: idx,
       })),
     [framing, preview.source_size, prompt.labels, prompt.points],
   );
 
   const framedBox = useMemo(() => {
     if (!prompt.box) return null;
-    const p0 = toFramedPoint([prompt.box[0], prompt.box[1]], preview.source_size, framing);
-    const p1 = toFramedPoint([prompt.box[2], prompt.box[3]], preview.source_size, framing);
+    const [bx0, by0, bx1, by1] = prompt.box;
+    const corners: SourcePoint[] = [
+      [bx0, by0],
+      [bx1, by0],
+      [bx1, by1],
+      [bx0, by1],
+    ];
+    const mapped = corners.map((pt) => toFramedPointUnclamped(pt, preview.source_size, framing));
+    const xs = mapped.map((p) => p[0]);
+    const ys = mapped.map((p) => p[1]);
     return [
-      Math.min(p0[0], p1[0]),
-      Math.min(p0[1], p1[1]),
-      Math.max(p0[0], p1[0]),
-      Math.max(p0[1], p1[1]),
+      Math.min(...xs),
+      Math.min(...ys),
+      Math.max(...xs),
+      Math.max(...ys),
     ] as const;
   }, [framing, preview.source_size, prompt.box]);
 
@@ -126,35 +153,73 @@ export function LocalInteractiveOverlay({
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (suspended || (event.button !== 0 && event.button !== 2)) return;
+    if (suspended || !event.isPrimary || (event.button !== 0 && event.button !== 2) || activePointerIdRef.current !== null) return;
     event.preventDefault();
     event.stopPropagation();
     const norm = clientToNorm(event.clientX, event.clientY);
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setDragBox({ start: norm, current: norm });
+    const isNegative = event.button === 2 || event.altKey || pointLabelMode === 0;
+    const canBoxDrag = event.button === 0 && !event.altKey && pointLabelMode === 1;
+    activePointerIdRef.current = event.pointerId;
+    dragBoxRef.current = { start: norm, current: norm, canBoxDrag, isNegative };
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
+    if (canBoxDrag) {
+      setDragBox({ start: norm, current: norm });
+    }
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!dragBox || suspended) return;
+    const currentDrag = dragBoxRef.current;
+    if (!currentDrag || suspended) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const norm = clientToNorm(event.clientX, event.clientY);
-    setDragBox({ ...dragBox, current: norm });
+    const nextBox = { ...currentDrag, current: norm };
+    dragBoxRef.current = nextBox;
+    if (currentDrag.canBoxDrag) {
+      setDragBox({ start: nextBox.start, current: norm });
+    }
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!dragBox) return;
-    const endNorm = clientToNorm(event.clientX, event.clientY);
-    const dx = Math.abs(endNorm[0] - dragBox.start[0]);
-    const dy = Math.abs(endNorm[1] - dragBox.start[1]);
+    const currentDrag = dragBoxRef.current;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    activePointerIdRef.current = null;
+    dragBoxRef.current = null;
     setDragBox(null);
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
+    if (!currentDrag || suspended) return;
 
-    if (dx >= 0.02 && dy >= 0.02) {
-      const s0 = toSourcePoint(dragBox.start, preview.source_size, framing);
-      const s1 = toSourcePoint(endNorm, preview.source_size, framing);
+    const endNorm = clientToNorm(event.clientX, event.clientY);
+    const dx = Math.abs(endNorm[0] - currentDrag.start[0]);
+    const dy = Math.abs(endNorm[1] - currentDrag.start[1]);
+
+    if (currentDrag.canBoxDrag && dx >= 0.02 && dy >= 0.02) {
+      const fx0 = Math.min(currentDrag.start[0], endNorm[0]);
+      const fy0 = Math.min(currentDrag.start[1], endNorm[1]);
+      const fx1 = Math.max(currentDrag.start[0], endNorm[0]);
+      const fy1 = Math.max(currentDrag.start[1], endNorm[1]);
+      const sourceCorners = ([
+        [fx0, fy0],
+        [fx1, fy0],
+        [fx1, fy1],
+        [fx0, fy1],
+      ] as SourcePoint[]).map((pt) => toSourcePoint(pt, preview.source_size, framing));
+      const xs = sourceCorners.map((p) => p[0]);
+      const ys = sourceCorners.map((p) => p[1]);
       const box: [number, number, number, number] = [
-        round4(clamp01(Math.min(s0[0], s1[0]))),
-        round4(clamp01(Math.min(s0[1], s1[1]))),
-        round4(clamp01(Math.max(s0[0], s1[0]))),
-        round4(clamp01(Math.max(s0[1], s1[1]))),
+        round4(clamp01(Math.min(...xs))),
+        round4(clamp01(Math.min(...ys))),
+        round4(clamp01(Math.max(...xs))),
+        round4(clamp01(Math.max(...ys))),
       ];
       if (box[2] - box[0] >= 0.008 && box[3] - box[1] >= 0.008) {
         onUpdateLayer(
@@ -177,8 +242,7 @@ export function LocalInteractiveOverlay({
     if (prompt.points.length >= 64) return;
     const srcPt = toSourcePoint(endNorm, preview.source_size, framing);
     const quantized: SourcePoint = [round4(clamp01(srcPt[0])), round4(clamp01(srcPt[1]))];
-    const isNegative = event.button === 2 || event.altKey || pointLabelMode === 0;
-    const nextLabel: 0 | 1 = isNegative ? 0 : 1;
+    const nextLabel: 0 | 1 = currentDrag.isNegative ? 0 : 1;
     onUpdateLayer(
       {
         ...layer,
@@ -192,6 +256,13 @@ export function LocalInteractiveOverlay({
       true,
       nextLabel === 1 ? "SAM 2.1 正向点选目标" : "SAM 2.1 负向排除点",
     );
+  }
+
+  function handleCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    activePointerIdRef.current = null;
+    dragBoxRef.current = null;
+    setDragBox(null);
   }
 
   const draftRect = dragBox
@@ -209,14 +280,18 @@ export function LocalInteractiveOverlay({
   return (
     <div
       ref={stageRef}
-      className={`local-gradient-overlay ${suspended ? "is-suspended" : ""}`}
-      style={{ cursor: suspended ? "grab" : "crosshair" }}
+      className={`local-gradient-overlay local-interactive-overlay ${suspended ? "is-suspended" : ""}`}
+      style={{
+        cursor: suspended ? "grab" : "crosshair",
+        pointerEvents: suspended ? "none" : "auto",
+      }}
       aria-label="SAM 2.1 AI 点选与框选交互画布"
       onContextMenu={(e) => e.preventDefault()}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={() => setDragBox(null)}
+      onPointerCancel={handleCancelDrag}
+      onLostPointerCapture={handleCancelDrag}
     >
       {activeFastMask && (
         <img
@@ -254,32 +329,34 @@ export function LocalInteractiveOverlay({
           />
         )}
       </svg>
-      {framedPoints.map((item, idx) => (
-        <span
-          key={`${idx}_${item.framed[0]}_${item.framed[1]}`}
-          title={item.label === 1 ? `正向锚点 #${idx + 1}` : `排除锚点 #${idx + 1}`}
-          style={{
-            position: "absolute",
-            left: `${item.framed[0] * 100}%`,
-            top: `${item.framed[1] * 100}%`,
-            transform: "translate(-50%, -50%)",
-            width: "14px",
-            height: "14px",
-            borderRadius: "999px",
-            background: item.label === 1 ? "#2fc47c" : "#ee5c5c",
-            border: "2px solid #ffffff",
-            boxShadow: "0 1px 4px rgba(0,0,0,0.45)",
-            color: "#ffffff",
-            fontSize: "10px",
-            fontWeight: 700,
-            lineHeight: "10px",
-            textAlign: "center",
-            pointerEvents: "none",
-          }}
-        >
-          {item.label === 1 ? "+" : "−"}
-        </span>
-      ))}
+      {framedPoints
+        .filter((item) => item.framed[0] >= 0 && item.framed[0] <= 1 && item.framed[1] >= 0 && item.framed[1] <= 1)
+        .map((item) => (
+          <span
+            key={`${item.origIdx}_${item.framed[0]}_${item.framed[1]}`}
+            title={item.label === 1 ? `正向锚点 #${item.origIdx + 1}` : `排除锚点 #${item.origIdx + 1}`}
+            style={{
+              position: "absolute",
+              left: `${item.framed[0] * 100}%`,
+              top: `${item.framed[1] * 100}%`,
+              transform: "translate(-50%, -50%)",
+              width: "14px",
+              height: "14px",
+              borderRadius: "999px",
+              background: item.label === 1 ? "#2fc47c" : "#ee5c5c",
+              border: "2px solid #ffffff",
+              boxShadow: "0 1px 4px rgba(0,0,0,0.45)",
+              color: "#ffffff",
+              fontSize: "10px",
+              fontWeight: 700,
+              lineHeight: "10px",
+              textAlign: "center",
+              pointerEvents: "none",
+            }}
+          >
+            {item.label === 1 ? "+" : "−"}
+          </span>
+        ))}
     </div>
   );
 }

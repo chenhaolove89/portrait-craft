@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Sun, Sparkles } from "lucide-react";
 import {
+  isRelightDual3DMode,
   presetVirtualLights,
   RELIGHT_GEL_SWATCHES,
   RELIGHT_MODIFIERS,
@@ -8,9 +9,12 @@ import {
   RESTORE_MODES,
 } from "../../services/parameterRegistry";
 import { defaultRelightSettings, defaultRestoreSettings } from "../../services/recipes";
+import { normalizeFraming } from "../../services/framing";
 import { OpticalSlider } from "../OpticalSlider";
+import { CollapsibleDetails } from "./CollapsibleDetails";
 import type {
   AccelerationStatus,
+  Framing,
   RelightSettings,
   RestoreSettings,
   VirtualLightSource,
@@ -19,7 +23,10 @@ import type {
 
 export interface DarkroomAiEnhancePanelsProps {
   recipe: WorkbenchRecipe;
+  presetDefaults?: WorkbenchRecipe;
   acceleration: AccelerationStatus | null;
+  cropMode?: boolean;
+  draftFraming?: Framing | null;
   relightGizmoVisible?: boolean;
   onToggleRelightGizmo?: (visible: boolean) => void;
   onOpenModelCenter?: () => void;
@@ -28,7 +35,10 @@ export interface DarkroomAiEnhancePanelsProps {
 
 export function DarkroomAiEnhancePanels({
   recipe,
+  presetDefaults,
   acceleration,
+  cropMode = false,
+  draftFraming = null,
   relightGizmoVisible = false,
   onToggleRelightGizmo,
   onOpenModelCenter,
@@ -41,23 +51,47 @@ export function DarkroomAiEnhancePanels({
     ...defaultRelightSettings(),
     ...(settings.relight ?? {}),
   };
-  const defaultRelight = defaultRelightSettings();
+  const defaultRelight: RelightSettings = {
+    ...defaultRelightSettings(),
+    ...(presetDefaults?.adjustments.relight ?? {}),
+  };
   const relightSlot = acceleration?.slots?.relight;
   const presetLights = presetVirtualLights(relight.preset);
   const keyLight: VirtualLightSource = relight.key_light ?? presetLights.key;
   const rimLight: VirtualLightSource = relight.rim_light ?? presetLights.rim;
   const currentLight: VirtualLightSource = activeLightTab === "key" ? keyLight : rimLight;
+  const defaultLights = presetVirtualLights(
+    defaultRelight.preset !== "none" ? defaultRelight.preset : relight.preset,
+  );
+  const defaultKeyLight: VirtualLightSource = defaultRelight.key_light ?? defaultLights.key;
+  const defaultRimLight: VirtualLightSource = defaultRelight.rim_light ?? defaultLights.rim;
   const currentLightDefault: VirtualLightSource =
-    activeLightTab === "key" ? presetLights.key : presetLights.rim;
+    activeLightTab === "key" ? defaultKeyLight : defaultRimLight;
 
-  const updateRelight = (patch: Partial<RelightSettings>, label: string) =>
+  const updateRelight = (
+    patch: Partial<RelightSettings>,
+    label: string,
+    confirmCropDraft = false,
+  ) => {
+    const nextRelight: RelightSettings = { ...relight, ...patch };
+    if (nextRelight.preset !== "custom") {
+      if (nextRelight.key_light == null) delete nextRelight.key_light;
+      if (nextRelight.rim_light == null) delete nextRelight.rim_light;
+    }
     onChange(
       {
         ...recipe,
-        adjustments: { ...settings, relight: { ...relight, ...patch } },
+        adjustments: {
+          ...settings,
+          ...(confirmCropDraft && cropMode && draftFraming
+            ? { framing: normalizeFraming(draftFraming) }
+            : {}),
+          relight: nextRelight,
+        },
       },
       label,
     );
+  };
 
   const updateLight = (
     slot: "key" | "rim",
@@ -81,7 +115,10 @@ export function DarkroomAiEnhancePanels({
     ...defaultRestoreSettings(),
     ...(settings.restore ?? {}),
   };
-  const defaultRestore = defaultRestoreSettings();
+  const defaultRestore: RestoreSettings = {
+    ...defaultRestoreSettings(),
+    ...(presetDefaults?.adjustments.restore ?? {}),
+  };
   const restoreSlot = acceleration?.slots?.restore;
   const updateRestore = (patch: Partial<RestoreSettings>, label: string) =>
     onChange(
@@ -92,16 +129,13 @@ export function DarkroomAiEnhancePanels({
       label,
     );
 
-  const isDualInteractive =
-    relight.preset === "custom" || relight.key_light != null || relight.rim_light != null;
-
   return (
     <>
-      <details
+      <CollapsibleDetails
         className="edit-subdetails ai-v42-panel"
-        open={relight.preset !== "none"}
+        autoOpen={relight.preset !== "none"}
+        summary="3D 立体补光（保留原生肤质）"
       >
-        <summary>3D 立体补光（保留原生肤质）</summary>
         <div className="ai-v42-box">
           <div className="ai-v42-head">
             <span>物理棚拍 / 闪光灯 3D 虚拟布光</span>
@@ -152,13 +186,17 @@ export function DarkroomAiEnhancePanels({
                           rim_light: relight.rim_light ?? initLights.rim,
                         },
                         "开启 3D 自由双光源追光",
+                        true,
                       );
                     } else {
                       updateRelight(
                         {
                           preset: item.id,
                           strength: relight.strength > 0 ? relight.strength : 62,
-                          ambient_dim: item.id === "direct_flash" ? (relight.ambient_dim ?? 35) : relight.ambient_dim,
+                          ambient_dim:
+                            item.id === "direct_flash"
+                              ? (relight.ambient_dim && relight.ambient_dim > 0 ? relight.ambient_dim : 35)
+                              : 0,
                           key_light: null,
                           rim_light: null,
                         },
@@ -179,22 +217,7 @@ export function DarkroomAiEnhancePanels({
                 type="button"
                 className={`btn btn-xs ${relightGizmoVisible ? "btn-accent" : "btn-glass"}`}
                 aria-pressed={relightGizmoVisible}
-                onClick={() => {
-                  const nextVisible = !relightGizmoVisible;
-                  onToggleRelightGizmo(nextVisible);
-                  if (nextVisible && !isDualInteractive) {
-                    const initLights = presetVirtualLights(relight.preset);
-                    updateRelight(
-                      {
-                        preset: "custom",
-                        strength: relight.strength > 0 ? relight.strength : 80,
-                        key_light: initLights.key,
-                        rim_light: initLights.rim,
-                      },
-                      "画布显示 3D 双光源追光手柄",
-                    );
-                  }
-                }}
+                onClick={() => onToggleRelightGizmo(!relightGizmoVisible)}
               >
                 <Sun size={12} aria-hidden="true" />
                 {relightGizmoVisible ? "隐藏画布 3D 追光手柄" : "画布拖拽 3D 光源定位"}
@@ -266,7 +289,7 @@ export function DarkroomAiEnhancePanels({
               max={100}
               step={1}
               scale={1}
-              defaultValue={0}
+              defaultValue={defaultRelight.ambient_dim ?? 0}
               disabled={relight.preset === "none"}
               value={relight.ambient_dim ?? 0}
               hint="模拟机顶闪光灯高速快门压暗远景环境光，突出主体立体感"
@@ -283,10 +306,10 @@ export function DarkroomAiEnhancePanels({
               max={100}
               step={1}
               scale={1}
-              defaultValue={35}
-              disabled={relight.preset === "none"}
+              defaultValue={defaultRelight.shadow_contrast ?? 35}
+              disabled={!isRelightDual3DMode(relight)}
               value={relight.shadow_contrast ?? 35}
-              hint="基于 3D 深度射线步进计算面颊与背景方向性微阴影，硬光更锐利、柔光箱更柔和"
+              hint="仅 3D 物理灯/双灯追光模式生效：基于 3D 深度射线步进计算面颊与背景方向性微阴影"
               onChange={(value) =>
                 updateRelight(
                   { shadow_contrast: Math.round(value) },
@@ -536,13 +559,13 @@ export function DarkroomAiEnhancePanels({
             </div>
           )}
         </div>
-      </details>
+      </CollapsibleDetails>
 
-      <details
+      <CollapsibleDetails
         className="edit-subdetails ai-v42-panel"
-        open={restore.mode !== "off" || restore.face_restore_enabled}
+        autoOpen={restore.mode !== "off" || restore.face_restore_enabled}
+        summary="AI 画质修复（降噪 / 清晰化）"
       >
-        <summary>AI 画质修复（降噪 / 清晰化）</summary>
         <div className="ai-v42-box">
           <div className="ai-v42-head">
             <span>智能降噪 / 去模糊</span>
@@ -606,9 +629,9 @@ export function DarkroomAiEnhancePanels({
               step={1}
               scale={1}
               defaultValue={defaultRestore.detail_preserve}
-              disabled={restore.mode === "off"}
+              disabled={restore.mode !== "denoise"}
               value={restore.detail_preserve}
-              hint="按比例回注高频微结构，避免降噪涂抹发蜡"
+              hint="仅 AI 高感降噪模式生效：按比例回注高频微结构，避免降噪涂抹发蜡"
               onChange={(value) =>
                 updateRestore({ detail_preserve: Math.round(value) }, "AI 细节保护比例")
               }
@@ -627,7 +650,12 @@ export function DarkroomAiEnhancePanels({
               checked={restore.face_restore_enabled}
               onChange={(event) =>
                 updateRestore(
-                  { face_restore_enabled: event.target.checked },
+                  {
+                    face_restore_enabled: event.target.checked,
+                    ...(event.target.checked && restore.face_restore_strength <= 0
+                      ? { face_restore_strength: defaultRestore.face_restore_strength || 65 }
+                      : {}),
+                  },
                   event.target.checked
                     ? "开启 人脸清晰化"
                     : "关闭 人脸清晰化",
@@ -675,7 +703,7 @@ export function DarkroomAiEnhancePanels({
             />
           </div>
         </div>
-      </details>
+      </CollapsibleDetails>
     </>
   );
 }

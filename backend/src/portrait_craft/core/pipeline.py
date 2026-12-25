@@ -11,7 +11,10 @@ from collections.abc import Callable, Coroutine, Sequence
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from portrait_craft.retouch.beautygrpo import BeautyGuide
 from uuid import uuid4
 
 import numpy as np
@@ -27,7 +30,12 @@ from portrait_craft.compute.base import (
     ComputeRegistry,
     HybridComputeProvider,
 )
-from portrait_craft.compute.beautygrpo_preview import BeautyGRPOComparison, compare_beautygrpo
+
+try:
+    from portrait_craft.compute.beautygrpo_preview import BeautyGRPOComparison, compare_beautygrpo
+except ModuleNotFoundError:
+    BeautyGRPOComparison = Any  # type: ignore[misc, assignment]
+    compare_beautygrpo = None  # type: ignore[assignment]
 from portrait_craft.compute.local_provider import (
     LocalComputeProvider,
     _clothing_dewrinkle_requested,
@@ -124,7 +132,6 @@ from portrait_craft.retouch.adjustments import (
     solve_white_balance_for_patch,
 )
 from portrait_craft.retouch.autopilot import AutoPilotResult, compute_autopilot
-from portrait_craft.retouch.beautygrpo import BeautyGuide
 from portrait_craft.retouch.clothing import SemanticMatte
 from portrait_craft.retouch.color_match import ColorMatchTransform, PreparedColorMatch
 from portrait_craft.retouch.engine import MaskPreview
@@ -235,6 +242,8 @@ class RetouchPipeline:
     async def render_personal_beautygrpo(
         self, input_path: str, preset: PresetConfig, guide: BeautyGuide,
     ) -> BeautyGRPOComparison:
+        if compare_beautygrpo is None:
+            raise RuntimeError("Personal BeautyGRPO preview is excluded in Commercial Edition.")
         source = self.path_guard.validate_readable_path(input_path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"不支持的照片格式 {source.suffix}")

@@ -20,7 +20,9 @@ import {
   X,
 } from "lucide-react";
 import {
+  EDITOR_CAPABILITY_SLOTS,
   getDownloadableRecommendedModels,
+  isModelAvailableInEditor,
   isModelDownloadActive,
   isModelDownloadableForTier,
   modelTotalBytes,
@@ -52,6 +54,7 @@ import type {
 } from "../types/api";
 import { CloudGpuCard } from "./CloudGpuCard";
 import { PersonalMaxQualityPanel } from "./PersonalMaxQualityPanel";
+import { allowPersonalUiFeatures, isCommercialEditionActive } from "../services/edition";
 
 export interface AIModelCenterLoaders {
   fetchModels?: typeof fetchAIModels;
@@ -135,28 +138,8 @@ const MIRROR_OPTIONS: ReadonlyArray<{
   { value: "official", code: "HF", label: "HuggingFace 官方", hint: "仅官方源直连" },
 ];
 
-const SLOT_ORDER: readonly CapabilitySlot[] = [
-  "matte",
-  "human_parsing",
-  "face_detector",
-  "demographics",
-  "scene_parsing",
-  "depth",
-  "inpaint",
-  "relight",
-  "restore",
-  "interactive_seg",
-  "culling_iq",
-  "vlm_agent",
-  "face_parsing",
-  "face_embed",
-  "body_pose",
-  "neural_color_match",
-];
-
-function availableInEditor(model: AIModelSpec) {
-  return SLOT_ORDER.includes(model.slot) && (!["restore", "inpaint"].includes(model.slot) || model.runtime === "onnx");
-}
+const SLOT_ORDER = EDITOR_CAPABILITY_SLOTS;
+const availableInEditor = isModelAvailableInEditor;
 
 const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallback: string }> = {
   matte: {
@@ -390,15 +373,29 @@ export function AIModelCenterDialog({
   const [slotFilter, setSlotFilter] = useState<"all" | CapabilitySlot>("all");
   const [expandedSlot, setExpandedSlot] = useState<CapabilitySlot | null>(null);
   const [verifiedMap, setVerifiedMap] = useState<Record<string, boolean>>({});
-  const [cloudSyncVersion, setCloudSyncVersion] = useState(0);
+  const [personalCloudSyncVersion, setPersonalCloudSyncVersion] = useState(0);
+  const [cloudCardSyncVersion, setCloudCardSyncVersion] = useState(0);
   const [recentlyCompleted, setRecentlyCompleted] = useState<CompletedItem[]>([]);
   const [downloadDetailsOpen, setDownloadDetailsOpen] = useState<boolean | null>(null);
 
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
   const prevFailedIdsRef = useRef<Set<string>>(new Set());
   const refreshSeqRef = useRef(0);
+  const manualRefreshSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  const pressedOutsideRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
+  const callbacksRef = useRef({
+    onModelsSync,
+    onAccelerationChange,
+    onNotice,
+  });
+  callbacksRef.current = {
+    onModelsSync,
+    onAccelerationChange,
+    onNotice,
+  };
 
   const api = useMemo(
     () => ({
@@ -413,13 +410,10 @@ export function AIModelCenterDialog({
     [loaders],
   );
 
-  const emitNotice = useCallback(
-    (tone: InlineNotice["tone"], text: string) => {
-      setInlineNotice({ tone, text });
-      onNotice?.(text);
-    },
-    [onNotice],
-  );
+  const emitNotice = useCallback((tone: InlineNotice["tone"], text: string) => {
+    setInlineNotice({ tone, text });
+    callbacksRef.current.onNotice?.(text);
+  }, []);
 
   useEffect(() => {
     if (externalAcceleration && !acceleration) {
@@ -459,7 +453,7 @@ export function AIModelCenterDialog({
       prevFailedIdsRef.current = nextFailed;
 
       setModels(nextModels);
-      onModelsSync?.(allModels);
+      callbacksRef.current.onModelsSync?.(nextModels);
 
       if (newlyCompleted.length > 0) {
         setRecentlyCompleted((prev) => {
@@ -478,16 +472,18 @@ export function AIModelCenterDialog({
         );
       }
     },
-    [emitNotice, onModelsSync],
+    [emitNotice],
   );
 
   const refresh = useCallback(
     async (silent = false) => {
       const seq = ++refreshSeqRef.current;
+      const manualSeq = silent ? manualRefreshSeqRef.current : ++manualRefreshSeqRef.current;
       if (!silent) setLoading(true);
       try {
         if (!silent && !loaders?.fetchModels && isTauri()) {
           const nativeStatus = await getNativeBackendStatus();
+          if (!openRef.current || refreshSeqRef.current !== seq) return;
           const booting = Boolean(
             nativeStatus &&
               (nativeStatus.starting ||
@@ -508,17 +504,18 @@ export function AIModelCenterDialog({
         }
 
         const data = await api.fetchModels();
-        if (refreshSeqRef.current !== seq) return;
+        if (!openRef.current || refreshSeqRef.current !== seq) return;
         applyModelsUpdate(data.models);
         setPersonalBeautyGRPO(data.personal_beautygrpo);
         setAcceleration(data.acceleration);
-        onAccelerationChange?.(data.acceleration);
+        callbacksRef.current.onAccelerationChange?.(data.acceleration);
         setWaitingForEngine(false);
         setError(null);
       } catch (err) {
-        if (refreshSeqRef.current !== seq) return;
+        if (!openRef.current || refreshSeqRef.current !== seq) return;
         if (!silent && !loaders?.fetchModels && isTauri()) {
           const nativeStatus = await getNativeBackendStatus();
+          if (!openRef.current || refreshSeqRef.current !== seq) return;
           const stillBooting = Boolean(
             nativeStatus &&
               (nativeStatus.starting ||
@@ -534,14 +531,15 @@ export function AIModelCenterDialog({
             if (ready) {
               try {
                 const retryData = await api.fetchModels();
-                if (refreshSeqRef.current !== seq) return;
+                if (!openRef.current || refreshSeqRef.current !== seq) return;
                 applyModelsUpdate(retryData.models);
                 setPersonalBeautyGRPO(retryData.personal_beautygrpo);
                 setAcceleration(retryData.acceleration);
-                onAccelerationChange?.(retryData.acceleration);
+                callbacksRef.current.onAccelerationChange?.(retryData.acceleration);
                 setError(null);
                 return;
               } catch (retryErr) {
+                if (!openRef.current || refreshSeqRef.current !== seq) return;
                 setError(formatEngineConnectionError(retryErr));
                 return;
               }
@@ -551,24 +549,35 @@ export function AIModelCenterDialog({
         setWaitingForEngine(false);
         setError(formatEngineConnectionError(err));
       } finally {
-        if (!silent && refreshSeqRef.current === seq) {
+        if (!silent && manualRefreshSeqRef.current === manualSeq) {
           setLoading(false);
         }
       }
     },
-    [api, applyModelsUpdate, loaders?.fetchModels, onAccelerationChange],
+    [api, applyModelsUpdate, loaders?.fetchModels],
   );
 
   useEffect(() => {
+    if (!open) {
+      refreshSeqRef.current += 1;
+      manualRefreshSeqRef.current += 1;
+      actionSeqRef.current += 1;
+      setLoading(false);
+      setWaitingForEngine(false);
+      setBusyAction(null);
+      const node = dialogRef.current;
+      if (node?.open) node.close();
+      return;
+    }
     const node = dialogRef.current;
     if (!node) return;
-    if (open && !node.open) {
-      node.showModal();
+    if (!node.open) {
+      try {
+        node.showModal();
+      } catch {
+        node.setAttribute("open", "true");
+      }
       void refresh();
-    } else if (!open && node.open) {
-      refreshSeqRef.current += 1;
-      setWaitingForEngine(false);
-      node.close();
     }
   }, [open, refresh]);
 
@@ -585,16 +594,23 @@ export function AIModelCenterDialog({
   // Gentle background auto-retry if the dialog opened before the backend finished binding port 8765.
   useEffect(() => {
     if (!open || !error || waitingForEngine || models.length > 0) return undefined;
+    let cancelled = false;
     let attempts = 0;
-    const timer = window.setInterval(() => {
-      attempts += 1;
-      if (attempts > 15) {
-        window.clearInterval(timer);
-        return;
-      }
-      void refresh(true);
-    }, 1500);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const schedule = () => {
+      if (cancelled || attempts >= 15) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled) return;
+        attempts += 1;
+        await refresh(true);
+        schedule();
+      }, 1500);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [open, error, waitingForEngine, models.length, refresh]);
 
   const downloadSummary = useMemo(() => summarizeModelDownloads(models), [models]);
@@ -602,10 +618,21 @@ export function AIModelCenterDialog({
 
   useEffect(() => {
     if (!open || !hasActiveDownloads) return undefined;
-    const timer = window.setInterval(() => {
-      void refresh(true);
-    }, 700);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | null = null;
+    const schedule = () => {
+      if (cancelled) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled) return;
+        await refresh(true);
+        schedule();
+      }, 700);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [open, hasActiveDownloads, refresh]);
 
   const activeAccel = acceleration ?? externalAcceleration;
@@ -630,14 +657,20 @@ export function AIModelCenterDialog({
   );
 
   const missingTotalBytes = useMemo(
-    () => missingRecommendedModels.reduce((sum, m) => sum + modelTotalBytes(m), 0),
-    [missingRecommendedModels],
+    () => missingNotDownloadingModels.reduce((sum, m) => sum + modelTotalBytes(m), 0),
+    [missingNotDownloadingModels],
   );
 
   const readiness = useMemo(
     () => summarizeSlotReadiness(SLOT_ORDER, slots, models, effectiveTier),
     [slots, models, effectiveTier],
   );
+
+  useEffect(() => {
+    if (capFilter === "downloading" && readiness.downloadingCoreCount === 0) {
+      setCapFilter("all");
+    }
+  }, [capFilter, readiness.downloadingCoreCount]);
 
   const modelsById = useMemo(() => {
     const map = new Map<string, AIModelSpec>();
@@ -666,240 +699,298 @@ export function AIModelCenterDialog({
 
   const modelPreference = activeAccel?.runtime_config.model_preference ?? "quality";
   const executionMode = activeAccel?.runtime_config.execution_mode ?? "serial";
-  const commercialOnly = activeAccel?.runtime_config.commercial_only ?? true;
+  const commercialOnlyLocked =
+    isCommercialEditionActive() || Boolean(activeAccel?.compliance?.commercial_only_locked);
+  const commercialOnly = commercialOnlyLocked || (activeAccel?.runtime_config.commercial_only ?? false);
+  const showPersonalTracks = allowPersonalUiFeatures() && !commercialOnlyLocked;
   const downloadMirror = activeAccel?.runtime_config.download_mirror ?? "auto";
 
-  const handleTierChange = async (tierOverride: TierMode) => {
-    setBusyAction(`tier:${tierOverride}`);
+  const runBusyAction = async (
+    actionKey: string,
+    task: (isCurrent: () => boolean) => Promise<void>,
+    fallbackError: string,
+  ) => {
+    const seq = ++actionSeqRef.current;
+    const isCurrent = () => openRef.current && actionSeqRef.current === seq;
+    setBusyAction(actionKey);
     setError(null);
     try {
-      const next = await api.updateConfig({ tier_override: tierOverride });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      emitNotice(
-        "success",
-        tierOverride === "auto"
-          ? `已切换为自动档位（${TIER_BADGE_LABELS[next.hardware.effective_tier]}）`
-          : `已切换为 ${TIER_BADGE_LABELS[next.hardware.effective_tier]} 运行档位`,
-      );
+      await task(isCurrent);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "切换硬件档位失败");
+      if (isCurrent()) {
+        setError(err instanceof Error ? err.message : fallbackError);
+      }
     } finally {
-      setBusyAction(null);
+      if (actionSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
+  };
+
+  const handleTierChange = async (tierOverride: TierMode) => {
+    await runBusyAction(
+      `tier:${tierOverride}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ tier_override: tierOverride });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice(
+          "success",
+          tierOverride === "auto"
+            ? `已切换为自动档位（${TIER_BADGE_LABELS[next.hardware.effective_tier]}）`
+            : `已切换为 ${TIER_BADGE_LABELS[next.hardware.effective_tier]} 运行档位`,
+        );
+      },
+      "切换硬件档位失败",
+    );
   };
 
   const handleModelPreferenceChange = async (preference: ModelPreference) => {
     if (modelPreference === preference) return;
-    setBusyAction(`preference:${preference}`);
-    setError(null);
-    try {
-      const next = await api.updateConfig({ model_preference: preference });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      emitNotice("success", `已切换为「${preference === "quality" ? "质量优先" : "效率优先"}」`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "切换模型偏好失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `preference:${preference}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ model_preference: preference });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice("success", `已切换为「${preference === "quality" ? "质量优先" : "效率优先"}」`);
+      },
+      "切换模型偏好失败",
+    );
   };
 
   const handleExecutionModeChange = async (mode: ExecutionMode) => {
     if (executionMode === mode) return;
-    setBusyAction(`exec:${mode}`);
-    setError(null);
-    try {
-      const next = await api.updateConfig({ execution_mode: mode });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      const picked = EXECUTION_MODE_OPTIONS.find((item) => item.value === mode);
-      emitNotice("success", `显存调度已切换为：${picked?.label ?? mode}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "切换显存调度模式失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `exec:${mode}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ execution_mode: mode });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        const picked = EXECUTION_MODE_OPTIONS.find((item) => item.value === mode);
+        emitNotice("success", `显存调度已切换为：${picked?.label ?? mode}`);
+      },
+      "切换显存调度模式失败",
+    );
   };
 
   const handleLicensePolicyChange = async (nextCommercialOnly: boolean) => {
-    setBusyAction(`license:${nextCommercialOnly ? "commercial" : "all"}`);
-    setError(null);
-    try {
-      const next = await api.updateConfig({ commercial_only: nextCommercialOnly });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      emitNotice(
-        "info",
-        nextCommercialOnly
-          ? "已开启仅商用安全权重模式（MIT / Apache-2.0 / BSD-2-Clause）"
-          : "已开放扩展协议权重（个人/非商测试用，已标注协议等级）",
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "切换模型授权策略失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `license:${nextCommercialOnly ? "commercial" : "all"}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ commercial_only: nextCommercialOnly });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice(
+          "info",
+          nextCommercialOnly
+            ? "已开启仅商用安全权重模式（MIT / Apache-2.0 / BSD-2-Clause）"
+            : "已开放扩展协议权重（个人/非商测试用，已标注协议等级）",
+        );
+      },
+      "切换模型授权策略失败",
+    );
   };
 
   const handleMirrorChange = async (mirrorMode: DownloadMirrorMode) => {
-    setBusyAction(`mirror:${mirrorMode}`);
-    setError(null);
-    try {
-      const next = await api.updateConfig({ download_mirror: mirrorMode });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      const picked = MIRROR_OPTIONS.find((item) => item.value === mirrorMode);
-      emitNotice(
-        "success",
-        hasActiveDownloads
-          ? `模型下载源已切换为：${picked?.label ?? mirrorMode}（进行中的任务会自动切源续传）`
-          : `模型下载源已切换为：${picked?.label ?? mirrorMode}`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "切换模型下载源失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `mirror:${mirrorMode}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ download_mirror: mirrorMode });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        const picked = MIRROR_OPTIONS.find((item) => item.value === mirrorMode);
+        emitNotice(
+          "success",
+          hasActiveDownloads
+            ? `模型下载源已切换为：${picked?.label ?? mirrorMode}（进行中的任务会自动切源续传）`
+            : `模型下载源已切换为：${picked?.label ?? mirrorMode}`,
+        );
+      },
+      "切换模型下载源失败",
+    );
   };
 
   const handleSlotOverride = async (slot: CapabilitySlot, modelId: string | null) => {
-    setBusyAction(`slot:${slot}`);
-    setError(null);
-    try {
-      const next = await api.updateConfig({
-        slot_overrides: { [slot]: modelId },
-      });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      const slotName = SLOT_META[slot]?.title ?? slot;
-      const pickedModel = modelId ? modelsById.get(modelId)?.name ?? modelId : "随档位自动推荐";
-      emitNotice("success", `「${slotName}」已切换为：${pickedModel}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "切换槽位模型失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `slot:${slot}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({
+          slot_overrides: { [slot]: modelId },
+        });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        const slotName = SLOT_META[slot]?.title ?? slot;
+        const pickedModel = modelId ? modelsById.get(modelId)?.name ?? modelId : "随档位自动推荐";
+        emitNotice("success", `「${slotName}」已切换为：${pickedModel}`);
+      },
+      "切换槽位模型失败",
+    );
   };
 
   const handleUnloadAll = async () => {
-    setBusyAction("unload");
-    setError(null);
-    try {
-      const res = await api.unloadVram();
-      await refresh(true);
-      emitNotice(
-        "info",
-        res.unloaded > 0 ? `已释放 ${res.unloaded} 个驻留显存会话` : "当前无驻留显存会话",
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "释放显存失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      "unload",
+      async (isCurrent) => {
+        const res = await api.unloadVram();
+        if (!isCurrent()) return;
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice(
+          "info",
+          res.unloaded > 0 ? `已释放 ${res.unloaded} 个驻留显存会话` : "当前无驻留显存会话",
+        );
+      },
+      "释放显存失败",
+    );
   };
 
   const handleInstallRecommended = async () => {
-    setBusyAction("pack");
-    setError(null);
-    try {
-      const res = await api.installRecommended(hw?.effective_tier);
-      const startedCount = res.tasks.filter((t) => t.status !== "completed").length;
-      await refresh(true);
-      if (startedCount > 0) {
-        emitNotice(
-          "info",
-          `已加入后台下载队列（共 ${startedCount} 项，多线程分片加速完成，完成后自动应用）`,
-        );
-      } else {
-        emitNotice("success", "当前档位推荐模型均已安装并生效");
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "一键下载推荐包失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      "pack",
+      async (isCurrent) => {
+        const res = await api.installRecommended(hw?.effective_tier);
+        if (!isCurrent()) return;
+        const startedCount = res.tasks.filter((t) => t.status !== "completed").length;
+        await refresh(true);
+        if (!isCurrent()) return;
+        if (startedCount > 0) {
+          emitNotice(
+            "info",
+            `已加入后台下载队列（共 ${startedCount} 项，多线程分片加速完成，完成后自动应用）`,
+          );
+        } else {
+          emitNotice("success", "当前档位推荐模型均已安装并生效");
+        }
+      },
+      "一键下载推荐包失败",
+    );
   };
 
   const handleDownloadModel = async (model: AIModelSpec) => {
-    setBusyAction(`dl:${model.id}`);
-    setError(null);
-    try {
-      await api.downloadModel(model.id);
-      await refresh(true);
-      emitNotice("info", `已开始后台下载「${model.name}」，完成后将自动生效`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : `下载 ${model.name} 失败`);
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `dl:${model.id}`,
+      async (isCurrent) => {
+        await api.downloadModel(model.id);
+        if (!isCurrent()) return;
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice("info", `已开始后台下载「${model.name}」，完成后将自动生效`);
+      },
+      `下载 ${model.name} 失败`,
+    );
   };
 
   const handleRetryFailed = async (switchToCnMirror: boolean) => {
     const targets = downloadSummary.failedModels;
     if (targets.length === 0) return;
-    setBusyAction(switchToCnMirror ? "retry_mirror" : "retry_failed");
-    setError(null);
-    try {
-      if (switchToCnMirror && downloadMirror !== "hf_mirror") {
-        const next = await api.updateConfig({ download_mirror: "hf_mirror" });
-        setAcceleration(next);
-        onAccelerationChange?.(next);
-      }
-      await Promise.allSettled(targets.map((m) => api.downloadModel(m.id)));
-      await refresh(true);
-      emitNotice(
-        "info",
-        switchToCnMirror
-          ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${targets.length} 个失败模型`
-          : `已重新开始下载 ${targets.length} 个失败模型`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "重试下载失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      switchToCnMirror ? "retry_mirror" : "retry_failed",
+      async (isCurrent) => {
+        if (switchToCnMirror && downloadMirror !== "hf_mirror") {
+          const next = await api.updateConfig({ download_mirror: "hf_mirror" });
+          if (!isCurrent()) return;
+          refreshSeqRef.current += 1;
+          setAcceleration(next);
+          onAccelerationChange?.(next);
+        }
+        const settled = await Promise.allSettled(targets.map((m) => api.downloadModel(m.id)));
+        if (!isCurrent()) return;
+        await refresh(true);
+        if (!isCurrent()) return;
+        const rejected = settled.filter(
+          (item): item is PromiseRejectedResult => item.status === "rejected",
+        );
+        const startedCount = targets.length - rejected.length;
+        const firstReason =
+          rejected[0]?.reason instanceof Error
+            ? rejected[0].reason.message
+            : rejected[0]
+              ? String(rejected[0].reason)
+              : null;
+        if (startedCount === 0) {
+          throw new Error(firstReason || "重试下载失败");
+        }
+        if (rejected.length > 0) {
+          setError(
+            firstReason
+              ? `部分模型重试失败：${firstReason}`
+              : `${rejected.length} 个模型重试失败`,
+          );
+          emitNotice(
+            "warn",
+            switchToCnMirror
+              ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${startedCount}/${targets.length} 个失败模型（${rejected.length} 个启动失败）`
+              : `已重新开始下载 ${startedCount}/${targets.length} 个失败模型（${rejected.length} 个启动失败）`,
+          );
+          return;
+        }
+        emitNotice(
+          "info",
+          switchToCnMirror
+            ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${startedCount} 个失败模型`
+            : `已重新开始下载 ${startedCount} 个失败模型`,
+        );
+      },
+      "重试下载失败",
+    );
   };
 
   const handleVerifyModel = async (model: AIModelSpec) => {
-    setBusyAction(`verify:${model.id}`);
-    setError(null);
-    try {
-      const res = await api.verifyModel(model.id);
-      setVerifiedMap((prev) => ({ ...prev, [model.id]: res.verified }));
-      emitNotice(
-        res.verified ? "success" : "warn",
-        res.verified ? `${model.name} SHA-256 完整性校验通过` : `${model.name} SHA-256 校验不匹配，建议删除后重下`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "校验模型失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `verify:${model.id}`,
+      async (isCurrent) => {
+        const res = await api.verifyModel(model.id);
+        if (!isCurrent()) return;
+        setVerifiedMap((prev) => ({ ...prev, [model.id]: res.verified }));
+        emitNotice(
+          res.verified ? "success" : "warn",
+          res.verified ? `${model.name} SHA-256 完整性校验通过` : `${model.name} SHA-256 校验不匹配，建议删除后重下`,
+        );
+      },
+      "校验模型失败",
+    );
   };
 
   const handleDeleteModel = async (model: AIModelSpec) => {
-    setBusyAction(`del:${model.id}`);
-    setError(null);
-    try {
-      await api.deleteModel(model.id);
-      setVerifiedMap((prev) => {
-        const next = { ...prev };
-        delete next[model.id];
-        return next;
-      });
-      await refresh(true);
-      emitNotice("info", `已移除本地模型「${model.name}」`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "删除模型失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `del:${model.id}`,
+      async (isCurrent) => {
+        await api.deleteModel(model.id);
+        if (!isCurrent()) return;
+        setVerifiedMap((prev) => {
+          const next = { ...prev };
+          delete next[model.id];
+          return next;
+        });
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice("info", `已移除本地模型「${model.name}」`);
+      },
+      "删除模型失败",
+    );
   };
 
   const vramRatio =
@@ -919,17 +1010,41 @@ export function AIModelCenterDialog({
     ? formatTierProfileLabel(hw.active_profile.tier_code, hw.active_profile.label)
     : "";
 
+  if (!open) return null;
+
+  const isPointerOutside = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const node = dialogRef.current;
+    if (!node) return false;
+    const rect = node.getBoundingClientRect();
+    return (
+      e.clientX < rect.left ||
+      e.clientX > rect.right ||
+      e.clientY < rect.top ||
+      e.clientY > rect.bottom
+    );
+  };
+
   return (
     <dialog
       ref={dialogRef}
       className="pc-glass-dialog ai-model-center-dialog"
       aria-labelledby="ai-center-title"
+      onKeyDown={(e) => e.stopPropagation()}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
       }}
-      onClick={(e) => {
-        if (e.target === dialogRef.current) onClose();
+      onClose={() => {
+        if (open) onClose();
+      }}
+      onPointerDown={(e) => {
+        pressedOutsideRef.current = isPointerOutside(e);
+      }}
+      onPointerUp={(e) => {
+        if (pressedOutsideRef.current && isPointerOutside(e)) {
+          onClose();
+        }
+        pressedOutsideRef.current = false;
       }}
     >
       <div className="ai-center-shell">
@@ -937,7 +1052,7 @@ export function AIModelCenterDialog({
           <div className="ai-center-title-wrap">
             <Cpu size={17} aria-hidden="true" />
             <div>
-              <h2 id="ai-center-title">AI 模型与硬件加速中心</h2>
+              <h2 id="ai-center-title">模型管理</h2>
               <p className="ai-center-subtitle">
                 {hw
                   ? `${hw.gpu.name} · ${hw.active_profile.label} · 下载完成后自动生效，无需重启`
@@ -1278,7 +1393,7 @@ export function AIModelCenterDialog({
           </section>
         )}
 
-        <nav className="ai-center-tabs" role="tablist" aria-label="AI 模型中心分区">
+        <nav className="ai-center-tabs" role="tablist" aria-label="模型管理分区">
           <button
             type="button"
             role="tab"
@@ -1289,7 +1404,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("capabilities")}
           >
             <Layers size={13} aria-hidden="true" />
-            <span>核心能力与模型</span>
+            <span>能力模型</span>
             {readiness.totalCoreCount > 0 && (
               <span className="ai-tab-pill tnum">
                 {readiness.appliedCount}/{readiness.totalCoreCount}
@@ -1306,7 +1421,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("settings")}
           >
             <SlidersHorizontal size={13} aria-hidden="true" />
-            <span>性能与高级设置</span>
+            <span>性能设置</span>
             <span className="ai-tab-pill">
               {hw?.active_profile.tier_code ?? "AUTO"} · {MIRROR_SHORT_LABELS[downloadMirror]}
             </span>
@@ -1321,7 +1436,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("generative")}
           >
             <Cloud size={13} aria-hidden="true" />
-            <span>模型与云端</span>
+            <span>云端算力</span>
           </button>
         </nav>
 
@@ -1643,8 +1758,8 @@ export function AIModelCenterDialog({
             <details className="ai-disclosure">
               <summary className="ai-disclosure-summary">
                 <span>
-                  <HardDrive size={13} aria-hidden="true" /> 完整模型仓库与文件管理（{models.length} 项 ·
-                  手动选版本 / SHA-256 校验 / 删除）
+                  <HardDrive size={13} aria-hidden="true" /> 模型文件仓库（{models.length} 项 ·
+                  选版本 / SHA-256 校验 / 删除）
                 </span>
               </summary>
               <section className="ai-catalog-section" aria-label="开源 ONNX 模型清单">
@@ -1815,11 +1930,12 @@ export function AIModelCenterDialog({
                                   ? "btn-accent"
                                   : "btn-glass"
                               }`}
-                              disabled={busyAction !== null || isDownloading}
+                              disabled={busyAction !== null || isDownloading || isCloudOnly}
+                              title={isCloudOnly ? "该模型仅在云端算力档 (T5/T6) 运行，无需下载到本机" : undefined}
                               onClick={() => void handleDownloadModel(model)}
                             >
                               <Download size={12} aria-hidden="true" />
-                              {isDownloading ? `${pct}%` : "下载"}
+                              {isDownloading ? `${pct}%` : isCloudOnly ? "仅云端" : "下载"}
                             </button>
                           )}
                         </div>
@@ -1958,31 +2074,35 @@ export function AIModelCenterDialog({
                   type="button"
                   className={`ai-tier-pill ${commercialOnly ? "selected" : ""}`}
                   aria-pressed={commercialOnly}
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || commercialOnlyLocked}
                   onClick={() => void handleLicensePolicyChange(true)}
                 >
-                  <span className="ai-tier-pill-code">COMMERCIAL</span>
+                  <span className="ai-tier-pill-code">
+                    {commercialOnlyLocked ? "COMMERCIAL · LOCKED" : "COMMERCIAL"}
+                  </span>
                   <span className="ai-tier-pill-name">仅商用合规权重</span>
                   <span className="ai-tier-pill-hint">严格仅用 MIT / Apache-2.0 / BSD-2-Clause 权重（发际线由 SCHP ATR-18 驱动）</span>
                 </button>
-                <button
-                  type="button"
-                  className={`ai-tier-pill ${!commercialOnly ? "selected" : ""}`}
-                  aria-pressed={!commercialOnly}
-                  disabled={busyAction !== null}
-                  onClick={() => void handleLicensePolicyChange(false)}
-                >
-                  <span className="ai-tier-pill-code">ALL · 扩展模式</span>
-                  <span className="ai-tier-pill-name">完整扩展 / 个人叠加权重</span>
-                  <span className="ai-tier-pill-hint">额外解锁 SegFormer-B5 19 类五官发际线、Sapiens 等扩展模型</span>
-                </button>
+                {showPersonalTracks && (
+                  <button
+                    type="button"
+                    className={`ai-tier-pill ${!commercialOnly ? "selected" : ""}`}
+                    aria-pressed={!commercialOnly}
+                    disabled={busyAction !== null}
+                    onClick={() => void handleLicensePolicyChange(false)}
+                  >
+                    <span className="ai-tier-pill-code">ALL · 扩展模式</span>
+                    <span className="ai-tier-pill-name">完整扩展 / 个人叠加权重</span>
+                    <span className="ai-tier-pill-hint">额外解锁 SegFormer-B5 19 类五官发际线、Sapiens 等扩展模型</span>
+                  </button>
+                )}
               </div>
             </section>
 
             {hw && pool && (
-              <section className="ai-tier-section" aria-label="硬件与目录详情">
+              <section className="ai-tier-section" aria-label="本机硬件信息">
                 <div className="ai-section-head">
-                  <span className="ai-section-title">本机显存与目录信息</span>
+                  <span className="ai-section-title">本机硬件信息</span>
                 </div>
                 <div className="ai-settings-meta-box tnum">
                   <span>
@@ -2019,16 +2139,21 @@ export function AIModelCenterDialog({
               局部消除使用本机 LaMa 或 MI-GAN。
             </p>
 
-            {personalBeautyGRPO && (
+            {showPersonalTracks && personalBeautyGRPO && (
               <>
                 <PersonalMaxQualityPanel
                   photoPath={photoPath}
                   commercialOnly={commercialOnly}
                   onNotice={(msg) => emitNotice("info", msg)}
-                  syncVersion={cloudSyncVersion}
+                  syncVersion={personalCloudSyncVersion}
                   onCloudChanged={() => {
-                    setCloudSyncVersion((v) => v + 1);
+                    setCloudCardSyncVersion((v) => v + 1);
                     onPersonalEngineChanged?.();
+                    void refresh(true);
+                  }}
+                  onCloudProbed={() => {
+                    onPersonalEngineChanged?.();
+                    void refresh(true);
                   }}
                 />
               </>
@@ -2036,10 +2161,11 @@ export function AIModelCenterDialog({
 
             <CloudGpuCard
               onNotice={(msg) => emitNotice("info", msg)}
-              syncVersion={cloudSyncVersion}
+              syncVersion={cloudCardSyncVersion}
               onCloudChanged={() => {
-                setCloudSyncVersion((v) => v + 1);
+                setPersonalCloudSyncVersion((v) => v + 1);
                 onPersonalEngineChanged?.();
+                void refresh(true);
               }}
               defaultCollapsed={Boolean(personalBeautyGRPO)}
               sharedWithPersonal={Boolean(personalBeautyGRPO)}

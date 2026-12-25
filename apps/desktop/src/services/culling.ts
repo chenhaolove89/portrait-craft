@@ -452,10 +452,15 @@ export function buildBurstEyeMatrix<T extends { path: string; filename: string }
       ? faces.reduce((sum, f) => sum + normalizeSmilePercent(f.smile_score), 0) / faces.length
       : 0;
     const isManualBest = Boolean(options?.manualBestPaths?.has(image.path));
+    const isPreAiGroupBest = Boolean(
+      !analysis &&
+        activeGroup &&
+        activeGroup.group_id !== "ungrouped" &&
+        activeGroup.photo_paths.length > 1 &&
+        activeGroup.best_path === image.path,
+    );
     const isBest = Boolean(
-      (activeGroup && activeGroup.best_path === image.path)
-      || analysis?.burst_role === "recommended_best"
-      || isManualBest,
+      isManualBest || analysis?.burst_role === "recommended_best" || isPreAiGroupBest,
     );
     return {
       image,
@@ -530,40 +535,6 @@ export function buildBurstEyeMatrix<T extends { path: string; filename: string }
   };
 }
 
-function makeManualAnalysisPlaceholder(path: string, groupId: string, rank: number, isBest: boolean): PhotoCullAnalysis {
-  return {
-    path,
-    filename: path.split(/[\\/]/).pop() ?? path,
-    is_raw: false,
-    width: 0,
-    height: 0,
-    captured_at: null,
-    overall_score: isBest ? 100 : 75,
-    eye_open_score: 0,
-    focus_score: 0,
-    expression_score: 0,
-    exposure_composition_score: 0,
-    face_count: 0,
-    closed_eye_faces: [],
-    blurry_eye_faces: [],
-    awkward_mouth_faces: [],
-    has_closed_eye: false,
-    has_blurry_eye: false,
-    has_awkward_mouth: false,
-    manual_best: isBest,
-    burst_group_id: groupId,
-    burst_rank: rank,
-    burst_role: isBest ? "recommended_best" : "backup",
-    recommended_flag: isBest ? "keep" : "none",
-    recommended_rating: isBest ? 5 : 3,
-    recommendation_reason: isBest ? "人工已设为组内最佳" : "人工连拍组成员",
-    tags: isBest ? ["人工最佳"] : [],
-    faces: [],
-    cached: false,
-    duration_ms: 0,
-  };
-}
-
 function pickBestPhotoPath(
   photoPaths: readonly string[],
   aiByPath: Record<string, PhotoCullAnalysis>,
@@ -582,6 +553,18 @@ function pickBestPhotoPath(
   })[0];
 }
 
+function computeGroupAvgScore(
+  photoPaths: readonly string[],
+  aiByPath: Record<string, PhotoCullAnalysis>,
+): number {
+  const scored = photoPaths
+    .map((p) => aiByPath[p]?.overall_score)
+    .filter((s): s is number => typeof s === "number" && Number.isFinite(s));
+  if (!scored.length) return 0;
+  const mean = scored.reduce((acc, s) => acc + s, 0) / scored.length;
+  return Math.round(mean * 10) / 10;
+}
+
 export function buildEffectiveCullView(
   images: readonly { path: string; filename: string }[],
   baseGroups: readonly BurstGroup[],
@@ -595,8 +578,15 @@ export function buildEffectiveCullView(
 } {
   const imagePathSet = new Set(images.map((img) => img.path));
   const rawGroups = overrides.customGroups ?? baseGroups;
+  const prunedGroupIds = new Set<string>();
   const sourceGroups: BurstGroup[] = rawGroups
-    .map((g) => ({ ...g, photo_paths: g.photo_paths.filter((p) => imagePathSet.has(p)) }))
+    .map((g) => {
+      const filtered = g.photo_paths.filter((p) => imagePathSet.has(p));
+      if (filtered.length < g.photo_paths.length) {
+        prunedGroupIds.add(g.group_id);
+      }
+      return { ...g, photo_paths: filtered };
+    })
     .filter((g) => g.photo_paths.length > 0);
 
   const nextAiByPath: Record<string, PhotoCullAnalysis> = {};
@@ -631,22 +621,40 @@ export function buildEffectiveCullView(
   }
 
   const effectiveGroups: BurstGroup[] = sourceGroups.map((group) => {
+    const isUngrouped = group.group_id === "ungrouped";
     const forced = overrides.forcedBestByGroup[group.group_id];
-    const originalBestVisible = group.photo_paths.includes(group.best_path);
-    const bestPath = forced && group.photo_paths.includes(forced)
-      ? forced
-      : (originalBestVisible
-        ? group.best_path
-        : pickBestPhotoPath(group.photo_paths, nextAiByPath, dismissedPaths));
-    const isManualBest = Boolean(forced && group.photo_paths.includes(forced));
-    const needsChampionReconcile = Boolean(overrides.customGroups || !originalBestVisible);
-    if (isManualBest) {
+    const isManualBest = Boolean(
+      !isUngrouped &&
+        group.photo_paths.length > 1 &&
+        forced &&
+        group.photo_paths.includes(forced),
+    );
+    const originalBestVisible =
+      !isUngrouped &&
+      group.photo_paths.includes(group.best_path) &&
+      !dismissedPaths.has(group.best_path);
+    const nonDismissedPaths = group.photo_paths.filter((p) => !dismissedPaths.has(p));
+    const bestPath = isUngrouped
+      ? ""
+      : isManualBest
+        ? forced!
+        : originalBestVisible
+          ? group.best_path
+          : nonDismissedPaths.length > 0
+            ? pickBestPhotoPath(nonDismissedPaths, nextAiByPath, dismissedPaths)
+            : "";
+    const needsChampionReconcile =
+      !isUngrouped &&
+      Boolean(
+        overrides.customGroups || !group.photo_paths.includes(group.best_path) || !originalBestVisible,
+      );
+    if (isManualBest && bestPath) {
       manualBestPaths.add(bestPath);
     }
 
     const others = group.photo_paths.filter((p) => p !== bestPath);
     others.sort((a, b) => (nextAiByPath[b]?.overall_score ?? 0) - (nextAiByPath[a]?.overall_score ?? 0));
-    const orderedPaths = [bestPath, ...others];
+    const orderedPaths = bestPath ? [bestPath, ...others] : others;
 
     const backupPaths: string[] = [];
     const rejectPaths: string[] = [];
@@ -655,9 +663,16 @@ export function buildEffectiveCullView(
       const rank = idx + 1;
       const existing = nextAiByPath[p];
       if (!existing) {
-        if (isManualBest || needsChampionReconcile) {
-          nextAiByPath[p] = makeManualAnalysisPlaceholder(p, group.group_id, rank, p === bestPath);
+        if (p !== bestPath) {
+          backupPaths.push(p);
         }
+        return;
+      }
+
+      if (isUngrouped) {
+        const finalRole = existing.burst_role;
+        if (finalRole === "reject_candidate") rejectPaths.push(p);
+        else backupPaths.push(p);
         return;
       }
 
@@ -722,24 +737,56 @@ export function buildEffectiveCullView(
       }
 
       const finalRole = nextAiByPath[p].burst_role;
-      if (p !== bestPath) {
-        if (finalRole === "reject_candidate") rejectPaths.push(p);
-        else backupPaths.push(p);
+      if (finalRole === "reject_candidate") {
+        rejectPaths.push(p);
+      } else if (p !== bestPath) {
+        backupPaths.push(p);
       }
     });
 
     const bestName = bestPath.split(/[\\/]/).pop() ?? bestPath;
+    const wasPruned = prunedGroupIds.has(group.group_id);
+    const prunedToSingleton = wasPruned && group.photo_paths.length <= 1;
+    const resolvedLabel =
+      !isUngrouped && prunedToSingleton
+        ? group.label.replace(/^手工连拍组|连拍组/, "单拍")
+        : group.label;
+    const bestRole = bestPath ? nextAiByPath[bestPath]?.burst_role : undefined;
+    const resolvedReason = isUngrouped
+      ? group.reason
+      : isManualBest
+        ? `人工指定冠军：${bestName}`
+        : !bestPath
+          ? "已手工取消 AI 推荐标签"
+          : wasPruned
+            ? recomputeShrunkGroupReason(group.photo_paths.length)
+            : bestPath !== group.best_path || group.reason.startsWith("人工指定冠军：")
+              ? (group.photo_paths.length > 1
+                  ? (bestRole === "reject_candidate"
+                      ? "组内剩余照片存在闭眼或模糊，需人工复核"
+                      : "组内自动重选最佳")
+                  : "单拍照片")
+              : group.reason;
     return {
       ...group,
+      label: resolvedLabel,
       best_path: bestPath,
       backup_paths: backupPaths,
       reject_paths: rejectPaths,
-      is_burst: group.photo_paths.length > 1,
-      reason: isManualBest ? `人工指定冠军：${bestName}` : group.reason,
+      is_burst: !isUngrouped && group.photo_paths.length > 1,
+      ...(wasPruned
+        ? { avg_score: computeGroupAvgScore(group.photo_paths, nextAiByPath) }
+        : {}),
+      reason: resolvedReason,
     };
   });
 
   return { groups: effectiveGroups, aiByPath: nextAiByPath, manualBestPaths, dismissedPaths };
+}
+
+function recomputeShrunkGroupReason(remainingCount: number): string {
+  if (remainingCount <= 1) return "单拍照片";
+  return `连拍组（${remainingCount} 张）`;
 }
 
 function seedBaselineGroups(
@@ -784,18 +831,19 @@ export function mergePathsIntoBurstGroup(
     const kept = g.photo_paths.filter((p) => !selectedSet.has(p));
     if (!kept.length) continue;
     const best = kept.includes(g.best_path) ? g.best_path : pickBestPhotoPath(kept, aiByPath);
+    const shrank = kept.length !== g.photo_paths.length;
     remainingGroups.push({
       ...g,
       photo_paths: kept,
       best_path: best,
       is_burst: kept.length > 1,
+      avg_score: shrank ? computeGroupAvgScore(kept, aiByPath) : g.avg_score,
       label: kept.length > 1 ? g.label : g.label.replace(/^手工连拍组|连拍组/, "单拍"),
+      reason: shrank ? recomputeShrunkGroupReason(kept.length) : g.reason,
     });
   }
 
   const bestCandidate = pickBestPhotoPath(orderedSelected, aiByPath);
-  const avgScore = orderedSelected.reduce((acc, p) => acc + (aiByPath[p]?.overall_score ?? 75), 0)
-    / orderedSelected.length;
   const newGroup: BurstGroup = {
     group_id: `manual_burst_${Date.now().toString(36)}`,
     label: `手工连拍组 #${remainingGroups.length + 1}`,
@@ -804,7 +852,7 @@ export function mergePathsIntoBurstGroup(
     backup_paths: orderedSelected.filter((p) => p !== bestCandidate),
     reject_paths: [],
     reason: `人工合并 ${orderedSelected.length} 张照片为连拍组`,
-    avg_score: Math.round(avgScore * 10) / 10,
+    avg_score: computeGroupAvgScore(orderedSelected, aiByPath),
     is_burst: true,
   };
 
@@ -836,7 +884,9 @@ export function splitPathFromBurstGroup(
       photo_paths: rest,
       best_path: restBest,
       is_burst: rest.length > 1,
+      avg_score: computeGroupAvgScore(rest, aiByPath),
       label: rest.length > 1 ? g.label : `单拍 (${rest[0].split(/[\\/]/).pop() ?? ""})`,
+      reason: recomputeShrunkGroupReason(rest.length),
     });
     result.push({
       group_id: `manual_split_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -846,7 +896,7 @@ export function splitPathFromBurstGroup(
       backup_paths: [],
       reject_paths: [],
       reason: "人工从连拍组拆分为独立照片",
-      avg_score: aiByPath[targetPath]?.overall_score ?? 75,
+      avg_score: aiByPath[targetPath]?.overall_score ?? 0,
       is_burst: false,
     });
   }

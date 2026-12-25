@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
+import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -35,6 +35,7 @@ import { renderSoftProofPixels, SOFT_PROOF_LABELS } from "../services/softProof"
 import type { SoftProofMode, SoftProofStats } from "../services/softProof";
 import { parseDroppedUriList } from "../services/fileDrop";
 import { resolveBrushCanvasActive } from "../services/local";
+import { isRecipeUnretouched } from "../services/presetStack";
 import { computeDarkroomGpuDelta } from "../services/webglDarkroom";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState } from "../services/manualRepair";
@@ -42,6 +43,7 @@ import { isNetworkOrDevicePath } from "../services/recipes";
 import {
   clampPan,
   computeFitScale,
+  computeMinCustomScale,
   computeVisibleCropRect,
   isCropContainedInRoi,
   resolveEffectiveScale,
@@ -84,6 +86,10 @@ interface CenterViewportProps {
   previewBusy: boolean;
   previewCurrent: boolean;
   previewReady: boolean;
+  stagedPreviewActive?: boolean;
+  backendState?: "connecting" | "ready" | "offline";
+  previewError?: string | null;
+  onRetryBackend?: () => void;
   livePreview: boolean;
   onLivePreview: (enabled: boolean) => void;
   onPreview: () => void;
@@ -157,6 +163,10 @@ export function CenterViewport({
   previewBusy,
   previewCurrent,
   previewReady,
+  stagedPreviewActive,
+  backendState = "ready",
+  previewError = null,
+  onRetryBackend,
   livePreview,
   onLivePreview,
   onPreview,
@@ -216,6 +226,8 @@ export function CenterViewport({
 }: CenterViewportProps) {
   const [view, setView] = useState<(typeof VIEWS)[number][0] | "before">("after");
   const [wipePercent, setWipePercent] = useState(50);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [splitDiffLevel, setSplitDiffLevel] = useState<"identical" | "subtle" | "visible" | null>(null);
   const [showFaceOverlay, setShowFaceOverlay] = useState(true);
   const [panToolLocked, setPanToolLocked] = useState(false);
   const [customScale, setCustomScale] = useState(1);
@@ -229,14 +241,21 @@ export function CenterViewport({
   const [paneSize, setPaneSize] = useState<ViewportSize>({ width: 900, height: 640 });
   const [pixelReadout, setPixelReadout] = useState<PixelReadout | null>(null);
   const [clippingStats, setClippingStats] = useState<ClippingStats | null>(null);
-  const [softProofStats, setSoftProofStats] = useState<SoftProofStats | null>(null);
+  const [fullSoftProofStats, setFullSoftProofStats] = useState<SoftProofStats | null>(null);
+  const [roiSoftProofStats, setRoiSoftProofStats] = useState<SoftProofStats | null>(null);
+  const [roiSoftProofReady, setRoiSoftProofReady] = useState(false);
   const [sampleVersion, setSampleVersion] = useState(0);
+  const [beforeSampleVersion, setBeforeSampleVersion] = useState(0);
   const [gpuLiveActive, setGpuLiveActive] = useState(false);
 
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleImageDataRef = useRef<ImageData | null>(null);
+  const beforeSampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const beforeSampleImageDataRef = useRef<ImageData | null>(null);
+  const hoverNormRef = useRef<[number, number] | null>(null);
   const clippingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const softProofCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const roiSoftProofCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [paneElement, setPaneElement] = useState<HTMLDivElement | null>(null);
   const primaryPaneRef = useRef<HTMLDivElement | null>(null);
@@ -244,9 +263,21 @@ export function CenterViewport({
     primaryPaneRef.current = node;
     setPaneElement((current) => (current === node ? current : node));
   }, []);
+  const primaryWheelPaneRef = useRef<HTMLDivElement | null>(null);
+  const compareWheelPaneRef = useRef<HTMLDivElement | null>(null);
   const splitWrapRef = useRef<HTMLDivElement>(null);
   const draggingSplit = useRef(false);
-  const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
+  const splitDragPointerIdRef = useRef<number | null>(null);
+  const splitDragCaptureTargetRef = useRef<HTMLElement | null>(null);
+  const panDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origPanX: number;
+    origPanY: number;
+    captureTarget: HTMLElement | null;
+    fromComparePane: boolean;
+  } | null>(null);
   const lastRoiRequestKey = useRef("");
   const onRequestRoiRef = useRef(onRequestRoi);
   onRequestRoiRef.current = onRequestRoi;
@@ -263,6 +294,8 @@ export function CenterViewport({
     setWipePercent(50);
     setPan({ x: 0, y: 0 });
     lastRoiRequestKey.current = "";
+    hoverNormRef.current = null;
+    setPixelReadout(null);
   }, [sourcePath]);
 
   useEffect(() => {
@@ -329,11 +362,11 @@ export function CenterViewport({
     (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
 
   useEffect(() => {
-    if (localActive || tool || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive) {
+    if (localActive || tool || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive || relightGizmoActive) {
       setView((current) => (current === "reference" ? current : "after"));
       setPanToolLocked(false);
     }
-  }, [colorRangePickerActive, cropActive, dodgeBurnActive, eyedropperActive, freqSepActive, liquifyActive, localActive, tool]);
+  }, [colorRangePickerActive, cropActive, dodgeBurnActive, eyedropperActive, freqSepActive, liquifyActive, localActive, relightGizmoActive, tool]);
 
   const fitScale = useMemo(() => computeFitScale(framedSize, paneSize), [framedSize, paneSize]);
   const effectiveScale = useMemo(
@@ -356,12 +389,14 @@ export function CenterViewport({
       isCropContainedInRoi(visibleCropRect, framedSize, editPreview.roi_box),
   );
 
-  useEffect(() => {
-    lastRoiRequestKey.current = "";
-  }, [basePreview?.after, previewCurrent]);
+  const hasStagedPreview = stagedPreviewActive ?? (previewCurrent && !previewBusy && !previewReady);
 
   useEffect(() => {
-    if (!sourcePath || !highResActive || !basePreview || !previewCurrent) return;
+    lastRoiRequestKey.current = "";
+  }, [basePreview?.after, cropActive, hasStagedPreview, previewCurrent]);
+
+  useEffect(() => {
+    if (!sourcePath || !highResActive || !basePreview || !previewCurrent || hasStagedPreview || cropActive) return;
     if (roiReady) return;
     const reqKey = JSON.stringify([
       sourcePath,
@@ -378,7 +413,7 @@ export function CenterViewport({
       onRequestRoiRef.current(visibleCropRect);
     }, 110);
     return () => window.clearTimeout(timer);
-  }, [basePreview, highResActive, previewCurrent, roiReady, sourcePath, visibleCropRect, zoomMode]);
+  }, [basePreview, cropActive, hasStagedPreview, highResActive, previewCurrent, roiReady, sourcePath, visibleCropRect, zoomMode]);
 
   const effectiveView = holdingBefore && basePreview ? "before" : view;
   const showingBefore = !basePreview || effectiveView === "before";
@@ -402,9 +437,11 @@ export function CenterViewport({
 
   // Decode currently inspected preview into a lightweight offscreen buffer for Lab readout & clipping warning.
   useEffect(() => {
+    sampleImageDataRef.current = null;
+    setSampleVersion((v) => v + 1);
     if (!inspectedSrc || typeof document === "undefined") {
-      sampleImageDataRef.current = null;
       setClippingStats(null);
+      setFullSoftProofStats(null);
       return;
     }
     let cancelled = false;
@@ -414,7 +451,13 @@ export function CenterViewport({
       if (cancelled) return;
       const nw = img.naturalWidth;
       const nh = img.naturalHeight;
-      if (nw <= 0 || nh <= 0) return;
+      if (nw <= 0 || nh <= 0) {
+        sampleImageDataRef.current = null;
+        setClippingStats(null);
+        setFullSoftProofStats(null);
+        setSampleVersion((v) => v + 1);
+        return;
+      }
       const maxDim = 960;
       const scale = Math.min(1, maxDim / Math.max(nw, nh));
       const sw = Math.max(1, Math.round(nw * scale));
@@ -424,13 +467,30 @@ export function CenterViewport({
       canvas.width = sw;
       canvas.height = sh;
       const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) return;
+      if (!ctx) {
+        sampleImageDataRef.current = null;
+        setClippingStats(null);
+        setFullSoftProofStats(null);
+        setSampleVersion((v) => v + 1);
+        return;
+      }
       ctx.drawImage(img, 0, 0, sw, sh);
       try {
         sampleImageDataRef.current = ctx.getImageData(0, 0, sw, sh);
         setSampleVersion((v) => v + 1);
       } catch {
         sampleImageDataRef.current = null;
+        setClippingStats(null);
+        setFullSoftProofStats(null);
+        setSampleVersion((v) => v + 1);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        sampleImageDataRef.current = null;
+        setClippingStats(null);
+        setFullSoftProofStats(null);
+        setSampleVersion((v) => v + 1);
       }
     };
     img.src = inspectedSrc;
@@ -439,7 +499,58 @@ export function CenterViewport({
     };
   }, [inspectedSrc]);
 
-  // Paint highlight/shadow clipping overlay canvas whenever clippingWarning or sampled image updates.
+  // Keep a lightweight offscreen sample of the before image while split-curtain is active so hover RGB/Lab matches each side.
+  useEffect(() => {
+    beforeSampleImageDataRef.current = null;
+    setBeforeSampleVersion((v) => v + 1);
+    if (!splitting || !baseBeforeSrc || typeof document === "undefined") return;
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelled) return;
+      const nw = img.naturalWidth;
+      const nh = img.naturalHeight;
+      if (nw <= 0 || nh <= 0) {
+        beforeSampleImageDataRef.current = null;
+        setBeforeSampleVersion((v) => v + 1);
+        return;
+      }
+      const maxDim = 960;
+      const scale = Math.min(1, maxDim / Math.max(nw, nh));
+      const sw = Math.max(1, Math.round(nw * scale));
+      const sh = Math.max(1, Math.round(nh * scale));
+      const canvas = beforeSampleCanvasRef.current ?? document.createElement("canvas");
+      beforeSampleCanvasRef.current = canvas;
+      canvas.width = sw;
+      canvas.height = sh;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) {
+        beforeSampleImageDataRef.current = null;
+        setBeforeSampleVersion((v) => v + 1);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, sw, sh);
+      try {
+        beforeSampleImageDataRef.current = ctx.getImageData(0, 0, sw, sh);
+      } catch {
+        beforeSampleImageDataRef.current = null;
+      }
+      setBeforeSampleVersion((v) => v + 1);
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        beforeSampleImageDataRef.current = null;
+        setBeforeSampleVersion((v) => v + 1);
+      }
+    };
+    img.src = baseBeforeSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [baseBeforeSrc, splitting]);
+
+  // Paint highlight/shadow clipping overlay canvas whenever clippingWarning, view mode, or sampled image updates.
   useEffect(() => {
     const overlay = clippingCanvasRef.current;
     const srcData = sampleImageDataRef.current;
@@ -448,7 +559,7 @@ export function CenterViewport({
         const ctx = overlay.getContext("2d");
         ctx?.clearRect(0, 0, overlay.width, overlay.height);
       }
-      if (!clippingWarning) setClippingStats(null);
+      setClippingStats(null);
       return;
     }
     overlay.width = srcData.width;
@@ -459,20 +570,41 @@ export function CenterViewport({
     const stats = analyzeClippingPixels(srcData.data, out.data);
     ctx.putImageData(out, 0, 0);
     setClippingStats(stats);
-  }, [clippingWarning, sampleVersion]);
+  }, [clippingWarning, effectiveView, sampleVersion, splitting]);
 
   const softProofActive = softProofMode !== "off" || gamutWarning;
+  const useRoiSoftProof = Boolean(
+    softProofActive &&
+    softProofMode !== "off" &&
+    highResActive &&
+    activeRoiBox &&
+    editPreview?.after &&
+    !showingBefore,
+  );
+  const roiSoftProofSrc = useRoiSoftProof ? (editPreview?.after ?? null) : null;
+  const softProofStats = softProofActive
+    ? (useRoiSoftProof && roiSoftProofReady
+        ? (roiSoftProofStats ?? fullSoftProofStats)
+        : fullSoftProofStats)
+    : null;
 
-  // Paint ICC Soft Proofing simulation and/or Out-of-Gamut fluorescent warning canvas.
+  // Paint full-frame ICC Soft Proofing simulation and/or Out-of-Gamut fluorescent warning canvas.
   useEffect(() => {
     const overlay = softProofCanvasRef.current;
-    const srcData = sampleImageDataRef.current;
-    if (!softProofActive || !overlay || !srcData) {
+    if (!softProofActive || !overlay) {
       if (overlay) {
         const ctx = overlay.getContext("2d");
         ctx?.clearRect(0, 0, overlay.width, overlay.height);
       }
-      if (!softProofActive) setSoftProofStats(null);
+      if (!softProofActive) setFullSoftProofStats(null);
+      return;
+    }
+
+    const srcData = sampleImageDataRef.current;
+    if (!srcData) {
+      const ctx = overlay.getContext("2d");
+      ctx?.clearRect(0, 0, overlay.width, overlay.height);
+      setFullSoftProofStats(null);
       return;
     }
     overlay.width = srcData.width;
@@ -485,11 +617,87 @@ export function CenterViewport({
       gamutWarning,
     });
     ctx.putImageData(out, 0, 0);
-    setSoftProofStats(stats);
-  }, [gamutWarning, sampleVersion, softProofActive, softProofMode]);
+    setFullSoftProofStats(stats);
+  }, [effectiveView, gamutWarning, sampleVersion, softProofActive, softProofMode, splitting, useRoiSoftProof]);
 
-  const samplePixelAtNormalized = useCallback((nx: number, ny: number): PixelReadout | null => {
-    const imgData = sampleImageDataRef.current;
+  // Paint optional high-resolution ROI ICC Soft Proofing overlay on top of the full-frame canvas.
+  useEffect(() => {
+    setRoiSoftProofReady(false);
+    setRoiSoftProofStats(null);
+    const target = roiSoftProofCanvasRef.current;
+    if (target) {
+      const tctx = target.getContext("2d");
+      tctx?.clearRect(0, 0, target.width, target.height);
+    }
+    if (!roiSoftProofSrc || typeof document === "undefined") {
+      return undefined;
+    }
+
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelled) return;
+      const canvas = roiSoftProofCanvasRef.current;
+      if (!canvas) return;
+      const nw = img.naturalWidth;
+      const nh = img.naturalHeight;
+      if (nw <= 0 || nh <= 0) {
+        setRoiSoftProofReady(false);
+        setRoiSoftProofStats(null);
+        return;
+      }
+      const maxDim = 1600;
+      const scale = Math.min(1, maxDim / Math.max(nw, nh));
+      const sw = Math.max(1, Math.round(nw * scale));
+      const sh = Math.max(1, Math.round(nh * scale));
+      const scratch = document.createElement("canvas");
+      scratch.width = sw;
+      scratch.height = sh;
+      const sctx = scratch.getContext("2d", { willReadFrequently: true });
+      if (!sctx) {
+        setRoiSoftProofReady(false);
+        setRoiSoftProofStats(null);
+        return;
+      }
+      sctx.drawImage(img, 0, 0, sw, sh);
+      try {
+        const roiData = sctx.getImageData(0, 0, sw, sh);
+        canvas.width = sw;
+        canvas.height = sh;
+        const cctx = canvas.getContext("2d");
+        if (!cctx) {
+          setRoiSoftProofReady(false);
+          setRoiSoftProofStats(null);
+          return;
+        }
+        const out = cctx.createImageData(sw, sh);
+        const stats = renderSoftProofPixels(roiData.data, out.data, {
+          mode: softProofMode,
+          gamutWarning,
+        });
+        cctx.putImageData(out, 0, 0);
+        setRoiSoftProofReady(true);
+        setRoiSoftProofStats(stats);
+      } catch {
+        setRoiSoftProofReady(false);
+        setRoiSoftProofStats(null);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        setRoiSoftProofReady(false);
+        setRoiSoftProofStats(null);
+      }
+    };
+    img.src = roiSoftProofSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveView, gamutWarning, roiSoftProofSrc, softProofMode, splitting]);
+
+  const samplePixelAtNormalized = useCallback((nx: number, ny: number, useBefore = false): PixelReadout | null => {
+    const imgData = useBefore ? (beforeSampleImageDataRef.current ?? sampleImageDataRef.current) : sampleImageDataRef.current;
     if (!imgData || imgData.width <= 0 || imgData.height <= 0) return null;
     const px = Math.max(0, Math.min(imgData.width - 1, Math.round(nx * (imgData.width - 1))));
     const py = Math.max(0, Math.min(imgData.height - 1, Math.round(ny * (imgData.height - 1))));
@@ -513,11 +721,24 @@ export function CenterViewport({
     const nx = (event.clientX - rect.left) / rect.width;
     const ny = (event.clientY - rect.top) / rect.height;
     if (nx < 0 || nx > 1 || ny < 0 || ny > 1) {
+      hoverNormRef.current = null;
       setPixelReadout(null);
       return;
     }
-    setPixelReadout(samplePixelAtNormalized(nx, ny));
-  }, [samplePixelAtNormalized]);
+    hoverNormRef.current = [nx, ny];
+    const useBeforeSide = splitting && nx * 100 < wipePercent;
+    setPixelReadout(samplePixelAtNormalized(nx, ny, useBeforeSide));
+  }, [samplePixelAtNormalized, splitting, wipePercent]);
+
+  useEffect(() => {
+    const hovered = hoverNormRef.current;
+    if (!hovered || !sampleImageDataRef.current) {
+      setPixelReadout(null);
+      return;
+    }
+    const [nx, ny] = hovered;
+    setPixelReadout(samplePixelAtNormalized(nx, ny, splitting && nx * 100 < wipePercent));
+  }, [sampleVersion, beforeSampleVersion, splitting, wipePercent, samplePixelAtNormalized]);
 
   const assignReferencePath = useCallback((rawPath: string) => {
     const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1");
@@ -618,7 +839,11 @@ export function CenterViewport({
   const desiredGpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {
-        disabled: cropActive || (freqSepState?.soloView ?? "composite") !== "composite",
+        disabled:
+          hasStagedPreview ||
+          cropActive ||
+          Boolean(previewError) ||
+          (freqSepState?.soloView ?? "composite") !== "composite",
         hasSemanticMask: Boolean(semanticMaskSrc) || canRequestSemanticMask,
         hasLocalMask: Boolean(activeLocalMaskSrc),
         hasBeforeImage: Boolean(baseBeforeSrc),
@@ -639,6 +864,8 @@ export function CenterViewport({
       creativeLutB64,
       cropActive,
       freqSepState?.soloView,
+      hasStagedPreview,
+      previewError,
       recipe,
       renderedRecipe,
       semanticMaskSrc,
@@ -651,42 +878,188 @@ export function CenterViewport({
     if (waitingForSemanticMask) onRequestSemanticMask?.();
   }, [onRequestSemanticMask, waitingForSemanticMask]);
 
-  function updateWipeFromClientX(clientX: number) {
+  const recipeUnretouched = useMemo(() => isRecipeUnretouched(recipe), [recipe]);
+
+  // Measure whether the rendered before/after pair has a noticeable visual difference when split-curtain is open,
+  // so users never mistake an untouched or ultra-subtle default look for a stalled backend or frozen curtain.
+  useEffect(() => {
+    if (!splitting || !baseBeforeSrc || !baseAfterSrc || typeof document === "undefined") {
+      setSplitDiffLevel(null);
+      return;
+    }
+    if (baseBeforeSrc === baseAfterSrc) {
+      setSplitDiffLevel("identical");
+      return;
+    }
+    let cancelled = false;
+    const loadImg = (src: string) =>
+      new Promise<HTMLImageElement | null>((resolve) => {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = src;
+      });
+    void Promise.all([loadImg(baseBeforeSrc), loadImg(baseAfterSrc)]).then(([beforeImg, afterImg]) => {
+      if (cancelled) return;
+      if (!beforeImg || !afterImg) {
+        setSplitDiffLevel(null);
+        return;
+      }
+      try {
+        const size = 64;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) {
+          setSplitDiffLevel(null);
+          return;
+        }
+        ctx.drawImage(beforeImg, 0, 0, size, size);
+        const beforeData = ctx.getImageData(0, 0, size, size).data;
+        ctx.clearRect(0, 0, size, size);
+        ctx.drawImage(afterImg, 0, 0, size, size);
+        const afterData = ctx.getImageData(0, 0, size, size).data;
+        let totalAbs = 0;
+        let maxDiff = 0;
+        const pixels = size * size;
+        for (let i = 0; i < beforeData.length; i += 4) {
+          const dr = Math.abs(beforeData[i] - afterData[i]);
+          const dg = Math.abs(beforeData[i + 1] - afterData[i + 1]);
+          const db = Math.abs(beforeData[i + 2] - afterData[i + 2]);
+          const d = (dr + dg + db) / 3;
+          totalAbs += d;
+          if (dr > maxDiff) maxDiff = dr;
+          if (dg > maxDiff) maxDiff = dg;
+          if (db > maxDiff) maxDiff = db;
+        }
+        const meanAbs = totalAbs / Math.max(1, pixels);
+        if (meanAbs < 0.35 && maxDiff < 3) {
+          setSplitDiffLevel("identical");
+        } else if (meanAbs < 2.6 && maxDiff < 24) {
+          setSplitDiffLevel("subtle");
+        } else {
+          setSplitDiffLevel("visible");
+        }
+      } catch {
+        setSplitDiffLevel(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [baseAfterSrc, baseBeforeSrc, splitting]);
+
+  const updateWipeFromClientX = useCallback((clientX: number) => {
     const rect = splitWrapRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
     const pct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
     setWipePercent(pct);
+  }, []);
+
+  const endSplitDrag = useCallback((pointerId?: number) => {
+    if (!draggingSplit.current) return;
+    if (
+      pointerId !== undefined &&
+      splitDragPointerIdRef.current !== null &&
+      splitDragPointerIdRef.current !== pointerId
+    ) {
+      return;
+    }
+    draggingSplit.current = false;
+    const activeId = splitDragPointerIdRef.current;
+    const captureTarget = splitDragCaptureTargetRef.current;
+    splitDragPointerIdRef.current = null;
+    splitDragCaptureTargetRef.current = null;
+    setIsDraggingSplit(false);
+    if (captureTarget && activeId !== null) {
+      try {
+        if (captureTarget.hasPointerCapture(activeId)) {
+          captureTarget.releasePointerCapture(activeId);
+        }
+      } catch {
+        // Ignore release errors when pointer was already canceled or node unmounted
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isDraggingSplit || typeof window === "undefined") return;
+    const onWindowPointerMove = (event: PointerEvent) => {
+      if (!draggingSplit.current) return;
+      if (splitDragPointerIdRef.current !== null && event.pointerId !== splitDragPointerIdRef.current) return;
+      updateWipeFromClientX(event.clientX);
+    };
+    const onWindowPointerEnd = (event: PointerEvent) => {
+      endSplitDrag(event.pointerId);
+    };
+    const onWindowBlur = () => {
+      endSplitDrag();
+    };
+    window.addEventListener("pointermove", onWindowPointerMove);
+    window.addEventListener("pointerup", onWindowPointerEnd);
+    window.addEventListener("pointercancel", onWindowPointerEnd);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("pointermove", onWindowPointerMove);
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [endSplitDrag, isDraggingSplit, updateWipeFromClientX]);
+
+  useEffect(() => {
+    if (!splitting && draggingSplit.current) {
+      endSplitDrag();
+    }
+  }, [endSplitDrag, splitting]);
+
+  function startSplitDrag(event: ReactPointerEvent<HTMLElement>, allowWhenPanLocked = false) {
+    if (event.button !== 0) return;
+    if (draggingSplit.current || !event.isPrimary) return;
+    if (panKeyActive) return;
+    if (!allowWhenPanLocked && panToolLocked) return;
+    event.preventDefault();
+    event.stopPropagation();
+    draggingSplit.current = true;
+    splitDragPointerIdRef.current = event.pointerId;
+    splitDragCaptureTargetRef.current = event.currentTarget;
+    setIsDraggingSplit(true);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Window-level pointermove/pointerup fallback handles dragging seamlessly
+    }
+    updateWipeFromClientX(event.clientX);
   }
 
   function handleSplitPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (panKeyActive || panToolLocked) return;
-    draggingSplit.current = true;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    updateWipeFromClientX(event.clientX);
+    startSplitDrag(event, false);
   }
 
   function handleSplitPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     if (!draggingSplit.current) return;
+    if (splitDragPointerIdRef.current !== null && event.pointerId !== splitDragPointerIdRef.current) return;
     updateWipeFromClientX(event.clientX);
   }
 
   function handleSplitPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!draggingSplit.current) return;
-    draggingSplit.current = false;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
+    endSplitDrag(event.pointerId);
   }
 
-  function handlePaneWheel(event: ReactWheelEvent<HTMLDivElement>) {
+  const handlePaneWheelLatestRef = useRef<(event: WheelEvent, paneNode: HTMLDivElement) => void>(() => {});
+  handlePaneWheelLatestRef.current = (event: WheelEvent, paneNode: HTMLDivElement) => {
     if (!sourcePath || !basePreview) return;
+    if ((event.target as HTMLElement | null)?.closest(".relight-light-handle")) return;
     event.preventDefault();
-    const boundsNode = primaryPaneRef.current ?? event.currentTarget;
+    const boundsNode = paneNode.querySelector<HTMLElement>(".viewer-safe-bounds") ?? paneNode;
     const rect = boundsNode.getBoundingClientRect();
     const pointerX = event.clientX - (rect.left + rect.width * 0.5);
     const pointerY = event.clientY - (rect.top + rect.height * 0.5);
     const factor = Math.exp(-event.deltaY * 0.0014);
-    const nextScale = Math.max(Math.min(fitScale * 0.5, 0.25), Math.min(4, effectiveScale * factor));
+    const minScale = computeMinCustomScale(framedSize, paneSize);
+    const nextScale = Math.max(minScale, Math.min(4, effectiveScale * factor));
     const ratio = nextScale / effectiveScale;
     const nextPanX = pointerX - (pointerX - clampedPan.panX) * ratio;
     const nextPanY = pointerY - (pointerY - clampedPan.panY) * ratio;
@@ -700,31 +1073,103 @@ export function CenterViewport({
       const bounded = clampPan(nextPanX, nextPanY, framedSize, nextScale, paneSize);
       setPan({ x: bounded.panX, y: bounded.panY });
     }
-  }
+  };
+
+  useEffect(() => {
+    const nodes = [primaryWheelPaneRef.current, compareWheelPaneRef.current].filter(
+      (node): node is HTMLDivElement => Boolean(node),
+    );
+    if (!nodes.length) return;
+    const cleanups = nodes.map((node) => {
+      const listener = (event: WheelEvent) => {
+        handlePaneWheelLatestRef.current(event, node);
+      };
+      node.addEventListener("wheel", listener, { passive: false });
+      return () => node.removeEventListener("wheel", listener);
+    });
+    return () => {
+      cleanups.forEach((fn) => fn());
+    };
+  }, [comparing, sourcePath]);
 
   const effectivePanActive = panKeyActive || panToolLocked;
-  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive);
+  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive && !colorRangePickerActive);
+
+  const endPanDrag = useCallback((pointerId?: number) => {
+    const drag = panDragRef.current;
+    if (!drag) return;
+    if (pointerId !== undefined && drag.pointerId !== pointerId) return;
+    const target = drag.captureTarget;
+    panDragRef.current = null;
+    setIsPanning(false);
+    if (target) {
+      try {
+        if (target.hasPointerCapture?.(drag.pointerId)) {
+          target.releasePointerCapture(drag.pointerId);
+        }
+      } catch {
+        // Ignore already-released capture.
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isPanning || typeof window === "undefined") return;
+    const onWindowPointerEnd = (event: PointerEvent) => {
+      endPanDrag(event.pointerId);
+    };
+    const onWindowBlur = () => {
+      endPanDrag();
+    };
+    window.addEventListener("pointerup", onWindowPointerEnd);
+    window.addEventListener("pointercancel", onWindowPointerEnd);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [endPanDrag, isPanning]);
+
+  useEffect(() => {
+    endPanDrag();
+  }, [endPanDrag, sourcePath]);
+
+  useEffect(() => {
+    if (!comparing && panDragRef.current?.fromComparePane) {
+      endPanDrag();
+    }
+  }, [comparing, endPanDrag]);
 
   function handlePanePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0 && event.button !== 1) return;
+    if (panDragRef.current || (event.pointerType === "touch" && !event.isPrimary)) return;
     const target = event.target as HTMLElement;
-    if (target.closest("button, .split-divider, .floating-canvas-pill, .crop-floating-bar, .crop-overlay-stage, .local-gradient-overlay")) return;
+    if (target.closest("button, .split-divider, .floating-canvas-pill, .crop-floating-bar")) return;
+    if (!effectivePanActive && event.button !== 1 && target.closest(".crop-overlay-stage, .local-gradient-overlay")) return;
     if (!canDragPan && event.button !== 1) return;
     if (splitting && !effectivePanActive && event.button === 0) return;
     event.preventDefault();
     panDragRef.current = {
+      pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
       origPanX: clampedPan.panX,
       origPanY: clampedPan.panY,
+      captureTarget: event.currentTarget,
+      fromComparePane: event.currentTarget === compareWheelPaneRef.current,
     };
     setIsPanning(true);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
   }
 
   function handlePanePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     const drag = panDragRef.current;
-    if (!drag) return;
+    if (!drag || drag.pointerId !== event.pointerId) return;
     const nextX = drag.origPanX + (event.clientX - drag.startX);
     const nextY = drag.origPanY + (event.clientY - drag.startY);
     const bounded = clampPan(nextX, nextY, framedSize, effectiveScale, paneSize);
@@ -732,12 +1177,7 @@ export function CenterViewport({
   }
 
   function handlePanePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!panDragRef.current) return;
-    panDragRef.current = null;
-    setIsPanning(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
+    endPanDrag(event.pointerId);
   }
 
   function handleDrop(event: DragEvent<HTMLElement>) {
@@ -757,7 +1197,55 @@ export function CenterViewport({
   }
 
   const zoomPercent = Math.round(effectiveScale * 100);
-  const showOverlayControls = previewReady && !comparing && !showingBefore && !!basePreview;
+  const showOverlayControls = !comparing && !showingBefore && !!basePreview && !hasStagedPreview;
+  const hasBackendLocalMask = Boolean(
+    basePreview?.local_mask && localLayer && basePreview.local_mask_layer_id === localLayer.id,
+  );
+  const renderedLocalLayer = renderedRecipe?.adjustments.local_adjustments.find(
+    (item) => item.id === localLayer?.id,
+  );
+  const localMaskSig = (item: LocalAdjustment) => JSON.stringify([
+    item.mask_type ?? "brush",
+    item.invert === true,
+    item.feather ?? 0,
+    item.opacity,
+    item.strokes,
+    item.linear_gradient ?? null,
+    item.radial_gradient ?? null,
+    item.interactive_prompt ?? null,
+    item.range_mask ?? null,
+    item.modifiers ?? null,
+  ]);
+  const localMaskMatchesRendered = Boolean(
+    hasBackendLocalMask && localLayer && (
+      renderedRecipe == null
+        ? previewCurrent
+        : Boolean(renderedLocalLayer && localMaskSig(renderedLocalLayer) === localMaskSig(localLayer))
+    ),
+  );
+  const isPureBrushLayer = Boolean(
+    localLayer &&
+    localMaskType === "brush" &&
+    !localLayer.invert &&
+    (!localLayer.range_mask || localLayer.range_mask.mode === "none") &&
+    !(localLayer.modifiers && localLayer.modifiers.length > 0),
+  );
+  const canLiveReplaceLocalMask =
+    isPureBrushLayer ||
+    (!localBrushRefine &&
+      (localMaskType === "interactive_ai" || localMaskType === "linear_gradient" || localMaskType === "radial_gradient"));
+  const showBackendLocalMask = hasBackendLocalMask && (!canLiveReplaceLocalMask || localMaskMatchesRendered);
+  const hasBackendProtectMask = Boolean(
+    mask === "protect" && basePreview?.portrait_mask_target === "protect" && basePreview.portrait_mask,
+  );
+  const protectMaskMatchesRendered = Boolean(
+    hasBackendProtectMask &&
+      (renderedRecipe == null
+        ? previewCurrent
+        : JSON.stringify(renderedRecipe.adjustments.mask_corrections.protect ?? []) ===
+          JSON.stringify(recipe.adjustments.mask_corrections.protect ?? [])),
+  );
+  const showBackendProtectMask = hasBackendProtectMask && protectMaskMatchesRendered;
   const liquifyModeLabel: Record<string, string> = {
     push: "推拉刷",
     reconstruct: "重建刷",
@@ -803,6 +1291,7 @@ export function CenterViewport({
             src={baseSrc}
             alt={kind === "before" ? "原图预览" : "精修效果预览"}
             className="viewer-photo viewer-base-photo"
+            crossOrigin="anonymous"
             draggable={false}
           />
         )}
@@ -827,6 +1316,7 @@ export function CenterViewport({
               alt={kind === "before" ? "原图 1:1 高清区域" : "精修 1:1 高清区域"}
               className="viewer-roi-layer"
               style={roiOverlayStyle}
+              crossOrigin="anonymous"
               draggable={false}
             />
             {kind === "after" && (
@@ -850,6 +1340,35 @@ export function CenterViewport({
     );
   }
 
+  const clampedWipe = Math.max(0, Math.min(100, wipePercent));
+  const wipePctCss = `${clampedWipe.toFixed(3)}%`;
+  const clipRightCss = `${(100 - clampedWipe).toFixed(3)}%`;
+  const roundedWipe = Math.round(clampedWipe);
+
+  const splitHintText = splitting && basePreview
+    ? isDraggingSplit
+      ? `原图 ${roundedWipe}% · 精修 ${100 - roundedWipe}%`
+      : previewBusy
+        ? "正在渲染精修对比预览…"
+        : gpuLiveActive && gpuDelta !== null
+          ? "卷帘实时对比 · 左右拖动中线查看前后变化"
+          : recipeUnretouched || splitDiffLevel === "identical"
+            ? "卷帘对比 · 当前尚未调参（左右画面一致），请在右侧选预设或调参后对比"
+            : splitDiffLevel === "subtle"
+              ? "卷帘对比 · 当前为轻度自然修饰（差异较细微），调大参数或切换预设对比更明显"
+              : `左右拖动中线或点击画面对比 · 原图 ${roundedWipe}% | 精修 ${100 - roundedWipe}%`
+    : null;
+
+  const showEngineConnectingMask = !basePreview && backendState === "connecting";
+  const showEngineOfflineMask = !basePreview && backendState === "offline";
+  const showPreviewErrorMask = !basePreview && backendState === "ready" && Boolean(previewError) && !previewBusy;
+  const showPreviewLoadingMask =
+    !showEngineConnectingMask &&
+    !showEngineOfflineMask &&
+    !showPreviewErrorMask &&
+    (previewBusy || (!basePreview && backendState === "ready" && livePreview && !previewError)) &&
+    !(gpuLiveActive && gpuDelta !== null);
+
   return (
     <section
       className={`edit-viewer ${domDragOver || isDraggingOver ? "is-drop-active" : ""}`}
@@ -872,13 +1391,15 @@ export function CenterViewport({
         >
           {comparing && basePreview && (
             <div
+              ref={compareWheelPaneRef}
               className="viewer-pane viewer-pane-linked"
-              onWheel={handlePaneWheel}
               onPointerDown={handlePanePointerDown}
               onPointerMove={handlePanePointerMove}
               onPointerUp={handlePanePointerUp}
               onPointerCancel={handlePanePointerUp}
+              onLostPointerCapture={handlePanePointerUp}
             >
+              <div className="viewer-safe-bounds" aria-hidden="true" />
               <span className="viewer-image-label">原图 · {zoomPercent}%</span>
               <div className="preview-image-wrap viewport-canvas-stage" style={stageTransformStyle}>
                 {renderLayerStack("before")}
@@ -987,20 +1508,22 @@ export function CenterViewport({
           )}
 
           <div
+            ref={primaryWheelPaneRef}
             className="viewer-pane viewer-pane-linked"
-            onWheel={handlePaneWheel}
             onPointerDown={handlePanePointerDown}
             onPointerMove={handlePanePointerMove}
             onPointerUp={handlePanePointerUp}
             onPointerCancel={handlePanePointerUp}
+            onLostPointerCapture={handlePanePointerUp}
           >
             <div ref={attachPrimaryPane} className="viewer-safe-bounds" aria-hidden="true" />
             {(comparing || referencing) && <span className="viewer-image-label viewer-label-after">当前精修 · {zoomPercent}%</span>}
             {splitting && basePreview ? (
               <div
                 ref={splitWrapRef}
-                className="preview-image-wrap viewport-canvas-stage split-curtain"
-                style={{ ...stageTransformStyle, "--wipe": `${wipePercent}%` } as CSSProperties}
+                className={`preview-image-wrap viewport-canvas-stage split-curtain ${isDraggingSplit ? "is-dragging" : ""} ${effectivePanActive ? "is-pan-override" : ""}`}
+                style={{ ...stageTransformStyle, "--wipe": wipePctCss } as CSSProperties}
+                onDragStart={(event) => event.preventDefault()}
                 onPointerDown={handleSplitPointerDown}
                 onPointerMove={(event) => {
                   handleSplitPointerMove(event);
@@ -1008,36 +1531,91 @@ export function CenterViewport({
                 }}
                 onPointerUp={handleSplitPointerUp}
                 onPointerCancel={handleSplitPointerUp}
-                onPointerLeave={() => setPixelReadout(null)}
+                onLostPointerCapture={(event) => endSplitDrag(event.pointerId)}
+                onPointerLeave={() => {
+                  hoverNormRef.current = null;
+                  setPixelReadout(null);
+                }}
               >
                 {renderLayerStack("after")}
-                {softProofActive && (
-                  <canvas
-                    ref={softProofCanvasRef}
-                    className="viewer-softproof-canvas"
-                    aria-label="ICC 软打样与超色域警告层"
-                  />
+                {(softProofActive || clippingWarning) && (
+                  <div
+                    className="split-after-overlays"
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      clipPath: `inset(0 0 0 ${wipePctCss})`,
+                      pointerEvents: "none",
+                      zIndex: 4,
+                    }}
+                  >
+                    {softProofActive && (
+                      <>
+                        <canvas
+                          ref={softProofCanvasRef}
+                          className="viewer-softproof-canvas"
+                          aria-label="ICC 软打样与超色域警告层"
+                          style={gpuLiveActive && gpuDelta !== null ? { opacity: 0 } : undefined}
+                        />
+                        {useRoiSoftProof && roiOverlayStyle && (
+                          <canvas
+                            ref={roiSoftProofCanvasRef}
+                            className="viewer-softproof-canvas"
+                            aria-hidden="true"
+                            style={{
+                              inset: "auto",
+                              ...roiOverlayStyle,
+                              ...(!roiSoftProofReady || (gpuLiveActive && gpuDelta !== null) ? { opacity: 0 } : {}),
+                            }}
+                          />
+                        )}
+                      </>
+                    )}
+                    {clippingWarning && (
+                      <canvas
+                        ref={clippingCanvasRef}
+                        className="viewer-clipping-canvas"
+                        aria-label="高光阴影剪裁警示层"
+                      />
+                    )}
+                  </div>
                 )}
-                {clippingWarning && (
-                  <canvas
-                    ref={clippingCanvasRef}
-                    className="viewer-clipping-canvas"
-                    aria-label="高光阴影剪裁警示层"
-                  />
-                )}
-                <div className="split-before-clip" aria-hidden="true">
+                <div
+                  className="split-before-clip"
+                  style={{ clipPath: `inset(0 ${clipRightCss} 0 0)` }}
+                  aria-hidden="true"
+                >
                   {renderLayerStack("before")}
                 </div>
-                <span className="viewer-image-label">原图</span>
-                <span className="viewer-image-label viewer-label-after viewer-label-right">精修</span>
+                <span
+                  className={`viewer-image-label ${clampedWipe < 10 ? "is-edge-hidden" : ""}`}
+                >
+                  原图
+                </span>
+                <span
+                  className={`viewer-image-label viewer-label-after viewer-label-right ${clampedWipe > 90 ? "is-edge-hidden" : ""}`}
+                >
+                  精修
+                </span>
                 <div
-                  className="split-divider"
+                  className={`split-divider ${isDraggingSplit ? "is-dragging" : ""}`}
+                  style={{ left: wipePctCss }}
                   role="slider"
                   tabIndex={0}
-                  aria-label="前后对比卷帘位置"
+                  aria-label="前后对比卷帘位置，支持左右拖动或方向键微调"
                   aria-valuemin={0}
                   aria-valuemax={100}
-                  aria-valuenow={Math.round(wipePercent)}
+                  aria-valuenow={roundedWipe}
+                  onDragStart={(event) => event.preventDefault()}
+                  onPointerDown={(event) => startSplitDrag(event, true)}
+                  onPointerMove={(event) => {
+                    if (!draggingSplit.current) return;
+                    if (splitDragPointerIdRef.current !== null && event.pointerId !== splitDragPointerIdRef.current) return;
+                    updateWipeFromClientX(event.clientX);
+                  }}
+                  onPointerUp={(event) => endSplitDrag(event.pointerId)}
+                  onPointerCancel={(event) => endSplitDrag(event.pointerId)}
+                  onLostPointerCapture={(event) => endSplitDrag(event.pointerId)}
                   onKeyDown={(event) => {
                     if (event.key === "ArrowLeft") {
                       event.preventDefault();
@@ -1049,9 +1627,26 @@ export function CenterViewport({
                       event.stopPropagation();
                       setWipePercent((v) => Math.min(100, v + 5));
                     }
+                    if (event.key === "Home") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setWipePercent(0);
+                    }
+                    if (event.key === "End") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setWipePercent(100);
+                    }
                   }}
                 >
-                  <span className="split-handle"><MoveHorizontal size={14} aria-hidden="true" /></span>
+                  <span className="split-handle">
+                    <MoveHorizontal size={15} aria-hidden="true" />
+                  </span>
+                  {isDraggingSplit && (
+                    <span className="split-wipe-badge tnum" aria-hidden="true">
+                      原图 {roundedWipe}% · 精修 {100 - roundedWipe}%
+                    </span>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1059,16 +1654,34 @@ export function CenterViewport({
                 className="preview-image-wrap viewport-canvas-stage"
                 style={stageTransformStyle}
                 onPointerMove={handleStageHoverMove}
-                onPointerLeave={() => setPixelReadout(null)}
+                onPointerLeave={() => {
+                  hoverNormRef.current = null;
+                  setPixelReadout(null);
+                }}
               >
                 {holdingBefore && <span className="viewer-image-label">原图对比 · 松开恢复精修</span>}
                 {renderLayerStack(showingBefore ? "before" : "after")}
                 {softProofActive && (
-                  <canvas
-                    ref={softProofCanvasRef}
-                    className="viewer-softproof-canvas"
-                    aria-label="ICC 软打样与超色域警告层"
-                  />
+                  <>
+                    <canvas
+                      ref={softProofCanvasRef}
+                      className="viewer-softproof-canvas"
+                      aria-label="ICC 软打样与超色域警告层"
+                      style={gpuLiveActive && gpuDelta !== null && !showingBefore ? { opacity: 0 } : undefined}
+                    />
+                    {useRoiSoftProof && roiOverlayStyle && (
+                      <canvas
+                        ref={roiSoftProofCanvasRef}
+                        className="viewer-softproof-canvas"
+                        aria-hidden="true"
+                        style={{
+                          inset: "auto",
+                          ...roiOverlayStyle,
+                          ...(!roiSoftProofReady || (gpuLiveActive && gpuDelta !== null && !showingBefore) ? { opacity: 0 } : {}),
+                        }}
+                      />
+                    )}
+                  </>
                 )}
                 {clippingWarning && (
                   <canvas
@@ -1079,8 +1692,10 @@ export function CenterViewport({
                 )}
                 {cropActive && basePreview && draftFraming && onDraftFramingChange && (
                   <CropStraightenOverlay
+                    key={sourcePath}
                     sourceSize={basePreview.source_size}
                     draftFraming={draftFraming}
+                    suspended={effectivePanActive || isPanning}
                     onDraftChange={onDraftFramingChange}
                   />
                 )}
@@ -1090,7 +1705,9 @@ export function CenterViewport({
                     role="button"
                     tabIndex={0}
                     aria-label="颜色范围蒙版吸管取色区域"
+                    style={effectivePanActive || isPanning ? { pointerEvents: "none" } : undefined}
                     onPointerDown={(event) => {
+                      if (effectivePanActive || event.button !== 0) return;
                       event.preventDefault();
                       event.stopPropagation();
                       const rect = event.currentTarget.getBoundingClientRect();
@@ -1114,7 +1731,9 @@ export function CenterViewport({
                     role="button"
                     tabIndex={0}
                     aria-label="白平衡吸管取点区域"
+                    style={effectivePanActive || isPanning ? { pointerEvents: "none" } : undefined}
                     onPointerDown={(event) => {
+                      if (effectivePanActive || event.button !== 0) return;
                       event.preventDefault();
                       event.stopPropagation();
                       const rect = event.currentTarget.getBoundingClientRect();
@@ -1131,15 +1750,17 @@ export function CenterViewport({
                       <img src={basePreview.clothing_mask} alt="衣物蒙版" className="clothing-mask-overlay" />
                     )}
                     {mask && repairEditor.showMask && !liquifyActive && !dodgeBurnActive && !freqSepActive &&
+                      (mask !== "protect" || showBackendProtectMask) &&
                       basePreview.portrait_mask_target === mask && basePreview.portrait_mask && (
                         <img src={basePreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
                       )}
                     {!repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && localActive && localLayer && localEditorState.showMask &&
-                      basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id && (
+                      showBackendLocalMask && basePreview.local_mask && (
                         <img src={basePreview.local_mask} alt="复合局部蒙版预览" className="clothing-mask-overlay" />
                       )}
                     {liquifyActive && liquifyState && onLiquifyStroke && onFreezeStroke ? (
                       <LiquifyCanvas
+                        key={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
                         liquifyStrokes={recipe.adjustments.liquify_strokes ?? []}
@@ -1151,6 +1772,7 @@ export function CenterViewport({
                       />
                     ) : dodgeBurnActive && dodgeBurnState && onDodgeBurnStroke ? (
                       <DodgeBurnCanvas
+                        key={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
                         strokes={recipe.adjustments.dodge_burn_strokes ?? []}
@@ -1160,6 +1782,7 @@ export function CenterViewport({
                       />
                     ) : freqSepActive && freqSepState && onFreqSepLowStroke && onFreqSepHighStroke && onFreqSepPickCloneSource && onFreqSepPickLowSample ? (
                       <FrequencySeparationCanvas
+                        key={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
                         lowStrokes={recipe.adjustments.frequency_separation?.low_strokes ?? []}
@@ -1173,27 +1796,29 @@ export function CenterViewport({
                       />
                     ) : !repairActive && localActive && localLayer && !localBrushRefine && localMaskType === "interactive_ai" && onLocalUpdateLayer ? (
                       <LocalInteractiveOverlay
+                        key={`${sourcePath}:${localLayer.id}`}
                         sourcePath={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
                         layer={localLayer}
                         pointLabelMode={localEditorState.interactivePointLabel ?? 1}
-                        showMask={localEditorState.showMask && !(basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id)}
+                        showMask={localEditorState.showMask && !showBackendLocalMask}
                         suspended={effectivePanActive || isPanning}
                         onUpdateLayer={onLocalUpdateLayer}
                       />
                     ) : !repairActive && localActive && localLayer && !localBrushRefine && (localMaskType === "linear_gradient" || localMaskType === "radial_gradient") && onLocalUpdateLayer ? (
                       <LocalGradientOverlay
+                        key={`${sourcePath}:${localLayer.id}`}
                         preview={basePreview}
                         framing={renderedFraming}
                         layer={localLayer}
-                        showMask={localEditorState.showMask && !(basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id)}
+                        showMask={localEditorState.showMask && !showBackendLocalMask}
                         suspended={effectivePanActive || isPanning}
                         onUpdateLayer={onLocalUpdateLayer}
                       />
                     ) : (
                       <LocalMaskCanvas
-                        key={tool ?? `${localLayer?.id ?? "local"}_${localBrushRefine ? "refine" : "base"}`}
+                        key={`${sourcePath}:${tool ?? `${localLayer?.id ?? "local"}_${localBrushRefine ? "refine" : "base"}`}`}
                         preview={basePreview}
                         framing={renderedFraming}
                         strokes={
@@ -1222,8 +1847,13 @@ export function CenterViewport({
                         })}
                         showMask={
                           repairActive
-                            ? repairEditor.showMask
-                            : (localEditorState.showMask && !(basePreview.local_mask && basePreview.local_mask_layer_id === localLayer?.id))
+                            ? (repairEditor.showMask && !(tool === "protect" && showBackendProtectMask))
+                            : (localEditorState.showMask && !showBackendLocalMask)
+                        }
+                        hasExternalMask={
+                          tool === "skin" ||
+                          tool === "hairline" ||
+                          (!repairActive && localMaskType !== "brush")
                         }
                         cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
                         onPickSource={tool === "clone" ? onPickCloneSource : undefined}
@@ -1235,6 +1865,7 @@ export function CenterViewport({
                     )}
                     {relightGizmoActive && relightSettings && onUpdateRelight && (
                       <RelightGizmoOverlay
+                        key={sourcePath}
                         preview={basePreview}
                         framing={renderedFraming}
                         relight={relightSettings}
@@ -1273,7 +1904,69 @@ export function CenterViewport({
                 )}
               </div>
             )}
-            {previewBusy && !(gpuLiveActive && gpuDelta !== null) && (
+            {showEngineConnectingMask && (
+              <div
+                className="viewer-retouch-loading-mask"
+                role="status"
+                aria-live="polite"
+                data-testid="retouch-loading-mask"
+              >
+                <div className="viewer-retouch-loading-card pc-glass-l2">
+                  <span className="viewer-retouch-spinner" aria-hidden="true" />
+                  <div className="viewer-retouch-loading-copy">
+                    <strong>正在启动本地修图引擎…</strong>
+                    <span>首次启动需加载本地 AI 服务，就绪后将自动生成预览</span>
+                  </div>
+                </div>
+              </div>
+            )}
+            {showEngineOfflineMask && (
+              <div
+                className="viewer-retouch-loading-mask is-interactive"
+                role="alert"
+                data-testid="backend-offline-mask"
+              >
+                <div className="viewer-retouch-loading-card pc-glass-l2">
+                  <AlertTriangle size={20} className="viewer-retouch-warn-icon" aria-hidden="true" />
+                  <div className="viewer-retouch-loading-copy">
+                    <strong>本地修图引擎未连接</strong>
+                    <span>{previewError || "服务尚未就绪或连接已断开，请稍候或手动重连"}</span>
+                  </div>
+                  {onRetryBackend && (
+                    <button
+                      type="button"
+                      className="btn btn-glass-accent btn-xs"
+                      onClick={onRetryBackend}
+                    >
+                      重新连接
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {showPreviewErrorMask && (
+              <div
+                className="viewer-retouch-loading-mask is-interactive"
+                role="alert"
+                data-testid="preview-error-mask"
+              >
+                <div className="viewer-retouch-loading-card pc-glass-l2">
+                  <AlertTriangle size={20} className="viewer-retouch-warn-icon" aria-hidden="true" />
+                  <div className="viewer-retouch-loading-copy">
+                    <strong>预览渲染失败</strong>
+                    <span>{previewError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-glass-accent btn-xs"
+                    onClick={onPreview}
+                  >
+                    重试渲染
+                  </button>
+                </div>
+              </div>
+            )}
+            {showPreviewLoadingMask && (
               <div
                 className="viewer-retouch-loading-mask"
                 role="status"
@@ -1411,6 +2104,22 @@ export function CenterViewport({
             </div>
           )}
 
+          {!activeBrushLabel && splitHintText && (!freqSepState || freqSepState.soloView === "composite") && (
+            <div
+              className={`viewer-split-pill pc-glass-l2 ${isDraggingSplit ? "is-dragging" : ""} ${
+                !previewBusy && (recipeUnretouched || splitDiffLevel === "identical" || splitDiffLevel === "subtle")
+                  ? "is-notice"
+                  : ""
+              }`}
+              role="status"
+              aria-live="polite"
+              data-testid="split-curtain-hint"
+            >
+              <SplitSquareHorizontal size={12} aria-hidden="true" />
+              <span className="tnum">{splitHintText}</span>
+            </div>
+          )}
+
           {cropActive && basePreview && draftFraming && onDraftFramingChange && onConfirmCrop && onCancelCrop && onResetCrop && (
             <CropFloatingBar
               sourceSize={basePreview.source_size}
@@ -1429,7 +2138,6 @@ export function CenterViewport({
             aria-label="画布悬浮工具栏"
             {...({ focusgroup: "toolbar wrap" } as Record<string, unknown>)}
             onKeyDown={(event) => {
-              if (typeof HTMLElement !== "undefined" && "focusGroup" in HTMLElement.prototype) return;
               if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
               const buttons = Array.from(
                 event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"),
@@ -1437,6 +2145,8 @@ export function CenterViewport({
               if (!buttons.length) return;
               const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
               if (currentIndex < 0) return;
+              event.stopPropagation();
+              if (typeof HTMLElement !== "undefined" && "focusGroup" in HTMLElement.prototype) return;
               event.preventDefault();
               const nextIndex =
                 event.key === "Home"
@@ -1502,9 +2212,17 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "split" ? "active" : ""}`}
                 aria-pressed={view === "split"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive}
-                title="开启可拖动卷帘分屏对比"
-                onClick={() => setView((v) => (v === "split" ? "after" : "split"))}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive || relightGizmoActive}
+                title={
+                  !basePreview
+                    ? (backendState === "connecting" ? "正在启动本地引擎，就绪后即可开启卷帘对比" : "等待预览加载完成后即可开启卷帘对比")
+                    : "开启可拖动卷帘分屏对比（左右拖动中线或点击画面）"
+                }
+                onClick={() => {
+                  const next = view === "split" ? "after" : "split";
+                  if (next === "split") setPanToolLocked(false);
+                  setView(next);
+                }}
               >
                 <SplitSquareHorizontal size={13} aria-hidden="true" />
                 <span>卷帘</span>
@@ -1513,7 +2231,7 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "compare" ? "active" : ""}`}
                 aria-pressed={view === "compare"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive || relightGizmoActive}
                 title="左右双屏联动对比"
                 onClick={() => setView((v) => (v === "compare" ? "after" : "compare"))}
               >
@@ -1537,7 +2255,10 @@ export function CenterViewport({
                   className={`pill-btn hold-orig-btn ${holdingBefore ? "accent-active" : ""}`}
                   title="按住快速查看原图 (快捷键 \ )"
                   aria-label="按住看原图"
-                  onPointerDown={() => onHoldingBefore(true)}
+                  onPointerDown={(event) => {
+                    if (event.button !== 0) return;
+                    onHoldingBefore(true);
+                  }}
                   onPointerUp={() => onHoldingBefore(false)}
                   onPointerLeave={() => onHoldingBefore(false)}
                   onPointerCancel={() => onHoldingBefore(false)}

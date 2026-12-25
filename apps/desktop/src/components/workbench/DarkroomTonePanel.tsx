@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Aperture, Cpu, Pipette, Sparkles } from "lucide-react";
 import { fetchAutoLensProfile } from "../../services/client";
 import { formatKelvinLabel } from "../../services/kelvinScale";
@@ -13,6 +13,7 @@ import {
 import { ColorGradingWheels } from "../ColorGradingWheels";
 import { OpticalSlider } from "../OpticalSlider";
 import { ToneCurveEditor } from "../ToneCurveEditor";
+import { CollapsibleDetails } from "./CollapsibleDetails";
 import { DarkroomAiEnhancePanels } from "./DarkroomAiEnhancePanels";
 import type {
   AccelerationStatus,
@@ -72,6 +73,10 @@ export interface DarkroomTonePanelProps {
   onRunAutoPilot?: () => void;
   autoLensProfile?: LensProfileMatch | null;
   inputPath?: string;
+  activeVirtualCopyId?: string;
+  cropMode?: boolean;
+  draftFraming?: Framing | null;
+  onDraftFramingChange?: (framing: Framing) => void;
   onNotice?: (message: string) => void;
   acceleration: AccelerationStatus | null;
   relightGizmoVisible?: boolean;
@@ -94,6 +99,10 @@ export function DarkroomTonePanel({
   onRunAutoPilot,
   autoLensProfile = null,
   inputPath,
+  activeVirtualCopyId,
+  cropMode = false,
+  draftFraming = null,
+  onDraftFramingChange,
   onNotice,
   acceleration,
   relightGizmoVisible = false,
@@ -105,10 +114,40 @@ export function DarkroomTonePanel({
 }: DarkroomTonePanelProps) {
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
+  const activeFraming = cropMode && draftFraming ? draftFraming : settings.framing;
   const color = settings[scope];
   const defaultColor = defaultSettings[scope];
 
   const [lensBusy, setLensBusy] = useState(false);
+  const lensAbortRef = useRef<AbortController | null>(null);
+  const latestLensRef = useRef({
+    inputPath,
+    activeVirtualCopyId,
+    recipe,
+    cropMode,
+    draftFraming,
+    onDraftFramingChange,
+    onChange,
+    onNotice,
+  });
+  latestLensRef.current = {
+    inputPath,
+    activeVirtualCopyId,
+    recipe,
+    cropMode,
+    draftFraming,
+    onDraftFramingChange,
+    onChange,
+    onNotice,
+  };
+
+  useEffect(() => {
+    return () => {
+      lensAbortRef.current?.abort();
+      lensAbortRef.current = null;
+      setLensBusy(false);
+    };
+  }, [inputPath, activeVirtualCopyId]);
 
   const colorSliders = (specs: PortraitRangeSpec<NumberField<ColorAdjustments>>[]) =>
     specs.map(({ field, label, ...range }) => {
@@ -129,34 +168,66 @@ export function DarkroomTonePanel({
     });
 
   async function applyAutoLensCorrection() {
+    const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
     let target: LensProfileMatch | null = autoLensProfile;
-    if ((!target || !target.matched) && inputPath) {
+    if ((!target || !target.matched) && reqPath) {
+      lensAbortRef.current?.abort();
+      const controller = new AbortController();
+      lensAbortRef.current = controller;
       setLensBusy(true);
       try {
-        const res = await fetchAutoLensProfile(inputPath);
+        const res = await fetchAutoLensProfile(reqPath, controller.signal);
+        const cur = latestLensRef.current;
+        if (
+          controller.signal.aborted ||
+          cur.inputPath !== reqPath ||
+          cur.activeVirtualCopyId !== reqCopyId
+        ) {
+          return;
+        }
         target = res.profile;
       } catch (problem) {
-        onNotice?.(problem instanceof Error ? problem.message : "读取镜头 EXIF 标定失败。");
+        if (controller.signal.aborted) return;
+        latestLensRef.current.onNotice?.(problem instanceof Error ? problem.message : "读取镜头 EXIF 标定失败。");
         return;
       } finally {
-        setLensBusy(false);
+        if (lensAbortRef.current === controller) {
+          lensAbortRef.current = null;
+          setLensBusy(false);
+        }
       }
     }
-    if (!target || !target.matched) {
-      onNotice?.("当前照片未包含镜头型号或焦段 EXIF，无法执行自动镜头标定。");
+    const current = latestLensRef.current;
+    if ((reqPath && current.inputPath !== reqPath) || current.activeVirtualCopyId !== reqCopyId) {
       return;
     }
-    onChange(
+    if (!target || !target.matched) {
+      current.onNotice?.("当前照片未包含镜头型号或焦段 EXIF，无法执行自动镜头标定。");
+      return;
+    }
+    const activeSettings = current.recipe.adjustments;
+    const activeDefringe = { ...defaultDefringe(), ...(activeSettings.defringe ?? {}) };
+    const nextDistortion = Math.round(target.lens_distortion);
+    if (current.cropMode && current.onDraftFramingChange) {
+      current.onDraftFramingChange({
+        ...(current.draftFraming ?? activeSettings.framing),
+        lens_distortion: nextDistortion,
+      });
+    }
+    current.onChange(
       {
-        ...recipe,
+        ...current.recipe,
         adjustments: {
-          ...settings,
-          framing: { ...settings.framing, lens_distortion: Math.round(target.lens_distortion) },
+          ...activeSettings,
+          ...(current.cropMode && current.onDraftFramingChange
+            ? {}
+            : { framing: { ...activeSettings.framing, lens_distortion: nextDistortion } }),
           vignette_amount: Math.round(target.vignette_amount),
           vignette_midpoint: Math.round(target.vignette_midpoint),
           vignette_feather: Math.round(target.vignette_feather),
           defringe: {
-            ...defringe,
+            ...activeDefringe,
             purple_amount: Math.round(target.purple_defringe),
             green_amount: Math.round(target.green_defringe),
           },
@@ -164,8 +235,8 @@ export function DarkroomTonePanel({
       },
       `EXIF 自动镜头校正 (${target.profile_name})`,
     );
-    onNotice?.(
-      `已套用「${target.profile_name}」光学标定：畸变 ${target.lens_distortion > 0 ? "+" : ""}${Math.round(target.lens_distortion)} · 暗角 +${Math.round(target.vignette_amount)} · 去紫边 ${Math.round(target.purple_defringe)}`,
+    current.onNotice?.(
+      `已套用「${target.profile_name}」光学标定：畸变 ${target.lens_distortion > 0 ? "+" : ""}${nextDistortion} · 暗角 +${Math.round(target.vignette_amount)} · 去紫边 ${Math.round(target.purple_defringe)}`,
     );
   }
 
@@ -173,7 +244,10 @@ export function DarkroomTonePanel({
     ...defaultBackdropSettings(),
     ...(settings.backdrop ?? {}),
   };
-  const defaultBackdrop = defaultBackdropSettings();
+  const defaultBackdrop: BackdropSettings = {
+    ...defaultBackdropSettings(),
+    ...(defaultSettings.backdrop ?? {}),
+  };
   const updateBackdrop = (patch: Partial<BackdropSettings>, label: string) =>
     onChange(
       {
@@ -214,10 +288,28 @@ export function DarkroomTonePanel({
     }, label);
   };
   const hasCal = Object.values(calibration).some((v) => Math.abs(v) > 0);
+  const calDirty = (Object.keys(defaultCal) as Array<keyof CameraCalibrationSettings>).some(
+    (key) => Math.abs((calibration[key] ?? 0) - (defaultCal[key] ?? 0)) > 0.5,
+  );
   const hasLens =
-    Math.abs(settings.framing.lens_distortion ?? 0) > 0 ||
+    Math.abs(activeFraming.lens_distortion ?? 0) > 0 ||
     defringe.purple_amount > 0 ||
     defringe.green_amount > 0;
+  const defringeDirty =
+    Math.abs(defringe.purple_amount - defaultDef.purple_amount) > 0.5 ||
+    Math.abs(defringe.green_amount - defaultDef.green_amount) > 0.5 ||
+    ((defringe.purple_amount > 0.5 || defaultDef.purple_amount > 0.5) && (
+      Math.abs(defringe.purple_hue_low - defaultDef.purple_hue_low) > 0.5 ||
+      Math.abs(defringe.purple_hue_high - defaultDef.purple_hue_high) > 0.5
+    )) ||
+    ((defringe.green_amount > 0.5 || defaultDef.green_amount > 0.5) && (
+      Math.abs(defringe.green_hue_low - defaultDef.green_hue_low) > 0.5 ||
+      Math.abs(defringe.green_hue_high - defaultDef.green_hue_high) > 0.5
+    ));
+  const defaultLensDistortion = defaultSettings.framing.lens_distortion ?? 0;
+  const lensDirty =
+    Math.abs((activeFraming.lens_distortion ?? 0) - defaultLensDistortion) > 0.05 ||
+    defringeDirty;
   const hasGrading =
     colorGrading.shadows.saturation > 0 ||
     Math.abs(colorGrading.shadows.luminance) > 0 ||
@@ -306,7 +398,7 @@ export function DarkroomTonePanel({
                   min={0}
                   max={1}
                   step={0.01}
-                  defaultValue={0.78}
+                  defaultValue={defaultSettings.depth_focal_plane ?? 0.78}
                   disabled={settings.depth_auto_focus ?? true}
                   value={settings.depth_focal_plane ?? 0.78}
                   onChange={(value) =>
@@ -321,7 +413,7 @@ export function DarkroomTonePanel({
                   min={0}
                   max={1}
                   step={0.01}
-                  defaultValue={0.65}
+                  defaultValue={defaultSettings.depth_aperture ?? 0.65}
                   value={settings.depth_aperture ?? 0.65}
                   onChange={(value) =>
                     onChange(
@@ -333,8 +425,11 @@ export function DarkroomTonePanel({
               </>
             )}
           </div>
-          <details className="edit-subdetails" open={hasBackdrop}>
-            <summary>纯净背景与智能换底</summary>
+          <CollapsibleDetails
+            className="edit-subdetails"
+            autoOpen={hasBackdrop}
+            summary="纯净背景与智能换底"
+          >
             <div className="slider-stack">
               <OpticalSlider
                 label="背景祛瑕疵匀净"
@@ -342,8 +437,9 @@ export function DarkroomTonePanel({
                 max={1}
                 step={0.01}
                 defaultValue={defaultBackdrop.cleanup_strength}
+                disabled={backdrop.replace_mode !== "none"}
                 value={backdrop.cleanup_strength}
-                hint="自动清理纯色背景布脚印、褶皱与局部暗斑"
+                hint="仅「保持原背」模式生效：自动清理纯色背景布脚印、褶皱与局部暗斑"
                 onChange={(value) => updateBackdrop({ cleanup_strength: value }, "背景祛瑕疵匀净")}
               />
               <OpticalSlider
@@ -352,8 +448,9 @@ export function DarkroomTonePanel({
                 max={1}
                 step={0.01}
                 defaultValue={defaultBackdrop.edge_extend ?? 0}
+                disabled={backdrop.replace_mode !== "none"}
                 value={backdrop.edge_extend ?? 0}
-                hint="保留现场自然布光，沿原背景延展补全边缘穿帮与杂物"
+                hint="仅「保持原背」模式生效：保留现场自然布光，沿原背景延展补全边缘穿帮与杂物"
                 onChange={(value) => updateBackdrop({ edge_extend: value }, "背景穿帮自动延展")}
               />
               <div className="edit-tabs" role="group" aria-label="背景替换模式">
@@ -434,7 +531,7 @@ export function DarkroomTonePanel({
                 </>
               )}
             </div>
-          </details>
+          </CollapsibleDetails>
         </>
       )}
       {colorSliders(TONE)}
@@ -485,8 +582,11 @@ export function DarkroomTonePanel({
       </details>
       {scope === "color" && (
         <>
-          <details className="edit-subdetails" open={hasGrading}>
-            <summary>颜色分级三色轮（Color Grading）</summary>
+          <CollapsibleDetails
+            className="edit-subdetails"
+            autoOpen={hasGrading}
+            summary="颜色分级三色轮（Color Grading）"
+          >
             <ColorGradingWheels
               value={colorGrading}
               defaultValue={defaultGrading}
@@ -494,21 +594,24 @@ export function DarkroomTonePanel({
                 onChange({ ...recipe, adjustments: { ...settings, color_grading: next } }, label)
               }
             />
-          </details>
+          </CollapsibleDetails>
 
-          <details className="edit-subdetails" open={hasCal}>
-            <summary>相机三原色校准（Camera Calibration）</summary>
+          <CollapsibleDetails
+            className="edit-subdetails"
+            autoOpen={hasCal || calDirty}
+            summary="相机三原色校准（Camera Calibration）"
+          >
             <div className="slider-stack">
               <div className="pro-panel-subhead">
                 <span>线性三原色矩阵 · 保持白点中性</span>
                 <button
                   type="button"
                   className="link-btn"
-                  disabled={!hasCal}
+                  disabled={!calDirty}
                   onClick={() =>
                     onChange({
                       ...recipe,
-                      adjustments: { ...settings, camera_calibration: defaultCameraCalibration() },
+                      adjustments: { ...settings, camera_calibration: { ...defaultCal } },
                     }, "复位相机三原色校准")
                   }
                 >
@@ -588,10 +691,13 @@ export function DarkroomTonePanel({
                 onChange={(v) => updateCalibration({ blue_saturation: Math.round(v) }, "相机校准·蓝原色饱和度")}
               />
             </div>
-          </details>
+          </CollapsibleDetails>
 
-          <details className="edit-subdetails" open={hasLens}>
-            <summary>镜头光学与去紫边 / 绿边（Lens）</summary>
+          <CollapsibleDetails
+            className="edit-subdetails"
+            autoOpen={hasLens || lensDirty}
+            summary="镜头光学与去紫边 / 绿边（Lens）"
+          >
             <div className="slider-stack">
               <div className="pro-panel-subhead">
                 <span>
@@ -617,17 +723,33 @@ export function DarkroomTonePanel({
                   <button
                     type="button"
                     className="link-btn"
-                    disabled={!hasLens}
-                    onClick={() =>
+                    disabled={!lensDirty}
+                    onClick={() => {
+                      if (cropMode && onDraftFramingChange) {
+                        onDraftFramingChange({
+                          ...(draftFraming ?? settings.framing),
+                          lens_distortion: defaultLensDistortion,
+                        });
+                        if (defringeDirty) {
+                          onChange({
+                            ...recipe,
+                            adjustments: {
+                              ...settings,
+                              defringe: { ...defaultDef },
+                            },
+                          }, "复位镜头去色差");
+                        }
+                        return;
+                      }
                       onChange({
                         ...recipe,
                         adjustments: {
                           ...settings,
-                          framing: { ...settings.framing, lens_distortion: 0 },
-                          defringe: defaultDefringe(),
+                          framing: { ...settings.framing, lens_distortion: defaultLensDistortion },
+                          defringe: { ...defaultDef },
                         },
-                      }, "复位镜头光学与去色差")
-                    }
+                      }, "复位镜头光学与去色差");
+                    }}
                   >
                     复位
                   </button>
@@ -640,7 +762,7 @@ export function DarkroomTonePanel({
                 step={1}
                 scale={1}
                 defaultValue={defaultSettings.framing.lens_distortion ?? 0}
-                value={settings.framing.lens_distortion ?? 0}
+                value={activeFraming.lens_distortion ?? 0}
                 hint="正值校正桶形畸变，负值校正枕形畸变（自动防黑角裁剪）"
                 onChange={(v) => updateFraming({ lens_distortion: Math.round(v) }, "镜头径向畸变")}
               />
@@ -719,7 +841,7 @@ export function DarkroomTonePanel({
                 </div>
               )}
             </div>
-          </details>
+          </CollapsibleDetails>
 
           <details className="edit-subdetails">
             <summary>去雾与暗角（Vignette & Dehaze）</summary>
@@ -798,7 +920,10 @@ export function DarkroomTonePanel({
 
           <DarkroomAiEnhancePanels
             recipe={recipe}
+            presetDefaults={presetDefaults}
             acceleration={acceleration}
+            cropMode={cropMode}
+            draftFraming={draftFraming}
             relightGizmoVisible={relightGizmoVisible}
             onToggleRelightGizmo={onToggleRelightGizmo}
             onOpenModelCenter={onOpenModelCenter}

@@ -25,6 +25,7 @@ backend/dist/
 # Secrets & local config
 .env
 .env.*
+backend/src/portrait_craft/core/telemetry_defaults.json
 *.jks
 *.keystore
 keystore.properties

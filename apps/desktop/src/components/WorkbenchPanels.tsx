@@ -43,6 +43,7 @@ import {
   getGlassMaterialOption,
 } from "../services/glassMaterial";
 import type { GlassMaterialMode } from "../services/glassMaterial";
+import { CollapsibleDetails } from "./workbench/CollapsibleDetails";
 import {
   dismissUpdateVersion,
   loadUpdatePreferences,
@@ -59,6 +60,7 @@ import { PhotoThumbnail } from "./PhotoLibrary";
 import { UpdateCheckSection } from "./UpdateCheckSection";
 import type {
   AccelerationStatus,
+  AIModelSpec,
   BurstGroup,
   ComputeMode,
   FolderInspection,
@@ -107,11 +109,22 @@ interface WorkbenchHeaderProps {
   reducedTransparency: boolean;
   onChangeGlassMaterial: (mode: GlassMaterialMode) => void;
   acceleration?: AccelerationStatus | null;
+  aiModels?: readonly AIModelSpec[] | null;
   aiDownloadSummary?: AIDownloadSummary | null;
   onOpenModelCenter?: () => void;
   mobileP2pActive?: boolean;
   onOpenMobileP2p?: () => void;
-  onOpenAppSettings?: (tab?: "general" | "ai_engine" | "telemetry" | "security") => void;
+  onOpenAppSettings?: (
+    tab?:
+      | "general"
+      | "performance"
+      | "experience"
+      | "engine"
+      | "updates"
+      | "ai_engine"
+      | "telemetry"
+      | "security",
+  ) => void;
   activeProjectName?: string;
   onBackToProjectHub?: () => void;
   onOpenProjectSettings?: () => void;
@@ -150,6 +163,7 @@ export function WorkbenchHeader({
   reducedTransparency,
   onChangeGlassMaterial,
   acceleration = null,
+  aiModels = null,
   aiDownloadSummary = null,
   onOpenModelCenter,
   mobileP2pActive = false,
@@ -169,6 +183,7 @@ export function WorkbenchHeader({
   const [updateChecking, setUpdateChecking] = useState(false);
   const [foundationInstalling, setFoundationInstalling] = useState(false);
   const [foundationError, setFoundationError] = useState<string | null>(null);
+  const [foundationNotice, setFoundationNotice] = useState<string | null>(null);
   const [autoUpdateEnabled, setAutoUpdateState] = useState<boolean>(
     () => loadUpdatePreferences().autoCheckEnabled,
   );
@@ -176,6 +191,8 @@ export function WorkbenchHeader({
     () => loadUpdatePreferences().dismissedVersion,
   );
   const startupUpdateCheckedRef = useRef(false);
+  const startupTimerRef = useRef<number | null>(null);
+  const updateCheckSeqRef = useRef(0);
   const healthDialogRef = useRef<HTMLDialogElement>(null);
   const quickDialogRef = useRef<HTMLDialogElement>(null);
   const settingsMenuRef = useRef<HTMLDivElement>(null);
@@ -183,7 +200,11 @@ export function WorkbenchHeader({
   useEffect(() => {
     const node = healthDialogRef.current;
     if (!node) return;
-    if (healthDialogOpen && !node.open) node.showModal();
+    if (healthDialogOpen && !node.open) {
+      setFoundationNotice(null);
+      setFoundationError(null);
+      node.showModal();
+    }
     if (!healthDialogOpen && node.open) node.close();
   }, [healthDialogOpen]);
 
@@ -202,13 +223,17 @@ export function WorkbenchHeader({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSettingsMenuOpen(false);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setSettingsMenuOpen(false);
+      }
     };
     window.addEventListener("mousedown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, true);
     return () => {
       window.removeEventListener("mousedown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [settingsMenuOpen]);
 
@@ -257,13 +282,16 @@ export function WorkbenchHeader({
   useEffect(() => {
     if (offline || !health?.version || startupUpdateCheckedRef.current) return;
     if (!autoUpdateEnabled || !shouldRunStartupUpdateCheck()) return;
-    startupUpdateCheckedRef.current = true;
     let cancelled = false;
     const timer = window.setTimeout(() => {
+      startupTimerRef.current = null;
+      if (cancelled || startupUpdateCheckedRef.current) return;
+      startupUpdateCheckedRef.current = true;
+      const seq = ++updateCheckSeqRef.current;
       setUpdateChecking(true);
       void checkAppUpdate(false)
         .then((res) => {
-          if (cancelled) return;
+          if (cancelled || updateCheckSeqRef.current !== seq) return;
           setUpdateResult(res);
           if (res.checked) markStartupUpdateChecked();
         })
@@ -271,19 +299,30 @@ export function WorkbenchHeader({
           // Silent failure during automatic background check
         })
         .finally(() => {
-          if (!cancelled) setUpdateChecking(false);
+          if (updateCheckSeqRef.current === seq) setUpdateChecking(false);
         });
     }, 1800);
+    startupTimerRef.current = timer;
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      if (startupTimerRef.current === timer) {
+        window.clearTimeout(timer);
+        startupTimerRef.current = null;
+      }
     };
   }, [autoUpdateEnabled, health?.version, offline]);
 
   async function handleManualUpdateCheck() {
+    if (startupTimerRef.current !== null) {
+      window.clearTimeout(startupTimerRef.current);
+      startupTimerRef.current = null;
+    }
+    startupUpdateCheckedRef.current = true;
+    const seq = ++updateCheckSeqRef.current;
     setUpdateChecking(true);
     try {
       const res = await checkAppUpdate(true);
+      if (updateCheckSeqRef.current !== seq) return;
       setUpdateResult(res);
       if (res.checked) {
         markStartupUpdateChecked();
@@ -293,6 +332,7 @@ export function WorkbenchHeader({
         }
       }
     } catch (error) {
+      if (updateCheckSeqRef.current !== seq) return;
       setUpdateResult({
         current_version: health?.version || "0.1.0",
         latest_version: null,
@@ -309,7 +349,7 @@ export function WorkbenchHeader({
         error: error instanceof Error ? error.message : "检查更新失败，请检查网络连接",
       });
     } finally {
-      setUpdateChecking(false);
+      if (updateCheckSeqRef.current === seq) setUpdateChecking(false);
     }
   }
 
@@ -326,11 +366,14 @@ export function WorkbenchHeader({
   async function handleInstallFoundationModels() {
     setFoundationInstalling(true);
     setFoundationError(null);
+    setFoundationNotice(null);
     try {
       const res = await installFoundationModels(false);
       onRefreshHealth();
       if (res.all_installed) {
-        onNotice("已成功下载安装美体/衣物基础模型（Apache-2.0），全身美体与衣物功能已立即解锁。");
+        const msg = "已成功下载安装美体/衣物基础模型（Apache-2.0），全身美体与衣物功能已立即解锁。";
+        setFoundationNotice(msg);
+        onNotice(msg);
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "基础模型下载失败，请检查网络连接";
@@ -360,7 +403,10 @@ export function WorkbenchHeader({
   const aiDownloadPct = isAiDownloading && aiDownloadSummary
     ? Math.round(aiDownloadSummary.overallProgress * 100)
     : 0;
-  const { applied: aiAppliedCount, totalTarget: aiTotalTarget } = countAppliedAccelerationSlots(acceleration);
+  const { applied: aiAppliedCount, totalTarget: aiTotalTarget } = countAppliedAccelerationSlots(
+    acceleration,
+    aiModels,
+  );
   const aiEngineTitleText = isAiDownloading && aiDownloadSummary
     ? `正在后台下载 ${aiDownloadSummary.activeCount} 个 AI 模型（总进度 ${aiDownloadPct}%），点击查看详情`
     : hasAiFailed && aiDownloadSummary
@@ -368,6 +414,7 @@ export function WorkbenchHeader({
       : acceleration
         ? `AI 引擎档位：${tierCode} (${acceleration.hardware.gpu.name}) · ${aiAppliedCount}/${aiTotalTarget} 项模型已生效`
         : "打开本地重型 AI 引擎与模型中心";
+  const engineStarting = !offline && !health;
   const settingsBadgeTone =
     showHeaderUpdateBadge || hasAiFailed || offline
       ? "warn"
@@ -399,7 +446,9 @@ export function WorkbenchHeader({
             title={
               offline
                 ? "PortraitCraft · 引擎未连接（点击查看诊断）"
-                : "PortraitCraft · 引擎在线（点击查看诊断与更新）"
+                : engineStarting
+                  ? "PortraitCraft · 本地修图引擎启动中…（点击查看状态）"
+                  : "PortraitCraft · 引擎在线（点击查看诊断与更新）"
             }
             aria-label="PortraitCraft 引擎状态"
           >
@@ -407,7 +456,7 @@ export function WorkbenchHeader({
               <img src="/assets/logo-mark.svg" alt="" width={22} height={22} className="workbench-mark-img" />
             </span>
             <span
-              className={`header-dot ${offline ? "offline" : missingLocalModels.length ? "warn" : "online"}`}
+              className={`header-dot ${offline ? "offline" : engineStarting ? "starting" : missingLocalModels.length ? "warn" : "online"}`}
               aria-hidden="true"
             />
           </button>
@@ -495,6 +544,16 @@ export function WorkbenchHeader({
             >
               <AlertTriangle size={14} aria-hidden="true" />
             </button>
+          ) : engineStarting ? (
+            <button
+              type="button"
+              className="btn btn-glass btn-xs ai-engine-header-btn"
+              onClick={() => setHealthDialogOpen(true)}
+              title="正在启动本地修图引擎，请稍候"
+            >
+              <Loader2 size={13} className="ai-spin" aria-hidden="true" />
+              <span>引擎启动中…</span>
+            </button>
           ) : pendingJobs > 0 && mode !== "delivery" ? (
             <button
               type="button"
@@ -567,7 +626,7 @@ export function WorkbenchHeader({
               aria-haspopup="menu"
               aria-expanded={settingsMenuOpen}
               aria-label="工作台设置与系统工具"
-              title="设置（材质、手机互联、AI 模型中心、快捷键与引擎状态）"
+              title="设置"
               onClick={() => setSettingsMenuOpen((open) => !open)}
             >
               <Settings size={15} aria-hidden="true" />
@@ -613,59 +672,48 @@ export function WorkbenchHeader({
 
               <div className="settings-menu-divider" />
 
-              {onOpenAppSettings && (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="settings-menu-row"
-                    onClick={() => {
-                      setSettingsMenuOpen(false);
-                      onOpenAppSettings("general");
-                    }}
-                  >
-                    <Settings size={14} aria-hidden="true" />
-                    <span className="settings-menu-row-text">系统设置中心</span>
-                    <span className="settings-menu-row-meta">全局偏好</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="settings-menu-row"
-                    onClick={() => {
-                      setSettingsMenuOpen(false);
-                      onOpenAppSettings("telemetry");
-                    }}
-                  >
-                    <Cloud size={14} aria-hidden="true" />
-                    <span className="settings-menu-row-text">数据遥测与训练飞轮</span>
-                    <span className="settings-menu-row-meta">Oracle</span>
-                  </button>
-                  <div className="settings-menu-divider" />
-                </>
-              )}
-
-              {onOpenMobileP2p && (
+              {onOpenAppSettings ? (
                 <button
                   type="button"
                   role="menuitem"
                   className="settings-menu-row"
                   onClick={() => {
                     setSettingsMenuOpen(false);
-                    onOpenMobileP2p();
+                    if (showHeaderUpdateBadge && updateResult?.latest_version) {
+                      onOpenAppSettings("updates");
+                    } else if (offline) {
+                      onOpenAppSettings("engine");
+                    } else {
+                      onOpenAppSettings("general");
+                    }
                   }}
                 >
-                  <Smartphone size={14} aria-hidden="true" />
-                  <span className="settings-menu-row-text">手机互联</span>
+                  <Settings size={14} aria-hidden="true" />
+                  <span className="settings-menu-row-text">偏好设置</span>
                   <span className="settings-menu-row-meta">
-                    {mobileP2pActive ? (
-                      <>
-                        <span className="mobile-p2p-live-dot" aria-hidden="true" />
-                        <span>在线</span>
-                      </>
-                    ) : (
-                      <span>配对</span>
-                    )}
+                    {showHeaderUpdateBadge && updateResult?.latest_version ? (
+                      <span className="settings-update-tag">
+                        <ArrowUpCircle size={11} aria-hidden="true" /> v{updateResult.latest_version}
+                      </span>
+                    ) : offline ? (
+                      <span className="settings-offline-tag">引擎离线</span>
+                    ) : null}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="settings-menu-row"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    setHealthDialogOpen(true);
+                  }}
+                >
+                  <Activity size={14} aria-hidden="true" />
+                  <span className="settings-menu-row-text">引擎诊断</span>
+                  <span className="settings-menu-row-meta">
+                    {offline ? <span className="settings-offline-tag">离线</span> : "正常"}
                   </span>
                 </button>
               )}
@@ -686,17 +734,42 @@ export function WorkbenchHeader({
                 ) : (
                   <Cpu size={14} aria-hidden="true" />
                 )}
-                <span className="settings-menu-row-text">AI 模型中心</span>
+                <span className="settings-menu-row-text">模型管理</span>
                 <span className="settings-menu-row-meta tnum">
                   {isAiDownloading
-                    ? `AI 下载中 ${aiDownloadPct}%`
+                    ? `下载中 ${aiDownloadPct}%`
                     : hasAiFailed
                       ? "下载异常"
                       : acceleration
                         ? `AI ${tierCode}${aiAppliedCount > 0 ? ` · ${aiAppliedCount}/${aiTotalTarget}` : ""}`
-                        : "管理模型"}
+                        : "管理"}
                 </span>
               </button>
+
+              {onOpenMobileP2p && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="settings-menu-row"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenMobileP2p();
+                  }}
+                >
+                  <Smartphone size={14} aria-hidden="true" />
+                  <span className="settings-menu-row-text">手机互联</span>
+                  <span className="settings-menu-row-meta">
+                    {mobileP2pActive ? (
+                      <>
+                        <span className="mobile-p2p-live-dot" aria-hidden="true" />
+                        <span>已连接</span>
+                      </>
+                    ) : (
+                      <span>配对</span>
+                    )}
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -708,48 +781,27 @@ export function WorkbenchHeader({
                 }}
               >
                 <Keyboard size={14} aria-hidden="true" />
-                <span className="settings-menu-row-text">快捷键速查</span>
+                <span className="settings-menu-row-text">快捷键</span>
                 <span className="settings-menu-row-meta">?</span>
               </button>
 
-              <button
-                type="button"
-                role="menuitem"
-                className="settings-menu-row"
-                onClick={() => {
-                  setSettingsMenuOpen(false);
-                  setHealthDialogOpen(true);
-                }}
-              >
-                <Activity size={14} aria-hidden="true" />
-                <span className="settings-menu-row-text">引擎状态与更新</span>
-                <span className="settings-menu-row-meta">
-                  {showHeaderUpdateBadge && updateResult?.latest_version ? (
-                    <span className="settings-update-tag">
-                      <ArrowUpCircle size={11} aria-hidden="true" /> v{updateResult.latest_version}
-                    </span>
-                  ) : offline ? (
-                    <span className="settings-offline-tag">离线</span>
-                  ) : (
-                    "正常"
-                  )}
-                </span>
-              </button>
-
               {activeProjectName && onOpenProjectSettings && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="settings-menu-row"
-                  onClick={() => {
-                    setSettingsMenuOpen(false);
-                    onOpenProjectSettings();
-                  }}
-                >
-                  <Settings2 size={14} aria-hidden="true" />
-                  <span className="settings-menu-row-text">当前项目设置</span>
-                  <span className="settings-menu-row-meta">{activeProjectName}</span>
-                </button>
+                <>
+                  <div className="settings-menu-divider" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="settings-menu-row"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenProjectSettings();
+                    }}
+                  >
+                    <Settings2 size={14} aria-hidden="true" />
+                    <span className="settings-menu-row-text">项目设置</span>
+                    <span className="settings-menu-row-meta">{activeProjectName}</span>
+                  </button>
+                </>
               )}
 
               {currentFileLabel && (
@@ -788,13 +840,15 @@ export function WorkbenchHeader({
           className="health-dialog pc-glass-dialog"
           aria-labelledby="health-dialog-title"
           {...({ closedby: "any" } as Record<string, unknown>)}
+          onKeyDown={(event) => event.stopPropagation()}
+          onClose={() => setHealthDialogOpen(false)}
           onCancel={(event) => { event.preventDefault(); setHealthDialogOpen(false); }}
         >
           <div className="health-dialog-shell">
             <header className="health-dialog-header">
               <div className="health-dialog-title">
                 <Activity size={17} className="accent-icon" aria-hidden="true" />
-                <h1 id="health-dialog-title">本地引擎与模型状态</h1>
+                <h1 id="health-dialog-title">引擎诊断</h1>
               </div>
               <button
                 type="button"
@@ -853,10 +907,13 @@ export function WorkbenchHeader({
                       >
                         {foundationInstalling ? "正在下载并校验 SHA-256…" : "一键下载安装基础模型 (25 MB · Apache-2.0)"}
                       </button>
-                      {foundationError && <p className="health-hint-warn">{foundationError}</p>}
+                      {foundationError && <p className="health-hint-warn" role="alert">{foundationError}</p>}
                     </div>
                   ) : (
                     <p className="health-hint-ok">人像皮肤 / 姿态 / 人体衣物分割模型均已就绪。</p>
+                  )}
+                  {foundationNotice && (
+                    <p className="health-hint-ok" role="status" aria-live="polite">{foundationNotice}</p>
                   )}
                 </div>
 
@@ -906,6 +963,8 @@ export function WorkbenchHeader({
           className="quick-open-dialog pc-glass-dialog"
           aria-labelledby="quick-open-title"
           {...({ closedby: "any" } as Record<string, unknown>)}
+          onKeyDown={(event) => event.stopPropagation()}
+          onClose={() => setQuickOpenKind(null)}
           onCancel={(event) => { event.preventDefault(); setQuickOpenKind(null); }}
         >
           <form
@@ -1059,32 +1118,63 @@ export function GalleryInspector({
   const [subfolders, setSubfolders] = useState(recursive);
   const [swapBusy, setSwapBusy] = useState(false);
   const [swapRegion, setSwapRegion] = useState<"eyes_only" | "full_face">("eyes_only");
+  const swapAbortRef = useRef<AbortController | null>(null);
+  const latestSwapRef = useRef({ inputDir, photoPath: photo?.path, onNotice, onEyeSwapCreated });
+  latestSwapRef.current = { inputDir, photoPath: photo?.path, onNotice, onEyeSwapCreated };
   useEffect(() => setPath(inputDir), [inputDir]);
   useEffect(() => setSubfolders(recursive), [recursive]);
 
+  useEffect(() => {
+    return () => {
+      swapAbortRef.current?.abort();
+      swapAbortRef.current = null;
+      setSwapBusy(false);
+    };
+  }, [inputDir, photo?.path]);
+
+  const MAX_EYE_SWAP_DONORS = 24;
   const donorPaths = burstGroup && photo
-    ? burstGroup.photo_paths.filter((p) => p !== photo.path)
+    ? Array.from(
+        new Set([
+          ...(burstGroup.best_path ? [burstGroup.best_path] : []),
+          ...(burstGroup.backup_paths ?? []),
+          ...burstGroup.photo_paths,
+        ]),
+      )
+        .filter((p) => p !== photo.path)
+        .slice(0, MAX_EYE_SWAP_DONORS)
     : [];
 
   async function handleRunBurstEyeSwap() {
     if (!photo || donorPaths.length === 0 || swapBusy) return;
+    const reqDir = inputDir;
+    const reqPhotoPath = photo.path;
+    swapAbortRef.current?.abort();
+    const controller = new AbortController();
+    swapAbortRef.current = controller;
     setSwapBusy(true);
     try {
       const res = await swapBurstOpenEyes({
-        target_path: photo.path,
+        target_path: reqPhotoPath,
         donor_paths: donorPaths,
         output_dir: null,
         region_mode: swapRegion,
         allow_already_open: !analysis?.has_closed_eye && !analysis?.has_awkward_mouth,
       });
-      onNotice(res.message);
+      const latest = latestSwapRef.current;
+      if (controller.signal.aborted || latest.inputDir !== reqDir) return;
+      latest.onNotice(res.message);
       if (res.output_path) {
-        onEyeSwapCreated?.(res.output_path);
+        latest.onEyeSwapCreated?.(res.output_path);
       }
     } catch (err) {
-      onNotice(err instanceof Error ? err.message : "睁眼换脸合成失败，请重试。");
+      if (controller.signal.aborted) return;
+      latestSwapRef.current.onNotice(err instanceof Error ? err.message : "睁眼换脸合成失败，请重试。");
     } finally {
-      setSwapBusy(false);
+      if (swapAbortRef.current === controller) {
+        swapAbortRef.current = null;
+        setSwapBusy(false);
+      }
     }
   }
 
@@ -1146,17 +1236,25 @@ export function GalleryInspector({
         </div>
       )}
       {photo && (
-        <details className="panel-section inspector-details gallery-selection" open={!analysis}>
-          <summary>
-            <span>当前照片预览</span>
-            <span className="gallery-selection-summary-name">{photo.filename}</span>
-          </summary>
+        <CollapsibleDetails
+          className="panel-section inspector-details gallery-selection"
+          autoOpen={!analysis}
+          summary={
+            <>
+              <span>当前照片预览</span>
+              <span className="gallery-selection-summary-name">{photo.filename}</span>
+            </>
+          }
+        >
           <div className="gallery-selection-photo"><PhotoThumbnail path={photo.path} edge={640} /></div>
           <div className="gallery-selection-name" title={photo.path}>{photo.filename}</div>
-        </details>
+        </CollapsibleDetails>
       )}
-      <details className="panel-section inspector-details" open={!photo}>
-        <summary>导入照片</summary>
+      <CollapsibleDetails
+        className="panel-section inspector-details"
+        autoOpen={!photo}
+        summary="导入照片"
+      >
         <form className="folder-form" onSubmit={(event) => {
           event.preventDefault();
           onInspect(path, subfolders);
@@ -1173,7 +1271,7 @@ export function GalleryInspector({
             </button>
           </div>
         </form>
-      </details>
+      </CollapsibleDetails>
       <div className="panel-section inspector-details">{children}</div>
     </div>
   );

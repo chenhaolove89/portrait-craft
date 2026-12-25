@@ -1,7 +1,7 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Download, FolderOpen } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { comparePersonalBeautyGRPO, configurePersonalBeautyGRPO } from "../services/client";
 import type {
   PersonalBeautyGRPOComparison,
@@ -36,14 +36,20 @@ export function PersonalBeautyGRPOCard({
   const [bundleDraft, setBundleDraft] = useState<string | null>(null);
   const [action, setAction] = useState<"configure" | "compare" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const latestPhotoPathRef = useRef(photoPath);
+  latestPhotoPathRef.current = photoPath;
   const ready = status.state === "ready";
   const canCompare = photo !== null && confirmed === photo && action === null;
   const result = comparison?.photo === photo ? comparison?.result : undefined;
   const photoName = photoPath.split(/[\\/]/).pop() || photoPath;
 
+  useEffect(() => {
+    setError(null);
+  }, [photoPath]);
+
   const configure = async (path?: string) => {
     if (!path && !isTauri()) {
-      setBundleDraft(status.bundle_path ?? "");
+      setBundleDraft((prev) => (prev === null ? (status.bundle_path ?? "") : prev));
       return;
     }
     setError(null);
@@ -67,13 +73,16 @@ export function PersonalBeautyGRPOCard({
 
   const compare = async () => {
     if (!photo || !canCompare) return;
+    const reqPhoto = photo;
     setError(null);
     setAction("compare");
     setComparison(null);
     try {
-      const next = await comparePersonalBeautyGRPO(photo.path, photo.recipe);
-      setComparison({ photo, result: next });
+      const next = await comparePersonalBeautyGRPO(reqPhoto.path, reqPhoto.recipe);
+      if (latestPhotoPathRef.current !== reqPhoto.path) return;
+      setComparison({ photo: reqPhoto, result: next });
     } catch (err) {
+      if (latestPhotoPathRef.current !== reqPhoto.path) return;
       setError(err instanceof Error ? err.message : "无法生成本地对照");
     } finally {
       setAction(null);

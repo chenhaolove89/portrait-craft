@@ -202,12 +202,13 @@ describe("group retouching", () => {
     expect(synced.strength_overrides.fine_wrinkle_removal).toBe(0.45);
     expect(synced.strength_overrides.smile_line_sculpt).toBe(0.45);
     expect(synced.strength_overrides.skin_whitening).toBe(0.25);
+    expect(synced.strength_overrides.jaw_slim).toBe(0);
     expect(synced.face_edits[0].overrides).toEqual({
       skin_smoothing: 0.35,
       fine_wrinkle_removal: 0.45,
       smile_line_sculpt: 0.45,
       skin_whitening: 0.25,
-      jaw_slim: 0.35,
+      jaw_slim: 0,
     });
     expect(synced.adjustments.color.exposure).toBe(-0.1);
 
@@ -216,6 +217,7 @@ describe("group retouching", () => {
     expect(reverted.preset).toBe("commercial_portrait");
     expect(reverted.strength_overrides.allow_face_reshape).toBe(true);
     expect(reverted.strength_overrides.skin_whitening).toBe(0.74);
+    expect(reverted.strength_overrides.jaw_slim).toBe(0.46);
 
     // Syncing excessive adult skin/reshape controls onto an already child-safe photo also clamps safely.
     const fromAdult = syncRecipeFields(childSafeSource, adultTarget, ["skinAndWhitening", "wrinklesAndDetails", "reshape"]);
@@ -250,6 +252,7 @@ describe("group retouching", () => {
     expect(selectivelyRestored.strength_overrides.fine_wrinkle_removal).toBe(0.9);
     expect(selectivelyRestored.strength_overrides.smile_line_sculpt).toBe(0.84);
     expect(selectivelyRestored.strength_overrides.skin_whitening).toBe(0.74);
+    expect(selectivelyRestored.strength_overrides.jaw_slim).toBe(0.46);
     expect(selectivelyRestored.face_edits[0].overrides).toEqual({
       skin_smoothing: 0.12,
       fine_wrinkle_removal: 0.85,

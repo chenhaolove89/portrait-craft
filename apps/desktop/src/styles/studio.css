@@ -173,7 +173,7 @@ body,
   color: var(--text-main);
 }
 
-.edit-range {
+.edit-range:not(.pc-optical-range) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
@@ -181,7 +181,7 @@ body,
   font-size: 12px;
 }
 
-.edit-range output { font-variant-numeric: tabular-nums; color: var(--pc-text-muted); }
+.edit-range:not(.pc-optical-range) output { font-variant-numeric: tabular-nums; color: var(--pc-text-muted); }
 
 .edit-details {
   border-top: 1px solid var(--border);
@@ -278,7 +278,7 @@ body,
   gap: 6px;
 }
 
-input[type="text"] {
+:where(input[type="text"]) {
   width: 100%;
   background: var(--bg-root);
   border: 1px solid var(--border);
@@ -290,7 +290,7 @@ input[type="text"] {
   outline-offset: 2px;
 }
 
-input[type="text"]:focus {
+:where(input[type="text"]):focus {
   border-color: var(--accent);
 }
 
@@ -411,7 +411,7 @@ input[type="text"]:focus {
 
 .compute-toggle {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 

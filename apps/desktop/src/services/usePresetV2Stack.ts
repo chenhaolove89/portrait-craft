@@ -9,6 +9,7 @@ import { FALLBACK_PRESETS_V2 } from "./fallbackPresetsV2";
 import {
   applyPresetV2ToRecipe,
   clearPresetSlot,
+  createEmptyPresetStack,
   reconcileManualEdit,
   resetPresetSlotToBaseline,
   setPresetSlotStrength,
@@ -115,28 +116,76 @@ export function usePresetV2Stack({
 
   const computeReconciledStack = useCallback(
     (prevRecipe: WorkbenchRecipe, nextRecipe: WorkbenchRecipe): PresetStackState => {
-      return reconcileManualEdit(prevRecipe, nextRecipe, activeStack);
+      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
+      return reconcileManualEdit(prevRecipe, nextRecipe, baseStack);
     },
-    [activeStack],
+    [activeStack, committedStack, isTrialActive],
   );
+
+  const clearTrialIfActive = useCallback(() => {
+    if (!isTrialActive) return;
+    setTrialEntryId(null);
+    setTrialEntryName("");
+    onClearTrialPreview?.();
+  }, [isTrialActive, onClearTrialPreview]);
 
   const applyPresetV2 = useCallback(
     (preset: PresetV2) => {
       onCancelPrefetch();
+      clearTrialIfActive();
+      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
+      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
+      const lookup = new Map(presetsById);
+      lookup.set(preset.id, preset);
       const { recipe: nextRecipe, stack: nextStack, label } = applyPresetV2ToRecipe(
-        recipe,
-        activeStack,
+        baseRecipe,
+        baseStack,
         preset,
-        presetsById,
+        lookup,
       );
       onCommitRecipe(nextRecipe, label, false, nextStack);
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, presetsById, recipe],
+    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, presetsById, recipe],
+  );
+
+  const applyPresetsV2Batch = useCallback(
+    (presets: PresetV2[]) => {
+      if (!presets.length) return;
+      onCancelPrefetch();
+      clearTrialIfActive();
+      let nextRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
+      let nextStack = isTrialActive && committedStack ? committedStack : activeStack;
+      const lookup = new Map(presetsById);
+      for (const preset of presets) lookup.set(preset.id, preset);
+      let lastLabel = "";
+      for (const preset of presets) {
+        const res = applyPresetV2ToRecipe(nextRecipe, nextStack, preset, lookup);
+        nextRecipe = res.recipe;
+        nextStack = res.stack;
+        lastLabel = res.label;
+      }
+      const label =
+        presets.length > 1
+          ? `叠加预设：${presets.map((item) => item.name).join(" + ")}`
+          : lastLabel;
+      onCommitRecipe(nextRecipe, label, false, nextStack);
+    },
+    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, presetsById, recipe],
   );
 
   const setSlotStrength = useCallback(
     (slotKind: "portrait" | "scene", strength: number) => {
       onCancelPrefetch();
+      if (isTrialActive && onSetTrialPreview) {
+        const { recipe: nextRecipe, stack: nextStack } = setPresetSlotStrength(
+          recipe,
+          activeStack,
+          slotKind,
+          strength,
+        );
+        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+        return;
+      }
       const { recipe: nextRecipe, stack: nextStack } = setPresetSlotStrength(
         recipe,
         activeStack,
@@ -151,12 +200,22 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, isTrialActive, onCancelPrefetch, onCommitRecipe, onSetTrialPreview, recipe, trialEntryName],
   );
 
   const toggleSlotEnabled = useCallback(
     (slotKind: "portrait" | "scene", enabled: boolean) => {
       onCancelPrefetch();
+      if (isTrialActive && onSetTrialPreview) {
+        const { recipe: nextRecipe, stack: nextStack } = togglePresetSlotEnabled(
+          recipe,
+          activeStack,
+          slotKind,
+          enabled,
+        );
+        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+        return;
+      }
       const { recipe: nextRecipe, stack: nextStack } = togglePresetSlotEnabled(
         recipe,
         activeStack,
@@ -170,12 +229,21 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, isTrialActive, onCancelPrefetch, onCommitRecipe, onSetTrialPreview, recipe, trialEntryName],
   );
 
   const resetSlot = useCallback(
     (slotKind: "portrait" | "scene") => {
       onCancelPrefetch();
+      if (isTrialActive && onSetTrialPreview) {
+        const { recipe: nextRecipe, stack: nextStack } = resetPresetSlotToBaseline(
+          recipe,
+          activeStack,
+          slotKind,
+        );
+        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+        return;
+      }
       const { recipe: nextRecipe, stack: nextStack } = resetPresetSlotToBaseline(
         recipe,
         activeStack,
@@ -188,7 +256,7 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, isTrialActive, onCancelPrefetch, onCommitRecipe, onSetTrialPreview, recipe, trialEntryName],
   );
 
   const resetAllActiveSlots = useCallback((): boolean => {
@@ -206,9 +274,13 @@ export function usePresetV2Stack({
       nextRecipe = res.recipe;
       nextStack = res.stack;
     }
+    if (isTrialActive && onSetTrialPreview) {
+      onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+      return true;
+    }
     onCommitRecipe(nextRecipe, "复位叠加预设至基准", false, nextStack);
     return true;
-  }, [activeStack, onCancelPrefetch, onCommitRecipe, recipe]);
+  }, [activeStack, isTrialActive, onCancelPrefetch, onCommitRecipe, onSetTrialPreview, recipe, trialEntryName]);
 
   const clearSlot = useCallback(
     (slotKind: "portrait" | "scene") => {
@@ -218,6 +290,23 @@ export function usePresetV2Stack({
         activeStack,
         slotKind,
       );
+      if (isTrialActive && onSetTrialPreview) {
+        const baseStack = committedStack ?? createEmptyPresetStack();
+        const baseRecipe = committedRecipe ?? recipe;
+        const returnedToCommitted =
+          JSON.stringify(nextStack) === JSON.stringify(baseStack) &&
+          JSON.stringify(nextRecipe) === JSON.stringify(baseRecipe);
+        if (returnedToCommitted) {
+          clearTrialIfActive();
+        } else {
+          onSetTrialPreview(
+            nextRecipe,
+            nextStack,
+            trialEntryName ? `试看：${trialEntryName}` : "社区试看",
+          );
+        }
+        return;
+      }
       onCommitRecipe(
         nextRecipe,
         `清空${slotKind === "portrait" ? "人物预设" : "场景色彩"}槽位`,
@@ -225,7 +314,18 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+    [
+      activeStack,
+      clearTrialIfActive,
+      committedRecipe,
+      committedStack,
+      isTrialActive,
+      onCancelPrefetch,
+      onCommitRecipe,
+      onSetTrialPreview,
+      recipe,
+      trialEntryName,
+    ],
   );
 
   const updatePresetsV2 = useCallback((next: PresetV2[], root?: string) => {
@@ -319,6 +419,7 @@ export function usePresetV2Stack({
     hydratePresetsV2,
     computeReconciledStack,
     applyPresetV2,
+    applyPresetsV2Batch,
     setSlotStrength,
     toggleSlotEnabled,
     resetSlot,
@@ -358,7 +459,9 @@ export function usePresetV2Thumbnails({
   const [classicByPath, setClassicByPath] = useState<Record<string, Record<string, string>>>({});
   const [classicLoading, setClassicLoading] = useState(false);
   const classicAbortRef = useRef<AbortController | null>(null);
-  const [thumbsByPath, setThumbsByPath] = useState<Record<string, Record<string, string>>>({});
+  const [thumbsByPath, setThumbsByPath] = useState<
+    Record<string, Record<string, { url: string; updatedAt: string }>>
+  >({});
   const attemptedKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -371,7 +474,12 @@ export function usePresetV2Thumbnails({
       setClassicLoading(false);
       return;
     }
-    if (!previewCurrent || previewBusy) return;
+    if (!previewCurrent || previewBusy) {
+      classicAbortRef.current?.abort();
+      classicAbortRef.current = null;
+      setClassicLoading(false);
+      return;
+    }
 
     classicAbortRef.current?.abort();
     const controller = new AbortController();
@@ -400,8 +508,20 @@ export function usePresetV2Thumbnails({
     return () => {
       window.clearTimeout(timer);
       controller.abort();
+      if (classicAbortRef.current === controller) {
+        classicAbortRef.current = null;
+        setClassicLoading(false);
+      }
     };
   }, [classicByPath, enabled, health, healthError, mode, previewBusy, previewCurrent, previewSource]);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!enabled || mode !== "edit" || !previewSource || !health || healthError) return;
@@ -409,27 +529,41 @@ export function usePresetV2Thumbnails({
     const existing = thumbsByPath[previewSource] ?? {};
     const targetIds = presetsV2
       .filter((item) => {
-        if (item.kind !== activeTab || existing[item.id] || item.thumbnail) return false;
+        if (item.kind !== activeTab || item.thumbnail) return false;
+        if (existing[item.id]?.updatedAt === item.updated_at) return false;
         return !attemptedKeysRef.current.has(`${previewSource}::${item.id}@${item.updated_at}`);
       })
       .map((item) => item.id)
       .slice(0, 16);
     if (!targetIds.length) return;
-    let cancelled = false;
     const targetPath = previewSource;
     const targetStamp = new Map(presetsV2.map((p) => [p.id, p.updated_at]));
     const timer = window.setTimeout(() => {
+      if (!mountedRef.current) return;
       if (attemptedKeysRef.current.size > 1024) attemptedKeysRef.current.clear();
-      for (const id of targetIds) {
-        attemptedKeysRef.current.add(`${targetPath}::${id}@${targetStamp.get(id) ?? ""}`);
+      const batchKeys = targetIds.map((id) => `${targetPath}::${id}@${targetStamp.get(id) ?? ""}`);
+      for (const key of batchKeys) {
+        attemptedKeysRef.current.add(key);
       }
       void fetchPresetV2Thumbnails(targetPath, targetIds, 160)
         .then((res) => {
-          if (cancelled) return;
+          if (!mountedRef.current) return;
+          const stamped: Record<string, { url: string; updatedAt: string }> = {};
+          for (const [id, url] of Object.entries(res.thumbnails)) {
+            stamped[id] = { url, updatedAt: targetStamp.get(id) ?? "" };
+          }
           setThumbsByPath((prev) => {
-            const merged = { ...(prev[targetPath] ?? {}), ...res.thumbnails };
-            const entries = Object.entries(prev).slice(-12);
-            return { ...Object.fromEntries(entries), [targetPath]: merged };
+            const merged = { ...(prev[targetPath] ?? {}), ...stamped };
+            const restEntries = Object.entries(prev).filter(([path]) => path !== targetPath);
+            const evicted = restEntries.slice(0, Math.max(0, restEntries.length - 11));
+            for (const [evictedPath] of evicted) {
+              const prefix = `${evictedPath}::`;
+              for (const k of Array.from(attemptedKeysRef.current)) {
+                if (k.startsWith(prefix)) attemptedKeysRef.current.delete(k);
+              }
+            }
+            const keptEntries = restEntries.slice(-11);
+            return { ...Object.fromEntries(keptEntries), [targetPath]: merged };
           });
         })
         .catch(() => {
@@ -437,14 +571,23 @@ export function usePresetV2Thumbnails({
         });
     }, 120);
     return () => {
-      cancelled = true;
       window.clearTimeout(timer);
     };
   }, [activeTab, enabled, health, healthError, mode, presetsV2, previewBusy, previewCurrent, previewSource, thumbsByPath]);
 
+  const rawV2Thumbs = thumbsByPath[previewSource];
+  const v2Thumbs = useMemo(() => {
+    if (!rawV2Thumbs) return undefined;
+    const projected: Record<string, string> = {};
+    for (const [id, entry] of Object.entries(rawV2Thumbs)) {
+      projected[id] = entry.url;
+    }
+    return projected;
+  }, [rawV2Thumbs]);
+
   return {
     classicThumbs: classicByPath[previewSource],
     classicLoading,
-    v2Thumbs: thumbsByPath[previewSource],
+    v2Thumbs,
   };
 }

@@ -2,7 +2,10 @@
 
 import type { CullRating, CullingState, ImageCulling } from "./culling";
 import { FALLBACK_PRESETS } from "./fallbackPresets";
+import { enforceChildSafeOnRecipe } from "./presetStack";
+import { projectPathKey } from "./projectSnapshots";
 import { fromPreset, normalizeRecipe } from "./recipes";
+import { parseRecipeSyncBatch, type RecipeSyncBatch } from "./recipeSync";
 import { isHistoryEdited } from "./workflowPipeline";
 import type { ImageEditHistory, PersistedWorkspace } from "./workspace";
 import type { ComputeMode, FolderInspection, WorkbenchRecipe } from "../types/api";
@@ -12,6 +15,35 @@ import type {
   ProjectWorkspaceState,
   ProjectWorkspaceUpdateRequest,
 } from "../types/project";
+
+/** Sync backend-confirmed workspace directory metadata back onto the active project summary without churn. */
+export function syncProjectMetadataFromSavedWorkspace(
+  project: ProjectSummary,
+  saved: Pick<ProjectWorkspaceState, "input_dir" | "source_dirs" | "output_dir">,
+): ProjectSummary {
+  const nextInputDir = typeof saved.input_dir === "string" ? saved.input_dir : project.input_dir;
+  const nextOutputDir = typeof saved.output_dir === "string" ? saved.output_dir : project.output_dir;
+  const nextSourceDirs = Array.isArray(saved.source_dirs)
+    ? saved.source_dirs.filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0)
+    : (project.source_dirs ?? []);
+  const prevSourceDirs = project.source_dirs ?? [];
+  const sourceDirsSame =
+    prevSourceDirs.length === nextSourceDirs.length &&
+    prevSourceDirs.every((dir, idx) => dir === nextSourceDirs[idx]);
+  if (
+    nextInputDir === project.input_dir &&
+    nextOutputDir === project.output_dir &&
+    sourceDirsSame
+  ) {
+    return project;
+  }
+  return {
+    ...project,
+    input_dir: nextInputDir,
+    output_dir: nextOutputDir,
+    source_dirs: nextSourceDirs,
+  };
+}
 
 function defaultFallbackRecipe(presetName?: string | null): WorkbenchRecipe {
   const found =
@@ -85,25 +117,120 @@ export function projectWorkspaceToAppInitialState(
   const photoEntries = Object.values(ws.photos ?? {});
   const photoPaths: string[] = [];
 
+  const ensureChildSafeIfStacked = (
+    recipe: WorkbenchRecipe,
+    stack?: { portrait?: { childSafe?: boolean } | null } | null,
+  ): WorkbenchRecipe => {
+    const childSafe = Boolean(stack?.portrait?.childSafe) || recipe.preset === "child_safe";
+    if (!childSafe) return recipe;
+    const withPreset =
+      stack?.portrait?.childSafe && recipe.preset !== "child_safe"
+        ? { ...recipe, preset: "child_safe" }
+        : recipe;
+    return enforceChildSafeOnRecipe(withPreset, true);
+  };
+
   for (const photo of photoEntries) {
     if (!photo?.source_path) continue;
     photoPaths.push(photo.source_path);
 
-    const coercedRecipe = coercePhotoRecipe(photo.recipe, fallback);
-    if (
-      photo.history &&
-      typeof photo.history === "object" &&
-      Array.isArray((photo.history as { entries?: unknown }).entries) &&
-      ((photo.history as { entries: unknown[] }).entries.length > 0)
-    ) {
-      histories[photo.source_path] = photo.history as unknown as ImageEditHistory;
+    const coercedRecipe = ensureChildSafeIfStacked(
+      coercePhotoRecipe(photo.recipe, fallback),
+      photo.preset_stack,
+    );
+    const rawHistory = photo.history && typeof photo.history === "object"
+      ? (photo.history as { entries?: unknown; index?: unknown; initial_edited?: unknown; updated_at?: unknown })
+      : null;
+    const sanitizedEntries = Array.isArray(rawHistory?.entries)
+      ? rawHistory.entries.flatMap((rawEntry, idx): ImageEditHistory["entries"] => {
+          if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return [];
+          const rec = rawEntry as Record<string, unknown>;
+          const id = typeof rec.id === "string" && rec.id.trim()
+            ? rec.id
+            : `proj_${photo.filename || "hist"}_${idx}`;
+          const label = typeof rec.label === "string" && rec.label.trim() ? rec.label : "历史记录";
+          const createdAt = typeof rec.created_at === "string" && rec.created_at
+            ? rec.created_at
+            : (photo.updated_at || ws.updated_at);
+          const presetStack =
+            rec.preset_stack && typeof rec.preset_stack === "object" && !Array.isArray(rec.preset_stack)
+              ? (rec.preset_stack as ImageEditHistory["entries"][number]["preset_stack"])
+              : undefined;
+          const entryRecipe = ensureChildSafeIfStacked(
+            coercePhotoRecipe(
+              rec.recipe && typeof rec.recipe === "object" && !Array.isArray(rec.recipe)
+                ? (rec.recipe as Record<string, unknown>)
+                : undefined,
+              fallback,
+            ),
+            presetStack,
+          );
+          const virtualCopyId = typeof rec.virtual_copy_id === "string" && rec.virtual_copy_id.trim()
+            ? rec.virtual_copy_id.slice(0, 64)
+            : undefined;
+          return [{
+            id,
+            label,
+            created_at: createdAt,
+            recipe: entryRecipe,
+            ...(presetStack ? { preset_stack: presetStack } : {}),
+            ...(virtualCopyId ? { virtual_copy_id: virtualCopyId } : {}),
+          }];
+        })
+      : [];
+    if (sanitizedEntries.length > 0) {
+      const rawIdx = typeof rawHistory?.index === "number" && Number.isFinite(rawHistory.index)
+        ? Math.trunc(rawHistory.index)
+        : sanitizedEntries.length - 1;
+      const clampedIndex = Math.max(0, Math.min(rawIdx, sanitizedEntries.length - 1));
+      const historyUpdatedAt =
+        typeof rawHistory?.updated_at === "string" && rawHistory.updated_at
+          ? rawHistory.updated_at
+          : (sanitizedEntries[sanitizedEntries.length - 1]?.created_at || photo.updated_at || ws.updated_at);
+      const mobileSyncedMs = Date.parse(photo.mobile_synced_at ?? "");
+      const historyUpdatedMs = Date.parse(historyUpdatedAt ?? "");
+      const currentEntry = sanitizedEntries[clampedIndex];
+      const mobileHasNewerDiff =
+        Number.isFinite(mobileSyncedMs) &&
+        (!Number.isFinite(historyUpdatedMs) || mobileSyncedMs > historyUpdatedMs) &&
+        (JSON.stringify(coercedRecipe) !== JSON.stringify(currentEntry?.recipe) ||
+          JSON.stringify(photo.preset_stack ?? null) !== JSON.stringify(currentEntry?.preset_stack ?? null));
+      if (mobileHasNewerDiff && photo.mobile_synced_at) {
+        const syncedEntry = {
+          id: `mobile_sync_${photo.filename || "photo"}_${sanitizedEntries.length}`,
+          label: "手机同步更新",
+          created_at: photo.mobile_synced_at,
+          recipe: coercedRecipe,
+          virtual_copy_id: currentEntry?.virtual_copy_id ?? "master",
+          ...(photo.preset_stack ? { preset_stack: photo.preset_stack } : {}),
+        };
+        const mergedEntries = [...sanitizedEntries, syncedEntry];
+        histories[photo.source_path] = {
+          ...(rawHistory?.initial_edited === true ? { initial_edited: true } : {}),
+          entries: mergedEntries,
+          index: mergedEntries.length - 1,
+          updated_at: photo.mobile_synced_at,
+        };
+      } else {
+        histories[photo.source_path] = {
+          ...(rawHistory?.initial_edited === true ? { initial_edited: true } : {}),
+          entries: sanitizedEntries,
+          index: clampedIndex,
+          updated_at: historyUpdatedAt,
+        };
+      }
     } else if (
       photo.origin === "mobile_upload" ||
       photo.preset_stack ||
       Object.keys(photo.recipe ?? {}).length > 0
     ) {
       histories[photo.source_path] = {
-        initial_edited: photo.edited === true,
+        initial_edited:
+          photo.edited === true ||
+          (photo.edited == null &&
+            (photo.origin === "mobile_upload" ||
+              Boolean(photo.preset_stack?.portrait || photo.preset_stack?.scene) ||
+              Object.keys(photo.recipe ?? {}).length > 0)),
         index: 0,
         updated_at: photo.updated_at || ws.updated_at,
         entries: [
@@ -112,6 +239,7 @@ export function projectWorkspaceToAppInitialState(
             label: photo.origin === "mobile_upload" ? "手机同步初始配方" : "项目配方",
             created_at: photo.updated_at || ws.updated_at,
             recipe: coercedRecipe,
+            virtual_copy_id: "master",
             ...(photo.preset_stack ? { preset_stack: photo.preset_stack } : {}),
           },
         ],
@@ -127,24 +255,43 @@ export function projectWorkspaceToAppInitialState(
   const useExplicitPaths =
     importedPaths.length > 0 &&
     (ws.import_scope === "files" || ws.import_scope === "mixed" || !ws.input_dir);
+  const inputDir = ws.input_dir || project.input_dir || "";
+  const baseDirKey = projectPathKey(inputDir);
+  const hasNestedSubdirPhotos =
+    !useExplicitPaths &&
+    Boolean(baseDirKey) &&
+    photoPaths.some((p) => {
+      const pk = projectPathKey(p);
+      return pk.startsWith(`${baseDirKey}/`) && pk.slice(baseDirKey.length + 1).includes("/");
+    });
   const selectedPath = ws.selected_path || importedPaths[0] || "";
-  const activeRecipe = ws.active_recipe
-    ? coercePhotoRecipe(ws.active_recipe, fallback)
-    : selectedPath && histories[selectedPath]
-      ? histories[selectedPath].entries[histories[selectedPath].index]?.recipe ?? fallback
+  const selectedPhoto = selectedPath
+    ? photoEntries.find((photo) => photo?.source_path === selectedPath)
+    : undefined;
+  const selectedEntry = selectedPath && histories[selectedPath]
+    ? histories[selectedPath].entries[histories[selectedPath].index]
+    : undefined;
+  const activeRecipe = selectedEntry
+    ? selectedEntry.recipe
+    : ws.active_recipe
+      ? ensureChildSafeIfStacked(coercePhotoRecipe(ws.active_recipe, fallback), selectedPhoto?.preset_stack)
       : fallback;
+
+  const lastSync = parseRecipeSyncBatch(ws.last_sync);
 
   return {
     workspace: {
       version: 1,
-      input_dir: ws.input_dir || project.input_dir || "",
-      output_dir: ws.output_dir || project.output_dir || "",
+      input_dir: inputDir,
+      output_dir: typeof project.output_dir === "string" ? project.output_dir : (ws.output_dir || ""),
       compute_mode: ws.compute_mode || "local",
       preview_path: selectedPath,
+      ...(hasNestedSubdirPhotos ? { recursive: true } : {}),
       import_scope: useExplicitPaths ? "paths" : "folder",
       ...(useExplicitPaths ? { imported_paths: importedPaths } : {}),
       active_recipe: activeRecipe,
       histories,
+      ...(lastSync ? { last_sync: lastSync } : {}),
     },
     culling,
     offlinePaths: ws.offline_paths ?? [],
@@ -164,6 +311,7 @@ export function buildProjectWorkspaceUpdatePayload(params: {
   activeRecipe: WorkbenchRecipe;
   histories: Record<string, ImageEditHistory>;
   culling: CullingState;
+  lastSync?: RecipeSyncBatch | null;
   existingPhotos?: Record<string, ProjectWorkspacePhoto>;
 }): ProjectWorkspaceUpdateRequest {
   const photos: Record<string, ProjectWorkspacePhoto> = {};
@@ -216,22 +364,32 @@ export function buildProjectWorkspaceUpdatePayload(params: {
     };
   }
 
+  const trimmedInputDir = params.inputDir.trim();
   const dirs = new Set<string>();
-  if (params.inputDir.trim()) dirs.add(params.inputDir.trim());
-  for (const d of params.sourceDirs ?? []) {
-    if (d.trim()) dirs.add(d.trim());
+  if (trimmedInputDir) dirs.add(trimmedInputDir);
+  if (params.importScope === "paths") {
+    for (const d of params.sourceDirs ?? []) {
+      if (d.trim()) dirs.add(d.trim());
+    }
   }
 
   return {
-    input_dir: params.inputDir.trim(),
+    input_dir: trimmedInputDir,
     source_dirs: Array.from(dirs),
     output_dir: params.outputDir.trim(),
     compute_mode: params.computeMode,
     selected_path: params.previewPath,
     import_scope:
-      dirs.size > 1 ? "mixed" : params.importScope === "paths" ? "files" : "folder",
+      params.importScope === "folder"
+        ? "folder"
+        : dirs.size > 1
+          ? "mixed"
+          : "files",
     imported_paths: params.importScope === "paths" ? params.importedPaths : null,
     active_recipe: params.activeRecipe as unknown as Record<string, unknown>,
     photos,
+    last_sync: params.lastSync
+      ? (params.lastSync as unknown as Record<string, unknown>)
+      : null,
   };
 }

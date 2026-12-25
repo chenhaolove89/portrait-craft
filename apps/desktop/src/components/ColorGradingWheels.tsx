@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { RotateCcw } from "lucide-react";
-import { defaultColorGrading, defaultColorWheel } from "../services/recipes";
+import { defaultColorGrading } from "../services/recipes";
 import type { ColorGradingSettings, ColorWheelSettings } from "../types/api";
 import { OpticalSlider } from "./OpticalSlider";
 
@@ -50,8 +50,20 @@ export function pointerToWheelHueSat(
     return { hue: 0, saturation: 0 };
   }
   const rawDeg = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
-  const hue = Math.round(((rawDeg % 360) + 360) % 360);
+  const hue = Math.round(((rawDeg % 360) + 360) % 360) % 360;
   return { hue, saturation };
+}
+
+function normalizeWheelHue(hue: number): number {
+  return ((Math.round(hue) % 360) + 360) % 360;
+}
+
+function wheelValuesDiffer(a: ColorWheelSettings, b: ColorWheelSettings): boolean {
+  return (
+    ((a.saturation > 0 || b.saturation > 0) && normalizeWheelHue(a.hue) !== normalizeWheelHue(b.hue)) ||
+    Math.round(a.saturation) !== Math.round(b.saturation) ||
+    Math.round(a.luminance) !== Math.round(b.luminance)
+  );
 }
 
 function SingleColorWheel({
@@ -66,41 +78,90 @@ function SingleColorWheel({
 }: SingleWheelProps) {
   const wheelRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
+  const [draftValue, setDraftValue] = useState<ColorWheelSettings | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    didDrag: boolean;
+  } | null>(null);
 
+  const displayValue = draftValue ?? value;
   const activeRadius = size * 0.5 - 4;
-  const dot = wheelDotPosition(value.hue, value.saturation, activeRadius);
-  const modified = value.saturation > 0 || Math.abs(value.luminance) > 0;
-  const swatchColor = value.saturation > 0
-    ? `hsl(${Math.round(value.hue)}, ${Math.min(88, Math.max(24, Math.round(value.saturation * 0.85)))}%, 62%)`
+  const dot = wheelDotPosition(displayValue.hue, displayValue.saturation, activeRadius);
+  const modified = wheelValuesDiffer(displayValue, defaultValue);
+  const swatchColor = displayValue.saturation > 0
+    ? `hsl(${Math.round(displayValue.hue)}, ${Math.min(88, Math.max(24, Math.round(displayValue.saturation * 0.85)))}%, 62%)`
     : "#eceef2";
 
-  const applyPointer = (event: ReactPointerEvent<HTMLDivElement>) => {
+  const computeFromPointer = (event: ReactPointerEvent<HTMLDivElement>): ColorWheelSettings | null => {
     const node = wheelRef.current;
-    if (!node) return;
+    if (!node) return null;
     const rect = node.getBoundingClientRect();
     const { hue, saturation } = pointerToWheelHueSat(event.clientX, event.clientY, rect);
-    onChange({ ...value, hue, saturation });
+    return { ...value, hue: saturation === 0 ? value.hue : hue, saturation };
+  };
+
+  const releaseCapture = (target: HTMLDivElement, pointerId: number) => {
+    try {
+      if (target.hasPointerCapture?.(pointerId)) {
+        target.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || !event.isPrimary || dragRef.current) return;
     event.preventDefault();
+    event.currentTarget.focus?.();
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      didDrag: false,
+    };
     setDragging(true);
-    event.currentTarget.setPointerCapture(event.pointerId);
-    applyPointer(event);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
   };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragging) return;
-    applyPointer(event);
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.didDrag && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 2) {
+      return;
+    }
+    drag.didDrag = true;
+    const next = computeFromPointer(event);
+    if (next) setDraftValue(next);
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragging) return;
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
     setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    setDraftValue(null);
+    releaseCapture(event.currentTarget, event.pointerId);
+    if (!drag.didDrag) return;
+    const next = computeFromPointer(event);
+    if (next && wheelValuesDiffer(next, value)) {
+      onChange(next);
     }
+  };
+
+  const handlePointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    setDragging(false);
+    setDraftValue(null);
+    releaseCapture(event.currentTarget, event.pointerId);
   };
 
   return (
@@ -108,7 +169,7 @@ function SingleColorWheel({
       <div className="cg-wheel-head">
         <span className="cg-wheel-title">{label}</span>
         <span className="cg-wheel-readout tnum">
-          H {Math.round(value.hue)}° · S {Math.round(value.saturation)}
+          H {Math.round(displayValue.hue)}° · S {Math.round(displayValue.saturation)}
         </span>
       </div>
 
@@ -124,15 +185,21 @@ function SingleColorWheel({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onLostPointerCapture={handlePointerCancel}
         onDoubleClick={(event) => {
           event.stopPropagation();
-          onReset();
+          if (wheelValuesDiffer(value, defaultValue)) {
+            onReset();
+          }
         }}
         onKeyDown={(event) => {
           if (event.key === "Backspace" || event.key === "Delete" || event.key === "0") {
             event.preventDefault();
-            onReset();
+            event.stopPropagation();
+            if (wheelValuesDiffer(value, defaultValue)) {
+              onReset();
+            }
           }
         }}
       >
@@ -154,7 +221,7 @@ function SingleColorWheel({
             y2={dot.y}
             stroke="rgba(236, 238, 242, 0.52)"
             strokeWidth={1.15}
-            strokeDasharray={value.saturation > 0 ? undefined : "2 2"}
+            strokeDasharray={displayValue.saturation > 0 ? undefined : "2 2"}
           />
         </svg>
         <span
@@ -191,9 +258,9 @@ function SingleColorWheel({
             step={1}
             scale={1}
             suffix="°"
-            defaultValue={defaultValue.hue}
-            value={value.hue}
-            onChange={(hue) => onChange({ ...value, hue: Math.round(hue) })}
+            defaultValue={normalizeWheelHue(defaultValue.hue)}
+            value={normalizeWheelHue(value.hue)}
+            onChange={(hue) => onChange({ ...value, hue: normalizeWheelHue(hue) })}
           />
           <OpticalSlider
             label="饱和度"
@@ -226,12 +293,9 @@ export function ColorGradingWheels({
   const [viewMode, setViewMode] = useState<WheelViewMode>("all");
 
   const hasAnyChange =
-    value.shadows.saturation > 0 ||
-    Math.abs(value.shadows.luminance) > 0 ||
-    value.midtones.saturation > 0 ||
-    Math.abs(value.midtones.luminance) > 0 ||
-    value.highlights.saturation > 0 ||
-    Math.abs(value.highlights.luminance) > 0 ||
+    wheelValuesDiffer(value.shadows, defaultValue.shadows) ||
+    wheelValuesDiffer(value.midtones, defaultValue.midtones) ||
+    wheelValuesDiffer(value.highlights, defaultValue.highlights) ||
     value.blending !== defaultValue.blending ||
     value.balance !== defaultValue.balance;
 
@@ -253,7 +317,7 @@ export function ColorGradingWheels({
             三轮
           </button>
           {WHEEL_META.map((item) => {
-            const activeWheel = value[item.key].saturation > 0 || Math.abs(value[item.key].luminance) > 0;
+            const activeWheel = wheelValuesDiffer(value[item.key], defaultValue[item.key]);
             return (
               <button
                 key={item.key}
@@ -273,7 +337,18 @@ export function ColorGradingWheels({
           className="link-btn cg-reset-all"
           disabled={!hasAnyChange}
           title="复位颜色分级三色轮全部参数"
-          onClick={() => onChange(defaultColorGrading(), "复位颜色分级三色轮")}
+          onClick={() =>
+            onChange(
+              {
+                shadows: { ...defaultValue.shadows },
+                midtones: { ...defaultValue.midtones },
+                highlights: { ...defaultValue.highlights },
+                blending: defaultValue.blending,
+                balance: defaultValue.balance,
+              },
+              "复位颜色分级三色轮",
+            )
+          }
         >
           <RotateCcw size={11} aria-hidden="true" /> 复位
         </button>
@@ -288,9 +363,9 @@ export function ColorGradingWheels({
               label={item.shortLabel}
               value={value[item.key]}
               defaultValue={defaultValue[item.key]}
-              size={84}
+              size={76}
               onChange={(next) => updateWheel(item.key, next, `颜色分级·${item.label}`)}
-              onReset={() => updateWheel(item.key, defaultColorWheel(), `复位颜色分级·${item.label}`)}
+              onReset={() => updateWheel(item.key, { ...defaultValue[item.key] }, `复位颜色分级·${item.label}`)}
             />
           ))}
         </div>
@@ -300,6 +375,7 @@ export function ColorGradingWheels({
             const meta = WHEEL_META.find((item) => item.key === viewMode) ?? WHEEL_META[0];
             return (
               <SingleColorWheel
+                key={meta.key}
                 wheelKey={meta.key}
                 label={meta.label}
                 value={value[meta.key]}
@@ -307,7 +383,7 @@ export function ColorGradingWheels({
                 size={156}
                 expanded
                 onChange={(next) => updateWheel(meta.key, next, `颜色分级·${meta.label}`)}
-                onReset={() => updateWheel(meta.key, defaultColorWheel(), `复位颜色分级·${meta.label}`)}
+                onReset={() => updateWheel(meta.key, { ...defaultValue[meta.key] }, `复位颜色分级·${meta.label}`)}
               />
             );
           })()}

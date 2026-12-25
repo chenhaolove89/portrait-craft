@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { BookmarkPlus, Download, FolderOpen, Sparkles, X } from "lucide-react";
@@ -11,6 +11,7 @@ interface ColorMatchPanelProps {
   recipe: WorkbenchRecipe;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   inputPath?: string;
+  activeVirtualCopyId?: string;
   onNotice?: (message: string) => void;
   onLutSaved?: (asset: LutAsset) => void;
 }
@@ -19,6 +20,7 @@ export function ColorMatchPanel({
   recipe,
   onChange,
   inputPath,
+  activeVirtualCopyId,
   onNotice,
   onLutSaved,
 }: ColorMatchPanelProps) {
@@ -28,24 +30,44 @@ export function ColorMatchPanel({
   const [exportBusy, setExportBusy] = useState(false);
   const [pathError, setPathError] = useState<string | null>(null);
   const [exportFeedback, setExportFeedback] = useState<string | null>(null);
+  const latestRef = useRef({
+    recipe,
+    match,
+    onChange,
+    onNotice,
+    onLutSaved,
+    inputPath,
+    activeVirtualCopyId,
+  });
+  latestRef.current = {
+    recipe,
+    match,
+    onChange,
+    onNotice,
+    onLutSaved,
+    inputPath,
+    activeVirtualCopyId,
+  };
 
   useEffect(() => {
     setDraftPath(match?.reference_path ?? "");
     setPathError(null);
-  }, [match?.reference_path]);
+    setExportFeedback(null);
+  }, [inputPath, activeVirtualCopyId, match?.reference_path]);
 
   const update = (patch: Partial<ColorMatchSettings>, label = "AI 追色") => {
-    onChange(
+    const latest = latestRef.current;
+    latest.onChange(
       {
-        ...recipe,
+        ...latest.recipe,
         color_match: {
           reference_path: draftPath.trim(),
           strength: 0.75,
           histogram_match: false,
           protect_skin: true,
           region_match: false,
-          method: match?.method ?? "lut_3d",
-          ...match,
+          method: latest.match?.method ?? "lut_3d",
+          ...latest.match,
           ...patch,
         },
       },
@@ -55,6 +77,9 @@ export function ColorMatchPanel({
 
   async function handleExportLut(saveToLibrary: boolean) {
     if (!match || !match.reference_path.trim() || exportBusy) return;
+    const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
+    const reqRefPath = match.reference_path;
     setExportBusy(true);
     setPathError(null);
     setExportFeedback(null);
@@ -64,15 +89,20 @@ export function ColorMatchPanel({
           ...match,
           method: match.method === "neural_lut" ? "neural_lut" : "lut_3d",
         },
-        input_path: inputPath?.trim() || null,
+        input_path: reqPath?.trim() || null,
         save_to_library: saveToLibrary,
       });
+      const latest = latestRef.current;
+      const sameContext =
+        latest.inputPath === reqPath &&
+        latest.activeVirtualCopyId === reqCopyId &&
+        latest.match?.reference_path === reqRefPath;
       if (saveToLibrary && res.asset) {
         window.dispatchEvent(new CustomEvent("portrait-craft:luts-changed"));
-        onLutSaved?.(res.asset);
+        latest.onLutSaved?.(res.asset);
         const msg = `已生成并存入 3D LUT 库：「${res.asset.name}」(${res.asset.size}³)`;
-        setExportFeedback(msg);
-        onNotice?.(msg);
+        if (sameContext) setExportFeedback(msg);
+        latest.onNotice?.(msg);
       } else {
         const blob = new Blob([res.cube_content], { type: "text/plain;charset=utf-8" });
         const url = URL.createObjectURL(blob);
@@ -82,26 +112,33 @@ export function ColorMatchPanel({
         document.body.appendChild(link);
         link.click();
         link.remove();
-        URL.revokeObjectURL(url);
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
         const msg = `已导出标准 3D LUT 文件：${link.download}`;
-        setExportFeedback(msg);
-        onNotice?.(msg);
+        if (sameContext) setExportFeedback(msg);
+        latest.onNotice?.(msg);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "导出 3D LUT 失败，请重试。";
-      setPathError(msg);
-      onNotice?.(msg);
+      const latest = latestRef.current;
+      const sameContext =
+        latest.inputPath === reqPath &&
+        latest.activeVirtualCopyId === reqCopyId &&
+        latest.match?.reference_path === reqRefPath;
+      if (sameContext) setPathError(msg);
+      latest.onNotice?.(msg);
     } finally {
       setExportBusy(false);
     }
   }
 
   const applyPath = (rawPath: string) => {
-    const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1");
+    const latest = latestRef.current;
+    const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1").trim();
     if (!cleaned) {
       setDraftPath("");
       setPathError(null);
-      if (match) onChange({ ...recipe, color_match: null }, "清除 AI 追色");
+      setExportFeedback(null);
+      if (latest.match) latest.onChange({ ...latest.recipe, color_match: null }, "清除 AI 追色");
       return;
     }
     if (isNetworkOrDevicePath(cleaned)) {
@@ -110,12 +147,14 @@ export function ColorMatchPanel({
     }
     setPathError(null);
     setDraftPath(cleaned);
-    if (cleaned !== match?.reference_path) {
+    if (cleaned !== latest.match?.reference_path) {
       update({ reference_path: cleaned }, "设置参考样片");
     }
   };
 
   async function pickReferenceFile() {
+    const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
     setPicking(true);
     try {
       const picked = await open({
@@ -130,7 +169,22 @@ export function ColorMatchPanel({
           ],
         }],
       });
+      if (
+        latestRef.current.inputPath !== reqPath ||
+        latestRef.current.activeVirtualCopyId !== reqCopyId
+      ) {
+        return;
+      }
       if (typeof picked === "string" && picked) applyPath(picked);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "无法打开参考样片选择窗口。";
+      if (
+        latestRef.current.inputPath === reqPath &&
+        latestRef.current.activeVirtualCopyId === reqCopyId
+      ) {
+        setPathError(msg);
+      }
+      latestRef.current.onNotice?.(msg);
     } finally {
       setPicking(false);
     }
@@ -174,6 +228,7 @@ export function ColorMatchPanel({
             className="btn btn-glass btn-icon"
             title="清除参考图"
             aria-label="清除参考图"
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => applyPath("")}
           >
             <X size={14} aria-hidden="true" />

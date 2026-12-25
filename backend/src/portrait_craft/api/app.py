@@ -41,14 +41,24 @@ from portrait_craft.ai_runtime.manager import (
 )
 from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.api.face_swap_routes import register_face_swap_routes
-from portrait_craft.api.personal_models import register_personal_model_routes
 from portrait_craft.api.remote_mobile import register_remote_mobile_routes
 from portrait_craft.api.telemetry_routes import register_telemetry_routes
 from portrait_craft.compute.cloud_provider import (
     CloudEndpointValidationError,
     CloudProviderKind,
+    validate_cloud_endpoint_url,
 )
 from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
+from portrait_craft.core.asset_gateway import (
+    AssetGatewayError,
+    AssetNotFoundError,
+    AssetRef,
+    AssetUploadCompleteRequest,
+    AssetUploadCompleteResponse,
+    AssetUploadInitRequest,
+    AssetUploadInitResponse,
+    AssetVariant,
+)
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
 from portrait_craft.core.community import (
     build_community_publish_bundle,
@@ -56,6 +66,7 @@ from portrait_craft.core.community import (
     encode_pc2_share_code,
 )
 from portrait_craft.core.delivery import file_fingerprint
+from portrait_craft.core.edition import Edition, ServerMode, get_edition_policy
 from portrait_craft.core.exif_meta import compute_rgb_histogram_256, extract_photo_exif_summary
 from portrait_craft.core.ftp_tether import FtpTetherStartRequest, FtpTetherStatus
 from portrait_craft.core.id_photo import (
@@ -138,6 +149,7 @@ from portrait_craft.core.review_shares import (
     ReviewSubmissionConflictError,
     ReviewUnavailableError,
 )
+from portrait_craft.core.scheduler import PriorityLevel
 from portrait_craft.core.security import (
     PathSecurityError,
     is_loopback_host,
@@ -183,6 +195,7 @@ class InspectRequest(BaseModel):
 class InspectPathsRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=10000)
     recursive: bool = False
+    allow_missing: bool = False
 
 
 class OpenEditorRequest(BaseModel):
@@ -259,6 +272,13 @@ class InstallRecommendedPackRequest(BaseModel):
 
     tier: HardwareTier | None = None
     commercial_only: bool | None = None
+    include_heavy_generative: bool = False
+
+
+class CancelDownloadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str | None = Field(default=None, min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
 
 
 class UnloadModelRequest(BaseModel):
@@ -290,7 +310,8 @@ class CloudComputeTestRequest(BaseModel):
 class PrecomputeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    input_path: str = Field(min_length=1, max_length=4096)
+    input_path: str = Field(default="", max_length=4096)
+    asset: AssetRef | None = None
 
 
 class PreviewSemanticMaskRequest(EditRecipe):
@@ -483,10 +504,22 @@ def create_app(
     require_admin_token: bool | None = None,
     web_dist: str | Path | None = None,
     update_checker: UpdateChecker | None = None,
+    edition: Edition | None = None,
+    server_mode: ServerMode | None = None,
 ) -> FastAPI:
     """Create a FastAPI application wired to an AppContainer."""
-    deps = container or create_container()
-    checker = update_checker or UpdateChecker()
+    deps = container or create_container(edition=edition, server_mode=server_mode)
+    if container is not None and (edition is not None or server_mode is not None):
+        deps.edition_policy = get_edition_policy(
+            edition or deps.edition_policy.edition,
+            server_mode=server_mode or deps.edition_policy.server_mode,
+        )
+        if deps.edition_policy.commercial_only_locked:
+            deps.local_compute.model_manager.enforce_commercial_edition_lock()
+            if deps.local_compute.vision_suite.cloud_bridge is not None:
+                deps.local_compute.vision_suite.cloud_bridge.require_commercial_only = True
+    edition_policy = deps.edition_policy
+    checker = update_checker or UpdateChecker(edition=edition_policy.edition)
     admin_token = review_admin_token if review_admin_token is not None else os.getenv(
         "PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN",
     )
@@ -701,7 +734,7 @@ def create_app(
         )
         loopback_health = (
             request.method == "GET"
-            and path in {"/health", "/api/health"}
+            and path in {"/health", "/api/health", "/edition", "/api/edition"}
             and request.client is not None
             and is_loopback_host(request.client.host)
         )
@@ -713,6 +746,39 @@ def create_app(
             authorize_review_admin(request)
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        if deps.license_enforcer.enforced and path not in {
+            "/health",
+            "/api/health",
+            "/edition",
+            "/api/edition",
+            "/license/status",
+            "/api/license/status",
+            "/system/compliance",
+            "/api/system/compliance",
+        }:
+            lic_check = deps.license_enforcer.check()
+            if not lic_check.valid:
+                return JSONResponse(
+                    {
+                        "detail": f"Commercial license validation failed: {lic_check.reason}",
+                        "license_reason": lic_check.reason,
+                    },
+                    status_code=402,
+                )
+            seat_id = (
+                request.headers.get("X-Client-Seat-Id", "").strip()
+                or (request.client.host if request.client else "unknown")
+            )
+            allowed, active_count, limit = deps.license_enforcer.touch_seat(seat_id)
+            if not allowed:
+                return JSONResponse(
+                    {
+                        "detail": f"Concurrent licensed seat limit exceeded ({active_count}/{limit}).",
+                        "active_seats": active_count,
+                        "max_concurrent_seats": limit,
+                    },
+                    status_code=429,
+                )
         return await call_next(request)
 
     # Register CORSMiddleware LAST so Starlette runs it as the outermost middleware (LIFO):
@@ -740,12 +806,17 @@ def create_app(
     )
 
     api.state.container = deps
+    api.state.edition_policy = edition_policy
     api.state.web_dist = frontend
     preview_frames = _PreviewFrameStore(max_entries=96)
     api.state.preview_frames = preview_frames
-    personal_beautygrpo_status = register_personal_model_routes(
-        api, deps, is_local=is_local_personal_request,
-    )
+    personal_beautygrpo_status = None
+    if edition_policy.allow_personal_routes:
+        from portrait_craft.api.personal_models import register_personal_model_routes
+
+        personal_beautygrpo_status = register_personal_model_routes(
+            api, deps, is_local=is_local_personal_request,
+        )
     private_headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
     @api.post("/images/fingerprints", response_model=list[SourceFingerprint])
@@ -947,17 +1018,150 @@ def create_app(
             **private_headers, "Referrer-Policy": "no-referrer",
         })
 
+    @api.get("/edition")
+    @api.get("/api/edition")
+    async def get_edition_info() -> dict[str, Any]:
+        return {
+            "edition": edition_policy.edition,
+            "locked_by_build": edition_policy.locked_by_build,
+            "server_mode": edition_policy.server_mode,
+            "version": __version__,
+            "policy": edition_policy.model_dump(mode="json"),
+        }
+
+    @api.get("/license/status")
+    @api.get("/api/license/status")
+    async def get_license_status() -> dict[str, Any]:
+        return deps.license_enforcer.public_status()
+
+    @api.get("/system/scheduler")
+    @api.get("/api/system/scheduler")
+    async def get_scheduler_status() -> dict[str, Any]:
+        return deps.gpu_scheduler.stats()
+
+    @api.get("/api/assets/mounts")
+    async def list_asset_nas_mounts() -> dict[str, Any]:
+        if deps.asset_gateway is None:
+            return {"mounts": []}
+        return {"mounts": deps.asset_gateway.list_nas_mounts()}
+
+    @api.post("/api/assets/upload/init", response_model=AssetUploadInitResponse)
+    async def init_asset_upload(payload: AssetUploadInitRequest) -> AssetUploadInitResponse:
+        if deps.asset_gateway is None:
+            raise HTTPException(status_code=503, detail="Asset gateway is not initialized.")
+        try:
+            return deps.asset_gateway.init_upload(payload)
+        except AssetGatewayError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.put("/api/assets/upload/{upload_id}/chunk")
+    async def upload_asset_chunk(
+        upload_id: str,
+        request: Request,
+        chunk_index: Annotated[int, Query(ge=0)],
+    ) -> dict[str, Any]:
+        if deps.asset_gateway is None:
+            raise HTTPException(status_code=503, detail="Asset gateway is not initialized.")
+        body = await request.body()
+        try:
+            return deps.asset_gateway.write_chunk(upload_id, chunk_index, body)
+        except AssetNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except AssetGatewayError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/api/assets/upload/{upload_id}/complete", response_model=AssetUploadCompleteResponse)
+    async def complete_asset_upload(
+        upload_id: str,
+        payload: AssetUploadCompleteRequest | None = None,
+    ) -> AssetUploadCompleteResponse:
+        if deps.asset_gateway is None:
+            raise HTTPException(status_code=503, detail="Asset gateway is not initialized.")
+        try:
+            return deps.asset_gateway.complete_upload(upload_id, payload)
+        except AssetNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except AssetGatewayError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.get("/api/assets/{asset_id}/meta")
+    async def get_asset_meta(
+        asset_id: str,
+        variant: Annotated[AssetVariant, Query()] = "original",
+    ) -> dict[str, Any]:
+        if deps.asset_gateway is None:
+            raise HTTPException(status_code=503, detail="Asset gateway is not initialized.")
+        try:
+            record = deps.asset_gateway.get_record(asset_id, variant)
+        except AssetGatewayError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if record is None:
+            raise HTTPException(status_code=404, detail="Asset not found.")
+        return record.model_dump(mode="json")
+
     @api.get("/health")
-    async def health() -> dict[str, Any]:
-        photocraft_info = await deps.photocraft.doctor()
-        darktable_info = await deps.darktable.doctor()
-        rawpy_info = await deps.raw_decoder.doctor()
-        lightcraft_info = await deps.lightcraft.doctor()
-        local_compute = await deps.local_compute.healthcheck()
-        cloud_compute = await deps.cloud_compute.healthcheck()
+    @api.get("/api/health")
+    async def health(fast: bool = False) -> dict[str, Any]:
+        if fast:
+            rawpy_info, lightcraft_info, local_compute = await asyncio.gather(
+                deps.raw_decoder.doctor(),
+                deps.lightcraft.doctor(),
+                deps.local_compute.healthcheck(),
+            )
+            photocraft_info: dict[str, Any] = {
+                "tool": "photocraft",
+                "available": deps.photocraft.discover_cli() is not None,
+                "status": "deferred",
+                "version": None,
+            }
+            darktable_info: dict[str, Any] = {
+                "tool": "darktable",
+                "available": deps.darktable.discover_cli() is not None,
+                "status": "deferred",
+                "version": None,
+            }
+            cloud_compute: dict[str, Any] = {
+                "provider": deps.cloud_compute.name,
+                "mode": deps.cloud_compute.mode.value,
+                "configured": deps.cloud_compute.is_configured,
+                "enabled": deps.cloud_compute.enabled,
+                "status": "deferred" if deps.cloud_compute.is_configured else "unconfigured",
+            }
+        else:
+            async def _bounded_cloud_health() -> dict[str, Any]:
+                try:
+                    return await asyncio.wait_for(deps.cloud_compute.healthcheck(), timeout=2.5)
+                except TimeoutError:
+                    return {
+                        "provider": deps.cloud_compute.name,
+                        "mode": deps.cloud_compute.mode.value,
+                        "configured": deps.cloud_compute.is_configured,
+                        "enabled": deps.cloud_compute.enabled,
+                        "status": "timeout",
+                        "error": "Cloud compute healthcheck timed out",
+                    }
+
+            (
+                photocraft_info,
+                darktable_info,
+                rawpy_info,
+                lightcraft_info,
+                local_compute,
+                cloud_compute,
+            ) = await asyncio.gather(
+                deps.photocraft.doctor(),
+                deps.darktable.doctor(),
+                deps.raw_decoder.doctor(),
+                deps.lightcraft.doctor(),
+                deps.local_compute.healthcheck(),
+                _bounded_cloud_health(),
+            )
         return {
             "status": "ok",
             "version": __version__,
+            "edition": edition_policy.edition,
+            "server_mode": edition_policy.server_mode,
+            "commercial_only_locked": edition_policy.commercial_only_locked,
             "tools": {
                 "photocraft": photocraft_info,
                 "darktable": darktable_info,
@@ -984,6 +1188,11 @@ def create_app(
     @api.post("/system/acceleration")
     @api.post("/api/system/acceleration")
     async def update_system_acceleration(payload: AccelerationConfigRequest) -> dict[str, Any]:
+        if edition_policy.commercial_only_locked and payload.commercial_only is False:
+            raise HTTPException(
+                status_code=403,
+                detail="Commercial edition locks commercial_only=True; non-commercial weights cannot be unlocked.",
+            )
         try:
             deps.local_compute.model_manager.set_runtime_config(
                 tier_override=payload.tier_override,
@@ -1035,6 +1244,7 @@ def create_app(
     ) -> dict[str, Any]:
         _require_local_cloud_admin(request)
         response.headers["Cache-Control"] = "no-store"
+        prev_url = deps.cloud_compute.base_url
         try:
             updated = deps.cloud_compute.configure(
                 enabled=payload.enabled,
@@ -1047,6 +1257,9 @@ def create_app(
             )
             if deps.local_compute.vision_suite.cloud_bridge is not None:
                 deps.local_compute.vision_suite.cloud_bridge.reset_cooldown()
+            deps.pipeline.clear_preview_cache()
+            if not deps.cloud_compute.is_configured or deps.cloud_compute.base_url != prev_url:
+                deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return updated
         except CloudEndpointValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1061,12 +1274,18 @@ def create_app(
         _require_local_cloud_admin(request)
         response.headers["Cache-Control"] = "no-store"
         try:
+            tested_url = (
+                validate_cloud_endpoint_url(payload.base_url)
+                if payload is not None and payload.base_url is not None
+                else None
+            )
             result = await deps.cloud_compute.test_connection(
                 base_url=payload.base_url if payload else None,
                 token=payload.token if payload else None,
                 timeout_seconds=payload.timeout_seconds if payload else 15.0,
             )
-            if result.get("ok") and deps.cloud_compute.is_configured:
+            testing_saved = tested_url is None or tested_url == deps.cloud_compute.base_url
+            if result.get("ok") and deps.cloud_compute.is_configured and testing_saved:
                 remote = result.get("remote") or {}
                 vram_mb = remote.get("vram_total_mb")
                 if isinstance(vram_mb, int) and vram_mb > 0:
@@ -1094,15 +1313,31 @@ def create_app(
     @api.get("/system/compliance")
     @api.get("/api/system/compliance")
     async def get_system_compliance() -> dict[str, Any]:
+        from portrait_craft.retouch.foundation_vision import builtin_micro_models_audit
+
         mgr = deps.local_compute.model_manager
         audit = mgr.compliance_audit()
         foundation = get_foundation_models_status(models_dir=mgr.models_dir)
+        micro_audit = builtin_micro_models_audit(
+            models_dir=mgr.models_dir,
+            strict_commercial_provenance=not edition_policy.allow_fivek_micro_models,
+        )
         return {
+            "edition": edition_policy.edition,
+            "locked_by_build": edition_policy.locked_by_build,
+            "server_mode": edition_policy.server_mode,
             "manifest_version": mgr.catalog.version,
             "commercial_only": mgr.config.commercial_only,
+            "commercial_only_locked": edition_policy.commercial_only_locked,
+            "overall_commercial_compliant": bool(
+                audit.get("active_policy_compliant")
+                and micro_audit.get("commercial_provenance_compliant")
+            ),
             "audit": audit,
             "foundation_models": foundation,
+            "builtin_micro_models": micro_audit,
             "notice_file": "backend/src/portrait_craft/models/NOTICE.md",
+            "third_party_licenses_file": "THIRD_PARTY_LICENSES.md",
         }
 
     @api.get("/system/update-check", response_model=UpdateCheckResult)
@@ -1143,7 +1378,11 @@ def create_app(
             "models": mgr.list_models_status(),
             "acceleration": mgr.acceleration_status(),
         }
-        if is_local_personal_request(request):
+        if (
+            edition_policy.allow_personal_routes
+            and personal_beautygrpo_status is not None
+            and is_local_personal_request(request)
+        ):
             response["personal_beautygrpo"] = personal_beautygrpo_status().model_dump(mode="json")
         return response
 
@@ -1165,13 +1404,38 @@ def create_app(
     async def install_recommended_ai_pack(
         payload: InstallRecommendedPackRequest | None = None,
     ) -> dict[str, Any]:
+        if edition_policy.commercial_only_locked and payload is not None and payload.commercial_only is False:
+            raise HTTPException(
+                status_code=403,
+                detail="Commercial edition locks commercial_only=True; cannot install non-commercial pack.",
+            )
         try:
             tasks = deps.local_compute.model_manager.install_recommended_pack(
                 payload.tier if payload else None,
                 commercial_only=payload.commercial_only if payload else None,
+                include_heavy_generative=payload.include_heavy_generative if payload else False,
                 on_installed=deps.pipeline.clear_preview_cache,
             )
             return {"tasks": [item.model_dump(mode="json") for item in tasks]}
+        except ModelSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/models/cancel")
+    @api.post("/api/models/cancel")
+    async def cancel_ai_model_downloads(
+        payload: CancelDownloadRequest | None = None,
+    ) -> dict[str, Any]:
+        mgr = deps.local_compute.model_manager
+        try:
+            if payload and payload.model_id:
+                res = mgr.cancel_download(payload.model_id)
+                tasks = [res] if res is not None else []
+            else:
+                tasks = mgr.cancel_all_downloads()
+            return {
+                "cancelled": [item.model_id for item in tasks if item.status == "cancelled"],
+                "tasks": [item.model_dump(mode="json") for item in tasks],
+            }
         except ModelSecurityError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1197,20 +1461,26 @@ def create_app(
     @api.post("/api/edit/precompute")
     async def precompute_edit_maps(payload: PrecomputeRequest) -> dict[str, Any]:
         try:
-            source = deps.path_guard.validate_readable_path(
-                payload.input_path, must_exist=True, expect_dir=False,
-            )
-            entry = await deps.pipeline._get_or_build_preview_entry(source)
-            import numpy as np
+            if payload.asset is not None and deps.asset_gateway is not None:
+                source = deps.asset_gateway.resolve_to_local_path(payload.asset)
+            elif payload.input_path.strip():
+                source = deps.path_guard.validate_readable_path(
+                    payload.input_path, must_exist=True, expect_dir=False,
+                )
+            else:
+                raise ValueError("PrecomputeRequest requires either `input_path` or `asset`.")
+            async with deps.gpu_scheduler.acquire(PriorityLevel.SINGLE_RENDER, label="edit_precompute"):
+                entry = await deps.pipeline._get_or_build_preview_entry(source)
+                import numpy as np
 
-            arr = np.asarray(entry.view, dtype=np.uint8)
-            sha = entry.source_sha256
-            summary = await asyncio.to_thread(
-                deps.local_compute.vision_suite.precompute_image_assets,
-                arr,
-                entry.analyzed_faces,
-                source_sha256=sha,
-            )
+                arr = np.asarray(entry.view, dtype=np.uint8)
+                sha = entry.source_sha256
+                summary = await asyncio.to_thread(
+                    deps.local_compute.vision_suite.precompute_image_assets,
+                    arr,
+                    entry.analyzed_faces,
+                    source_sha256=sha,
+                )
             return {
                 "input_path": str(source),
                 "precomputed": summary,
@@ -1854,6 +2124,7 @@ def create_app(
             media_type=media_type,
             headers={
                 "Cache-Control": "private, max-age=300, immutable",
+                "Vary": "Origin",
                 "X-Content-Type-Options": "nosniff",
             },
         )
@@ -1884,17 +2155,21 @@ def create_app(
                         )
                     }
                 )
-            preview = await deps.pipeline.render_preview_details(
-                request.input_path,
-                preset,
-                portrait_mask=request.portrait_mask,
-                local_mask_layer_id=request.local_mask_layer_id,
-                color_match_settings=request.color_match,
-                crop_rect=request.crop_rect,
-                full_resolution_roi=request.full_resolution_roi,
-                freq_sep_view=request.freq_sep_view,
-                include_semantic_mask=include_semantic_mask,
-            )
+            resolved_input: str | Path = request.input_path
+            if request.asset is not None and deps.asset_gateway is not None:
+                resolved_input = deps.asset_gateway.resolve_to_local_path(request.asset)
+            async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="edit_preview"):
+                preview = await deps.pipeline.render_preview_details(
+                    resolved_input,
+                    preset,
+                    portrait_mask=request.portrait_mask,
+                    local_mask_layer_id=request.local_mask_layer_id,
+                    color_match_settings=request.color_match,
+                    crop_rect=request.crop_rect,
+                    full_resolution_roi=request.full_resolution_roi,
+                    freq_sep_view=request.freq_sep_view,
+                    include_semantic_mask=include_semantic_mask,
+                )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -1902,7 +2177,7 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         luminance = preview.after.convert("L").histogram()
-        exif_summary = extract_photo_exif_summary(Path(request.input_path))
+        exif_summary = extract_photo_exif_summary(Path(resolved_input))
         lens_profile = resolve_auto_lens_profile(exif_summary)
 
         active_lut_3d_b64: str | None = None
@@ -2400,6 +2675,7 @@ def create_app(
             return await deps.tools.inspect_paths(
                 paths=payload.paths,
                 recursive=payload.recursive,
+                allow_missing=payload.allow_missing,
             )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2604,9 +2880,17 @@ def create_app(
                     subsampling=0 if high_res_view else 2,
                     icc_profile=SRGB_ICC,
                 )
-                return Response(buffer.getvalue(), media_type="image/jpeg")
+                return Response(
+                    buffer.getvalue(),
+                    media_type="image/jpeg",
+                    headers={"Vary": "Origin"},
+                )
             media_type, _ = mimetypes.guess_type(str(resolved))
-            return FileResponse(path=Path(resolved), media_type=media_type or "application/octet-stream")
+            return FileResponse(
+                path=Path(resolved),
+                media_type=media_type or "application/octet-stream",
+                headers={"Vary": "Origin"},
+            )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -2680,6 +2964,7 @@ def create_app(
                 media_type=media,
                 headers={
                     "Cache-Control": "private, max-age=300",
+                    "Vary": "Origin",
                     "X-Content-Type-Options": "nosniff",
                 },
             )

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, Eye, Frame, Columns2, SplitSquareHorizontal } from "lucide-react";
 import { exportSocialCard } from "../services/client";
 import { defaultArtFrameSettings } from "../services/recipes";
@@ -58,6 +58,20 @@ export function DeliveryArtFrameCard({
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewCaption, setPreviewCaption] = useState<string>("");
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    setPreviewUrl(null);
+    setPreviewCaption("");
+    setPreviewBusy(false);
+  }, [currentPhotoPath]);
+
+  useEffect(() => {
+    return () => {
+      reqSeqRef.current += 1;
+    };
+  }, []);
 
   const updateFrame = (patch: Partial<ArtFrameSettings>, label = "大师 EXIF 艺术画框") => {
     onRecipe({
@@ -66,35 +80,60 @@ export function DeliveryArtFrameCard({
     }, label);
   };
 
+  const cleanOutputDir = outputDir.trim().replace(/^"(.*)"$/, "$1").trim();
+
   async function runSocialCard(mode: "art_frame" | "before_after", exportToDisk: boolean) {
     if (!currentPhotoPath) {
       onNotice?.("请先在图库或精修台选中一张照片。");
       return;
     }
-    if (exportToDisk && !outputDir.trim()) {
+    if (exportToDisk && !cleanOutputDir) {
       onNotice?.("请先设置导出文件夹路径后再一键直出宣传图。");
       return;
     }
+    const seq = ++reqSeqRef.current;
     setPreviewBusy(true);
     try {
+      const safeFilenameTemplate = recipe.filename_template
+        ? {
+            ...recipe.filename_template,
+            pattern: (typeof recipe.filename_template.pattern === "string" ? recipe.filename_template.pattern.trim() : "") || "{orig}",
+            seq_start: Math.max(0, Math.min(999999, Math.floor(Number(recipe.filename_template.seq_start) || 0))),
+          }
+        : recipe.filename_template;
+      const safeWatermark = recipe.watermark
+        ? {
+            ...recipe.watermark,
+            logo_path: typeof recipe.watermark.logo_path === "string"
+              ? (recipe.watermark.logo_path.trim().replace(/^"(.*)"$/, "$1").trim() || null)
+              : recipe.watermark.logo_path,
+          }
+        : recipe.watermark;
       const effectiveRecipe: WorkbenchRecipe = mode === "art_frame"
         ? {
             ...recipe,
+            ...(safeFilenameTemplate ? { filename_template: safeFilenameTemplate } : {}),
+            ...(safeWatermark ? { watermark: safeWatermark } : {}),
             art_frame: {
               ...frame,
               enabled: true,
               style: frame.style === "none" ? "gallery_white" : frame.style,
             },
           }
-        : recipe;
+        : {
+            ...recipe,
+            ...(safeFilenameTemplate ? { filename_template: safeFilenameTemplate } : {}),
+            ...(safeWatermark ? { watermark: safeWatermark } : {}),
+          };
       const res = await exportSocialCard({
         input_path: currentPhotoPath,
         recipe: effectiveRecipe,
         mode,
-        output_dir: exportToDisk ? outputDir : null,
+        output_dir: exportToDisk ? cleanOutputDir : null,
         preview_only: !exportToDisk,
         preview_max_edge: 1080,
       });
+      if (reqSeqRef.current !== seq) return;
       setPreviewUrl(res.preview_data_url);
       const modeName = mode === "before_after" ? "前后对比宣传图" : "大师 EXIF 艺术画框";
       setPreviewCaption(`${modeName} · ${res.width}×${res.height} · ${res.format.toUpperCase()} (${res.color_space})`);
@@ -102,9 +141,12 @@ export function DeliveryArtFrameCard({
         onNotice?.(`已直出${modeName}（ICC 已嵌入）：${res.output_path}`);
       }
     } catch (error) {
+      if (reqSeqRef.current !== seq) return;
       onNotice?.(error instanceof Error ? error.message : "生成社交画框卡片失败，请重试。");
     } finally {
-      setPreviewBusy(false);
+      if (reqSeqRef.current === seq) {
+        setPreviewBusy(false);
+      }
     }
   }
 
@@ -287,7 +329,7 @@ export function DeliveryArtFrameCard({
           <button
             type="button"
             className="btn btn-secondary btn-xs"
-            disabled={!currentPhotoPath || !outputDir.trim() || previewBusy}
+            disabled={!currentPhotoPath || !cleanOutputDir || previewBusy}
             onClick={() => void runSocialCard(exportBeforeAfter && !frame.enabled ? "before_after" : "art_frame", true)}
           >
             <Download size={12} aria-hidden="true" /> 一键直出单张

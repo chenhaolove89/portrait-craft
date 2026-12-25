@@ -1,0 +1,653 @@
+/* ============================================================================
+   PortraitCraft — Atelier Darkroom Engine Startup Splash
+   Follows Modern Web Guidance patterns for semantic <progress>, conic-gradient
+   orbital rings with mask-image fallback, forced-colors support, and
+   prefers-reduced-motion deceleration.
+   ============================================================================ */
+
+@property --startup-arc-start {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@property --startup-arc-end {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@property --startup-dash-animation {
+  syntax: "*";
+  inherits: false;
+  initial-value: , startup-ring-dash 2.8s ease-in-out infinite;
+}
+
+.startup-splash-root {
+  position: relative;
+  min-height: 100vh;
+  min-height: 100dvh;
+  width: 100%;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: #07080a;
+  color: var(--pc-text-primary, rgba(245, 246, 249, 0.94));
+  font-family: var(--pc-font-sans, system-ui, sans-serif);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.startup-splash-root *,
+.startup-splash-root *::before,
+.startup-splash-root *::after {
+  box-sizing: border-box;
+}
+
+.startup-splash-root :focus-visible {
+  outline: 2px solid var(--pc-accent, #d8bc93);
+  outline-offset: 2px;
+}
+
+.startup-splash-ambient {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      520px 340px at 50% 42%,
+      rgba(216, 188, 147, 0.085) 0%,
+      rgba(216, 188, 147, 0.025) 44%,
+      rgba(7, 8, 10, 0) 76%
+    ),
+    radial-gradient(
+      900px 600px at 50% 100%,
+      rgba(255, 255, 255, 0.024) 0%,
+      rgba(7, 8, 10, 0) 70%
+    );
+}
+
+.startup-splash-root.is-failed .startup-splash-ambient {
+  background: radial-gradient(
+    520px 340px at 50% 42%,
+    rgba(224, 122, 127, 0.095) 0%,
+    rgba(224, 122, 127, 0.022) 48%,
+    rgba(7, 8, 10, 0) 76%
+  );
+}
+
+.startup-splash-card {
+  position: relative;
+  z-index: 1;
+  width: min(440px, 100%);
+  padding: 32px 28px 26px;
+  border-radius: 18px;
+  background: rgba(16, 17, 20, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 28px 68px rgba(0, 0, 0, 0.68),
+    0 6px 18px rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+
+/* ── Emblem & Conic-Gradient Orbital Loading Ring ─────────────────────────── */
+.startup-emblem-wrap {
+  position: relative;
+  width: 88px;
+  height: 88px;
+  display: grid;
+  place-items: center;
+}
+
+.startup-emblem-ring {
+  --size: 88px;
+  --thickness: 2.5px;
+  --spinner-color: #e6c695;
+  --track-color: rgba(255, 255, 255, 0.08);
+  --spinner-duration: 1.5s;
+  --_used-spinner-duration: var(--spinner-duration);
+  --_from: calc(90deg + var(--startup-arc-start, 0deg));
+  --_to: calc(90deg + var(--startup-arc-end, 152deg));
+
+  position: absolute;
+  inset: 0;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+}
+
+.startup-emblem-ring.is-spinning {
+  background: conic-gradient(
+      from var(--_from),
+      var(--spinner-color) calc(var(--_to) - var(--_from)),
+      transparent 0
+    )
+    var(--track-color);
+  animation:
+    startup-ring-spin var(--_used-spinner-duration) linear infinite
+    var(--startup-dash-animation, );
+}
+
+@supports (background-clip: border-area) {
+  .startup-emblem-ring.is-spinning {
+    background-clip: border-area;
+    border: var(--thickness) solid transparent;
+    background-origin: border-box;
+  }
+}
+
+@supports not (background-clip: border-area) {
+  .startup-emblem-ring.is-spinning {
+    --clip-boundary: calc(100% - var(--thickness));
+    mask-image: radial-gradient(
+      farthest-side,
+      transparent var(--clip-boundary),
+      black var(--clip-boundary)
+    );
+    -webkit-mask-image: radial-gradient(
+      farthest-side,
+      transparent var(--clip-boundary),
+      black var(--clip-boundary)
+    );
+    border: 0;
+  }
+}
+
+.startup-emblem-ring.is-failed {
+  border: 2px solid rgba(224, 122, 127, 0.58);
+  background: rgba(224, 122, 127, 0.06);
+}
+
+@keyframes startup-ring-spin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+@keyframes startup-ring-dash {
+  from {
+    --startup-arc-start: 0deg;
+    --startup-arc-end: 18deg;
+  }
+  50% {
+    --startup-arc-start: 96deg;
+    --startup-arc-end: 342deg;
+  }
+  to {
+    --startup-arc-start: 360deg;
+    --startup-arc-end: 378deg;
+  }
+}
+
+.startup-emblem-core {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  background: rgba(11, 12, 14, 0.85);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 8px 22px rgba(0, 0, 0, 0.5);
+}
+
+.startup-emblem-logo {
+  display: block;
+  border-radius: 12px;
+}
+
+.startup-emblem-alert-badge {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #2b1618;
+  border: 1px solid rgba(224, 122, 127, 0.72);
+  color: var(--pc-err, #e07a7f);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.55);
+}
+
+/* ── Brand Title & Mode Pill ──────────────────────────────────────────────── */
+.startup-brand-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.startup-brand-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 450;
+  letter-spacing: 0.02em;
+  color: var(--pc-text-primary, rgba(245, 246, 249, 0.94));
+}
+
+.startup-brand-title strong {
+  font-weight: 700;
+  color: var(--pc-accent-bright, #ebd3ae);
+}
+
+.startup-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(216, 188, 147, 0.09);
+  border: 1px solid rgba(216, 188, 147, 0.22);
+  color: var(--pc-accent, #d8bc93);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+}
+
+/* ── 4-Step Stage Checklist ───────────────────────────────────────────────── */
+.startup-step-list {
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.026);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.startup-step-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--pc-text-muted, rgba(178, 183, 194, 0.56));
+  transition: color 180ms ease;
+}
+
+.startup-step-dot {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  border: 1.5px solid rgba(255, 255, 255, 0.16);
+  background: transparent;
+}
+
+.startup-step-item.is-done {
+  color: var(--pc-text-secondary, rgba(214, 217, 224, 0.8));
+}
+
+.startup-step-item.is-done .startup-step-dot {
+  border-color: rgba(100, 196, 156, 0.55);
+  background: rgba(100, 196, 156, 0.16);
+  color: var(--pc-ok, #64c49c);
+}
+
+.startup-step-item.is-active {
+  color: var(--pc-text-primary, rgba(245, 246, 249, 0.96));
+  font-weight: 550;
+}
+
+.startup-step-item.is-active .startup-step-dot {
+  border-color: var(--pc-accent-bright, #ebd3ae);
+  background: rgba(216, 188, 147, 0.22);
+  box-shadow: 0 0 0 3px rgba(216, 188, 147, 0.12);
+}
+
+.startup-step-item.is-failed {
+  color: #f3b2b5;
+  font-weight: 550;
+}
+
+.startup-step-item.is-failed .startup-step-dot {
+  border-color: var(--pc-err, #e07a7f);
+  background: rgba(224, 122, 127, 0.24);
+}
+
+.startup-step-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Live Progress Area & Semantic <progress> Bar ─────────────────────────── */
+.startup-progress-panel {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.startup-status-copy {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.startup-status-headline {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--pc-text-primary, rgba(245, 246, 249, 0.94));
+}
+
+.startup-status-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--pc-text-secondary, rgba(214, 217, 224, 0.7));
+}
+
+progress.startup-progress {
+  --progress-bar-radius: 999px;
+  --progress-bar-track: rgba(255, 255, 255, 0.085);
+  --progress-bar-fill: linear-gradient(90deg, #c99d62 0%, #ebd3ae 100%);
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-animation-duration: 1.4s;
+
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 6px;
+  border: 0 solid;
+  border-radius: var(--progress-bar-radius);
+  overflow: clip;
+  container-type: inline-size;
+  background: var(--progress-bar-track);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+progress.startup-progress:indeterminate {
+  --progress-bar-animation: var(
+    --progress-bar-indeterminate-animation,
+    startup-progress-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear
+  );
+}
+
+progress.startup-progress:dir(rtl):indeterminate {
+  --progress-bar-indeterminate-animation: startup-progress-indeterminate
+    var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+}
+
+progress.startup-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.startup-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.startup-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes startup-progress-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+.startup-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-family: var(--pc-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  color: var(--pc-text-muted, rgba(178, 183, 194, 0.56));
+}
+
+.startup-meta-left {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.startup-meta-right {
+  flex-shrink: 0;
+}
+
+.startup-slow-escape {
+  margin-top: 4px;
+  text-align: center;
+}
+
+.startup-link-btn {
+  background: transparent;
+  border: 0;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--pc-text-secondary, rgba(214, 217, 224, 0.72));
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.startup-link-btn:hover {
+  color: var(--pc-accent-bright, #ebd3ae);
+}
+
+/* ── Error & Recovery Panel ───────────────────────────────────────────────── */
+.startup-error-panel {
+  width: 100%;
+  padding: 14px 15px;
+  border-radius: 12px;
+  background: rgba(224, 122, 127, 0.085);
+  border: 1px solid rgba(224, 122, 127, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.startup-error-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #f6c2c5;
+}
+
+.startup-error-detail {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: rgba(245, 246, 249, 0.86);
+}
+
+.startup-error-endpoint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--pc-text-secondary, rgba(214, 217, 224, 0.72));
+}
+
+.startup-error-endpoint code {
+  font-family: var(--pc-font-mono, ui-monospace, monospace);
+  color: var(--pc-accent-bright, #ebd3ae);
+  word-break: break-all;
+}
+
+.startup-error-diag {
+  margin: 2px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(7, 8, 10, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-family: var(--pc-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  color: rgba(245, 246, 249, 0.8);
+  max-height: 92px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.startup-error-actions {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.startup-btn {
+  flex: 1 1 140px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.startup-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.startup-btn-primary {
+  background: rgba(216, 188, 147, 0.16);
+  border-color: rgba(216, 188, 147, 0.45);
+  color: var(--pc-accent-bright, #ebd3ae);
+}
+
+.startup-btn-primary:hover:not(:disabled) {
+  background: rgba(216, 188, 147, 0.25);
+  border-color: rgba(235, 211, 174, 0.65);
+  color: #f9eed4;
+}
+
+.startup-btn-secondary {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: var(--pc-text-primary, rgba(245, 246, 249, 0.92));
+}
+
+.startup-btn-secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+/* ── Forced Colors & Reduced Motion Accessibility ─────────────────────────── */
+@media (forced-colors: active) {
+  .startup-emblem-ring.is-spinning {
+    forced-color-adjust: none;
+    --spinner-color: CanvasText;
+    --track-color: Canvas;
+  }
+
+  progress.startup-progress {
+    forced-color-adjust: none;
+    --progress-bar-track: Canvas;
+    --progress-bar-fill: Highlight;
+    border: 1px solid CanvasText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .startup-emblem-ring.is-spinning {
+    --_used-spinner-duration: 6s;
+    --startup-dash-animation: ;
+    --startup-arc-end: 152deg;
+  }
+
+  progress.startup-progress {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}
+
+/* ── Compact Engine Health Pill in ProjectHub Topbar ──────────────────────── */
+.hub-engine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--pc-text-secondary, rgba(214, 217, 224, 0.8));
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.hub-engine-pill:hover {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--pc-text-primary, rgba(245, 246, 249, 0.94));
+}
+
+.hub-engine-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--pc-ok, #64c49c);
+  box-shadow: 0 0 0 2px rgba(100, 196, 156, 0.18);
+}
+
+.hub-engine-pill.is-starting .hub-engine-pill-dot {
+  background: var(--pc-accent, #d8bc93);
+  box-shadow: 0 0 0 2px rgba(216, 188, 147, 0.22);
+}
+
+.hub-engine-pill.is-offline {
+  border-color: rgba(224, 122, 127, 0.34);
+  background: rgba(224, 122, 127, 0.1);
+  color: #f5bfc2;
+}
+
+.hub-engine-pill.is-offline:hover {
+  background: rgba(224, 122, 127, 0.18);
+  border-color: rgba(224, 122, 127, 0.52);
+}
+
+.hub-engine-pill.is-offline .hub-engine-pill-dot {
+  background: var(--pc-err, #e07a7f);
+  box-shadow: 0 0 0 2px rgba(224, 122, 127, 0.2);
+}

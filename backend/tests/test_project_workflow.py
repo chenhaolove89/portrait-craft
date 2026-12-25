@@ -410,3 +410,266 @@ def test_project_retains_cached_cover_when_replacement_cannot_render(tmp_path: P
         after = client.get(url, headers=headers)
         assert after.status_code == 200
         assert after.content == before.content
+
+
+def test_hub_project_first_snapshot_output_dir_sync_and_child_safe_default(tmp_path: Path) -> None:
+    client, workspace, exports, headers = _setup(tmp_path)
+    shoot = workspace / "hub_shoot"
+    shoot.mkdir()
+    photo = shoot / "kid.jpg"
+    photo.write_bytes(_make_jpeg_bytes((210, 175, 160)))
+    alt_exports = exports / "client_final"
+    alt_exports.mkdir()
+
+    with client:
+        # 1. Create a Hub project (versions=[]) with a child_safe V2 preset
+        presets_resp = client.get("/presets/v2", headers=headers)
+        assert presets_resp.status_code == 200
+        child_v2 = next(
+            (item for item in presets_resp.json().get("presets", []) if item.get("child_safe") is True and item.get("kind") == "portrait"),
+            None,
+        )
+        create_body: dict[str, object] = {
+            "project_name": "Hub首次快照测试",
+            "input_dir": str(shoot),
+            "output_dir": str(exports),
+        }
+        if child_v2 is not None:
+            create_body["default_presets"] = {
+                "portrait_preset_id": child_v2["id"],
+                "portrait_strength": 1.0,
+            }
+        created = client.post("/projects", headers=headers, json=create_body)
+        assert created.status_code == 201, created.text
+        proj = created.json()
+        pid = proj["project_id"]
+        assert proj["versions"] == []
+
+        # 2. Verify child_safe V2 default preset emits recipe.preset == "child_safe"
+        ws_before = client.get(f"/projects/{pid}/workspace", headers=headers)
+        assert ws_before.status_code == 200
+        if child_v2 is not None:
+            first_photo = next(iter(ws_before.json()["photos"].values()))
+            assert first_photo["recipe"]["preset"] == "child_safe"
+
+        # 3. PATCH output_dir must sync into workspace.json
+        patched = client.patch(
+            f"/projects/{pid}",
+            headers=headers,
+            json={"output_dir": str(alt_exports)},
+        )
+        assert patched.status_code == 200, patched.text
+        ws_after_patch = client.get(f"/projects/{pid}/workspace", headers=headers)
+        assert ws_after_patch.status_code == 200
+        assert ws_after_patch.json()["output_dir"] == str(alt_exports)
+
+        # 4. Creating the very first snapshot on a Hub-created project (existing.versions == []) must succeed with version == 1
+        snap = client.post(
+            "/projects/snapshots",
+            headers=headers,
+            json={
+                "project_id": pid,
+                "project_name": "Hub首次快照测试",
+                "note": "首版快照",
+                "input_dir": str(shoot),
+                "output_dir": str(alt_exports),
+                "compute_mode": "hybrid",
+                "selected_path": str(photo),
+                "images": [{"source_path": str(photo), "recipe": {}}],
+            },
+        )
+        assert snap.status_code == 201, snap.text
+        assert snap.json()["snapshot"]["version"] == 1
+
+
+def test_mobile_resync_appends_history_and_blocks_cloud_slot_local_download(tmp_path: Path) -> None:
+    client, workspace, exports, headers = _setup(tmp_path)
+    img_bytes = _make_jpeg_bytes((205, 168, 150))
+
+    with client:
+        # 1. Create a desktop project, ingest mobile photo v1, simulate desktop saving history, then re-sync mobile v2
+        created = client.post(
+            "/projects",
+            headers=headers,
+            json={"project_name": "移动二次同步历史保护", "output_dir": str(exports)},
+        )
+        assert created.status_code == 201, created.text
+        pid = created.json()["project_id"]
+
+        b64_img = __import__("base64").b64encode(img_bytes).decode("ascii")
+        upload = client.post(
+            "/api/remote/upload",
+            headers=headers,
+            json={"filename": "phone_01.jpg", "data_b64": b64_img},
+        )
+        assert upload.status_code == 200, upload.text
+        uploaded_staged_path = upload.json()["staged_path"]
+
+        v1 = client.post(
+            f"/api/remote/projects/{pid}/ingest",
+            headers=headers,
+            json={
+                "staged_path": uploaded_staged_path,
+                "filename": "phone_01.jpg",
+                "mobile_photo_id": "mob-1",
+                "preset": "natural_family",
+                "adjustments": {"color": {"exposure": 0.15}},
+            },
+        )
+        assert v1.status_code == 200, v1.text
+        staged_path = v1.json()["staged_path"]
+
+        # Simulate desktop opening & auto-saving initial 1-entry history at t1
+        ws_after_v1 = client.get(f"/projects/{pid}/workspace", headers=headers).json()
+        p_entry = ws_after_v1["photos"][staged_path]
+        saved = client.put(
+            f"/projects/{pid}/workspace",
+            headers=headers,
+            json={
+                "input_dir": ws_after_v1["input_dir"],
+                "source_dirs": ws_after_v1["source_dirs"],
+                "output_dir": ws_after_v1["output_dir"],
+                "compute_mode": ws_after_v1["compute_mode"],
+                "selected_path": staged_path,
+                "import_scope": ws_after_v1["import_scope"],
+                "active_recipe": p_entry["recipe"],
+                "photos": {
+                    staged_path: {
+                        **p_entry,
+                        "history": {
+                            "entries": [
+                                {
+                                    "id": "init_v1",
+                                    "label": "手机同步初始配方",
+                                    "created_at": p_entry["updated_at"],
+                                    "recipe": p_entry["recipe"],
+                                }
+                            ],
+                            "index": 0,
+                            "updated_at": p_entry["updated_at"],
+                        },
+                    }
+                },
+            },
+        )
+        assert saved.status_code == 200, saved.text
+
+        # Mobile pushes newer edit v2 (exposure=0.7) with future updated_at
+        v2 = client.post(
+            f"/api/remote/projects/{pid}/ingest",
+            headers=headers,
+            json={
+                "staged_path": uploaded_staged_path,
+                "filename": "phone_01.jpg",
+                "mobile_photo_id": "mob-1",
+                "preset": "natural_family",
+                "adjustments": {"color": {"exposure": 0.7}},
+                "updated_at": "2099-01-01T00:00:00+00:00",
+            },
+        )
+        assert v2.status_code == 200, v2.text
+        ws_after_v2 = client.get(f"/projects/{pid}/workspace", headers=headers).json()
+        p2 = ws_after_v2["photos"][staged_path]
+        assert p2["history"] is not None
+        assert len(p2["history"]["entries"]) == 2
+        assert p2["history"]["index"] == 1
+        assert p2["history"]["entries"][1]["label"] == "手机同步更新"
+        assert p2["history"]["entries"][1]["recipe"]["adjustments"]["color"]["exposure"] == 0.7
+        assert ws_after_v2["active_recipe"]["adjustments"]["color"]["exposure"] == 0.7
+
+        # 2. Local tier must reject downloading cloud_slot-only model weights
+        dl = client.post(
+            "/api/models/download",
+            headers=headers,
+            json={"model_id": "gemma-4-e4b-q4km"},
+        )
+        assert dl.status_code == 422, dl.text
+
+
+def test_inspect_paths_allow_missing_loads_online_and_enforces_path_guard(tmp_path: Path) -> None:
+    client, workspace, _exports, headers = _setup(tmp_path)
+    online_photo = workspace / "online_01.jpg"
+    online_photo.write_bytes(_make_jpeg_bytes((210, 180, 160)))
+    missing_photo = workspace / "moved_02.jpg"
+    outside_photo = tmp_path / "outside_secret.jpg"
+    outside_photo.write_bytes(_make_jpeg_bytes((50, 50, 50)))
+
+    with client:
+        # Strict default still returns 404 when any path is missing
+        strict_res = client.post(
+            "/inspect/paths",
+            headers=headers,
+            json={"paths": [str(online_photo), str(missing_photo)], "recursive": False},
+        )
+        assert strict_res.status_code == 404
+
+        # allow_missing=True skips missing files inside read_roots and loads remaining online photos
+        resilient_res = client.post(
+            "/inspect/paths",
+            headers=headers,
+            json={
+                "paths": [str(online_photo), str(missing_photo)],
+                "recursive": False,
+                "allow_missing": True,
+            },
+        )
+        assert resilient_res.status_code == 200, resilient_res.text
+        data = resilient_res.json()
+        assert data["supported_images"] == 1
+        assert [img["path"] for img in data["images"]] == [str(online_photo.resolve())]
+
+        # Security invariant: allow_missing=True MUST still reject paths outside read_roots with 403
+        escape_res = client.post(
+            "/inspect/paths",
+            headers=headers,
+            json={
+                "paths": [str(online_photo), str(outside_photo)],
+                "recursive": False,
+                "allow_missing": True,
+            },
+        )
+        assert escape_res.status_code == 403
+
+
+def test_folder_scoped_project_switch_replaces_source_dirs(tmp_path: Path) -> None:
+    client, workspace, _exports, headers = _setup(tmp_path)
+    folder_a = workspace / "shoot_a"
+    folder_b = workspace / "shoot_b"
+    folder_a.mkdir()
+    folder_b.mkdir()
+    (folder_a / "a1.jpg").write_bytes(_make_jpeg_bytes((200, 175, 160)))
+    (folder_b / "b1.jpg").write_bytes(_make_jpeg_bytes((185, 165, 155)))
+
+    with client:
+        created = client.post(
+            "/projects",
+            headers=headers,
+            json={"project_name": "Folder Switch Test", "input_dir": str(folder_a)},
+        )
+        assert created.status_code == 201, created.text
+        pid = created.json()["project_id"]
+
+        saved = client.put(
+            f"/projects/{pid}/workspace",
+            headers=headers,
+            json={
+                "input_dir": str(folder_b),
+                "source_dirs": [str(folder_b)],
+                "output_dir": "",
+                "compute_mode": "local",
+                "selected_path": str(folder_b / "b1.jpg"),
+                "import_scope": "folder",
+                "imported_paths": None,
+                "active_recipe": {},
+                "photos": {},
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        listed = client.get("/projects", headers=headers).json()
+        proj = next(p for p in listed if p["project_id"] == pid)
+        assert proj["input_dir"] == str(folder_b)
+        assert proj["source_dirs"] == [str(folder_b)]
+
+
+
+

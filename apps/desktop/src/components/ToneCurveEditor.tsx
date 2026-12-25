@@ -28,7 +28,7 @@ const CHANNELS: Array<{
   { key: "blue", field: "curve_blue", label: "蓝", stroke: "#6c9be0" },
 ];
 
-/** Evaluate Fritsch-Carlson monotone cubic interpolation matching backend adjustments._pchip_curve_lut. */
+/** Evaluate C1 monotonic PCHIP interpolation matching backend adjustments._pchip_curve_lut and WebGL2 buildPchipCurveLut. */
 export function evaluatePchipCurve(curve: ToneCurve, samples = 64): Array<[number, number]> {
   const xs = KNOT_X;
   const ys = curve;
@@ -40,7 +40,7 @@ export function evaluatePchipCurve(curve: ToneCurve, samples = 64): Array<[numbe
     (ys[3] - ys[2]) / h,
     (ys[4] - ys[3]) / h,
   ];
-  const d = [deltas[0], 0, 0, 0, deltas[3]];
+  const d = [0, 0, 0, 0, 0];
 
   for (let i = 1; i < n - 1; i += 1) {
     if (deltas[i - 1] * deltas[i] > 0) {
@@ -50,22 +50,14 @@ export function evaluatePchipCurve(curve: ToneCurve, samples = 64): Array<[numbe
     }
   }
 
-  for (let k = 0; k < n - 1; k += 1) {
-    const dk = deltas[k];
-    if (Math.abs(dk) < 1e-12) {
-      d[k] = 0;
-      d[k + 1] = 0;
-    } else {
-      const a = d[k] / dk;
-      const b = d[k + 1] / dk;
-      const norm2 = a * a + b * b;
-      if (norm2 > 9) {
-        const tau = 3 / Math.sqrt(norm2);
-        d[k] = tau * a * dk;
-        d[k + 1] = tau * b * dk;
-      }
-    }
-  }
+  const endpointSlope = (d0: number, d1: number): number => {
+    const val = 1.5 * d0 - 0.5 * d1;
+    if (val * d0 <= 0) return 0;
+    if (d0 * d1 <= 0 && Math.abs(val) > 3 * Math.abs(d0)) return 3 * d0;
+    return val;
+  };
+  d[0] = endpointSlope(deltas[0], deltas[1]);
+  d[4] = endpointSlope(deltas[3], deltas[2]);
 
   const pts: Array<[number, number]> = [];
   for (let s = 0; s <= samples; s += 1) {
@@ -94,6 +86,14 @@ export function ToneCurveEditor({
   const [activeKnot, setActiveKnot] = useState<number | null>(null);
   const [draftCurve, setDraftCurve] = useState<ToneCurve | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const capturedElRef = useRef<SVGCircleElement | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    index: number;
+    startY: number;
+    didDrag: boolean;
+    draft: ToneCurve;
+  } | null>(null);
 
   const channelMeta = CHANNELS.find((item) => item.key === channel) ?? CHANNELS[0];
   const savedCurve = (color[channelMeta.field] ?? DEFAULT_CURVE) as ToneCurve;
@@ -133,38 +133,80 @@ export function ToneCurveEditor({
   }
 
   function handleKnotPointerDown(index: number, event: ReactPointerEvent<SVGCircleElement>) {
+    if (event.button !== 0 || !event.isPrimary || dragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
+    event.currentTarget.focus?.();
+    const initial = [...savedCurve] as ToneCurve;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      index,
+      startY: event.clientY,
+      didDrag: false,
+      draft: initial,
+    };
     setActiveKnot(index);
-    setDraftCurve([...savedCurve] as ToneCurve);
-    event.currentTarget.setPointerCapture(event.pointerId);
-  }
-
-  function handleSvgPointerMove(event: ReactPointerEvent<SVGSVGElement>) {
-    if (activeKnot === null) return;
-    const val = clientYToValue(event.clientY);
-    setDraftCurve((prev) => {
-      const next = [...(prev ?? savedCurve)] as ToneCurve;
-      next[activeKnot] = val;
-      return next;
-    });
-  }
-
-  function handleSvgPointerUp(event: ReactPointerEvent<SVGSVGElement>) {
-    if (activeKnot === null) return;
-    const finalVal = clientYToValue(event.clientY);
-    const next = [...(draftCurve ?? savedCurve)] as ToneCurve;
-    next[activeKnot] = finalVal;
-    const label = `${channelMeta.label}曲线 · ${KNOT_LABELS[activeKnot]}`;
-    setActiveKnot(null);
-    setDraftCurve(null);
-    onChange({ [channelMeta.field]: next }, label);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    setDraftCurve(initial);
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+      capturedElRef.current = event.currentTarget;
+    } catch {
+      capturedElRef.current = null;
     }
   }
 
+  function handleSvgPointerMove(event: ReactPointerEvent<SVGSVGElement>) {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.didDrag && Math.abs(event.clientY - drag.startY) < 2) return;
+    drag.didDrag = true;
+    const val = clientYToValue(event.clientY);
+    const next = [...drag.draft] as ToneCurve;
+    next[drag.index] = val;
+    drag.draft = next;
+    setDraftCurve(next);
+  }
+
+  function releaseKnotCapture(pointerId?: number) {
+    const capturedEl = capturedElRef.current;
+    capturedElRef.current = null;
+    if (pointerId === undefined || !capturedEl) return;
+    try {
+      if (capturedEl.hasPointerCapture?.(pointerId)) {
+        capturedEl.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
+  }
+
+  function handleSvgPointerUp(event: ReactPointerEvent<SVGSVGElement>) {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    setActiveKnot(null);
+    setDraftCurve(null);
+    releaseKnotCapture(event.pointerId);
+    if (!drag.didDrag) return;
+    const finalVal = clientYToValue(event.clientY);
+    const next = [...drag.draft] as ToneCurve;
+    next[drag.index] = finalVal;
+    if (Math.abs(next[drag.index] - savedCurve[drag.index]) <= 1e-4) return;
+    const label = `${channelMeta.label}曲线 · ${KNOT_LABELS[drag.index]}`;
+    onChange({ [channelMeta.field]: next }, label);
+  }
+
+  function handleSvgPointerCancel(event: ReactPointerEvent<SVGSVGElement>) {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    setActiveKnot(null);
+    setDraftCurve(null);
+    releaseKnotCapture(event.pointerId);
+  }
+
   function resetCurrentChannel() {
+    dragRef.current = null;
     setDraftCurve(null);
     setActiveKnot(null);
     onChange({ [channelMeta.field]: [...defaultChannelCurve] as ToneCurve }, `重置${channelMeta.label}曲线`);
@@ -182,7 +224,12 @@ export function ToneCurveEditor({
               aria-selected={channel === item.key}
               className={`curve-channel-btn ${channel === item.key ? "active" : ""} ${isDirty(item) ? "is-dirty" : ""}`}
               style={{ "--channel-color": item.stroke } as React.CSSProperties}
-              onClick={() => setChannel(item.key)}
+              onClick={() => {
+                dragRef.current = null;
+                setActiveKnot(null);
+                setDraftCurve(null);
+                setChannel(item.key);
+              }}
             >
               <span className="curve-channel-dot" aria-hidden="true" />
               {item.label}
@@ -210,7 +257,8 @@ export function ToneCurveEditor({
           aria-label={`${channelMeta.label} 影调曲线编辑器`}
           onPointerMove={handleSvgPointerMove}
           onPointerUp={handleSvgPointerUp}
-          onPointerCancel={handleSvgPointerUp}
+          onPointerCancel={handleSvgPointerCancel}
+          onLostPointerCapture={handleSvgPointerCancel}
         >
           {histogramPath && <path d={histogramPath} className="tone-curve-hist" />}
           <g className="tone-curve-grid" aria-hidden="true">
@@ -252,6 +300,7 @@ export function ToneCurveEditor({
                 onPointerDown={(event) => handleKnotPointerDown(index, event)}
                 onDoubleClick={(event) => {
                   event.stopPropagation();
+                  if (Math.abs(savedCurve[index] - defaultChannelCurve[index]) <= 1e-4) return;
                   const next = [...savedCurve] as ToneCurve;
                   next[index] = defaultChannelCurve[index];
                   onChange({ [channelMeta.field]: next }, `重置 ${channelMeta.label} ${KNOT_LABELS[index]}`);
@@ -260,8 +309,10 @@ export function ToneCurveEditor({
                   const delta = event.key === "ArrowUp" ? 0.02 : event.key === "ArrowDown" ? -0.02 : 0;
                   if (!delta) return;
                   event.preventDefault();
+                  const clamped = Math.round(Math.max(0, Math.min(1, savedCurve[index] + delta)) * 1000) / 1000;
+                  if (Math.abs(clamped - savedCurve[index]) <= 1e-4) return;
                   const next = [...savedCurve] as ToneCurve;
-                  next[index] = Math.round(Math.max(0, Math.min(1, next[index] + delta)) * 1000) / 1000;
+                  next[index] = clamped;
                   onChange({ [channelMeta.field]: next }, `${channelMeta.label}曲线 · ${KNOT_LABELS[index]}`);
                 }}
               />

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { Brush, Eraser, Eye, Lasso, MousePointer2, Undo2, Users, X } from "lucide-react";
 import { applyCleanup, loadCleanupBase, remapCleanupFaces, runPersonalGenerativeEdit, selectCleanupRegion } from "../../services/client";
@@ -14,26 +14,41 @@ type Props = {
   onOpenModelCenter?: () => void;
 };
 
-export function GenerativeStudioPanel({ inputPath, cleanupId, disabled, faceEdits = [], onApply, onOpenModelCenter }: Props) {
+const EMPTY_FACE_EDITS: FaceEdit[] = [];
+
+export function GenerativeStudioPanel({ inputPath, cleanupId, disabled, faceEdits = EMPTY_FACE_EDITS, onApply, onOpenModelCenter }: Props) {
   const [open, setOpen] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState("");
   const pending = useRef<AbortController | null>(null);
-  useEffect(() => () => pending.current?.abort(), [inputPath, cleanupId, faceEdits]);
+  const onApplyRef = useRef(onApply);
+  onApplyRef.current = onApply;
+  const faceEditsRef = useRef(faceEdits);
+  faceEditsRef.current = faceEdits;
+  const faceEditsKey = useMemo(() => JSON.stringify(faceEdits), [faceEdits]);
+  useEffect(() => () => {
+    pending.current?.abort();
+    pending.current = null;
+    setRemoving(false);
+  }, [inputPath, cleanupId, faceEditsKey, disabled]);
 
   async function clearLayer() {
-    if (!inputPath || removing) return;
+    if (!inputPath || disabled || removing) return;
+    pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     setRemoving(true);
     setError("");
     try {
-      const edits = await remapCleanupFaces({ input_path: inputPath, cleanup_id: cleanupId }, null, faceEdits, controller.signal);
-      if (!controller.signal.aborted) onApply(null, edits);
+      const edits = await remapCleanupFaces({ input_path: inputPath, cleanup_id: cleanupId }, null, faceEditsRef.current, controller.signal);
+      if (!controller.signal.aborted) onApplyRef.current(null, edits);
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRemoving(false);
+      if (pending.current === controller) {
+        pending.current = null;
+        setRemoving(false);
+      }
     }
   }
   return (
@@ -104,7 +119,7 @@ function drawStroke(canvas: HTMLCanvasElement, stroke: BrushStroke, expand = 0) 
   ctx.stroke();
 }
 
-function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose }: Props & { inputPath: string; onClose: () => void }) {
+function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onApply, onClose }: Props & { inputPath: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
   const drawing = useRef<BrushStroke | null>(null);
@@ -126,8 +141,11 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
   const [compare, setCompare] = useState(false);
 
   useEffect(() => {
-    const el = dialog.current!;
-    el.showModal();
+    const el = dialog.current;
+    if (!el) return;
+    if (!el.open) {
+      el.showModal?.();
+    }
     const controller = new AbortController();
     request.current = controller;
     void loadCleanupBase({ input_path: inputPath, cleanup_id: cleanupId }, controller.signal)
@@ -136,7 +154,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
       .finally(() => { if (!controller.signal.aborted) setBusy(""); });
     return () => {
       request.current?.abort();
-      el.close();
+      if (el.open) el.close?.();
     };
   }, [inputPath, cleanupId]);
 
@@ -216,10 +234,15 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
   function start(e: PointerEvent<HTMLCanvasElement>) {
     if (busy || result || !e.isPrimary || e.button !== 0 || drawing.current) return;
     if (mode === "people") return;
+    e.preventDefault();
     if (mode === "point") { void detect(point(e)); return; }
     if (strokes.length >= 64) { setError("最多 64 笔，请先撤销或完成本次消除。"); return; }
     setError("");
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
     drawing.current = { mode: mode === "lasso" ? "paint" : mode, size: size / 100, flow: 1, feather: 0, points: [point(e)] };
     if (mode !== "lasso") drawStroke(e.currentTarget, drawing.current, brushMargin);
   }
@@ -243,6 +266,13 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
     if (!stroke || !e.isPrimary) return;
     move(e);
     drawing.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
     if (mode === "lasso") {
       if (stroke.points.length < 3) { setError("请按住并圈出目标。"); redraw(); return; }
       setOutline([stroke.points]);
@@ -252,6 +282,9 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
       setStrokes((items) => [...items, stroke]);
     }
   }
+
+  const latestOnApplyRef = useRef(onApply);
+  latestOnApplyRef.current = onApply;
 
   async function run() {
     if (busy || !base || drawing.current) return;
@@ -264,7 +297,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
       if (result) {
         const saved = await applyCleanup(source, result.result_id, controller.signal);
         const edits = await remapCleanupFaces(source, saved.cleanup_id, faceEdits, controller.signal);
-        if (!controller.signal.aborted) onApply(saved.cleanup_id, edits);
+        if (!controller.signal.aborted) latestOnApplyRef.current(saved.cleanup_id, edits);
       } else {
         const candidate = await runPersonalGenerativeEdit({
           ...source, source_sha256: base.source_sha256, strokes, target,
@@ -281,7 +314,8 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
 
   return (
     <dialog ref={dialog} className="cleanup-dialog" aria-label="AI 局部消除"
-      onKeyDown={(e) => e.stopPropagation()} onCancel={onClose}>
+      onKeyDown={(e) => e.stopPropagation()}
+      onCancel={(e) => { e.preventDefault(); onClose(); }}>
       <header>
         <strong>AI 局部消除</strong>
         {result ? <span>{result.model_id} · {(result.fraction * 100).toFixed(2)}%</span> : <>

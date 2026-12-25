@@ -491,6 +491,88 @@ def extract_color_lut_descriptor(rgb_01: NDArray[np.float32]) -> NDArray[np.floa
 # Built-in Self-Owned Apache-2.0 ONNX Micro-Model Suite
 # ============================================================================
 
+# Built-in ONNX micro-models trained on / derived from MIT-Adobe FiveK (research/non-commercial dataset).
+# Excluded in strict commercial builds and blocked at runtime whenever `allow_fivek_micro_models` is False.
+FIVEK_RESEARCH_MICRO_MODELS: frozenset[str] = frozenset(
+    {
+        "pc_fivek_adaptive_3dlut_v1.onnx",
+        "pc_nafnet_face_sculpt_v1.onnx",
+        "pc_nafnet_dewrinkle_v1.onnx",
+        "pc_skin_lesion_seg_v1.onnx",
+        "pc_pair_param_regressor_v1.onnx",
+        "pc_neural_dehaze_v1.onnx",
+        "pc_horizon_upright_v1.onnx",
+    }
+)
+
+BUILTIN_MICRO_MODEL_PROVENANCE: dict[str, dict[str, Any]] = {
+    "pc_skin_unet_v2.onnx": {
+        "license": "Apache-2.0",
+        "data_provenance": "synthetic_procedural",
+        "commercial_safe_provenance": True,
+    },
+    "pc_neural_color_lut_v1.onnx": {
+        "license": "Apache-2.0",
+        "data_provenance": "synthetic_procedural",
+        "commercial_safe_provenance": True,
+    },
+    "pc_eyeglass_deglare_v1.onnx": {
+        "license": "Apache-2.0",
+        "data_provenance": "synthetic_procedural",
+        "commercial_safe_provenance": True,
+    },
+    "pc_portrait_iqa_v1.onnx": {
+        "license": "Apache-2.0",
+        "data_provenance": "synthetic_procedural",
+        "commercial_safe_provenance": True,
+    },
+    "pc_face_restore_unet_v1.onnx": {
+        "license": "Apache-2.0",
+        "data_provenance": "synthetic_procedural",
+        "commercial_safe_provenance": True,
+    },
+    "pc_intent_router_v1.onnx": {
+        "license": "Apache-2.0",
+        "data_provenance": "synthetic_text",
+        "commercial_safe_provenance": True,
+    },
+    "pc_fivek_adaptive_3dlut_v1.onnx": {
+        "license": "Apache-2.0 (code) / MIT-Adobe FiveK (dataset)",
+        "data_provenance": "mit_adobe_fivek_research",
+        "commercial_safe_provenance": False,
+    },
+    "pc_nafnet_face_sculpt_v1.onnx": {
+        "license": "MIT (arch) / MIT-Adobe FiveK (dataset)",
+        "data_provenance": "mit_adobe_fivek_research",
+        "commercial_safe_provenance": False,
+    },
+    "pc_nafnet_dewrinkle_v1.onnx": {
+        "license": "MIT (arch) / MIT-Adobe FiveK (dataset)",
+        "data_provenance": "mit_adobe_fivek_research",
+        "commercial_safe_provenance": False,
+    },
+    "pc_skin_lesion_seg_v1.onnx": {
+        "license": "MIT (arch) / MIT-Adobe FiveK (dataset)",
+        "data_provenance": "mit_adobe_fivek_research",
+        "commercial_safe_provenance": False,
+    },
+    "pc_pair_param_regressor_v1.onnx": {
+        "license": "MIT (arch) / MIT-Adobe FiveK (dataset)",
+        "data_provenance": "mit_adobe_fivek_research",
+        "commercial_safe_provenance": False,
+    },
+    "pc_neural_dehaze_v1.onnx": {
+        "license": "MIT (arch) / MIT-Adobe FiveK (dataset)",
+        "data_provenance": "mit_adobe_fivek_research",
+        "commercial_safe_provenance": False,
+    },
+    "pc_horizon_upright_v1.onnx": {
+        "license": "MIT (arch) / MIT-Adobe FiveK (dataset)",
+        "data_provenance": "mit_adobe_fivek_research",
+        "commercial_safe_provenance": False,
+    },
+}
+
 
 def _pad_multiple(arr: NDArray[np.float32], mult: int = 8) -> tuple[NDArray[np.float32], int, int]:
     """Pad NCHW tensor along H and W with reflection to a multiple of `mult`."""
@@ -512,19 +594,40 @@ class BuiltinMicroModelSuite:
         {"pc_neural_color_lut_v1.onnx", "pc_fivek_adaptive_3dlut_v1.onnx"}
     )
 
-    def __init__(self, *, models_dir: Path | None = None, prefer_cpu: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        models_dir: Path | None = None,
+        prefer_cpu: bool = False,
+        strict_commercial_provenance: bool | None = None,
+    ) -> None:
         self._models_dir = models_dir
         self._prefer_cpu = prefer_cpu
+        self._strict_commercial_provenance = strict_commercial_provenance
         self._sessions: dict[str, Any] = {}
         self._session_uses_dml: dict[str, bool] = {}
+        self._cpu_fallback_models: set[str] = set()
         self._model_locks: dict[str, threading.Lock] = {}
         self._failed: set[str] = set()
         self._meta_lock = threading.Lock()
+
+    def _is_strict_commercial_provenance(self) -> bool:
+        if self._strict_commercial_provenance is not None:
+            return self._strict_commercial_provenance
+        from portrait_craft.core.edition import get_edition_policy
+
+        return not get_edition_policy().allow_fivek_micro_models
+
+    def is_model_blocked(self, filename: str) -> bool:
+        """Return True when `filename` is blocked by commercial dataset-provenance policy."""
+        return self._is_strict_commercial_provenance() and filename in FIVEK_RESEARCH_MICRO_MODELS
 
     def resolve_path(self, filename: str) -> Path:
         return resolve_foundation_model_path(filename, models_dir=self._models_dir)
 
     def has_model(self, filename: str) -> bool:
+        if self.is_model_blocked(filename):
+            return False
         return filename not in self._failed and self.resolve_path(filename).is_file()
 
     def _lock_for(self, filename: str) -> threading.Lock:
@@ -536,6 +639,8 @@ class BuiltinMicroModelSuite:
             return lk
 
     def _get_session(self, filename: str) -> Any | None:
+        if self.is_model_blocked(filename):
+            return None
         if filename in self._failed:
             return None
         cached = self._sessions.get(filename)
@@ -558,7 +663,7 @@ class BuiltinMicroModelSuite:
                 import onnxruntime as ort
 
                 avail = list(ort.get_available_providers())
-                if self._prefer_cpu:
+                if self._prefer_cpu or filename in self._cpu_fallback_models:
                     provs: list[Any] = ["CPUExecutionProvider"]
                     uses_dml = False
                 else:
@@ -609,13 +714,66 @@ class BuiltinMicroModelSuite:
                 self._failed.add(filename)
                 return None
 
+    def _force_cpu_session(self, filename: str) -> Any | None:
+        """Replace a GPU micro-model session with CPUExecutionProvider after a non-finite output."""
+        model_lock = self._lock_for(filename)
+        with model_lock:
+            self._cpu_fallback_models.add(filename)
+            existing = self._sessions.get(filename)
+            if existing is not None:
+                provs = list(existing.get_providers()) if hasattr(existing, "get_providers") else []
+                if provs and provs[0] == "CPUExecutionProvider":
+                    return existing
+                self._sessions.pop(filename, None)
+                self._session_uses_dml.pop(filename, None)
+                close_fn = getattr(existing, "close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn()
+            path = self.resolve_path(filename)
+            if not path.is_file():
+                return None
+            try:
+                import onnxruntime as ort
+
+                opts = ort.SessionOptions()
+                opts.log_severity_level = 3
+                opts.enable_mem_pattern = False
+                opts.enable_cpu_mem_arena = False
+                sess = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+                self._session_uses_dml[filename] = False
+                self._sessions[filename] = sess
+                return sess
+            except Exception:
+                self._failed.add(filename)
+                return None
+
+    @staticmethod
+    def _outputs_are_finite(outs: list[Any]) -> bool:
+        for out in outs:
+            arr = np.asarray(out)
+            if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+                return False
+        return True
+
     def _run_session(self, filename: str, sess: Any, feeds: dict[str, Any]) -> list[Any]:
         # CUDAExecutionProvider & CPUExecutionProvider C++ sessions are thread-safe for concurrent Run().
         # DirectML ORT_SEQUENTIAL requires per-session serialization.
         if self._session_uses_dml.get(filename, False):
             with self._lock_for(filename):
-                return list(sess.run(None, feeds))
-        return list(sess.run(None, feeds))
+                outs = list(sess.run(None, feeds))
+        else:
+            outs = list(sess.run(None, feeds))
+        if self._outputs_are_finite(outs):
+            return outs
+        provs = list(sess.get_providers()) if hasattr(sess, "get_providers") else []
+        if provs and provs[0] != "CPUExecutionProvider":
+            cpu_sess = self._force_cpu_session(filename)
+            if cpu_sess is not None:
+                cpu_outs = list(cpu_sess.run(None, feeds))
+                if self._outputs_are_finite(cpu_outs):
+                    return cpu_outs
+        raise ValueError(f"Non-finite output tensor from built-in ONNX micro-model '{filename}'")
 
     def active_providers(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -1186,6 +1344,49 @@ def get_builtin_micro_suite() -> BuiltinMicroModelSuite:
         if _GLOBAL_MICRO_SUITE is None:
             _GLOBAL_MICRO_SUITE = BuiltinMicroModelSuite()
         return _GLOBAL_MICRO_SUITE
+
+
+def builtin_micro_models_audit(
+    *,
+    models_dir: Path | None = None,
+    strict_commercial_provenance: bool | None = None,
+) -> dict[str, Any]:
+    """Return structured dataset-provenance audit for all 13 built-in ONNX micro-models."""
+    from portrait_craft.core.edition import get_edition_policy
+
+    strict = (
+        (not get_edition_policy().allow_fivek_micro_models)
+        if strict_commercial_provenance is None
+        else bool(strict_commercial_provenance)
+    )
+    items: list[dict[str, Any]] = []
+    enabled_non_commercial_count = 0
+    for filename, meta in BUILTIN_MICRO_MODEL_PROVENANCE.items():
+        path = resolve_foundation_model_path(filename, models_dir=models_dir)
+        present = path.is_file()
+        blocked = strict and filename in FIVEK_RESEARCH_MICRO_MODELS
+        active = present and not blocked
+        if active and not meta["commercial_safe_provenance"]:
+            enabled_non_commercial_count += 1
+        items.append(
+            {
+                "filename": filename,
+                "license": meta["license"],
+                "data_provenance": meta["data_provenance"],
+                "commercial_safe_provenance": meta["commercial_safe_provenance"],
+                "present_on_disk": present,
+                "blocked_by_policy": blocked,
+                "active": active,
+            }
+        )
+    return {
+        "strict_commercial_provenance": strict,
+        "total_models": len(items),
+        "active_count": sum(1 for it in items if it["active"]),
+        "blocked_count": sum(1 for it in items if it["blocked_by_policy"]),
+        "commercial_provenance_compliant": enabled_non_commercial_count == 0,
+        "models": items,
+    }
 
 
 def unload_global_builtin_micro_suite() -> int:

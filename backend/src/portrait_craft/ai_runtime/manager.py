@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import ipaddress
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -29,7 +29,6 @@ from portrait_craft.ai_runtime.hardware import (
     HardwareSnapshot,
     HardwareTier,
     TierMode,
-    is_cloud_tier,
 )
 from portrait_craft.ai_runtime.manifest import (
     ALLOWED_DOWNLOAD_HOSTS,
@@ -57,6 +56,9 @@ _PARALLEL_LARGE_THRESHOLD_BYTES = 256 * 1024 * 1024
 _META_FLUSH_INTERVAL_BYTES = 4 * 1024 * 1024
 _SLOW_SWITCH_GRACE_SECONDS_DEFAULT = 8.0
 _SLOW_SWITCH_MIN_BPS_DEFAULT = 150 * 1024
+_NON_EDITOR_PACK_SLOTS: frozenset[CapabilitySlot] = frozenset(
+    {"face_restore", "generative_retouch", "generative_edit", "generative_relight"}
+)
 
 
 class _SlowDownloadError(RuntimeError):
@@ -285,7 +287,7 @@ class RuntimeConfig(BaseModel):
     slot_overrides: dict[CapabilitySlot, str | None] = Field(default_factory=dict)
     idle_unload_seconds: float = Field(default=180.0, ge=15.0, le=3600.0)
     download_mirror: DownloadMirrorMode = "auto"
-    commercial_only: bool = True
+    commercial_only: bool = False
 
 
 class DownloadProgress(BaseModel):
@@ -346,16 +348,30 @@ class ModelManager:
         map_cache: AssetMapCache | None = None,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         allow_custom_url_hosts: set[str] | None = None,
+        strict_commercial_edition: bool | None = None,
     ) -> None:
+        from portrait_craft.core.edition import get_edition_policy
+
+        self._strict_commercial_edition = (
+            get_edition_policy().commercial_only_locked
+            if strict_commercial_edition is None
+            else bool(strict_commercial_edition)
+        )
         self.models_dir = (models_dir or default_models_root()).resolve()
         self.models_dir.mkdir(parents=True, exist_ok=True)
         resolved_cache = (cache_dir or (self.models_dir.parent / "cache")).resolve()
         self.profiler = profiler or HardwareProfiler()
         self._base_catalog = catalog if catalog is not None else load_builtin_manifest(require_commercial=True)
+        if self._strict_commercial_edition and extra_catalog is not None:
+            non_comm = validate_commercial_compliance(extra_catalog)
+            if non_comm:
+                raise ModelSecurityError(
+                    "Commercial edition forbids registering non-commercial extra_catalog models."
+                )
         self._explicit_extra_catalog = extra_catalog
         self._extended_overlay_catalog = (
             load_extended_onnx_manifest()
-            if (catalog is None and extra_catalog is None)
+            if (not self._strict_commercial_edition and catalog is None and extra_catalog is None)
             else None
         )
         self.catalog = (
@@ -395,12 +411,36 @@ class ModelManager:
         self._slow_switch_min_bps = _SLOW_SWITCH_MIN_BPS_DEFAULT
         self._preferred_auto_host: str | None = None
 
+    def enforce_commercial_edition_lock(self) -> None:
+        """Irreversibly lock this ModelManager instance to strict commercial-only mode."""
+        self._strict_commercial_edition = True
+        self._extended_overlay_catalog = None
+        if not self._config.commercial_only:
+            self._config = self._config.model_copy(
+                update={
+                    "commercial_only": True,
+                    "slot_overrides": self._commercial_overrides(self._config.slot_overrides),
+                }
+            )
+        self._rebuild_active_catalog(commercial_only=True)
+        for loaded_item in self.pool.status().loaded_models:
+            lid = str(loaded_item.get("model_id", ""))
+            spec = self.catalog.get(lid)
+            if spec is None or not spec.is_commercial_safe:
+                self.pool.unload(lid)
+
+    @property
+    def strict_commercial_edition(self) -> bool:
+        return self._strict_commercial_edition
+
     def _rebuild_active_catalog(self, *, commercial_only: bool | None = None) -> None:
         """Overlay optional extended ONNX weights whenever user disables commercial_only."""
         if self._explicit_extra_catalog is not None:
             self.catalog = self._base_catalog.merged(self._explicit_extra_catalog)
             return
-        strict = self._config.commercial_only if commercial_only is None else commercial_only
+        strict = True if self._strict_commercial_edition else (
+            self._config.commercial_only if commercial_only is None else commercial_only
+        )
         if not strict and self._extended_overlay_catalog is not None:
             self.catalog = self._base_catalog.merged(self._extended_overlay_catalog)
         else:
@@ -430,12 +470,14 @@ class ModelManager:
             try:
                 raw = json.loads(self._config_path.read_text(encoding="utf-8"))
                 config = RuntimeConfig.model_validate(raw)
+                if self._strict_commercial_edition:
+                    config = config.model_copy(update={"commercial_only": True})
                 if config.commercial_only:
                     config.slot_overrides = self._commercial_overrides(config.slot_overrides)
                 return config
             except (OSError, ValueError):
                 pass
-        return RuntimeConfig()
+        return RuntimeConfig(commercial_only=self._strict_commercial_edition)
 
     def _save_config(self) -> None:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -570,7 +612,11 @@ class ModelManager:
             "cloud_flagship",
         ):
             chosen_tier = "standard"
-        enforce_commercial = self._config.commercial_only if commercial_only is None else commercial_only
+        enforce_commercial = (
+            True
+            if self._strict_commercial_edition
+            else (self._config.commercial_only if commercial_only is None else commercial_only)
+        )
         raw_map = dict(snap.profiles[chosen_tier].recommended_models)
         if not enforce_commercial:
             # Fill slots left empty in commercial-only tier profiles (e.g. face_parsing, face_restore)
@@ -636,8 +682,14 @@ class ModelManager:
         commercial_only: bool | None = None,
     ) -> HardwareSnapshot:
         update_data: dict[str, Any] = {}
+        if self._strict_commercial_edition and commercial_only is False:
+            raise ModelSecurityError(
+                "Commercial edition locks commercial_only=True; non-commercial research weights cannot be unlocked."
+            )
         next_commercial_only = (
-            self._config.commercial_only if commercial_only is None else bool(commercial_only)
+            True
+            if self._strict_commercial_edition
+            else (self._config.commercial_only if commercial_only is None else bool(commercial_only))
         )
         if commercial_only is not None:
             update_data["commercial_only"] = next_commercial_only
@@ -804,7 +856,9 @@ class ModelManager:
         )
         active_violations = validate_commercial_compliance(active_catalog)
         return {
+            "edition": "commercial" if self._strict_commercial_edition else "personal",
             "commercial_only": self._config.commercial_only,
+            "commercial_only_locked": self._strict_commercial_edition,
             "catalog_commercial_compliant": len(violations) == 0,
             "active_policy_compliant": len(active_violations) == 0,
             "catalog_model_count": len(self.catalog.models),
@@ -1480,6 +1534,21 @@ class ModelManager:
             with self._download_lock:
                 self._downloads[model_id] = done
             return done
+        except asyncio.CancelledError:
+            partial_bytes = _read_part_progress(part_path)
+            cancelled = DownloadProgress(
+                model_id=model_id,
+                status="cancelled",
+                downloaded_bytes=partial_bytes,
+                total_bytes=total_expected,
+                progress=round(min(0.99, partial_bytes / max(1, total_expected)), 4),
+                speed_bytes_per_sec=0.0,
+                eta_seconds=None,
+                error=None,
+            )
+            with self._download_lock:
+                self._downloads[model_id] = cancelled
+            raise
         except Exception as exc:
             partial_bytes = _read_part_progress(part_path)
             failed = DownloadProgress(
@@ -1510,9 +1579,14 @@ class ModelManager:
         *,
         force: bool = False,
         on_installed: Callable[[], None] | None = None,
+        _allow_cloud_slot: bool = False,
     ) -> DownloadProgress:
         """Schedule an asynchronous download task if not already running."""
         spec = self._validate_model_id(model_id, enforce_commercial=self._config.commercial_only)
+        if spec.runtime == "cloud_slot" and not _allow_cloud_slot:
+            raise ModelSecurityError(
+                f"Model {model_id!r} runs only on remote Cloud GPU workers (cloud_slot) and cannot be downloaded locally."
+            )
         total_expected = spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
         target = self.resolve_model_path(spec)
         part_path = target.with_suffix(target.suffix + ".part")
@@ -1542,16 +1616,101 @@ class ModelManager:
             sem = self._get_download_semaphore()
 
             async def _runner() -> None:
-                with contextlib.suppress(Exception):
+                try:
                     # Limit concurrent streams so smaller weights finish quickly and become active right away.
                     async with sem:
                         # Error state is already recorded on self._downloads[model_id]
                         await self.download_model(model_id, force=force)
                         if on_installed is not None:
                             on_installed()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return
 
             self._download_tasks[model_id] = asyncio.create_task(_runner())
             return initial
+
+    def _mark_download_cancelled(self, model_id: str) -> DownloadProgress:
+        spec = self.catalog.get(model_id)
+        existing = self._downloads.get(model_id)
+        total_expected = (
+            spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
+            if spec is not None
+            else (existing.total_bytes if existing is not None else 0)
+        )
+        partial_bytes = existing.downloaded_bytes if existing is not None else 0
+        if spec is not None:
+            part_path = self.resolve_model_path(spec).with_suffix(
+                self.resolve_model_path(spec).suffix + ".part"
+            )
+            partial_bytes = max(partial_bytes, _read_part_progress(part_path))
+        cancelled = DownloadProgress(
+            model_id=model_id,
+            status="cancelled",
+            downloaded_bytes=partial_bytes,
+            total_bytes=total_expected,
+            progress=round(min(0.99, partial_bytes / max(1, total_expected)), 4)
+            if total_expected > 0
+            else 0.0,
+            speed_bytes_per_sec=0.0,
+            eta_seconds=None,
+            error=None,
+        )
+        self._downloads[model_id] = cancelled
+        return cancelled
+
+    def cancel_download(self, model_id: str) -> DownloadProgress | None:
+        """Cancel a queued or active download while preserving `.part` files for resume."""
+        self._validate_model_id(model_id)
+        with self._download_lock:
+            task = self._download_tasks.pop(model_id, None)
+            existing = self._downloads.get(model_id)
+            active_task = task is not None and not task.done()
+            active_state = existing is not None and existing.status in (
+                "queued",
+                "downloading",
+                "verifying",
+            )
+            if not active_task and not active_state:
+                return existing
+            if task is not None and not task.done():
+                task.cancel()
+            return self._mark_download_cancelled(model_id)
+
+    def cancel_all_downloads(self) -> list[DownloadProgress]:
+        """Cancel every queued or active download task while keeping partial files for resume."""
+        cancelled: list[DownloadProgress] = []
+        with self._download_lock:
+            target_ids: set[str] = {
+                mid for mid, task in self._download_tasks.items() if not task.done()
+            }
+            target_ids.update(
+                mid
+                for mid, prog in self._downloads.items()
+                if prog.status in ("queued", "downloading", "verifying")
+            )
+            for mid in sorted(target_ids):
+                task = self._download_tasks.pop(mid, None)
+                if task is not None and not task.done():
+                    task.cancel()
+                cancelled.append(self._mark_download_cancelled(mid))
+        return cancelled
+
+    def disk_space_info(self) -> dict[str, int | None]:
+        """Return total and free bytes on the filesystem hosting `models_dir`."""
+        try:
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            usage = shutil.disk_usage(self.models_dir)
+            return {
+                "disk_total_bytes": int(usage.total),
+                "disk_free_bytes": int(usage.free),
+            }
+        except OSError:
+            return {
+                "disk_total_bytes": None,
+                "disk_free_bytes": None,
+            }
 
     def install_recommended_pack(
         self,
@@ -1559,16 +1718,25 @@ class ModelManager:
         *,
         commercial_only: bool | None = None,
         include_cloud_slots: bool = False,
+        include_heavy_generative: bool = False,
         on_installed: Callable[[], None] | None = None,
     ) -> list[DownloadProgress]:
-        """Queue downloads for all uninstalled models recommended for the target tier."""
+        """Queue downloads for all uninstalled models recommended for the target tier.
+
+        By default excludes `cloud_slot` (unless cloud tier / `include_cloud_slots`) and
+        multi-GB `sdcpp_gguf` generative models (unless `include_heavy_generative=True`).
+        """
+        if self._strict_commercial_edition and commercial_only is False:
+            raise ModelSecurityError(
+                "Commercial edition locks commercial_only=True; cannot install non-commercial pack."
+            )
         snap = self.snapshot
         chosen_tier: HardwareTier = tier or snap.effective_tier
         recommended_map = self.recommended_models_for_tier(
             chosen_tier,
             commercial_only=commercial_only,
         )
-        allow_cloud_runtime = include_cloud_slots or is_cloud_tier(chosen_tier)
+        allow_cloud_runtime = include_cloud_slots
         queued: list[DownloadProgress] = []
         pending_specs: list[ModelSpec] = []
         seen_ids: set[str] = set()
@@ -1580,6 +1748,13 @@ class ModelManager:
             if spec is None:
                 continue
             if spec.runtime == "cloud_slot" and not allow_cloud_runtime:
+                continue
+            if spec.runtime == "sdcpp_gguf":
+                if not include_heavy_generative:
+                    continue
+            elif (
+                spec.runtime != "onnx" or spec.slot in _NON_EDITOR_PACK_SLOTS
+            ) and not allow_cloud_runtime:
                 continue
             if self.is_installed(model_id):
                 queued.append(
@@ -1599,7 +1774,21 @@ class ModelManager:
             key=lambda s: s.size_bytes + sum(aux.size_bytes for aux in s.auxiliary_files)
         )
         for spec in pending_specs:
-            queued.append(self.start_download_task(spec.id, on_installed=on_installed))
+            if allow_cloud_runtime:
+                queued.append(
+                    self.start_download_task(
+                        spec.id,
+                        on_installed=on_installed,
+                        _allow_cloud_slot=True,
+                    )
+                )
+            else:
+                queued.append(
+                    self.start_download_task(
+                        spec.id,
+                        on_installed=on_installed,
+                    )
+                )
         return queued
 
     def list_models_status(self) -> list[dict[str, Any]]:
@@ -1638,10 +1827,13 @@ class ModelManager:
 
     def acceleration_status(self) -> dict[str, Any]:
         snap = self.snapshot
+        disk = self.disk_space_info()
         return {
             "hardware": snap.model_dump(mode="json"),
             "runtime_config": self._config.model_dump(mode="json"),
             "models_dir": str(self.models_dir),
+            "disk_free_bytes": disk["disk_free_bytes"],
+            "disk_total_bytes": disk["disk_total_bytes"],
             "slots": self.active_slot_states(),
             "pool": self.pool.status().model_dump(mode="json"),
             "map_cache": self.map_cache.stats(),

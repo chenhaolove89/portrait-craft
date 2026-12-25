@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -62,7 +63,7 @@ const PIXCAKE_SCENE_TEMPLATE = [
   "色温 15",
   "色调 6",
   "自然饱和度 14",
-  "清晰度 -10",
+  "饱和度 -8",
 ].join("\n");
 
 function notifyLutLibraryChanged(): void {
@@ -98,6 +99,101 @@ function buildPreviewPresetFromDraft(draft: PresetV2CreatePayload, idPrefix: str
     created_at: now,
     updated_at: now,
   };
+}
+
+function readNumericMetric(
+  source: Record<string, unknown> | null | undefined,
+  ...keys: string[]
+): number | undefined {
+  if (!source) return undefined;
+  for (const key of keys) {
+    const val = source[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+export function extractPairMetricItems(
+  metrics: PairInferResponse["metrics"] | null | undefined,
+): Array<{ label: string; value: string }> {
+  if (!metrics || typeof metrics !== "object") return [];
+  const portrait =
+    metrics.portrait && typeof metrics.portrait === "object"
+      ? (metrics.portrait as Record<string, unknown>)
+      : null;
+  const scene =
+    metrics.scene && typeof metrics.scene === "object"
+      ? (metrics.scene as Record<string, unknown>)
+      : null;
+  const flat = metrics as Record<string, unknown>;
+  const rows: Array<{ label: string; value: string }> = [];
+
+  const fineRatio = readNumericMetric(portrait, "fine_texture_ratio") ?? readNumericMetric(flat, "fine_texture_ratio");
+  const hfAttenuation =
+    fineRatio !== undefined
+      ? Math.max(0, 1 - fineRatio)
+      : readNumericMetric(portrait, "skin_hf_attenuation") ?? readNumericMetric(flat, "skin_hf_attenuation");
+  if (hfAttenuation !== undefined) {
+    rows.push({ label: "皮肤高频平滑比", value: `${Math.round(hfAttenuation * 100)}%` });
+  }
+
+  const skinDeltaL =
+    readNumericMetric(portrait, "skin_delta_l_rel", "skin_delta_l") ??
+    readNumericMetric(flat, "skin_delta_l_rel", "skin_delta_l");
+  if (skinDeltaL !== undefined) {
+    rows.push({ label: "肤色明度 ΔL*", value: `${skinDeltaL >= 0 ? "+" : ""}${skinDeltaL}` });
+  }
+
+  const skinDeltaIta =
+    readNumericMetric(portrait, "delta_ita_deg", "skin_delta_ita_deg") ??
+    readNumericMetric(flat, "delta_ita_deg", "skin_delta_ita_deg");
+  if (skinDeltaIta !== undefined) {
+    rows.push({ label: "肤色通透 ΔITA°", value: `${skinDeltaIta >= 0 ? "+" : ""}${skinDeltaIta}°` });
+  }
+
+  const jawShrink =
+    readNumericMetric(portrait, "jaw_shrink_ratio") ?? readNumericMetric(flat, "jaw_shrink_ratio");
+  if (jawShrink !== undefined) {
+    rows.push({ label: "下颌宽度变化", value: `${(jawShrink * 100).toFixed(1)}%` });
+  }
+
+  const eyeDelta =
+    readNumericMetric(portrait, "eye_open_delta", "eye_height_gain") ??
+    readNumericMetric(flat, "eye_open_delta", "eye_height_gain");
+  if (eyeDelta !== undefined) {
+    rows.push({ label: "眼裂高度变化", value: `${(eyeDelta * 100).toFixed(1)}%` });
+  }
+
+  const sceneDeltaL =
+    readNumericMetric(scene, "global_delta_l", "scene_delta_l") ??
+    readNumericMetric(flat, "global_delta_l", "scene_delta_l");
+  if (sceneDeltaL !== undefined) {
+    rows.push({ label: "画面明度 ΔL*", value: `${sceneDeltaL >= 0 ? "+" : ""}${sceneDeltaL}` });
+  }
+
+  const sceneDeltaB =
+    readNumericMetric(scene, "global_delta_b", "scene_delta_b") ??
+    readNumericMetric(flat, "global_delta_b", "scene_delta_b");
+  if (sceneDeltaB !== undefined) {
+    rows.push({ label: "全局色温倾向 Δb*", value: `${sceneDeltaB >= 0 ? "+" : ""}${sceneDeltaB}` });
+  }
+
+  return rows;
+}
+
+export function formatPanelUnmatchedItems(
+  items: PanelParseResponse["unmatched_items"] | null | undefined,
+): string {
+  if (!items?.length) return "";
+  return items
+    .map((u) => {
+      const label = u.source_label ?? u.label ?? "未知参数";
+      const val = u.source_value ?? u.value;
+      return val !== undefined ? `${label}=${val}` : label;
+    })
+    .join("、");
 }
 
 interface PresetMigrationDialogProps {
@@ -163,15 +259,46 @@ export function PresetMigrationDialog({
   const panelInputRef = useRef<HTMLInputElement>(null);
 
   const [toast, setToast] = useState("");
+  const [peekingTrial, setPeekingTrial] = useState<{ name: string } | null>(null);
+  const [beforePreviewUrl, setBeforePreviewUrl] = useState("");
+  const [afterPreviewUrl, setAfterPreviewUrl] = useState("");
+  const backdropPointerDownRef = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const peekingTrialRef = useRef(peekingTrial);
+  peekingTrialRef.current = peekingTrial;
+  const pairSeqRef = useRef(0);
+  const panelSeqRef = useRef(0);
+  const isSaving = haldBusy || lutDecomposeBusy || pairSaving || panelSaving;
+  const isSavingRef = useRef(isSaving);
+  isSavingRef.current = isSaving;
+  const callbacksRef = useRef({ onClose, onCancelTrial });
+  callbacksRef.current = { onClose, onCancelTrial };
+
+  const handleClose = () => {
+    if (isSavingRef.current) return;
+    setPeekingTrial(null);
+    callbacksRef.current.onCancelTrial?.();
+    callbacksRef.current.onClose();
+  };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      pairSeqRef.current += 1;
+      panelSeqRef.current += 1;
+      setPairBusy(false);
+      setPanelBusy(false);
+      setPeekingTrial(null);
+      return;
+    }
     let alive = true;
     listLutAssets()
       .then((assets) => {
         if (!alive) return;
         setLutAssets(assets);
-        setSelectedLutId((prev) => prev || assets[0]?.id || "");
+        setSelectedLutId((prev) =>
+          prev && assets.some((a) => a.id === prev) ? prev : assets[0]?.id || "",
+        );
       })
       .catch(() => {});
     fetchCommercialParamMap()
@@ -180,35 +307,72 @@ export function PresetMigrationDialog({
       })
       .catch(() => {});
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        if (peekingTrialRef.current) {
+          setPeekingTrial(null);
+          return;
+        }
+        if (isSavingRef.current) return;
+        callbacksRef.current.onCancelTrial?.();
+        callbacksRef.current.onClose();
+      }
     };
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       alive = false;
-      window.removeEventListener("keydown", onKeyDown);
+      pairSeqRef.current += 1;
+      panelSeqRef.current += 1;
+      window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open, onClose]);
-
-  const beforePreviewUrl = useMemo(
-    () => (beforeFile ? URL.createObjectURL(beforeFile) : ""),
-    [beforeFile],
-  );
-  const afterPreviewUrl = useMemo(
-    () => (afterFile ? URL.createObjectURL(afterFile) : ""),
-    [afterFile],
-  );
+  }, [open]);
 
   useEffect(() => {
-    return () => {
-      if (beforePreviewUrl) URL.revokeObjectURL(beforePreviewUrl);
-    };
-  }, [beforePreviewUrl]);
+    if (!beforeFile) {
+      setBeforePreviewUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(beforeFile);
+    setBeforePreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [beforeFile]);
 
   useEffect(() => {
-    return () => {
-      if (afterPreviewUrl) URL.revokeObjectURL(afterPreviewUrl);
+    if (!afterFile) {
+      setAfterPreviewUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(afterFile);
+    setAfterPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [afterFile]);
+
+  const pairMetricItems = useMemo(
+    () => extractPairMetricItems(pairResult?.metrics),
+    [pairResult],
+  );
+
+  const { resolvedPortraitDraft, resolvedSceneDraft } = useMemo(() => {
+    if (!pairResult) {
+      return { resolvedPortraitDraft: null, resolvedSceneDraft: null };
+    }
+    const cleaned = pairNamePrefix.trim() || "像素蛋糕反推";
+    const bothPresent = Boolean(pairResult.portrait_draft && pairResult.scene_draft);
+    const applyName = (
+      draft: PresetV2CreatePayload | null,
+      role: "portrait" | "scene",
+    ): PresetV2CreatePayload | null => {
+      if (!draft) return null;
+      const nextName = bothPresent
+        ? `${cleaned.slice(0, 48)} · ${role === "portrait" ? "人物" : "色彩"}`
+        : cleaned.slice(0, 60);
+      return draft.name === nextName ? draft : { ...draft, name: nextName };
     };
-  }, [afterPreviewUrl]);
+    return {
+      resolvedPortraitDraft: applyName(pairResult.portrait_draft, "portrait"),
+      resolvedSceneDraft: applyName(pairResult.scene_draft, "scene"),
+    };
+  }, [pairResult, pairNamePrefix]);
 
   if (!open) return null;
 
@@ -225,7 +389,7 @@ export function PresetMigrationDialog({
       document.body.appendChild(link);
       link.click();
       link.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setToast(
         `已下载标准 Hald CLUT L${haldLevel} 色卡 PNG。请拖入像素蛋糕/达芬奇/PS 套用调色后以无损 PNG 导出再传回。`,
       );
@@ -237,7 +401,8 @@ export function PresetMigrationDialog({
   }
 
   async function handleExtractHald() {
-    if (!haldFile) return;
+    if (!haldFile || isSavingRef.current) return;
+    isSavingRef.current = true;
     setHaldBusy(true);
     setHaldError("");
     setToast("");
@@ -253,21 +418,33 @@ export function PresetMigrationDialog({
       setHaldResult(res);
       if (res.lut_asset_id) {
         notifyLutLibraryChanged();
-        listLutAssets().then(setLutAssets).catch(() => {});
+        listLutAssets()
+          .then((assets) => {
+            if (!openRef.current) return;
+            setLutAssets(assets);
+            setSelectedLutId((prev) =>
+              prev && assets.some((a) => a.id === prev)
+                ? prev
+                : res.lut_asset_id || assets[0]?.id || "",
+            );
+          })
+          .catch(() => {});
       }
       if (res.preset) {
-        onPresetsImported([res.preset], true);
+        onPresetsImported([res.preset], openRef.current);
         setToast(`已克隆并入库场景预设「${res.preset.name}」，已自动叠入场景槽位且滑块均可微调。`);
       }
     } catch (problem) {
       setHaldError(problem instanceof Error ? problem.message : "色卡提取失败，请确认未裁剪且导出为 PNG。");
     } finally {
+      isSavingRef.current = false;
       setHaldBusy(false);
     }
   }
 
   async function handleDecomposeExistingLut() {
-    if (!selectedLutId) return;
+    if (!selectedLutId || isSavingRef.current) return;
+    isSavingRef.current = true;
     setLutDecomposeBusy(true);
     setHaldError("");
     setToast("");
@@ -281,20 +458,31 @@ export function PresetMigrationDialog({
       setLutDecomposeResult(res);
       if (res.residual_lut_asset_id) {
         notifyLutLibraryChanged();
+        listLutAssets()
+          .then((assets) => {
+            if (!openRef.current) return;
+            setLutAssets(assets);
+            setSelectedLutId((prev) =>
+              prev && assets.some((a) => a.id === prev) ? prev : assets[0]?.id || "",
+            );
+          })
+          .catch(() => {});
       }
       if (res.preset) {
-        onPresetsImported([res.preset], true);
+        onPresetsImported([res.preset], openRef.current);
         setToast(`已将 LUT 白盒拆解为可调场景预设「${res.preset.name}」，右侧滑块可直接二次微调。`);
       }
     } catch (problem) {
       setHaldError(problem instanceof Error ? problem.message : "LUT 白盒拆解失败。");
     } finally {
+      isSavingRef.current = false;
       setLutDecomposeBusy(false);
     }
   }
 
   async function handleRunPairInfer() {
-    if (!beforeFile || !afterFile) return;
+    if (!beforeFile || !afterFile || pairBusy || isSavingRef.current) return;
+    const seq = ++pairSeqRef.current;
     setPairBusy(true);
     setPairError("");
     setToast("");
@@ -307,50 +495,66 @@ export function PresetMigrationDialog({
         namePrefix: pairNamePrefix.trim() || "像素蛋糕反推",
         save: false,
       });
+      if (pairSeqRef.current !== seq || !openRef.current) return;
       setPairResult(res);
       setToast("已完成双图样片反推分析，请核对测量参数后试看或入库。");
     } catch (problem) {
+      if (pairSeqRef.current !== seq || !openRef.current) return;
       setPairError(problem instanceof Error ? problem.message : "双图反推失败，请确认上传了两张有效图片。");
     } finally {
-      setPairBusy(false);
+      if (pairSeqRef.current === seq) setPairBusy(false);
     }
   }
 
   function handleTrialPairDraft(draft: PresetV2CreatePayload, key: string) {
-    if (!onTrialPreset) return;
+    if (!onTrialPreset || isSavingRef.current || pairBusy || panelBusy) return;
     const previewPreset = buildPreviewPresetFromDraft(draft, `migration_${key}`);
     onTrialPreset(previewPreset.id, previewPreset);
+    setPeekingTrial({ name: draft.name });
     setToast(`已在当前画布免安装试看「${draft.name}」，退出试看不会污染原有配方。`);
   }
 
   async function handleSavePairDrafts(applyImmediately: boolean) {
-    if (!pairResult) return;
-    const drafts = [pairResult.portrait_draft, pairResult.scene_draft].filter(
+    if (!pairResult || pairBusy || isSavingRef.current) return;
+    const drafts = [resolvedPortraitDraft, resolvedSceneDraft].filter(
       (item): item is PresetV2CreatePayload => Boolean(item),
     );
     if (!drafts.length) return;
+    isSavingRef.current = true;
     setPairSaving(true);
     setPairError("");
+    const created: PresetV2[] = [];
     try {
-      const created: PresetV2[] = [];
       for (const draft of drafts) {
         const saved = await createPresetV2(draft);
         created.push(saved);
       }
+      setPeekingTrial(null);
       onCancelTrial?.();
-      onPresetsImported(created, applyImmediately);
+      onPresetsImported(created, applyImmediately && openRef.current);
       setToast(
         `已入库 ${created.length} 个白盒预设（${created.map((p) => p.name).join(" + ")}）${applyImmediately ? "并立即叠加套用" : ""}。`,
       );
     } catch (problem) {
-      setPairError(problem instanceof Error ? problem.message : "保存反推预设失败。");
+      if (created.length > 0) {
+        onPresetsImported(created, false);
+      }
+      setPairError(
+        problem instanceof Error
+          ? (created.length > 0
+              ? `已入库「${created.map((p) => p.name).join("、")}」，但后续预设保存失败：${problem.message}`
+              : problem.message)
+          : "保存反推预设失败。",
+      );
     } finally {
+      isSavingRef.current = false;
       setPairSaving(false);
     }
   }
 
   async function handleParsePanel() {
-    if (!panelScreenshot && !panelRecipeText.trim()) return;
+    if ((!panelScreenshot && !panelRecipeText.trim()) || panelBusy || isSavingRef.current) return;
+    const seq = ++panelSeqRef.current;
     setPanelBusy(true);
     setPanelError("");
     setToast("");
@@ -363,69 +567,86 @@ export function PresetMigrationDialog({
         presetName: panelPresetName.trim() || "商业软件参数迁移",
         save: false,
       });
+      if (panelSeqRef.current !== seq || !openRef.current) return;
       setPanelResult(res);
       if (res.mapped_rows.length) {
         setToast(`已匹配 ${res.mapped_rows.length} 项真实滑块参数，请核对下方对照表后确认入库。`);
       }
     } catch (problem) {
+      if (panelSeqRef.current !== seq || !openRef.current) return;
       setPanelError(problem instanceof Error ? problem.message : "参数解析失败。");
     } finally {
-      setPanelBusy(false);
+      if (panelSeqRef.current === seq) setPanelBusy(false);
     }
   }
 
   async function handleSavePanelDraft(applyImmediately: boolean) {
-    if (!panelResult?.draft_preset) return;
+    if (!panelResult?.draft_preset || panelBusy || isSavingRef.current) return;
+    isSavingRef.current = true;
     setPanelSaving(true);
     setPanelError("");
     try {
       const created = await createPresetV2(panelResult.draft_preset);
+      setPeekingTrial(null);
       onCancelTrial?.();
-      onPresetsImported([created], applyImmediately);
+      onPresetsImported([created], applyImmediately && openRef.current);
       setToast(`已将「${created.name}」入库${applyImmediately ? "并叠加套用" : ""}，所有滑块均为真实可微调数值。`);
     } catch (problem) {
       setPanelError(problem instanceof Error ? problem.message : "入库参数映射预设失败。");
     } finally {
+      isSavingRef.current = false;
       setPanelSaving(false);
     }
   }
 
-  const pairMetricItems = useMemo(() => {
-    if (!pairResult) return [];
-    const m = pairResult.metrics;
-    const rows: Array<{ label: string; value: string }> = [];
-    if (typeof m.skin_hf_attenuation === "number") {
-      rows.push({ label: "皮肤高频平滑比", value: `${Math.round(m.skin_hf_attenuation * 100)}%` });
-    }
-    if (typeof m.skin_delta_l === "number") {
-      rows.push({ label: "肤色明度 ΔL*", value: `${m.skin_delta_l >= 0 ? "+" : ""}${m.skin_delta_l}` });
-    }
-    if (typeof m.skin_delta_ita_deg === "number") {
-      rows.push({ label: "肤色通透 ΔITA°", value: `${m.skin_delta_ita_deg >= 0 ? "+" : ""}${m.skin_delta_ita_deg}°` });
-    }
-    if (typeof m.jaw_shrink_ratio === "number") {
-      rows.push({ label: "下颌宽度变化", value: `${(m.jaw_shrink_ratio * 100).toFixed(1)}%` });
-    }
-    if (typeof m.eye_height_gain === "number") {
-      rows.push({ label: "眼裂高度变化", value: `${(m.eye_height_gain * 100).toFixed(1)}%` });
-    }
-    if (typeof m.scene_delta_l === "number") {
-      rows.push({ label: "画面明度 ΔL*", value: `${m.scene_delta_l >= 0 ? "+" : ""}${m.scene_delta_l}` });
-    }
-    if (typeof m.scene_delta_b === "number") {
-      rows.push({ label: "全局色温倾向 Δb*", value: `${m.scene_delta_b >= 0 ? "+" : ""}${m.scene_delta_b}` });
-    }
-    return rows;
-  }, [pairResult]);
+  if (peekingTrial) {
+    const peekNode = (
+      <div className="preset-migration-peek-bar" role="region" aria-label="画布试看控制条">
+        <span className="preset-migration-peek-label">
+          <Eye size={14} aria-hidden="true" />
+          <span>画布试看中：{peekingTrial.name}</span>
+        </span>
+        <div className="preset-migration-peek-actions">
+          <button
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={() => setPeekingTrial(null)}
+          >
+            返回迁移向导
+          </button>
+          <button
+            type="button"
+            className="btn btn-glass btn-xs"
+            onClick={() => {
+              callbacksRef.current.onCancelTrial?.();
+              setPeekingTrial(null);
+            }}
+          >
+            退出试看
+          </button>
+        </div>
+      </div>
+    );
+    return typeof document !== "undefined" ? createPortal(peekNode, document.body) : peekNode;
+  }
 
-  return (
+  const modalNode = (
     <div
       className="modal-backdrop preset-migration-backdrop"
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = event.target === event.currentTarget;
+      }}
+      onPointerUp={(event) => {
+        if (backdropPointerDownRef.current && event.target === event.currentTarget) {
+          handleClose();
+        }
+        backdropPointerDownRef.current = false;
+      }}
+      onPointerCancel={() => {
+        backdropPointerDownRef.current = false;
       }}
     >
       <div className="modal-card preset-migration-dialog">
@@ -443,7 +664,8 @@ export function PresetMigrationDialog({
             type="button"
             className="preset-slot-icon-btn"
             aria-label="关闭迁移向导"
-            onClick={onClose}
+            disabled={isSaving}
+            onClick={handleClose}
           >
             <X size={15} />
           </button>
@@ -545,6 +767,7 @@ export function PresetMigrationDialog({
                       aria-label="色卡克隆预设名称"
                       value={haldName}
                       maxLength={60}
+                      disabled={isSaving}
                       onChange={(event) => setHaldName(event.target.value)}
                       placeholder="例如：像素蛋糕清透日系暖调"
                     />
@@ -557,7 +780,9 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp,image/tiff"
                       hidden
                       onChange={(event) => {
+                        if (isSavingRef.current) return;
                         const file = event.target.files?.[0] || null;
+                        event.currentTarget.value = "";
                         setHaldFile(file);
                         setHaldResult(null);
                         setHaldError("");
@@ -566,6 +791,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
+                      disabled={isSaving}
                       onClick={() => haldInputRef.current?.click()}
                     >
                       <Upload size={12} aria-hidden="true" />
@@ -578,6 +804,7 @@ export function PresetMigrationDialog({
                       <input
                         type="checkbox"
                         checked={decomposeWhitebox}
+                        disabled={isSaving}
                         onChange={(event) => setDecomposeWhitebox(event.target.checked)}
                       />
                       <span>白盒拆解为可调滑块（影调 + 白平衡 + 曲线 + 三向色轮 + 8色 HSL）</span>
@@ -587,6 +814,7 @@ export function PresetMigrationDialog({
                         <input
                           type="checkbox"
                           checked={keepResidualLut}
+                          disabled={isSaving}
                           onChange={(event) => setKeepResidualLut(event.target.checked)}
                         />
                         <span>保留轻量残差 LUT（锁死 ΔE2000 &lt; 1.0 级电影胶片还原度）</span>
@@ -598,7 +826,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      disabled={!haldFile || haldBusy}
+                      disabled={!haldFile || isSaving}
                       onClick={() => void handleExtractHald()}
                     >
                       <Sparkles size={12} aria-hidden="true" />
@@ -648,7 +876,12 @@ export function PresetMigrationDialog({
                         <select
                           aria-label="选择要拆解的 3D LUT 资产"
                           value={selectedLutId}
-                          onChange={(event) => setSelectedLutId(event.target.value)}
+                          disabled={isSaving}
+                          onChange={(event) => {
+                            setSelectedLutId(event.target.value);
+                            setLutDecomposeResult(null);
+                            setHaldError("");
+                          }}
                         >
                           {lutAssets.map((asset) => (
                             <option key={asset.id} value={asset.id}>
@@ -660,13 +893,14 @@ export function PresetMigrationDialog({
                           aria-label="拆解后场景预设名称"
                           value={lutDecomposeName}
                           maxLength={60}
+                          disabled={isSaving}
                           onChange={(event) => setLutDecomposeName(event.target.value)}
                           placeholder="预设名称（留空自动命名）"
                         />
                         <button
                           type="button"
                           className="btn btn-secondary btn-xs"
-                          disabled={!selectedLutId || lutDecomposeBusy}
+                          disabled={!selectedLutId || isSaving}
                           onClick={() => void handleDecomposeExistingLut()}
                         >
                           {lutDecomposeBusy ? "拆解中…" : "拆解为白盒预设"}
@@ -718,7 +952,11 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp"
                       hidden
                       onChange={(event) => {
-                        setBeforeFile(event.target.files?.[0] || null);
+                        if (pairBusy || isSavingRef.current) return;
+                        const file = event.target.files?.[0] || null;
+                        event.currentTarget.value = "";
+                        pairSeqRef.current += 1;
+                        setBeforeFile(file);
                         setPairResult(null);
                         setPairError("");
                       }}
@@ -726,6 +964,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="migration-pair-drop"
+                      disabled={pairBusy || isSaving}
                       onClick={() => beforeInputRef.current?.click()}
                     >
                       {beforePreviewUrl ? (
@@ -744,7 +983,11 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp"
                       hidden
                       onChange={(event) => {
-                        setAfterFile(event.target.files?.[0] || null);
+                        if (pairBusy || isSavingRef.current) return;
+                        const file = event.target.files?.[0] || null;
+                        event.currentTarget.value = "";
+                        pairSeqRef.current += 1;
+                        setAfterFile(file);
                         setPairResult(null);
                         setPairError("");
                       }}
@@ -752,6 +995,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="migration-pair-drop"
+                      disabled={pairBusy || isSaving}
                       onClick={() => afterInputRef.current?.click()}
                     >
                       {afterPreviewUrl ? (
@@ -772,6 +1016,7 @@ export function PresetMigrationDialog({
                         aria-label="双图反推预设名称前缀"
                         value={pairNamePrefix}
                         maxLength={40}
+                        disabled={pairBusy || isSaving}
                         onChange={(event) => setPairNamePrefix(event.target.value)}
                       />
                     </label>
@@ -780,7 +1025,12 @@ export function PresetMigrationDialog({
                       <select
                         aria-label="双图反推目标模式"
                         value={pairMode}
-                        onChange={(event) => setPairMode(event.target.value as PairInferMode)}
+                        disabled={pairBusy || isSaving}
+                        onChange={(event) => {
+                          pairSeqRef.current += 1;
+                          setPairMode(event.target.value as PairInferMode);
+                          setPairResult(null);
+                        }}
                       >
                         <option value="both">人物预设 + 场景色彩（双反推）</option>
                         <option value="portrait">仅反推人物预设（磨皮/美白/美型）</option>
@@ -793,7 +1043,12 @@ export function PresetMigrationDialog({
                     <input
                       type="checkbox"
                       checked={pairChildSafe}
-                      onChange={(event) => setPairChildSafe(event.target.checked)}
+                      disabled={pairBusy || isSaving}
+                      onChange={(event) => {
+                        pairSeqRef.current += 1;
+                        setPairChildSafe(event.target.checked);
+                        setPairResult(null);
+                      }}
                     />
                     <ShieldCheck size={13} aria-hidden="true" />
                     <span>启用护童锁（严格禁用瘦脸/大眼/液化，并限制磨皮与美白上限）</span>
@@ -803,7 +1058,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      disabled={!beforeFile || !afterFile || pairBusy}
+                      disabled={!beforeFile || !afterFile || pairBusy || isSaving}
                       onClick={() => void handleRunPairInfer()}
                     >
                       <ArrowRightLeft size={12} aria-hidden="true" />
@@ -835,17 +1090,17 @@ export function PresetMigrationDialog({
                   )}
 
                   <div className="migration-draft-cards">
-                    {pairResult.portrait_draft && (
+                    {resolvedPortraitDraft && (
                       <div className="migration-draft-card">
                         <div>
-                          <strong>人物预设：{pairResult.portrait_draft.name}</strong>
+                          <strong>人物预设：{resolvedPortraitDraft.name}</strong>
                           <div className="deep-link-scopes-chips">
-                            {pairResult.portrait_draft.scopes.map((scope) => (
+                            {resolvedPortraitDraft.scopes.map((scope) => (
                               <span key={scope} className="deep-link-scope-chip">
                                 {SCOPE_LABELS.get(scope) || scope}
                               </span>
                             ))}
-                            {pairResult.portrait_draft.child_safe && (
+                            {resolvedPortraitDraft.child_safe && (
                               <span className="deep-link-scope-chip is-safe">护童锁</span>
                             )}
                           </div>
@@ -854,19 +1109,20 @@ export function PresetMigrationDialog({
                           <button
                             type="button"
                             className="btn btn-glass btn-xs"
-                            onClick={() => handleTrialPairDraft(pairResult.portrait_draft!, "portrait")}
+                            disabled={pairBusy || isSaving}
+                            onClick={() => handleTrialPairDraft(resolvedPortraitDraft, "portrait")}
                           >
                             <Eye size={11} aria-hidden="true" /> 画布试看
                           </button>
                         )}
                       </div>
                     )}
-                    {pairResult.scene_draft && (
+                    {resolvedSceneDraft && (
                       <div className="migration-draft-card">
                         <div>
-                          <strong>场景色彩：{pairResult.scene_draft.name}</strong>
+                          <strong>场景色彩：{resolvedSceneDraft.name}</strong>
                           <div className="deep-link-scopes-chips">
-                            {pairResult.scene_draft.scopes.map((scope) => (
+                            {resolvedSceneDraft.scopes.map((scope) => (
                               <span key={scope} className="deep-link-scope-chip">
                                 {SCOPE_LABELS.get(scope) || scope}
                               </span>
@@ -877,7 +1133,8 @@ export function PresetMigrationDialog({
                           <button
                             type="button"
                             className="btn btn-glass btn-xs"
-                            onClick={() => handleTrialPairDraft(pairResult.scene_draft!, "scene")}
+                            disabled={pairBusy || isSaving}
+                            onClick={() => handleTrialPairDraft(resolvedSceneDraft, "scene")}
                           >
                             <Eye size={11} aria-hidden="true" /> 画布试看
                           </button>
@@ -896,7 +1153,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      disabled={pairSaving}
+                      disabled={pairBusy || isSaving}
                       onClick={() => void handleSavePairDrafts(true)}
                     >
                       <Check size={12} aria-hidden="true" />
@@ -905,7 +1162,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
-                      disabled={pairSaving}
+                      disabled={pairBusy || isSaving}
                       onClick={() => void handleSavePairDrafts(false)}
                     >
                       仅保存到预设库
@@ -943,7 +1200,12 @@ export function PresetMigrationDialog({
                       <select
                         aria-label="源软件参数体系"
                         value={panelSoftware}
-                        onChange={(event) => setPanelSoftware(event.target.value as CommercialSoftwareProfile)}
+                        disabled={panelBusy || isSaving}
+                        onChange={(event) => {
+                          panelSeqRef.current += 1;
+                          setPanelSoftware(event.target.value as CommercialSoftwareProfile);
+                          setPanelResult(null);
+                        }}
                       >
                         <option value="pixcake">像素蛋糕 (PixCake)</option>
                         <option value="meitu">美图云修</option>
@@ -957,7 +1219,12 @@ export function PresetMigrationDialog({
                         aria-label="参数映射预设名称"
                         value={panelPresetName}
                         maxLength={60}
-                        onChange={(event) => setPanelPresetName(event.target.value)}
+                        disabled={panelBusy || isSaving}
+                        onChange={(event) => {
+                          panelSeqRef.current += 1;
+                          setPanelPresetName(event.target.value);
+                          setPanelResult(null);
+                        }}
                       />
                     </label>
                   </div>
@@ -967,9 +1234,12 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="link-btn"
+                      disabled={panelBusy || isSaving}
                       onClick={() => {
+                        panelSeqRef.current += 1;
                         setPanelRecipeText(PIXCAKE_PORTRAIT_TEMPLATE);
                         setPanelPresetName("像素蛋糕商业底妆");
+                        setPanelResult(null);
                       }}
                     >
                       填入像素蛋糕人像底妆配方
@@ -977,9 +1247,12 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="link-btn"
+                      disabled={panelBusy || isSaving}
                       onClick={() => {
+                        panelSeqRef.current += 1;
                         setPanelRecipeText(PIXCAKE_SCENE_TEMPLATE);
                         setPanelPresetName("像素蛋糕日系通透色彩");
+                        setPanelResult(null);
                       }}
                     >
                       填入清透日系调色配方
@@ -992,7 +1265,12 @@ export function PresetMigrationDialog({
                       aria-label="商业软件参数配方文本"
                       rows={5}
                       value={panelRecipeText}
-                      onChange={(event) => setPanelRecipeText(event.target.value)}
+                      disabled={panelBusy || isSaving}
+                      onChange={(event) => {
+                        panelSeqRef.current += 1;
+                        setPanelRecipeText(event.target.value);
+                        setPanelResult(null);
+                      }}
                       placeholder={"中性灰磨皮 55\n肤色美白 50\n祛黑眼圈 45\n瘦脸 25"}
                     />
                   </label>
@@ -1004,13 +1282,19 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp"
                       hidden
                       onChange={(event) => {
-                        setPanelScreenshot(event.target.files?.[0] || null);
+                        if (panelBusy || isSavingRef.current) return;
+                        const file = event.target.files?.[0] || null;
+                        event.currentTarget.value = "";
+                        panelSeqRef.current += 1;
+                        setPanelScreenshot(file);
+                        setPanelResult(null);
                         setPanelError("");
                       }}
                     />
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
+                      disabled={panelBusy || isSaving}
                       onClick={() => panelInputRef.current?.click()}
                     >
                       <Upload size={12} aria-hidden="true" />
@@ -1020,7 +1304,13 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="link-btn"
-                        onClick={() => setPanelScreenshot(null)}
+                        disabled={panelBusy || isSaving}
+                        onClick={() => {
+                          if (panelInputRef.current) panelInputRef.current.value = "";
+                          panelSeqRef.current += 1;
+                          setPanelScreenshot(null);
+                          setPanelResult(null);
+                        }}
                       >
                         清除截图
                       </button>
@@ -1031,7 +1321,12 @@ export function PresetMigrationDialog({
                     <input
                       type="checkbox"
                       checked={panelChildSafe}
-                      onChange={(event) => setPanelChildSafe(event.target.checked)}
+                      disabled={panelBusy || isSaving}
+                      onChange={(event) => {
+                        panelSeqRef.current += 1;
+                        setPanelChildSafe(event.target.checked);
+                        setPanelResult(null);
+                      }}
                     />
                     <ShieldCheck size={13} aria-hidden="true" />
                     <span>启用护童锁（自动过滤瘦脸/美型并钳制磨皮与美白上限）</span>
@@ -1041,7 +1336,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      disabled={(!panelScreenshot && !panelRecipeText.trim()) || panelBusy}
+                      disabled={(!panelScreenshot && !panelRecipeText.trim()) || panelBusy || isSaving}
                       onClick={() => void handleParsePanel()}
                     >
                       <FileSliders size={12} aria-hidden="true" />
@@ -1099,7 +1394,7 @@ export function PresetMigrationDialog({
                   {panelResult.unmatched_items.length > 0 && (
                     <div className="migration-muted">
                       未匹配项（已跳过）：
-                      {panelResult.unmatched_items.map((u) => `${u.label}=${u.value}`).join("、")}
+                      {formatPanelUnmatchedItems(panelResult.unmatched_items)}
                     </div>
                   )}
 
@@ -1115,6 +1410,7 @@ export function PresetMigrationDialog({
                         <button
                           type="button"
                           className="btn btn-glass btn-xs"
+                          disabled={panelBusy || isSaving}
                           onClick={() => handleTrialPairDraft(panelResult.draft_preset!, "panel")}
                         >
                           <Eye size={12} aria-hidden="true" /> 画布试看
@@ -1123,7 +1419,7 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="btn btn-primary btn-xs"
-                        disabled={panelSaving}
+                        disabled={panelBusy || isSaving}
                         onClick={() => void handleSavePanelDraft(true)}
                       >
                         <Check size={12} aria-hidden="true" />
@@ -1132,7 +1428,7 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="btn btn-glass btn-xs"
-                        disabled={panelSaving}
+                        disabled={panelBusy || isSaving}
                         onClick={() => void handleSavePanelDraft(false)}
                       >
                         仅保存到预设库
@@ -1177,4 +1473,6 @@ export function PresetMigrationDialog({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modalNode, document.body) : modalNode;
 }

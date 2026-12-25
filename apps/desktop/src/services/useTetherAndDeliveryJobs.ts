@@ -21,11 +21,13 @@ import {
   chunkDeliveryItems,
   findDuplicateOutputStem,
   resolveChunkedDeliverySessionContext,
+  sanitizeFilenameTemplate,
 } from "./delivery";
 import type { ImportScope } from "./delivery";
 import { hasManualEdits } from "./manualRepair";
 import { recipeForNewPhoto } from "./workflowPipeline";
 import { fromPreset, localizePresetName } from "./recipes";
+import { projectPathKey } from "./projectSnapshots";
 import type { ImageEditHistory } from "./workspace";
 import type {
   BatchJobStatus,
@@ -43,9 +45,25 @@ function cleanFolderPath(path: string): string {
   return path.trim().replace(/^"(.*)"$/, "$1");
 }
 
+function isTetherSessionOwnedByProject(
+  session: TetherSession,
+  projectDirs: readonly string[] | null | undefined,
+  localIds: ReadonlySet<string>,
+): boolean {
+  if (!projectDirs) return true;
+  if (localIds.has(session.session_id)) return true;
+  const sessionKey = projectPathKey(session.session_dir);
+  if (!sessionKey) return false;
+  return projectDirs.some((dir) => {
+    const dirKey = projectPathKey(dir);
+    return Boolean(dirKey && (sessionKey === dirKey || sessionKey.startsWith(`${dirKey}/`)));
+  });
+}
+
 export interface UseTetherAndDeliveryJobsParams {
   inputDir: string;
   outputDir: string;
+  activeProjectDirs?: readonly string[] | null;
   importScope: ImportScope;
   recursive: boolean;
   images: FolderInspection["images"] | undefined;
@@ -81,6 +99,7 @@ export interface TetherLiveConfig {
 export function useTetherAndDeliveryJobs({
   inputDir,
   outputDir,
+  activeProjectDirs = null,
   importScope,
   recursive,
   images,
@@ -128,6 +147,34 @@ export function useTetherAndDeliveryJobs({
   recipeRef.current = recipe;
   const presetsRef = useRef(presets);
   presetsRef.current = presets;
+  const callbacksRef = useRef({
+    onResetAiCullForSwitch,
+    setImportScope,
+    setImportedPaths,
+    setInputDir,
+    setRecursive,
+    setInspection,
+    setPreviewPath,
+    discardPreview,
+    replaceHistories,
+    onAutoAdvanceCapture,
+    onCapturePrefetchWarmed,
+    setEditorFeedback,
+  });
+  callbacksRef.current = {
+    onResetAiCullForSwitch,
+    setImportScope,
+    setImportedPaths,
+    setInputDir,
+    setRecursive,
+    setInspection,
+    setPreviewPath,
+    discardPreview,
+    replaceHistories,
+    onAutoAdvanceCapture,
+    onCapturePrefetchWarmed,
+    setEditorFeedback,
+  };
 
   const sanitizeLiveRecipe = useCallback((source: WorkbenchRecipe): WorkbenchRecipe => {
     return structuredClone(recipeForNewPhoto(source));
@@ -175,18 +222,38 @@ export function useTetherAndDeliveryJobs({
     };
   }, [resolveLiveGradeRecipe]);
 
-  useEffect(() => () => {
-    Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
+  const unmountedRef = useRef(false);
+  const verifySeqRef = useRef(0);
+  const activeJobIdRef = useRef(activeJobId);
+  activeJobIdRef.current = activeJobId;
+
+  useEffect(() => {
+    verifySeqRef.current += 1;
+  }, [activeJobId]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      verifySeqRef.current += 1;
+      Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
+      jobSocketsRef.current = {};
+    };
   }, []);
 
-  useEffect(() => () => tetherSocketRef.current?.close(), []);
-
-  const hydrateLoadedJobs = useCallback((loadedJobs: BatchJobStatus[]) => {
-    setJobs(loadedJobs);
-    if (loadedJobs.length > 0) setActiveJobId((current) => current ?? loadedJobs[0].job_id);
+  useEffect(() => () => {
+    const ws = tetherSocketRef.current;
+    tetherSocketRef.current = null;
+    if (ws) {
+      ws.onclose = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.close();
+    }
   }, []);
 
   const upsertJob = useCallback((updated: BatchJobStatus) => {
+    if (unmountedRef.current) return;
     setJobs((prev) => {
       const idx = prev.findIndex((j) => j.job_id === updated.job_id);
       if (idx === -1) return [updated, ...prev];
@@ -196,157 +263,217 @@ export function useTetherAndDeliveryJobs({
     });
   }, []);
 
+  const trackSubmittedJob = useCallback((job: BatchJobStatus, setActive = true) => {
+    if (unmountedRef.current) return;
+    upsertJob(job);
+    if (setActive) setActiveJobId(job.job_id);
+    const prev = jobSocketsRef.current[job.job_id];
+    const ws = connectJobWebSocket(
+      job.job_id,
+      (snapshot) => upsertJob(snapshot),
+      () => {
+        if (jobSocketsRef.current[job.job_id] === ws) {
+          delete jobSocketsRef.current[job.job_id];
+        }
+      },
+    );
+    jobSocketsRef.current[job.job_id] = ws;
+    prev?.close();
+  }, [upsertJob]);
+
+  const hydrateLoadedJobs = useCallback((loadedJobs: BatchJobStatus[]) => {
+    if (unmountedRef.current) return;
+    setJobs(loadedJobs);
+    if (loadedJobs.length > 0) setActiveJobId((current) => current ?? loadedJobs[0].job_id);
+    for (const job of loadedJobs) {
+      if ((job.status === "queued" || job.status === "running") && !jobSocketsRef.current[job.job_id]) {
+        trackSubmittedJob(job, false);
+      }
+    }
+  }, [trackSubmittedJob]);
+
   const handleTetherCapture = useCallback(async (capture: TetherCapture, sessionSnapshot: TetherSession) => {
+    if (unmountedRef.current) return;
     const directory = sessionSnapshot.session_dir;
     const requestId = ++inspectionVersionRef.current;
     cullAbortRef.current?.abort();
     setLastTetherCapture(capture);
+
+    const initialCb = callbacksRef.current;
+    const liveConfig = tetherLiveConfigRef.current;
+    const autoGradeEnabled = liveConfig.autoGrade || Boolean(capture.auto_graded);
+    const autoAdvanceEnabled = liveConfig.autoAdvance;
+
+    // Persist per-capture recipe and prefetch warm state immediately so burst frames are never lost
+    // if a subsequent capture supersedes the folder inspection request.
+    if (autoGradeEnabled && initialCb.replaceHistories) {
+      const seeded = resolveLiveGradeRecipe(liveConfig);
+      const presetLabel = localizePresetName(
+        capture.grade_preset ?? seeded.preset,
+        capture.grade_preset ?? seeded.preset,
+      );
+      const now = new Date().toISOString();
+      initialCb.replaceHistories((current) => ({
+        ...current,
+        [capture.imported_path]: {
+          entries: [{
+            id: `tether-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            label: `联机即拍即修 · ${presetLabel}`,
+            created_at: now,
+            recipe: structuredClone(seeded),
+            virtual_copy_id: "master",
+          }],
+          index: 0,
+          initial_edited: true,
+          updated_at: now,
+        },
+      }));
+    }
+    if (capture.preview_warmed) {
+      initialCb.onCapturePrefetchWarmed?.(capture.imported_path);
+    }
+
     try {
       const result = await inspectFolder(directory);
-      if (requestId !== inspectionVersionRef.current) return;
+      if (unmountedRef.current || requestId !== inspectionVersionRef.current) return;
+      const cb = callbacksRef.current;
       const switchedFolder = activeInspectionFolderRef.current !== result.folder;
-      setImportScope("folder");
-      setImportedPaths([]);
+      cb.setImportScope("folder");
+      cb.setImportedPaths([]);
       restoredSnapshotScopeRef.current = false;
-      setInputDir(result.folder);
-      setRecursive(false);
+      cb.setInputDir(result.folder);
+      cb.setRecursive(false);
       if (switchedFolder) {
-        onResetAiCullForSwitch();
+        cb.onResetAiCullForSwitch();
       }
-      setInspection(result);
-
-      const liveConfig = tetherLiveConfigRef.current;
-      const autoGradeEnabled = liveConfig.autoGrade || Boolean(capture.auto_graded);
-      const autoAdvanceEnabled = liveConfig.autoAdvance;
-
-      if (autoGradeEnabled && replaceHistories) {
-        const seeded = resolveLiveGradeRecipe(liveConfig);
-        const presetLabel = localizePresetName(
-          capture.grade_preset ?? seeded.preset,
-          capture.grade_preset ?? seeded.preset,
-        );
-        const now = new Date().toISOString();
-        replaceHistories((current) => ({
-          ...current,
-          [capture.imported_path]: {
-            entries: [{
-              id: `tether-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-              label: `联机即拍即修 · ${presetLabel}`,
-              created_at: now,
-              recipe: structuredClone(seeded),
-            }],
-            index: 0,
-            initial_edited: true,
-            updated_at: now,
-          },
-        }));
-      }
-      if (capture.preview_warmed) {
-        onCapturePrefetchWarmed?.(capture.imported_path);
-      }
+      cb.setInspection(result);
 
       if (autoAdvanceEnabled) {
-        if (onAutoAdvanceCapture) {
-          onAutoAdvanceCapture(capture.imported_path);
+        if (cb.onAutoAdvanceCapture) {
+          cb.onAutoAdvanceCapture(capture.imported_path);
         } else {
-          setPreviewPath(capture.imported_path);
-          discardPreview();
+          cb.setPreviewPath(capture.imported_path);
+          cb.discardPreview();
         }
-        setEditorFeedback(
+        cb.setEditorFeedback(
           autoGradeEnabled
             ? `联机新片已入库并自动精修上屏：${capture.filename}（相机原片只读保护）。`
             : `联机新片已校验入库并自动上屏：${capture.filename}（相机原片未修改）。`,
         );
       } else {
-        setEditorFeedback(
+        cb.setEditorFeedback(
           autoGradeEnabled
             ? `联机新片已静默入库并套用精修配方：${capture.filename}（未打断当前画布）。`
             : `联机新片已静默入库：${capture.filename}（自动上屏已关闭，未打断当前精修）。`,
         );
       }
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Unable to load the imported capture");
+      if (unmountedRef.current) return;
+      callbacksRef.current.setEditorFeedback(
+        err instanceof Error ? err.message : "Unable to load the imported capture",
+      );
     }
   }, [
     activeInspectionFolderRef,
     cullAbortRef,
-    discardPreview,
     inspectionVersionRef,
-    onAutoAdvanceCapture,
-    onCapturePrefetchWarmed,
-    onResetAiCullForSwitch,
-    replaceHistories,
     resolveLiveGradeRecipe,
     restoredSnapshotScopeRef,
-    setEditorFeedback,
-    setImportScope,
-    setImportedPaths,
-    setInputDir,
-    setInspection,
-    setPreviewPath,
-    setRecursive,
   ]);
 
   const attachTether = useCallback((session: TetherSession) => {
+    if (unmountedRef.current) return;
     setTetherSession(session);
-    tetherSocketRef.current?.close();
+    const hydratedConfig: TetherLiveConfig = {
+      autoGrade: session.auto_grade ?? tetherLiveConfigRef.current.autoGrade,
+      autoAdvance: session.auto_advance ?? tetherLiveConfigRef.current.autoAdvance,
+      gradeSource:
+        !lockedTetherRecipeRef.current && session.live_preset
+          ? session.live_preset
+          : tetherLiveConfigRef.current.gradeSource,
+    };
+    setTetherLiveConfig(hydratedConfig);
+    tetherLiveConfigRef.current = hydratedConfig;
+    const prevWs = tetherSocketRef.current;
+    tetherSocketRef.current = null;
+    if (prevWs) {
+      prevWs.onclose = null;
+      prevWs.onmessage = null;
+      prevWs.onerror = null;
+      prevWs.close();
+    }
     if (session.captured_count > 0) {
       const requestId = ++inspectionVersionRef.current;
       cullAbortRef.current?.abort();
       void inspectFolder(session.session_dir).then((result) => {
-        if (requestId === inspectionVersionRef.current) {
+        if (!unmountedRef.current && requestId === inspectionVersionRef.current) {
+          const cb = callbacksRef.current;
           const switchedFolder = activeInspectionFolderRef.current !== result.folder;
-          setImportScope("folder");
-          setImportedPaths([]);
+          cb.setImportScope("folder");
+          cb.setImportedPaths([]);
           restoredSnapshotScopeRef.current = false;
-          setInputDir(result.folder);
-          setRecursive(false);
+          cb.setInputDir(result.folder);
+          cb.setRecursive(false);
           if (switchedFolder) {
-            onResetAiCullForSwitch();
+            cb.onResetAiCullForSwitch();
           }
-          setInspection(result);
+          cb.setInspection(result);
         }
       }).catch(() => {
         // A capture directory may have been moved; the session state remains visible.
       });
     }
-    tetherSocketRef.current = connectTetherWebSocket(session.session_id, (update) => {
+    const ws = connectTetherWebSocket(session.session_id, (update) => {
+      if (unmountedRef.current || tetherSocketRef.current !== ws) return;
       setTetherSession(update.session);
       if (update.capture && !seenTetherCapturesRef.current.has(update.capture.capture_id)) {
         seenTetherCapturesRef.current.add(update.capture.capture_id);
         void handleTetherCapture(update.capture, update.session);
       } else if (update.event_type === "error") {
-        setEditorFeedback(update.message);
+        callbacksRef.current.setEditorFeedback(update.message);
       }
     }, () => {
+      if (unmountedRef.current || tetherSocketRef.current !== ws) return;
+      tetherSocketRef.current = null;
       setTetherSession((current) => current?.status === "watching" ? {
         ...current,
         status: "error",
         last_error: "Connection closed. Reconnect to confirm the capture session state.",
       } : current);
     });
+    tetherSocketRef.current = ws;
   }, [
     activeInspectionFolderRef,
     cullAbortRef,
     handleTetherCapture,
     inspectionVersionRef,
-    onResetAiCullForSwitch,
     restoredSnapshotScopeRef,
-    setEditorFeedback,
-    setImportScope,
-    setImportedPaths,
-    setInputDir,
-    setInspection,
-    setRecursive,
   ]);
 
+  const activeProjectDirsRef = useRef(activeProjectDirs);
+  activeProjectDirsRef.current = activeProjectDirs;
+  const localSessionIdsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
+    let cancelled = false;
     void listTetherSessions().then((sessions) => {
+      if (cancelled) return;
       const watching = sessions.find((session) => session.status === "watching");
-      if (watching) attachTether(watching);
+      if (!watching) return;
+      if (isTetherSessionOwnedByProject(watching, activeProjectDirsRef.current, localSessionIdsRef.current)) {
+        attachTether(watching);
+      } else {
+        setTetherSession(watching);
+        callbacksRef.current.setEditorFeedback(
+          "检测到其他项目的联机拍摄仍在后台运行，已自动隔离以保护当前项目目录；如需在当前项目开启，请先停止旧会话。",
+        );
+      }
     }).catch(() => {
       // The ordinary offline backend state is already shown in the agent drawer.
     });
+    return () => {
+      cancelled = true;
+    };
   }, [attachTether]);
 
   const handleStartTether = async (
@@ -364,18 +491,28 @@ export function useTetherAndDeliveryJobs({
     try {
       if (tetherSession?.status === "error") {
         const sessions = await listTetherSessions();
-        const existing = sessions.find((session) => session.session_id === tetherSession.session_id);
+        const existing = sessions.find(
+          (session) => session.session_id === tetherSession.session_id && session.status === "watching",
+        );
         if (existing) {
+          localSessionIdsRef.current.add(existing.session_id);
           attachTether(existing);
           return;
         }
       }
+      const cleanWatchDir = cleanFolderPath(watchDir);
+      const cleanSessionDir = cleanFolderPath(sessionDir);
+      if (!cleanWatchDir || !cleanSessionDir) {
+        setEditorFeedback("请先填写有效的相机监视文件夹与拍摄导入文件夹。");
+        return;
+      }
       const session = await startTetherSession(
-        watchDir,
-        sessionDir,
+        cleanWatchDir,
+        cleanSessionDir,
         recursiveWatch,
         toTetherStartOptions(nextConfig),
       );
+      localSessionIdsRef.current.add(session.session_id);
       attachTether(session);
     } catch (err) {
       setEditorFeedback(err instanceof Error ? err.message : "Unable to start tethered capture");
@@ -395,6 +532,10 @@ export function useTetherAndDeliveryJobs({
       lockedTetherRecipeRef.current = sanitizeLiveRecipe(recipeRef.current);
     }
     if (tetherSession?.status === "watching") {
+      if (!isTetherSessionOwnedByProject(tetherSession, activeProjectDirsRef.current, localSessionIdsRef.current)) {
+        setEditorFeedback("当前联机监听属于其他项目，已仅更新本地预设配置，未修改外部联机会话。");
+        return;
+      }
       try {
         const updated = await updateTetherSessionSettings(
           tetherSession.session_id,
@@ -420,20 +561,6 @@ export function useTetherAndDeliveryJobs({
     } finally {
       setTetherStarting(false);
     }
-  };
-
-  const trackSubmittedJob = (job: BatchJobStatus, setActive = true) => {
-    upsertJob(job);
-    if (setActive) setActiveJobId(job.job_id);
-    const ws = connectJobWebSocket(
-      job.job_id,
-      (snapshot) => upsertJob(snapshot),
-      () => {
-        delete jobSocketsRef.current[job.job_id];
-      },
-    );
-    jobSocketsRef.current[job.job_id]?.close();
-    jobSocketsRef.current[job.job_id] = ws;
   };
 
   const handleRunBatch = async () => {
@@ -480,6 +607,9 @@ export function useTetherAndDeliveryJobs({
       export_quality, webp_lossless, export_max_edge, create_psd, create_proof, watermark,
       filename_template, art_frame, export_before_after, before_after_layout,
     } = recipe;
+    const safeFilenameTemplate = filename_template
+      ? sanitizeFilenameTemplate(filename_template)
+      : filename_template;
     let submitted = 0;
     try {
       const preparedItems = items.map((item, index) => ({
@@ -488,11 +618,11 @@ export function useTetherAndDeliveryJobs({
         recipe: {
           ...item.recipe, export_format, export_bit_depth, export_color_space, preserve_exif,
           tiff_compression, export_quality, webp_lossless, export_max_edge, create_psd,
-          create_proof, watermark, filename_template, art_frame, export_before_after,
-          before_after_layout,
+          create_proof, watermark, filename_template: safeFilenameTemplate, art_frame,
+          export_before_after, before_after_layout,
         },
       }));
-      const duplicateStem = filename_template?.enabled ? null : findDuplicateOutputStem(preparedItems);
+      const duplicateStem = safeFilenameTemplate?.enabled ? null : findDuplicateOutputStem(preparedItems);
       if (duplicateStem) {
         setEditorFeedback(
           `检测到重复的输出文件名 "${duplicateStem}"（不同目录或格式重名会导致导出互相覆盖），请移除重名项后再导出。`,
@@ -532,10 +662,14 @@ export function useTetherAndDeliveryJobs({
   const handleVerifyDelivery = async () => {
     const job = jobs.find((candidate) => candidate.job_id === activeJobId);
     if (!job?.delivery_manifest_path) return;
+    const jobId = job.job_id;
+    const seq = ++verifySeqRef.current;
     try {
-      const report = await verifyDelivery(job.job_id);
+      const report = await verifyDelivery(jobId);
+      if (unmountedRef.current || seq !== verifySeqRef.current || activeJobIdRef.current !== jobId) return;
       setDeliveryVerification(report);
     } catch (err) {
+      if (unmountedRef.current || seq !== verifySeqRef.current || activeJobIdRef.current !== jobId) return;
       setDeliveryVerification(null);
       setEditorFeedback(err instanceof Error ? err.message : "Delivery verification failed");
     }

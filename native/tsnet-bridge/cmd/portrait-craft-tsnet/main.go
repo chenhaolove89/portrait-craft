@@ -18,7 +18,7 @@ import (
 	"github.com/chenhaolove89/portrait-craft/native/tsnet-bridge/internal/policy"
 )
 
-const sidecarVersion = "0.4.0"
+const sidecarVersion = "0.4.1"
 
 type readyHandshake struct {
 	ControlURL string `json:"controlUrl"`
@@ -71,8 +71,9 @@ func main() {
 	shutdownCh := make(chan struct{}, 1)
 	baseHandler := node.ControlHandler()
 	wrappedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		baseHandler.ServeHTTP(w, r)
-		if r.URL.Path == "/control/shutdown" && r.Method == http.MethodPost {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		baseHandler.ServeHTTP(rec, r)
+		if r.URL.Path == "/control/shutdown" && r.Method == http.MethodPost && rec.status == http.StatusOK {
 			select {
 			case shutdownCh <- struct{}{}:
 			default:
@@ -152,3 +153,18 @@ func runSelfTest(stateDir, backendAddr string) error {
 	}
 	return nil
 }
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+

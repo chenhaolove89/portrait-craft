@@ -170,7 +170,8 @@ a,
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  :root {
+  :root,
+  :root[data-glass-material] {
     --pc-glass-l1-bg: var(--pc-glass-thick-l1);
     --pc-glass-l1-blur: none;
     --pc-glass-l2-bg: var(--pc-glass-thick-l2);
@@ -179,7 +180,8 @@ a,
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root {
+  :root,
+  :root[data-glass-material] {
     --pc-glass-l1-bg: var(--pc-glass-thick-l1);
     --pc-glass-l1-blur: none;
     --pc-glass-l2-bg: var(--pc-glass-thick-l2);
@@ -342,14 +344,14 @@ a,
   border-color: rgba(216, 188, 147, 0.34);
 }
 
-.pc-slider-num-input {
+.pc-optical-range input.pc-slider-num-input {
   width: 56px;
   min-height: 23px;
   height: 23px;
   padding: 0 6px;
   border-radius: 6px;
   border: 1px solid var(--pc-accent-border);
-  background: rgba(11, 12, 14, 0.94);
+  background-color: rgba(11, 12, 14, 0.94);
   color: var(--pc-accent-bright);
   text-align: right;
   font-family: var(--pc-font-mono);

@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIsAllowedMobileRoute(t *testing.T) {
@@ -238,7 +240,7 @@ func TestMobileGatewayWebSocketPassthroughAndDenyAgentWS(t *testing.T) {
 	}
 	defer conn.Close()
 
-	_, _ = io.WriteString(conn, "GET /ws/tether/live_01?admin_token="+validToken+" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	_, _ = io.WriteString(conn, "GET /ws/tether/live_01?admin_token="+validToken+" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
@@ -265,7 +267,7 @@ func TestMobileGatewayWebSocketPassthroughAndDenyAgentWS(t *testing.T) {
 		t.Fatalf("dial gateway for /ws/agent: %v", err)
 	}
 	defer badConn.Close()
-	_, _ = io.WriteString(badConn, "GET /ws/agent?admin_token="+validToken+" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	_, _ = io.WriteString(badConn, "GET /ws/agent?admin_token="+validToken+" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
 	badStatus, err := ReadHTTPStatusCode(bufio.NewReader(badConn))
 	if err != nil {
 		t.Fatalf("read /ws/agent response: %v", err)
@@ -274,3 +276,202 @@ func TestMobileGatewayWebSocketPassthroughAndDenyAgentWS(t *testing.T) {
 		t.Fatalf("expected 403 on /ws/agent, got %d", badStatus)
 	}
 }
+
+func TestMobileGatewayUpstreamAdminTokenRewrite(t *testing.T) {
+	const phoneEnvToken = "phone_env_pairing_token_0123456789abcdef"
+	const managedSessionToken = "managed_ephemeral_backend_session_token_9876543210"
+
+	// 1. HTTP upstream rewrite check: phone authenticates with phoneEnvToken,
+	// backend must receive managedSessionToken in X-Review-Admin-Token.
+	httpBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Upstream-Token", r.Header.Get("X-Review-Admin-Token"))
+		w.Header().Set("X-Upstream-Scope", r.Header.Get(ClientScopeHeader))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpBackend.Close()
+
+	httpGw, err := NewMobileGateway(GatewayConfig{
+		BackendAddr:         httpBackend.Listener.Addr().String(),
+		TokenSource:         func() string { return phoneEnvToken },
+		UpstreamTokenSource: func() string { return managedSessionToken },
+	})
+	if err != nil {
+		t.Fatalf("NewMobileGateway http: %v", err)
+	}
+	httpSrv := httptest.NewServer(httpGw)
+	defer httpSrv.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/health", nil)
+	req.Header.Set("X-Review-Admin-Token", phoneEnvToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("http request through gateway failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Upstream-Token"); got != managedSessionToken {
+		t.Fatalf("expected upstream X-Review-Admin-Token=%q, got %q", managedSessionToken, got)
+	}
+	if got := resp.Header.Get("X-Upstream-Scope"); got != ClientScopeValue {
+		t.Fatalf("expected upstream scope=%q, got %q", ClientScopeValue, got)
+	}
+
+	// 2. WebSocket upstream rewrite check.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ws backend: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		r, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Upstream-Token: "+r.Header.Get("X-Review-Admin-Token")+"\r\n\r\n")
+	}()
+
+	wsGw, err := NewMobileGateway(GatewayConfig{
+		BackendAddr:         ln.Addr().String(),
+		TokenSource:         func() string { return phoneEnvToken },
+		UpstreamTokenSource: func() string { return managedSessionToken },
+	})
+	if err != nil {
+		t.Fatalf("NewMobileGateway ws: %v", err)
+	}
+	wsSrv := httptest.NewServer(wsGw)
+	defer wsSrv.Close()
+
+	conn, err := net.Dial("tcp", wsSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial ws gateway: %v", err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET /ws/tether/live_02?admin_token="+phoneEnvToken+" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	wsResp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read ws response: %v", err)
+	}
+	if wsResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101, got %d", wsResp.StatusCode)
+	}
+	if got := wsResp.Header.Get("X-Upstream-Token"); got != managedSessionToken {
+		t.Fatalf("expected ws upstream X-Review-Admin-Token=%q, got %q", managedSessionToken, got)
+	}
+}
+
+func TestMobileGatewayBlocksWebSocketSmuggling(t *testing.T) {
+	const validToken = "portrait_craft_smuggle_guard_token_0123456789"
+
+	var smuggledSeen atomic.Bool
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen backend: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req1, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				_ = req1.Body.Close()
+				// Backend rejects upgrade with 400 (non-101) while keeping connection open.
+				_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\n\r\nnope")
+				// If the gateway still forwarded a second HTTP request, flag smuggling!
+				_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+				if req2, err := http.ReadRequest(br); err == nil {
+					if req2.URL.Path == "/editor/open" {
+						smuggledSeen.Store(true)
+					}
+					_ = req2.Body.Close()
+				}
+			}(c)
+		}
+	}()
+
+	gw, err := NewMobileGateway(GatewayConfig{
+		BackendAddr: ln.Addr().String(),
+		TokenSource: func() string { return validToken },
+	})
+	if err != nil {
+		t.Fatalf("NewMobileGateway: %v", err)
+	}
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	// 1. Malformed upgrade (Connection: keep-alive, missing Sec-WebSocket-Key) -> 400 before backend.
+	c1, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer c1.Close()
+	_, _ = io.WriteString(c1,
+		"GET /ws/tether/s1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Review-Admin-Token: "+validToken+
+			"\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n"+
+			"POST /editor/open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+	code1, err := ReadHTTPStatusCode(bufio.NewReader(c1))
+	if err != nil {
+		t.Fatalf("read c1 status: %v", err)
+	}
+	if code1 != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed WS upgrade, got %d", code1)
+	}
+
+	// 2. Valid WS headers + pipelined smuggled request in same packet -> 400 before backend.
+	c2, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer c2.Close()
+	_, _ = io.WriteString(c2,
+		"GET /ws/tether/s2 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Review-Admin-Token: "+validToken+
+			"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"+
+			"POST /editor/open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+	code2, err := ReadHTTPStatusCode(bufio.NewReader(c2))
+	if err != nil {
+		t.Fatalf("read c2 status: %v", err)
+	}
+	if code2 != http.StatusBadRequest {
+		t.Fatalf("expected 400 for pipelined pre-101 bytes, got %d", code2)
+	}
+
+	// 3. Valid WS headers, backend returns non-101 (400), client then sends smuggled HTTP request
+	//    -> gateway must NOT forward post-400 client bytes to backend.
+	c3, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial c3: %v", err)
+	}
+	defer c3.Close()
+	_, _ = io.WriteString(c3,
+		"GET /ws/tether/s3 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Review-Admin-Token: "+validToken+
+			"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	code3, err := ReadHTTPStatusCode(bufio.NewReader(c3))
+	if err != nil {
+		t.Fatalf("read c3 status: %v", err)
+	}
+	if code3 != http.StatusBadRequest {
+		t.Fatalf("expected proxied 400 from backend, got %d", code3)
+	}
+	_, _ = io.WriteString(c3, "POST /editor/open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+	time.Sleep(150 * time.Millisecond)
+
+	if smuggledSeen.Load() {
+		t.Fatalf("smuggled /editor/open request reached backend through rejected WebSocket upgrade")
+	}
+}
+

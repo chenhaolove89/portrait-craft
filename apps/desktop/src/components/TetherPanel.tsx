@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Camera, Copy, Lock, MonitorPlay, Sparkles, Square, Wifi } from "lucide-react";
 import { getFtpTetherStatus, startFtpTether, stopFtpTether } from "../services/client";
 import { localizePresetName } from "../services/recipes";
 import type { TetherLiveConfig } from "../services/useTetherAndDeliveryJobs";
 import type { FtpTetherStatus, PresetConfig, TetherCapture, TetherSession } from "../types/api";
+import { CollapsibleDetails } from "./workbench/CollapsibleDetails";
 
 export interface TetherPanelProps {
   inputDir: string;
@@ -35,6 +36,17 @@ const DEFAULT_LIVE_CONFIG: TetherLiveConfig = {
   gradeSource: "current_recipe",
 };
 
+export function cleanTetherDirInput(value: string): string {
+  return value.trim().replace(/^"(.*)"$/, "$1").trim();
+}
+
+export function buildDefaultCapturesDir(outputDir: string): string {
+  const trimmed = cleanTetherDirInput(outputDir).replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const sep = trimmed.includes("\\") && !trimmed.includes("/") ? "\\" : "/";
+  return `${trimmed}${sep}captures`;
+}
+
 export function TetherPanel({
   inputDir,
   outputDir,
@@ -50,53 +62,111 @@ export function TetherPanel({
   onStart,
   onStop,
 }: TetherPanelProps) {
-  const [panelOpen, setPanelOpen] = useState(defaultOpen);
-  const [watchDir, setWatchDir] = useState(inputDir);
-  const [sessionDir, setSessionDir] = useState(`${outputDir}\\captures`);
+  const [panelOpen, setPanelOpen] = useState(() => defaultOpen || session?.status === "watching");
+  const [watchDir, setWatchDir] = useState(() => (session?.status === "watching" && session.watch_dir) ? session.watch_dir : inputDir);
+  const [sessionDir, setSessionDir] = useState(() =>
+    (session?.status === "watching" && session.session_dir) ? session.session_dir : buildDefaultCapturesDir(outputDir),
+  );
   const [recursive, setRecursive] = useState(false);
   const [ftpStatus, setFtpStatus] = useState<FtpTetherStatus | null>(null);
   const [ftpBusy, setFtpBusy] = useState(false);
   const [ftpNotice, setFtpNotice] = useState<string | null>(null);
-  useEffect(() => setWatchDir(inputDir), [inputDir]);
-  useEffect(() => setSessionDir(`${outputDir}\\captures`), [outputDir]);
+  const watching = session?.status === "watching";
+  const watchSyncGuardRef = useRef({ watching, sessionDir, activeSessionDir: session?.session_dir ?? "" });
+  watchSyncGuardRef.current = { watching, sessionDir, activeSessionDir: session?.session_dir ?? "" };
+  useEffect(() => {
+    if (watching && session?.watch_dir) setWatchDir(session.watch_dir);
+    if (watching && session?.session_dir) setSessionDir(session.session_dir);
+  }, [watching, session?.watch_dir, session?.session_dir]);
+  useEffect(() => {
+    const { watching: isWatching, sessionDir: curSessionDir, activeSessionDir } = watchSyncGuardRef.current;
+    if (isWatching) return;
+    if (inputDir && (inputDir === curSessionDir || inputDir === activeSessionDir)) return;
+    setWatchDir(inputDir);
+  }, [inputDir]);
+  useEffect(() => {
+    if (watchSyncGuardRef.current.watching) return;
+    setSessionDir(buildDefaultCapturesDir(outputDir));
+  }, [outputDir]);
+
+  const ftpPollSeqRef = useRef(0);
+  const ftpToggleSeqRef = useRef(0);
+  const ftpToggleInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      ftpPollSeqRef.current += 1;
+      ftpToggleSeqRef.current += 1;
+      ftpToggleInFlightRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!panelOpen && !ftpStatus?.running) return;
     let cancelled = false;
-    const poll = () => {
-      void getFtpTetherStatus()
-        .then((st) => {
-          if (!cancelled) setFtpStatus(st);
-        })
-        .catch(() => {});
+    let timer: number | undefined;
+    const runPoll = async () => {
+      if (!ftpToggleInFlightRef.current) {
+        const seq = ++ftpPollSeqRef.current;
+        try {
+          const st = await getFtpTetherStatus();
+          if (!cancelled && mountedRef.current && !ftpToggleInFlightRef.current && ftpPollSeqRef.current === seq) {
+            setFtpStatus(st);
+          }
+        } catch {
+          // Ignore transient offline FTP probe failures.
+        }
+      }
+      if (!cancelled && mountedRef.current && ftpStatus?.running) {
+        timer = window.setTimeout(() => {
+          void runPoll();
+        }, 2500);
+      }
     };
-    poll();
-    if (!ftpStatus?.running) return () => { cancelled = true; };
-    const timer = window.setInterval(poll, 2500);
+    void runPoll();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      ftpPollSeqRef.current += 1;
+      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [panelOpen, ftpStatus?.running]);
 
   const handleToggleFtp = async () => {
+    if (ftpToggleInFlightRef.current) return;
+    const seq = ++ftpToggleSeqRef.current;
+    ftpPollSeqRef.current += 1;
+    ftpToggleInFlightRef.current = true;
     setFtpBusy(true);
     setFtpNotice(null);
     try {
       if (ftpStatus?.running) {
         const stopped = await stopFtpTether();
+        if (!mountedRef.current || ftpToggleSeqRef.current !== seq) return;
+        ftpPollSeqRef.current += 1;
         setFtpStatus(stopped);
       } else {
+        const effectiveWatchDir = cleanTetherDirInput(
+          watching && session?.watch_dir ? session.watch_dir : watchDir,
+        );
         const started = await startFtpTether({
-          targetDir: watchDir.trim() || undefined,
+          targetDir: effectiveWatchDir || undefined,
           projectId: activeProjectId ?? null,
         });
+        if (!mountedRef.current || ftpToggleSeqRef.current !== seq) return;
+        ftpPollSeqRef.current += 1;
         setFtpStatus(started);
       }
     } catch (err) {
+      if (!mountedRef.current || ftpToggleSeqRef.current !== seq) return;
       setFtpNotice(err instanceof Error ? err.message : "无线 FTP 操作失败");
     } finally {
-      setFtpBusy(false);
+      if (ftpToggleSeqRef.current === seq) {
+        ftpToggleInFlightRef.current = false;
+        if (mountedRef.current) setFtpBusy(false);
+      }
     }
   };
 
@@ -112,7 +182,6 @@ export function TetherPanel({
     }
   };
 
-  const watching = session?.status === "watching";
   const statusLabel = session?.status === "watching"
     ? "监视中"
     : session?.status === "stopped"
@@ -121,21 +190,25 @@ export function TetherPanel({
         ? "连接异常"
         : "";
   const activePresetLabel = localizePresetName(currentPresetName, currentPresetName);
+  const cleanWatchDir = cleanTetherDirInput(watchDir);
+  const cleanSessionDir = cleanTetherDirInput(sessionDir);
 
   return (
-    <details
+    <CollapsibleDetails
       className="delivery-panel tether-panel"
-      open={panelOpen || watching || Boolean(ftpStatus?.running)}
-      onToggle={(event) => setPanelOpen(event.currentTarget.open)}
+      autoOpen={defaultOpen || watching || Boolean(ftpStatus?.running)}
+      onOpenChange={setPanelOpen}
+      summary={
+        <>
+          <Camera size={14} aria-hidden="true" /> 联机即拍即修
+          {session && (
+            <span className={`tether-summary-badge ${watching ? "is-live" : ""}`}>
+              {watching ? "Live · " : ""}已导入 {session.captured_count} 张
+            </span>
+          )}
+        </>
+      }
     >
-      <summary>
-        <Camera size={14} aria-hidden="true" /> 联机即拍即修
-        {session && (
-          <span className={`tether-summary-badge ${watching ? "is-live" : ""}`}>
-            {watching ? "Live · " : ""}已导入 {session.captured_count} 张
-          </span>
-        )}
-      </summary>
 
       <label className="field">
         <span>相机监视文件夹</span>
@@ -229,8 +302,8 @@ export function TetherPanel({
         <button
           type="button"
           className={`btn ${watching ? "btn-danger-soft" : "btn-secondary"}`}
-          disabled={isStarting || (!watching && (!watchDir.trim() || !sessionDir.trim()))}
-          onClick={() => (watching ? onStop() : onStart(watchDir, sessionDir, recursive, liveConfig))}
+          disabled={isStarting || (!watching && (!cleanWatchDir || !cleanSessionDir))}
+          onClick={() => (watching ? onStop() : onStart(cleanWatchDir, cleanSessionDir, recursive, liveConfig))}
         >
           {watching ? <Square size={13} /> : <Camera size={13} />}
           {watching ? "停止联机" : isStarting ? "正在启动…" : "开始联机即拍"}
@@ -297,6 +370,6 @@ export function TetherPanel({
           <span className="delivery-error">{ftpNotice || ftpStatus?.last_error}</span>
         )}
       </div>
-    </details>
+    </CollapsibleDetails>
   );
 }

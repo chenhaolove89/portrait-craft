@@ -121,40 +121,47 @@ export function PhotoThumbnail({ path, edge = 320 }: { path: string; edge?: numb
 function AiScoreBadges({
   analysis,
   isManualBest = false,
+  isGroupBest = false,
   isDismissed = false,
 }: {
   analysis?: PhotoCullAnalysis;
   isManualBest?: boolean;
+  isGroupBest?: boolean;
   isDismissed?: boolean;
 }) {
-  if (!analysis) return null;
-  const scoreClass =
-    analysis.overall_score >= 76
+  const isBest = isManualBest || analysis?.burst_role === "recommended_best" || (!analysis && isGroupBest);
+  if (!analysis && !isBest && !isDismissed) return null;
+  const scoreClass = !analysis
+    ? "score-mid"
+    : analysis.overall_score >= 76
       ? "score-high"
       : analysis.overall_score >= 54
         ? "score-mid"
         : "score-low";
   return (
     <div className="ai-card-badges" aria-label="AI 诊断角标">
-      {analysis.burst_role === "recommended_best" && (
+      {isBest && (
         <span
           className={`ai-badge ${isManualBest ? "ai-badge-manual-best" : "ai-badge-best"}`}
-          title={analysis.recommendation_reason}
+          title={
+            analysis?.recommendation_reason ??
+            (isManualBest ? "人工已设为组内最佳" : "当前连拍组默认最佳")
+          }
         >
-          <Crown size={10} /> {isManualBest ? "手工最佳" : "最佳"}
+          <Crown size={10} /> {isManualBest ? "手工最佳" : analysis ? "最佳" : "本组最佳"}
         </span>
       )}
-      {!isDismissed && analysis.has_closed_eye && (
+      {analysis && !isDismissed && analysis.has_closed_eye && (
         <span className="ai-badge ai-badge-closed" title="检测到闭眼">
           闭眼
         </span>
       )}
-      {!isDismissed && analysis.has_blurry_eye && (
+      {analysis && !isDismissed && analysis.has_blurry_eye && (
         <span className="ai-badge ai-badge-blur" title="眼部跑焦/模糊">
           跑焦
         </span>
       )}
-      {!isDismissed && analysis.has_awkward_mouth && (
+      {analysis && !isDismissed && analysis.has_awkward_mouth && (
         <span className="ai-badge ai-badge-mouth" title="非自然张嘴抓拍">
           张嘴
         </span>
@@ -164,7 +171,7 @@ function AiScoreBadges({
           手工接管
         </span>
       )}
-      {analysis.overall_score > 0 && (
+      {analysis && analysis.overall_score > 0 && (
         <span className={`ai-badge ai-score-pill ${scoreClass}`} title={`AI 综合评分 ${analysis.overall_score}`}>
           {Math.round(analysis.overall_score)}
         </span>
@@ -210,6 +217,11 @@ export function PhotoLibrary({
 }: PhotoLibraryProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [matrixGroupId, setMatrixGroupId] = useState<string | null>(null);
+  const firstImagePath = images[0]?.path ?? "";
+  useEffect(() => {
+    setMatrixGroupId(null);
+    setCollapsedGroups({});
+  }, [cullReport, firstImagePath]);
   const groupsToUse = effectiveGroups ?? cullReport?.groups ?? [];
   const hasGroupStructure = groupsToUse.length > 0;
   const hasAiResults = Boolean(cullReport && cullReport.photos.length > 0);
@@ -311,16 +323,23 @@ export function PhotoLibrary({
     const colorLabel = entry.color_label && entry.color_label !== "none" ? entry.color_label : "none";
     const isManualBest = Boolean(manualBestPaths?.has(image.path));
     const isDismissed = Boolean(dismissedAiPaths?.has(image.path));
-    const groupForPhoto = groupContext ?? groupsToUse.find((g) => g.photo_paths.includes(image.path));
-    const canSetBestHere = Boolean(groupForPhoto && groupForPhoto.photo_paths.length > 1 && groupForPhoto.best_path !== image.path && onSetManualBest);
+    const rawGroupForPhoto = groupContext ?? groupsToUse.find((g) => g.photo_paths.includes(image.path));
+    const groupForPhoto = rawGroupForPhoto && rawGroupForPhoto.group_id !== "ungrouped" ? rawGroupForPhoto : undefined;
     const canSplitHere = Boolean(groupForPhoto && groupForPhoto.photo_paths.length > 1 && onSplitFromBurst);
+    const isPreAiGroupBest = Boolean(
+      !ai && groupForPhoto && groupForPhoto.photo_paths.length > 1 && groupForPhoto.best_path === image.path,
+    );
+    const isChampion = isManualBest || ai?.burst_role === "recommended_best" || isPreAiGroupBest;
+    const canSetBestHere = Boolean(
+      groupForPhoto && groupForPhoto.photo_paths.length > 1 && !isChampion && onSetManualBest,
+    );
 
     return (
       <article
         key={image.path}
         className={`library-card ${selected ? "selected" : ""} ${current ? "current" : ""} flag-${entry.flag} ${
           colorLabel !== "none" ? `color-label-${colorLabel}` : ""
-        } ${ai?.burst_role === "recommended_best" ? "ai-champion" : ""}`}
+        } ${isChampion ? "ai-champion" : ""}`}
       >
         <button
           type="button"
@@ -336,7 +355,12 @@ export function PhotoLibrary({
         >
           <PhotoThumbnail path={image.path} />
           {image.is_raw && <span className="raw-badge">RAW</span>}
-          <AiScoreBadges analysis={ai} isManualBest={isManualBest} isDismissed={isDismissed} />
+          <AiScoreBadges
+            analysis={ai}
+            isManualBest={isManualBest}
+            isGroupBest={isPreAiGroupBest}
+            isDismissed={isDismissed}
+          />
           {entry.flag !== "none" && (
             <span className={`flag-badge flag-${entry.flag}`}>
               {entry.flag === "keep" ? <Check size={12} /> : <X size={12} />}
@@ -570,7 +594,10 @@ export function PhotoLibrary({
               type="button"
               className={effectiveViewMode === "eye_matrix" ? "active" : ""}
               aria-pressed={effectiveViewMode === "eye_matrix"}
-              onClick={() => onViewMode?.("eye_matrix")}
+              onClick={() => {
+                setMatrixGroupId(null);
+                onViewMode?.("eye_matrix");
+              }}
               title="连拍组多人 100% 眼部与表情对齐同屏矩阵对比"
             >
               <Grid2x2 size={13} /> 眼部矩阵
@@ -740,18 +767,28 @@ export function PhotoLibrary({
             const isCurrent = candidate.path === currentPath;
             const isManualBest = Boolean(manualBestPaths?.has(candidate.path));
             const groupForCandidate = groupsToUse.find((g) => g.photo_paths.includes(candidate.path));
+            const isBest =
+              isManualBest ||
+              ai?.burst_role === "recommended_best" ||
+              (!ai &&
+                Boolean(
+                  groupForCandidate &&
+                    groupForCandidate.group_id !== "ungrouped" &&
+                    groupForCandidate.photo_paths.length > 1 &&
+                    groupForCandidate.best_path === candidate.path,
+                ));
             return (
               <article
                 key={candidate.path}
                 className={`cull-compare-col ${isCurrent ? "current" : ""} ${
-                  ai?.burst_role === "recommended_best" ? "champion" : ""
+                  isBest ? "champion" : ""
                 }`}
               >
                 <header className="cull-compare-head">
                   <div className="cull-compare-title">
-                    {ai?.burst_role === "recommended_best" ? (
+                    {isBest ? (
                       <span className="compare-rank is-best">
-                        <Crown size={12} /> {isManualBest ? "手工最佳" : "组内冠军"}
+                        <Crown size={12} /> {isManualBest ? "手工最佳" : ai ? "组内冠军" : "本组最佳"}
                       </span>
                     ) : ai?.burst_role === "reject_candidate" ? (
                       <span className="compare-rank is-reject"><AlertTriangle size={12} /> 建议弃片</span>
@@ -827,7 +864,11 @@ export function PhotoLibrary({
                   >
                     <X size={12} aria-hidden="true" /> 弃片
                   </button>
-                  {groupForCandidate && groupForCandidate.best_path !== candidate.path && onSetManualBest && (
+                  {groupForCandidate &&
+                    groupForCandidate.group_id !== "ungrouped" &&
+                    groupForCandidate.photo_paths.length > 1 &&
+                    !isBest &&
+                    onSetManualBest && (
                     <button
                       type="button"
                       className="btn btn-xs btn-secondary"
@@ -877,7 +918,7 @@ export function PhotoLibrary({
                   <span className="cull-burst-reason" title={group.reason}>
                     {group.reason}
                   </span>
-                  {items.length > 1 && (
+                  {items.length > 1 && group.group_id !== "ungrouped" && (
                     <div className="cull-burst-header-actions">
                       <button
                         type="button"
@@ -924,7 +965,11 @@ export function PhotoLibrary({
                   )}
                 </header>
                 {!collapsed && (
-                  <div className="library-grid">{items.map((img) => renderCard(img, group))}</div>
+                  <div className="library-grid">
+                    {items.map((img) =>
+                      renderCard(img, group.group_id === "ungrouped" ? undefined : group),
+                    )}
+                  </div>
                 )}
               </section>
             );
