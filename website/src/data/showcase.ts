@@ -92,6 +92,12 @@ export const HIGHLIGHTS: HighlightItem[] = [
 
 export const RELEASES_STATIC: ReleaseNote[] = [
   {
+    version: "v0.4.1",
+    date: "2026-12-25",
+    zh: "全新双栏专业设置中心与首次启动硬件匹配模型引导、引擎多阶段启动加载界面与 Windows 零弹窗冷启动加固、ONNX FP16 NaN 安全回退与 WebGL2 D3D11/WebView2 CORS 稳定性修复、全前端与 P2P/Tailscale 多轮严格审计加固、匿名数据飞轮与官方 HTTPS 遥测对接，以及官网同源发布快照与 Beta/正式版双通道自动更新。",
+    en: "Redesigned two-pane Studio Settings & first-run GPU-matched model setup dialog, multi-stage engine startup splash screen with zero-console Windows launch hardening, ONNX FP16 NaN fallback and WebGL2 D3D11/WebView2 CORS fixes, comprehensive frontend/P2P/Tailscale audit hardening, opt-in telemetry flywheel, and same-origin website release snapshots with dual Beta/Stable update channels.",
+  },
+  {
     version: "v0.4.0",
     date: "2026-12-12",
     zh: "全面神经网络算子化升级（内置 13 款 Apache-2.0/MIT 真实 MIT-Adobe FiveK 摄影师与 16-bit DSLR RAW 训练 ONNX 模型：3D LUT 智能调色、3D 骨相感知 NAFNet 中性灰与除皱、5 类皮肤病灶分割、可微双图反推、抗白纱发灰去雾、AI 自动水平透视扶正、双语口语意图路由）、原生零配置 CUDA + 60fps WebGL2 暗房、60MP 连拍睁眼换眼、18+ 双光源相机 DCP 与 75+ 镜头配置，以及本地 GGUF 视觉模型自动托管。",
