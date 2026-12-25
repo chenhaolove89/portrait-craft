@@ -9,7 +9,7 @@ import {
   type NativeApkUpdateStatus,
 } from "./sonyUsbCamera";
 
-export const MOBILE_APP_VERSION = "0.4.1-beta.7";
+export const MOBILE_APP_VERSION = "0.4.1";
 export const GITHUB_REPO = "chenhaolove89/portrait-craft";
 export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 export const GITHUB_RELEASES_LIST_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=15`;

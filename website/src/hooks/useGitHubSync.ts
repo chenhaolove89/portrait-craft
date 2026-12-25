@@ -3,8 +3,8 @@ import { useEffect, useState } from "react";
 export const GITHUB_REPO = "chenhaolove89/portrait-craft";
 export const REPO_URL = `https://github.com/${GITHUB_REPO}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
-export const LATEST_MSI_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.0/Portrait.Craft_0.4.0_x64_en-US.msi`;
-export const LATEST_EXE_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.0/Portrait.Craft_0.4.0_x64-setup.exe`;
+export const LATEST_MSI_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait.Craft_0.4.1_x64_en-US.msi`;
+export const LATEST_EXE_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait.Craft_0.4.1_x64-setup.exe`;
 export const LATEST_APK_FALLBACK_URL = `${RELEASES_URL}/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
 
 export interface BetaReleaseState {
@@ -89,8 +89,8 @@ interface ReleasesSnapshotPayload {
 const CACHE_KEY = "pc-site-gh-sync-v1";
 
 const DEFAULT_STATE: GitHubSyncState = {
-  latestTag: "v0.4.0",
-  apkTag: "v0.4.0",
+  latestTag: "v0.4.1",
+  apkTag: "v0.4.1",
   msiUrl: LATEST_MSI_FALLBACK_URL,
   msiSize: "",
   exeUrl: LATEST_EXE_FALLBACK_URL,
@@ -148,7 +148,7 @@ function applyReleasesToState(
   const stableReleases = releases.filter((r) => !r.draft && !r.prerelease);
   const latest = stableReleases[0];
   if (!latest) return null;
-  const tag = latest.tag_name || "v0.4.0";
+  const tag = latest.tag_name || "v0.4.1";
   const assets = latest.assets || [];
 
   const msiAsset = assets.find((a) => /\.msi$/i.test(a.name));
