@@ -16,7 +16,7 @@ from portrait_craft.agent.tools import PortraitTools
 from portrait_craft.compute.base import ComputeRegistry
 from portrait_craft.compute.cloud_provider import CloudComputeProvider
 from portrait_craft.compute.local_provider import LocalComputeProvider
-from portrait_craft.core.asset_gateway import AssetGateway
+from portrait_craft.core.asset_gateway import AssetGateway, parse_nas_mounts_env
 from portrait_craft.core.collaboration import CollaborationStore
 from portrait_craft.core.community import CommunityPresetService
 from portrait_craft.core.edition import Edition, EditionPolicy, ServerMode, get_edition_policy
@@ -104,18 +104,39 @@ def create_container(
         else (Path(env_data_dir) if env_data_dir else (Path.cwd() / ".portrait-craft"))
     )
     asset_gateway_root = default_base / "asset_gateway"
+    resolved_nas_mounts = parse_nas_mounts_env()
+    if nas_mounts:
+        resolved_nas_mounts.update(
+            {k: Path(v).expanduser().resolve(strict=False) for k, v in nas_mounts.items()}
+        )
     effective_read_roots: list[str | Path] | None = None
     if read_roots is not None:
         effective_read_roots = list(read_roots)
         effective_read_roots.append(asset_gateway_root)
-        if nas_mounts:
-            effective_read_roots.extend(nas_mounts.values())
-    guard = PathGuard(read_roots=effective_read_roots, write_roots=write_roots)
+        if resolved_nas_mounts:
+            effective_read_roots.extend(resolved_nas_mounts.values())
+    elif not allow_local_asset_paths:
+        effective_read_roots = [
+            asset_gateway_root,
+            default_base / "assets",
+            default_base / "ftp_captures",
+            default_base / "exports",
+            *resolved_nas_mounts.values(),
+        ]
+    effective_write_roots: list[str | Path] | None = (
+        list(write_roots) if write_roots is not None else None
+    )
+    if not allow_local_asset_paths and not effective_write_roots:
+        effective_write_roots = [
+            default_base / "exports",
+            default_base / "ftp_captures",
+        ]
+    guard = PathGuard(read_roots=effective_read_roots, write_roots=effective_write_roots)
     asset_gateway = AssetGateway(
         asset_gateway_root,
         path_guard=guard,
         storage=original_store,
-        nas_mounts=nas_mounts,
+        nas_mounts=resolved_nas_mounts,
         allow_local_paths=allow_local_asset_paths,
     )
     gpu_scheduler = GpuPriorityScheduler(max_concurrent=max(1, int(gpu_concurrency)))

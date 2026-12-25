@@ -26,6 +26,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -44,7 +45,16 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 import uvicorn
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile,
+)
 
 RECEIVER_VERSION = "1.1.0"
 MAX_META_JSON_BYTES = 1 * 1024 * 1024
@@ -167,7 +177,7 @@ def create_oracle_receiver_app(
     def _connect_db() -> sqlite3.Connection:
         return sqlite3.connect(db_path, timeout=15.0)
 
-    with _connect_db() as conn:
+    with contextlib.closing(_connect_db()) as conn, conn:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute(
@@ -188,7 +198,6 @@ def create_oracle_receiver_app(
             )
             """
         )
-        conn.commit()
 
     def _disk_stats() -> tuple[int, int, bool]:
         usage = disk_usage_fn(storage_dir)
@@ -250,7 +259,7 @@ def create_oracle_receiver_app(
                 "version": RECEIVER_VERSION,
                 "role": "ingest",
             }
-        with _connect_db() as conn:
+        with contextlib.closing(_connect_db()) as conn, conn:
             count = int(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0])
             unique_sources = int(conn.execute("SELECT COUNT(DISTINCT source_sha256) FROM samples").fetchone()[0])
         disk_total, disk_free, writable = _disk_stats()
@@ -268,7 +277,7 @@ def create_oracle_receiver_app(
     @app.get("/v1/telemetry/stats", dependencies=[Depends(enforce_rate_limit), Depends(verify_admin)])
     async def stats() -> dict[str, Any]:
         since_24h = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
-        with _connect_db() as conn:
+        with contextlib.closing(_connect_db()) as conn, conn:
             row = conn.execute(
                 """
                 SELECT
@@ -336,30 +345,46 @@ def create_oracle_receiver_app(
         if not safe_id:
             raise HTTPException(status_code=422, detail="Invalid bundle_id.")
 
-        src_sha = "".join(ch for ch in str(meta.get("source_sha256") or "").lower() if ch in "0123456789abcdef")[:64]
-        if not src_sha:
-            src_sha = hashlib.sha256(meta_bytes).hexdigest()
-
         patch_name_re = re.compile(r"^patch_[0-7]_(before|after)\.png$")
         staged_files: list[tuple[str, bytes]] = []
+        seen_names: set[str] = set()
+        source_ref_bytes: bytes | None = None
         total_upload_bytes = len(meta_bytes)
         if files and not is_child_safe:
             for up in files[:12]:
-                fname = Path(up.filename or "").name
-                if not fname or ".." in fname:
-                    continue
-                if fname != "source_ref.webp" and not patch_name_re.fullmatch(fname):
-                    continue
-                payload = await up.read()
-                if len(payload) > MAX_SINGLE_FILE_BYTES:
-                    raise HTTPException(status_code=413, detail="Uploaded artifact exceeds 25 MB limit.")
-                total_upload_bytes += len(payload)
-                if total_upload_bytes > max_bundle_limit:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Total uploaded bundle exceeds {max_bundle_limit // (1024 * 1024)} MB limit.",
-                    )
-                staged_files.append((fname, payload))
+                try:
+                    fname = Path(up.filename or "").name
+                    if not fname or ".." in fname or fname in seen_names:
+                        continue
+                    if fname != "source_ref.webp" and not patch_name_re.fullmatch(fname):
+                        continue
+                    buf = bytearray()
+                    file_bytes = 0
+                    while True:
+                        chunk = await up.read(65536)
+                        if not chunk:
+                            break
+                        file_bytes += len(chunk)
+                        if file_bytes > MAX_SINGLE_FILE_BYTES:
+                            raise HTTPException(
+                                status_code=413,
+                                detail="Uploaded artifact exceeds 25 MB limit.",
+                            )
+                        total_upload_bytes += len(chunk)
+                        if total_upload_bytes > max_bundle_limit:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Total uploaded bundle exceeds {max_bundle_limit // (1024 * 1024)} MB limit.",
+                            )
+                        buf.extend(chunk)
+                    payload = bytes(buf)
+                    seen_names.add(fname)
+                    if fname == "source_ref.webp":
+                        source_ref_bytes = payload
+                    staged_files.append((fname, payload))
+                finally:
+                    with contextlib.suppress(Exception):
+                        await up.close()
 
         if min_free_bytes > 0 and (disk_free - total_upload_bytes) < min_free_bytes:
             raise HTTPException(
@@ -367,72 +392,93 @@ def create_oracle_receiver_app(
                 detail="Insufficient storage remaining for incoming bundle.",
             )
 
+        # Always derive content-addressed dedup hash from actual uploaded source_ref.webp bytes
+        # rather than trusting client-supplied source_sha256.
+        if source_ref_bytes is not None:
+            src_sha = hashlib.sha256(source_ref_bytes).hexdigest()
+        else:
+            raw_client_sha = str(meta.get("source_sha256") or "").strip().lower()
+            src_sha = (
+                raw_client_sha
+                if re.fullmatch(r"[0-9a-f]{64}", raw_client_sha)
+                else hashlib.sha256(meta_bytes).hexdigest()
+            )
+
         b_dir = bundles_dir / safe_id
-        b_dir.mkdir(parents=True, exist_ok=True)
-
-        source_rel_path: str | None = None
-        saved_patches = 0
-        for fname, payload in staged_files:
-            if fname == "source_ref.webp":
-                # Content-addressed deduplication across multiple recipes on the same photo!
-                dedup_file = sources_dir / f"{src_sha}.webp"
-                if not dedup_file.is_file():
-                    _atomic_write_bytes(dedup_file, payload)
-                source_rel_path = f"sources/{src_sha}.webp"
-            elif patch_name_re.fullmatch(fname):
-                _atomic_write_bytes(b_dir / fname, payload)
-                if fname.endswith("_after.png"):
-                    saved_patches += 1
-
         received_at = datetime.now(UTC).isoformat()
-        meta["received_at"] = received_at
-        meta["deduplicated_source"] = source_rel_path
-        _atomic_write_bytes(b_dir / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
-
         exif = meta.get("optical_exif") if isinstance(meta.get("optical_exif"), dict) else {}
-        with write_lock:
-            with _connect_db() as conn:
-                already_existed = (
-                    conn.execute("SELECT 1 FROM samples WHERE bundle_id = ?", (safe_id,)).fetchone() is not None
-                )
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO samples (
-                        bundle_id, created_at, received_at, mode, source_sha256,
-                        camera_model, lens_model, preset, has_manual_strokes,
-                        patch_count, source_rel_path, bundle_rel_dir
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        safe_id,
-                        str(meta.get("created_at") or received_at),
-                        received_at,
-                        str(meta.get("mode") or "anonymous_recipe"),
-                        src_sha,
-                        exif.get("camera_model"),
-                        exif.get("lens_model"),
-                        recipe.get("preset"),
-                        1 if meta.get("has_manual_strokes") else 0,
-                        saved_patches,
-                        source_rel_path,
-                        f"bundles/{safe_id}",
-                    ),
-                )
-                conn.commit()
 
-            if not already_existed:
-                manifest_row = {
-                    "bundle_id": safe_id,
-                    "source_sha256": src_sha,
-                    "source_rel_path": source_rel_path,
-                    "bundle_rel_dir": f"bundles/{safe_id}",
-                    "has_manual_strokes": bool(meta.get("has_manual_strokes")),
-                    "patch_count": saved_patches,
-                    "preset": recipe.get("preset"),
-                    "camera_model": exif.get("camera_model"),
-                }
-                with manifest_jsonl.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(manifest_row, ensure_ascii=False) + "\n")
+        with write_lock:
+            if b_dir.exists():
+                raise HTTPException(status_code=409, detail=f"Bundle '{safe_id}' already exists.")
+            with contextlib.closing(_connect_db()) as conn, conn:
+                if conn.execute("SELECT 1 FROM samples WHERE bundle_id = ?", (safe_id,)).fetchone() is not None:
+                    raise HTTPException(status_code=409, detail=f"Bundle '{safe_id}' already exists.")
+
+                b_dir.mkdir(parents=True, exist_ok=False)
+                source_rel_path: str | None = None
+                saved_patches = 0
+                try:
+                    for fname, payload in staged_files:
+                        if fname == "source_ref.webp":
+                            dedup_file = sources_dir / f"{src_sha}.webp"
+                            if not dedup_file.is_file():
+                                _atomic_write_bytes(dedup_file, payload)
+                            source_rel_path = f"sources/{src_sha}.webp"
+                        elif patch_name_re.fullmatch(fname):
+                            _atomic_write_bytes(b_dir / fname, payload)
+                            if fname.endswith("_after.png"):
+                                saved_patches += 1
+
+                    meta["received_at"] = received_at
+                    meta["source_sha256"] = src_sha
+                    meta["deduplicated_source"] = source_rel_path
+                    _atomic_write_bytes(
+                        b_dir / "meta.json",
+                        json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
+                    )
+
+                    cursor = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO samples (
+                            bundle_id, created_at, received_at, mode, source_sha256,
+                            camera_model, lens_model, preset, has_manual_strokes,
+                            patch_count, source_rel_path, bundle_rel_dir
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            safe_id,
+                            str(meta.get("created_at") or received_at),
+                            received_at,
+                            str(meta.get("mode") or "anonymous_recipe"),
+                            src_sha,
+                            exif.get("camera_model"),
+                            exif.get("lens_model"),
+                            recipe.get("preset"),
+                            1 if meta.get("has_manual_strokes") else 0,
+                            saved_patches,
+                            source_rel_path,
+                            f"bundles/{safe_id}",
+                        ),
+                    )
+                    if cursor.rowcount == 0:
+                        raise HTTPException(status_code=409, detail=f"Bundle '{safe_id}' already exists.")
+                except Exception:
+                    shutil.rmtree(b_dir, ignore_errors=True)
+                    raise
+
+            manifest_row = {
+                "bundle_id": safe_id,
+                "source_sha256": src_sha,
+                "source_rel_path": source_rel_path,
+                "bundle_rel_dir": f"bundles/{safe_id}",
+                "has_manual_strokes": bool(meta.get("has_manual_strokes")),
+                "patch_count": saved_patches,
+                "preset": recipe.get("preset"),
+                "camera_model": exif.get("camera_model"),
+            }
+            with manifest_jsonl.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(manifest_row, ensure_ascii=False) + "\n")
 
         return {
             "accepted": True,

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -122,3 +123,84 @@ func TestValidateControlURLAndSanitizeHostname(t *testing.T) {
 		t.Fatalf("unexpected sanitized hostname: %q", got)
 	}
 }
+
+func TestControlUpdateBackendInPlace(t *testing.T) {
+	dir := t.TempDir()
+	const secret = "control_update_backend_secret_123456"
+
+	node, err := NewHostNode(Options{
+		StateDir:           dir,
+		BackendAddr:        "127.0.0.1:8765",
+		UpstreamAdminToken: "initial_ephemeral_token",
+		ControlSecret:      secret,
+	})
+	if err != nil {
+		t.Fatalf("NewHostNode failed: %v", err)
+	}
+	srv := httptest.NewServer(node.ControlHandler())
+	defer srv.Close()
+
+	// Update backend address & upstream admin token via POST /control/update-backend.
+	req, _ := http.NewRequest(
+		http.MethodPost,
+		srv.URL+"/control/update-backend",
+		strings.NewReader(`{"backendAddr":"127.0.0.1:19876","upstreamAdminToken":"rotated_ephemeral_token"}`),
+	)
+	req.Header.Set(ControlSecretHdr, secret)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /control/update-backend failed: %v", err)
+	}
+	var st HostStatus
+	if err := json.NewDecoder(res.Body).Decode(&st); err != nil {
+		res.Body.Close()
+		t.Fatalf("decode response: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", res.StatusCode)
+	}
+	if st.BackendAddr != "127.0.0.1:19876" {
+		t.Fatalf("expected updated BackendAddr 127.0.0.1:19876, got %q", st.BackendAddr)
+	}
+	if got := node.currentUpstreamToken(); got != "rotated_ephemeral_token" {
+		t.Fatalf("expected rotated_ephemeral_token, got %q", got)
+	}
+
+	// Clearing upstream token explicitly resets it to empty string.
+	clearReq, _ := http.NewRequest(
+		http.MethodPost,
+		srv.URL+"/control/update-backend",
+		strings.NewReader(`{"backendAddr":"127.0.0.1:8765","clearUpstreamToken":true}`),
+	)
+	clearReq.Header.Set(ControlSecretHdr, secret)
+	clearRes, err := http.DefaultClient.Do(clearReq)
+	if err != nil {
+		t.Fatalf("clear request failed: %v", err)
+	}
+	clearRes.Body.Close()
+	if clearRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on clear, got %d", clearRes.StatusCode)
+	}
+	if got := node.currentUpstreamToken(); got != "" {
+		t.Fatalf("expected empty upstream token after clear, got %q", got)
+	}
+
+	// Invalid backendAddr must return 400 Bad Request.
+	badReq, _ := http.NewRequest(
+		http.MethodPost,
+		srv.URL+"/control/update-backend",
+		strings.NewReader(`{"backendAddr":"not-a-host-port"}`),
+	)
+	badReq.Header.Set(ControlSecretHdr, secret)
+	badRes, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("bad request failed: %v", err)
+	}
+	badRes.Body.Close()
+	if badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for malformed backendAddr, got %d", badRes.StatusCode)
+	}
+}
+

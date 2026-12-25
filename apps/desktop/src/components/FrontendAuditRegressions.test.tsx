@@ -110,4 +110,36 @@ describe("Frontend audit regression checks", () => {
     expect(syncHtml).toContain("recipe-sync-dialog");
     expect(syncHtml).toContain("同步到 3 张");
   });
+
+  it("renders neutral capTitle on OpticalSlider when omitted and honors custom capTitle when provided", async () => {
+    const { OpticalSlider } = await import("./OpticalSlider");
+    const neutralHtml = renderToStaticMarkup(
+      <OpticalSlider
+        label="焦平面深度"
+        value={0.78}
+        min={0}
+        max={1}
+        disabled
+        capLabel="需安装 Depth V2"
+        onChange={vi.fn()}
+      />,
+    );
+    expect(neutralHtml).toContain("当前受限：需安装 Depth V2");
+    expect(neutralHtml).not.toContain("幼童柔护");
+
+    const customHtml = renderToStaticMarkup(
+      <OpticalSlider
+        label="焦平面深度"
+        value={0.78}
+        min={0}
+        max={1}
+        disabled
+        capLabel="需安装 Depth V2"
+        capTitle="需先在 AI 模型中心安装 Depth V2 3D 景深模型后启用"
+        onChange={vi.fn()}
+      />,
+    );
+    expect(customHtml).toContain("需先在 AI 模型中心安装 Depth V2 3D 景深模型后启用");
+    expect(customHtml).not.toContain("幼童柔护");
+  });
 });

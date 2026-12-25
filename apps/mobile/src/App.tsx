@@ -1846,9 +1846,26 @@ export const App: React.FC = () => {
   };
 
   const handleRefreshP2pStatus = async () => {
-    const updated = await refreshHomeRigP2pStatus(homeRig);
+    const updated = await refreshHomeRigP2pStatus(
+      homeRig,
+      undefined,
+      undefined,
+      undefined,
+      { verifyReachability: true },
+    );
     setHomeRig(updated);
-    setStatusMessage("已刷新连接");
+    if (!updated.connected) {
+      if (updated.tsnetNeedsLogin) {
+        const msg = "尚未检测到 Tailscale 浏览器授权完成，请完成登录后重试。";
+        setStatusMessage(msg);
+        throw new Error(msg);
+      }
+      setComputeSource("offline_local");
+      const reason = updated.lastError || "无法连接到家庭电脑，请确认电脑端已开启并在线。";
+      setStatusMessage(`电脑连接异常：${reason}`);
+      throw new Error(reason);
+    }
+    setStatusMessage(`已刷新连接 · ${formatHomeRigRouteBadge(updated)}`);
   };
 
   const handleDisconnect = () => {

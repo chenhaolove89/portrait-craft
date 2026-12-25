@@ -269,6 +269,7 @@ export function RightAgentDrawer({
         <button
           type="button"
           className="chip-btn"
+          disabled={Boolean(renderingId)}
           onClick={() => sendMessage("查看全部预设")}
         >
           查看预设
@@ -334,10 +335,18 @@ export function RightAgentDrawer({
         <input
           type="text"
           value={input}
+          disabled={Boolean(renderingId)}
           onChange={(e) => setInput(e.target.value)}
-          aria-label="给修图助手的消息" placeholder="输入修图需求"
+          aria-label="给修图助手的消息"
+          placeholder={renderingId ? "正在生成预览，请稍候…" : "输入修图需求"}
         />
-        <button type="submit" className="btn btn-primary btn-icon" title="发送" aria-label="发送">
+        <button
+          type="submit"
+          className="btn btn-primary btn-icon"
+          disabled={Boolean(renderingId)}
+          title={renderingId ? "正在生成预览，请稍候…" : "发送"}
+          aria-label={renderingId ? "正在生成预览，请稍候…" : "发送"}
+        >
           <Send size={15} aria-hidden="true" />
         </button>
       </form>

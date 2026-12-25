@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import math
+import threading
 from base64 import b64encode
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -110,6 +111,7 @@ class _PreviewCacheEntry:
     face_crop_cache: OrderedDict[tuple[object, ...], CachedFaceCrop] = field(default_factory=OrderedDict)
     perception_cache: dict[tuple[object, ...], Any] = field(default_factory=dict)
     framed_before_cache: tuple[str, Image.Image] | None = None
+    lock: threading.RLock = field(default_factory=threading.RLock)
 
 
 @dataclass(slots=True)
@@ -145,6 +147,7 @@ class _FullResCacheEntry:
     atmospheric_light: tuple[float, float, float] | None = None
     restored: tuple[tuple[str, float, float], _FullResCacheEntry] | None = None
     restore_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    lock: threading.RLock = field(default_factory=threading.RLock)
 
     @property
     def base_buffer_bytes(self) -> int:
@@ -266,6 +269,9 @@ def _roi_halo_pixels(
     if backdrop.cleanup_strength > 1e-4:
         broad_sig = max(12.0, min(96.0, min(w, h) * 0.055))
         halo = max(halo, int(math.ceil(broad_sig * 2.5)) + 16)
+    if backdrop.edge_extend > 1e-4:
+        edge_sig = max(8.0, min(48.0, min(w, h) * 0.025))
+        halo = max(halo, int(math.ceil(edge_sig * 2.5)) + 16)
     detail = preset.adjustments.detail
     if detail.clarity != 0:
         radius = max(2.0, min(w, h) * 0.004)
@@ -273,7 +279,7 @@ def _roi_halo_pixels(
     if detail.sharpening > 0 or detail.noise_reduction > 0:
         halo = max(halo, 16)
     if defringe_is_active(preset.adjustments.defringe):
-        halo = max(halo, 16)
+        halo = max(halo, 32)
     if abs(preset.adjustments.dehaze) > 1e-4:
         halo = max(halo, min(80, max(24, int(math.ceil(min(w, h) * 0.02)))))
     if preset.adjustments.liquify_strokes:
@@ -396,6 +402,28 @@ def _invoke_subject_matte(
     return masker.matte(image)
 
 
+def _invoke_clothing_matte(
+    segmenter: Any,
+    image: RGBImage,
+    *,
+    include_body_skin: bool = False,
+    source_sha256: str | None = None,
+) -> SemanticMatte:
+    """Pass `include_body_skin` and `source_sha256` safely based on the segmenter's signature."""
+    kwargs: dict[str, Any] = {}
+    with contextlib.suppress(TypeError, ValueError):
+        params = inspect.signature(segmenter.matte).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if include_body_skin and ("include_body_skin" in params or has_var_kw):
+            kwargs["include_body_skin"] = True
+        if source_sha256 is not None and ("source_sha256" in params or has_var_kw):
+            kwargs["source_sha256"] = source_sha256
+        return segmenter.matte(image, **kwargs)
+    if include_body_skin:
+        return segmenter.matte(image, include_body_skin=True)
+    return segmenter.matte(image)
+
+
 def build_session_identities_response(
     resolved_entries: list[tuple[str, str, _PreviewCacheEntry]],
     *,
@@ -475,7 +503,18 @@ def build_packed_semantic_mask_b64(
 ) -> str | None:
     """Build a compact ~10KB packed RGB PNG mask (R=Subject, G=Clothing, B=Skin) aligned with framing."""
     try:
-        cached = entry.semantic_pack
+        with entry.lock:
+            cached = entry.semantic_pack
+            cached_subj = (
+                entry.subject_matte
+                if entry.subject_matte is not None and entry.subject_geometry_key == geometry_key
+                else None
+            )
+            cached_cloth = (
+                entry.clothing_matte.clothing
+                if entry.clothing_matte is not None and entry.clothing_geometry_key == geometry_key
+                else None
+            )
         if cached is not None and cached[0] == geometry_key:
             packed_image = cached[1]
         else:
@@ -490,9 +529,9 @@ def build_packed_semantic_mask_b64(
             )
 
             # R channel: Subject matte (reuse cached matte when available)
-            if entry.subject_matte is not None and entry.subject_geometry_key == geometry_key:
+            if cached_subj is not None:
                 subj = cv2.resize(
-                    np.clip(entry.subject_matte, 0.0, 1.0).astype(np.float32),
+                    np.clip(cached_subj, 0.0, 1.0).astype(np.float32),
                     (sw, sh),
                     interpolation=cv2.INTER_AREA,
                 )
@@ -500,9 +539,9 @@ def build_packed_semantic_mask_b64(
                 subj = np.clip(subject_masker.matte(small_u8), 0.0, 1.0).astype(np.float32)
 
             # G channel: Clothing matte (reuse cached or fast-extract if model available)
-            if entry.clothing_matte is not None and entry.clothing_geometry_key == geometry_key:
+            if cached_cloth is not None:
                 cloth = cv2.resize(
-                    np.clip(entry.clothing_matte.clothing, 0.0, 1.0).astype(np.float32),
+                    np.clip(cached_cloth, 0.0, 1.0).astype(np.float32),
                     (sw, sh),
                     interpolation=cv2.INTER_AREA,
                 )
@@ -530,7 +569,8 @@ def build_packed_semantic_mask_b64(
                 axis=-1,
             )
             packed_image = Image.fromarray(packed, mode="RGB")
-            entry.semantic_pack = (geometry_key, packed_image)
+            with entry.lock:
+                entry.semantic_pack = (geometry_key, packed_image)
 
         small_frame = Frame.create(packed_image.size, framing)
         aligned = small_frame.apply(packed_image)

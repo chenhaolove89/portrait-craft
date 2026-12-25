@@ -165,6 +165,7 @@ export function DarkroomTonePanel({
           label={displayLabel}
           disabled={scopeDisabled}
           capLabel={scopeDisabled && scope === "clothing" ? "未检出衣物" : undefined}
+          capTitle={scopeDisabled && scope === "clothing" ? "当前照片未检出衣物区域，衣物分区调色暂不可用" : undefined}
           defaultValue={defaultColor[field]}
           value={color[field]}
           onChange={(value) => updateColor({ [field]: value }, label)}
@@ -409,6 +410,7 @@ export function DarkroomTonePanel({
                   defaultValue={defaultSettings.depth_focal_plane ?? 0.78}
                   disabled={depthModelMissing || (settings.depth_auto_focus ?? true)}
                   capLabel={depthModelMissing ? "需安装 Depth V2" : undefined}
+                  capTitle={depthModelMissing ? "需先在 AI 模型中心安装 Depth V2 3D 景深模型后启用" : undefined}
                   value={settings.depth_focal_plane ?? 0.78}
                   onChange={(value) =>
                     onChange(
@@ -425,6 +427,7 @@ export function DarkroomTonePanel({
                   defaultValue={defaultSettings.depth_aperture ?? 0.65}
                   disabled={depthModelMissing}
                   capLabel={depthModelMissing ? "需安装 Depth V2" : undefined}
+                  capTitle={depthModelMissing ? "需先在 AI 模型中心安装 Depth V2 3D 景深模型后启用" : undefined}
                   value={settings.depth_aperture ?? 0.65}
                   onChange={(value) =>
                     onChange(

@@ -64,14 +64,33 @@ def _pick_collage_candidates(
     *,
     preferred_first: str = "",
     limit: int = MAX_COLLAGE_COVERS,
+    path_guard: PathGuard | None = None,
 ) -> list[Path]:
     """Select up to `limit` distinct existing image paths with wide spread across the shoot."""
     deduped: list[Path] = []
     seen: set[str] = set()
+
+    def _resolve_valid_candidate(raw_text: str) -> Path | None:
+        if not raw_text:
+            return None
+        if path_guard is not None:
+            try:
+                cand = path_guard.validate_read_path(
+                    raw_text,
+                    must_exist=True,
+                    expect_dir=False,
+                    include_write_roots=True,
+                )
+            except (PathSecurityError, FileNotFoundError, IsADirectoryError, NotADirectoryError, OSError):
+                return None
+            return cand if cand.is_file() else None
+        cand = Path(raw_text)
+        return cand if cand.is_file() else None
+
     preferred_path: Path | None = None
     if preferred_first.strip():
-        cand = Path(preferred_first.strip())
-        if cand.is_file():
+        cand = _resolve_valid_candidate(preferred_first.strip())
+        if cand is not None:
             preferred_path = cand
             seen.add(_norm_key(str(cand)))
 
@@ -79,11 +98,11 @@ def _pick_collage_candidates(
         text = str(raw).strip()
         if not text:
             continue
-        key = _norm_key(text)
-        if key in seen:
+        cand = _resolve_valid_candidate(text)
+        if cand is None:
             continue
-        cand = Path(text)
-        if not cand.is_file():
+        key = _norm_key(str(cand))
+        if key in seen:
             continue
         seen.add(key)
         deduped.append(cand)
@@ -475,6 +494,7 @@ class ProjectStore:
             candidate_paths,
             preferred_first=preferred_first or record.cover_image_path,
             limit=MAX_COLLAGE_COVERS,
+            path_guard=self.path_guard,
         )
         if not chosen:
             return
@@ -601,8 +621,16 @@ class ProjectStore:
     def _compute_offline_paths(self, photos: dict[str, ProjectWorkspacePhoto]) -> list[str]:
         offline: list[str] = []
         for item in photos.values():
-            p = Path(item.source_path)
-            if not p.is_file():
+            try:
+                p = self.path_guard.validate_read_path(
+                    item.source_path,
+                    must_exist=True,
+                    expect_dir=False,
+                    include_write_roots=True,
+                )
+                if not p.is_file():
+                    offline.append(item.source_path)
+            except (PathSecurityError, FileNotFoundError, IsADirectoryError, NotADirectoryError, OSError):
                 offline.append(item.source_path)
         return offline
 
@@ -915,27 +943,52 @@ class ProjectStore:
         new_root = self.path_guard.validate_readable_path(
             request.new_dir.strip(), must_exist=True, expect_dir=True,
         )
+        new_root_resolved = new_root.resolve(strict=False)
         old_prefix_norm = os.path.normcase(str(Path(request.old_prefix.strip()).resolve(strict=False)))
         old_prefix_raw = os.path.normcase(request.old_prefix.strip().rstrip("/\\"))
 
         def remap_path(original: str) -> str | None:
-            orig_norm = os.path.normcase(str(Path(original).resolve(strict=False)))
-            orig_raw = os.path.normcase(original.strip())
+            orig_trimmed = original.strip()
+            if not orig_trimmed:
+                return None
+            orig_resolved_str = str(Path(orig_trimmed).resolve(strict=False))
+            orig_norm = os.path.normcase(orig_resolved_str)
+            orig_raw = os.path.normcase(orig_trimmed)
             rel_tail: str | None = None
             for pref in (old_prefix_norm, old_prefix_raw):
                 if orig_norm == pref or orig_raw == pref:
-                    return str(new_root)
+                    return str(new_root_resolved)
                 sep_pref = pref + os.sep
                 if orig_norm.startswith(sep_pref):
-                    rel_tail = str(Path(original).resolve(strict=False))[len(sep_pref):]
+                    rel_tail = orig_resolved_str[len(sep_pref):]
                     break
                 alt_sep = pref + "/"
                 if orig_raw.startswith(alt_sep):
-                    rel_tail = original.strip()[len(alt_sep):]
+                    rel_tail = orig_trimmed[len(alt_sep):]
+                    break
+                win_sep = pref + "\\"
+                if orig_raw.startswith(win_sep):
+                    rel_tail = orig_trimmed[len(win_sep):]
                     break
             if rel_tail is None:
                 return None
-            return str((new_root / rel_tail).resolve(strict=False))
+            rel_parts = [part for part in rel_tail.replace("\\", "/").split("/") if part and part != "."]
+            if any(part == ".." for part in rel_parts):
+                return None
+            candidate = (new_root_resolved / Path(*rel_parts)).resolve(strict=False)
+            if not candidate.is_relative_to(new_root_resolved):
+                return None
+            try:
+                validated = self.path_guard.validate_read_path(
+                    candidate,
+                    must_exist=False,
+                    include_write_roots=True,
+                )
+            except PathSecurityError:
+                return None
+            if not validated.is_relative_to(new_root_resolved):
+                return None
+            return str(validated)
 
         async with self._lock:
             record = self._record(project_id).model_copy(deep=True)

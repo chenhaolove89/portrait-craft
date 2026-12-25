@@ -158,8 +158,8 @@ def face_crop_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[
 def face_geometry_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
     """Expanded crop box ensuring wide smooth outer contour & head-tilt falloff never clips."""
     x0, y0, x1, y1 = face.bounds
-    pad_x = round((x1 - x0) * 0.40)
-    pad_y = round((y1 - y0) * 0.32)
+    pad_x = round((x1 - x0) * 0.44) + 4
+    pad_y = round((y1 - y0) * 0.42) + 4
     return (
         max(0, x0 - pad_x), max(0, y0 - pad_y),
         min(image_shape[1], x1 + pad_x), min(image_shape[0], y1 + pad_y),
@@ -484,6 +484,31 @@ class LocalRetouchEngine:
         associations: dict[int, int] = {}
         human_maps: Any = None
         human_maps_queried = False
+        demographics_by_face: dict[int, FaceDemographics] = {}
+        needs_demographics = preset.strengths.auto_subject_adaptation or any(
+            edit.overrides.subject_role_override is not None and edit.overrides.subject_role_override != "auto"
+            for edit in preset.face_edits
+        )
+        if needs_demographics and faces:
+            for face_index, face in enumerate(faces):
+                local_ov = overrides.get(face_index)
+                role_override = local_ov.subject_role_override if local_ov is not None else None
+                if preset.strengths.auto_subject_adaptation or (
+                    role_override is not None and role_override != "auto"
+                ):
+                    demo_key = ("demo", face_index, role_override)
+                    if perception_cache is not None and demo_key in perception_cache:
+                        face_demo = perception_cache[demo_key]
+                    else:
+                        face_demo = estimate_face_demographics(
+                            source,
+                            face,
+                            classifier=self.attribute_classifier,
+                            role_override=role_override,
+                        )
+                        if perception_cache is not None:
+                            perception_cache[demo_key] = face_demo
+                    demographics_by_face[face_index] = face_demo
         if body_result_override is not None:
             body_result = body_result_override
             output = body_result.image.copy()
@@ -506,7 +531,9 @@ class LocalRetouchEngine:
             hand_beautify_req = preset.strengths.hand_beautify > 0 or any(
                 s.hand_beautify > 0 for s in local_strengths
             )
+            hand_detect_attempted = False
             if hand_beautify_req and self.vision_suite is not None:
+                hand_detect_attempted = True
                 if perception_cache is not None and ("hand_sem",) in perception_cache:
                     hand_sem = perception_cache[("hand_sem",)]
                 else:
@@ -537,6 +564,8 @@ class LocalRetouchEngine:
                 body_skin_mask=human_maps.body_skin if human_maps is not None else None,
                 hands_skin_mask=eff_hands_mask,
                 hand_ring_nail_guard=hand_sem.nail_and_ring_guard if hand_sem is not None else None,
+                demographics_by_face=demographics_by_face or None,
+                allow_hand_auto_detect=not hand_detect_attempted,
             )
             output = body_result.image
         if clothing_dewrinkle_requested and clothing_matte is not None:
@@ -606,7 +635,6 @@ class LocalRetouchEngine:
         catchlight_eyes = 0
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] = {}
         working_mask_by_face: dict[int, Mask] = {}
-        demographics_by_face: dict[int, FaceDemographics] = {}
         background_luma = (
             background_luma_override
             if background_luma_override is not None
@@ -677,32 +705,32 @@ class LocalRetouchEngine:
                 explicit_keys = set(ov_dict.keys())
                 if ov_dict:
                     strengths = strengths.model_copy(update=ov_dict)
-            face_demo: FaceDemographics | None = None
+            face_demo: FaceDemographics | None = demographics_by_face.get(face_index)
             if strengths.auto_subject_adaptation or (role_override is not None and role_override != "auto"):
-                demo_key = ("demo", face_index, role_override)
-                if perception_cache is not None and demo_key in perception_cache:
-                    face_demo = perception_cache[demo_key]
-                else:
-                    face_demo = estimate_face_demographics(
-                        source,
-                        face,
-                        classifier=self.attribute_classifier,
-                        role_override=role_override,
-                    )
-                    if perception_cache is not None:
-                        perception_cache[demo_key] = face_demo
-                demographics_by_face[face_index] = face_demo
-                if strengths.auto_subject_adaptation or (role_override is not None and role_override != "auto"):
-                    eff_for_adapt = (
-                        strengths
-                        if strengths.auto_subject_adaptation
-                        else strengths.model_copy(update={"auto_subject_adaptation": True})
-                    )
-                    strengths = adapt_strengths_for_demographics(
-                        eff_for_adapt,
-                        face_demo,
-                        explicit_override_keys=explicit_keys,
-                    )
+                if face_demo is None:
+                    demo_key = ("demo", face_index, role_override)
+                    if perception_cache is not None and demo_key in perception_cache:
+                        face_demo = perception_cache[demo_key]
+                    else:
+                        face_demo = estimate_face_demographics(
+                            source,
+                            face,
+                            classifier=self.attribute_classifier,
+                            role_override=role_override,
+                        )
+                        if perception_cache is not None:
+                            perception_cache[demo_key] = face_demo
+                    demographics_by_face[face_index] = face_demo
+                eff_for_adapt = (
+                    strengths
+                    if strengths.auto_subject_adaptation
+                    else strengths.model_copy(update={"auto_subject_adaptation": True})
+                )
+                strengths = adapt_strengths_for_demographics(
+                    eff_for_adapt,
+                    face_demo,
+                    explicit_override_keys=explicit_keys,
+                )
             eff_dodge_burn = strengths.dodge_burn
             face_light_strength = max(strengths.shadow_lift, strengths.dodge_burn * 0.35)
             if local_overrides is not None and local_overrides.dodge_burn is not None:
@@ -1746,12 +1774,48 @@ class LocalRetouchEngine:
                 ai_affected = np.zeros((full_h, full_w), dtype=np.float32)
                 ai_bounds = (0, 0, full_w, full_h)
                 for body_index, pose in enumerate(resolved_bodies):
+                    face_index = resolved_assoc.get(body_index)
                     strengths = preset.strengths
-                    local_ov = overrides.get(resolved_assoc.get(body_index, -1))
+                    local_ov = overrides.get(face_index) if face_index is not None else None
+                    explicit_keys: set[str] = set()
+                    role_override = None
                     if local_ov is not None:
                         vals = local_ov.strength_updates()
                         vals.pop("allow_face_reshape", None)
-                        strengths = strengths.model_copy(update=vals)
+                        role_override = local_ov.subject_role_override
+                        explicit_keys = set(vals.keys())
+                        if vals:
+                            strengths = strengths.model_copy(update=vals)
+                    if (
+                        face_index is not None
+                        and demographics_by_face is not None
+                        and face_index in demographics_by_face
+                    ):
+                        eff_for_adapt = (
+                            strengths
+                            if strengths.auto_subject_adaptation
+                            else strengths.model_copy(update={"auto_subject_adaptation": True})
+                        )
+                        strengths = adapt_strengths_for_demographics(
+                            eff_for_adapt,
+                            demographics_by_face[face_index],
+                            explicit_override_keys=explicit_keys,
+                        )
+                    elif role_override is not None and role_override != "auto":
+                        demo = FaceDemographics(
+                            age_group="child"
+                            if role_override == "child"
+                            else ("senior" if role_override == "senior" else "adult"),
+                            gender_hint="male"
+                            if role_override == "male"
+                            else ("female" if role_override == "female" else "neutral"),
+                            source="manual-override",
+                        )
+                        strengths = adapt_strengths_for_demographics(
+                            strengths.model_copy(update={"auto_subject_adaptation": True}),
+                            demo,
+                            explicit_override_keys=explicit_keys,
+                        )
                     built = build_body_geometry_warp((full_h, full_w), pose, strengths)
                     if built is not None:
                         bdx, bdy, baff = built
@@ -1765,12 +1829,17 @@ class LocalRetouchEngine:
                                     body_person_matte = pose.segmentation.astype(np.float32).copy()
                                 else:
                                     np.maximum(body_person_matte, pose.segmentation.astype(np.float32), out=body_person_matte)
+                if reshaped_bodies == 0:
+                    ai_dx = None
+                    ai_dy = None
+                    ai_affected = None
+                    ai_bounds = roi_bounds if roi_bounds is not None else (0, 0, full_w, full_h)
 
             face_plans: list[tuple[int, AnalyzedFace, RetouchStrengths, tuple[int, int, int, int]]] = []
             for face_index, face in enumerate(faces):
                 local_overrides = overrides.get(face_index)
                 strengths = preset.strengths
-                explicit_keys: set[str] = set()
+                explicit_keys = set()
                 role_override = None
                 if local_overrides is not None:
                     ov_dict = local_overrides.model_dump(exclude_none=True)
@@ -1793,6 +1862,7 @@ class LocalRetouchEngine:
                     demo = FaceDemographics(
                         age_group="child" if role_override == "child" else ("senior" if role_override == "senior" else "adult"),
                         gender_hint="male" if role_override == "male" else ("female" if role_override == "female" else "neutral"),
+                        source="manual-override",
                     )
                     strengths = adapt_strengths_for_demographics(
                         strengths.model_copy(update={"auto_subject_adaptation": True}),
@@ -1813,21 +1883,32 @@ class LocalRetouchEngine:
                 face_plans.append((face_index, face, strengths, (cx0, cy0, cx1, cy1)))
 
             if face_plans:
+                compute_bounds: tuple[int, int, int, int]
                 if ai_dx is None:
+                    plan_union = (
+                        min(b[0] for _, _, _, b in face_plans),
+                        min(b[1] for _, _, _, b in face_plans),
+                        max(b[2] for _, _, _, b in face_plans),
+                        max(b[3] for _, _, _, b in face_plans),
+                    )
                     if roi_bounds is not None:
                         ai_bounds = roi_bounds
-                    else:
-                        ai_bounds = (
-                            min(b[0] for _, _, _, b in face_plans),
-                            min(b[1] for _, _, _, b in face_plans),
-                            max(b[2] for _, _, _, b in face_plans),
-                            max(b[3] for _, _, _, b in face_plans),
+                        compute_bounds = (
+                            min(roi_bounds[0], plan_union[0]),
+                            min(roi_bounds[1], plan_union[1]),
+                            max(roi_bounds[2], plan_union[2]),
+                            max(roi_bounds[3], plan_union[3]),
                         )
-                    ah = ai_bounds[3] - ai_bounds[1]
-                    aw = ai_bounds[2] - ai_bounds[0]
+                    else:
+                        ai_bounds = plan_union
+                        compute_bounds = plan_union
+                    ah = compute_bounds[3] - compute_bounds[1]
+                    aw = compute_bounds[2] - compute_bounds[0]
                     ai_dx = np.zeros((ah, aw), dtype=np.float32)
                     ai_dy = np.zeros((ah, aw), dtype=np.float32)
                     ai_affected = np.zeros((ah, aw), dtype=np.float32)
+                else:
+                    compute_bounds = ai_bounds
                 has_face_parsing = bool(
                     self.vision_suite is not None
                     and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
@@ -1863,12 +1944,12 @@ class LocalRetouchEngine:
                             / 255.0
                         )
                         rigid_protect = np.zeros(ai_dx.shape, dtype=np.float32)
-                        ix0, iy0 = max(px0, ai_bounds[0]), max(py0, ai_bounds[1])
-                        ix1, iy1 = min(px1, ai_bounds[2]), min(py1, ai_bounds[3])
+                        ix0, iy0 = max(px0, compute_bounds[0]), max(py0, compute_bounds[1])
+                        ix1, iy1 = min(px1, compute_bounds[2]), min(py1, compute_bounds[3])
                         if ix1 > ix0 and iy1 > iy0:
                             rigid_protect[
-                                iy0 - ai_bounds[1] : iy1 - ai_bounds[1],
-                                ix0 - ai_bounds[0] : ix1 - ai_bounds[0],
+                                iy0 - compute_bounds[1] : iy1 - compute_bounds[1],
+                                ix0 - compute_bounds[0] : ix1 - compute_bounds[0],
                             ] = rim_soft[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
                     accumulate_face_reshape_displacement(
                         ai_dx,
@@ -1876,10 +1957,18 @@ class LocalRetouchEngine:
                         ai_affected,
                         face.landmarks,
                         strengths,
-                        offset=(ai_bounds[0], ai_bounds[1]),
+                        offset=(compute_bounds[0], compute_bounds[1]),
                         rigid_protect_mask=rigid_protect,
                         pose_matrix=face.pose_matrix,
                     )
+                if compute_bounds != ai_bounds:
+                    sx0 = ai_bounds[0] - compute_bounds[0]
+                    sy0 = ai_bounds[1] - compute_bounds[1]
+                    sx1 = ai_bounds[2] - compute_bounds[0]
+                    sy1 = ai_bounds[3] - compute_bounds[1]
+                    ai_dx = np.ascontiguousarray(ai_dx[sy0:sy1, sx0:sx1])
+                    ai_dy = np.ascontiguousarray(ai_dy[sy0:sy1, sx0:sx1])
+                    ai_affected = np.ascontiguousarray(ai_affected[sy0:sy1, sx0:sx1])
 
         manual_strokes = preset.adjustments.liquify_strokes
         man_patch = (

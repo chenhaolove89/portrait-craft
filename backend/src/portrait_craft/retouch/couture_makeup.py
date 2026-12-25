@@ -222,7 +222,7 @@ def _extract_parsing_eyebrows(
         return np.clip(face_parsing.eyebrows.astype(np.float32), 0.0, 1.0)
     if face_parsing.classes_19.shape == shape:
         cls = face_parsing.classes_19
-        raw = ((cls == 2) | (cls == 3)).astype(np.float32)
+        raw = ((cls == 6) | (cls == 7)).astype(np.float32)
         if np.any(raw > 0):
             return cv2.GaussianBlur(raw, (0, 0), 1.0)
     return None

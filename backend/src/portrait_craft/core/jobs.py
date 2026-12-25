@@ -233,9 +233,11 @@ class JobManager:
         self,
         settings: ColorMatchSettings | None,
     ) -> PreparedColorMatch | None:
+        if settings is None or not settings.reference_path.strip():
+            return None
         return await self.pipeline.resolve_color_match(
             settings,
-            include_write_roots=False,
+            include_write_roots=True,
             allow_zero_strength=True,
         )
 
@@ -328,7 +330,7 @@ class JobManager:
             image_paths, dst_dir = self._validate_explicit_image_paths(
                 request.input_paths,
                 request.output_dir,
-                allow_duplicate_stems=preset.filename_template.enabled,
+                allow_duplicate_stems=preset.filename_template.enabled or preferred_stems is not None,
                 source_root=src_dir,
             )
             input_target = f"{len(image_paths)} explicitly imported photos"
@@ -346,6 +348,8 @@ class JobManager:
             image_paths = image_paths[: request.max_images]
             if input_seq_offsets is not None:
                 input_seq_offsets = input_seq_offsets[: request.max_images]
+            if preferred_stems is not None:
+                preferred_stems = preferred_stems[: request.max_images]
         edits = preset.adjustments
         has_spatial_local_mask = any(
             layer.mask_type in {"brush", "linear_gradient", "radial_gradient", "interactive_ai"}
@@ -405,7 +409,7 @@ class JobManager:
         sources, output_dir = self._validate_explicit_image_paths(
             [item.input_path for item in request.items],
             request.output_dir,
-            allow_duplicate_stems=any_template_enabled,
+            allow_duplicate_stems=any_template_enabled or preferred_stems is not None,
         )
         prepared: list[PreparedDeliveryItem] = []
         for source, item in zip(sources, request.items, strict=True):
@@ -619,6 +623,7 @@ class JobManager:
         )
         self._jobs[job_id] = job
         self._requests[job_id] = (kind, request.model_dump(mode="json"))
+        self._prune_inactive_jobs()
         self._persist_job(job)
 
         async def run() -> None:
@@ -660,11 +665,29 @@ class JobManager:
                 self._active_outputs.difference_update(reserved)
                 self._tasks.pop(job_id, None)
                 self._cancelled.discard(job_id)
+                self._prune_inactive_jobs()
 
         self._active_outputs.update(reserved)
         task = asyncio.create_task(run(), name=f"portrait-craft-job-{job_id}")
         self._tasks[job_id] = task
         return job.model_copy(deep=True)
+
+    def _prune_inactive_jobs(self, *, max_inactive: int = 200) -> None:
+        """Keep active/subscribed jobs and at most `max_inactive` most recent terminal jobs in memory."""
+        inactive_ids = [
+            jid
+            for jid, j in self._jobs.items()
+            if j.status in TERMINAL_JOB_STATUSES
+            and jid not in self._tasks
+            and jid not in self._subscribers
+        ]
+        if len(inactive_ids) <= max_inactive:
+            return
+        inactive_ids.sort(key=lambda jid: (self._jobs[jid].updated_at, self._jobs[jid].created_at))
+        for stale_id in inactive_ids[: len(inactive_ids) - max_inactive]:
+            self._jobs.pop(stale_id, None)
+            self._requests.pop(stale_id, None)
+            self._cancelled.discard(stale_id)
 
     async def _compute_session_tone_targets(
         self,
@@ -672,8 +695,11 @@ class JobManager:
         *,
         whitening_strength: float,
         strength: float,
+        job_id: str | None = None,
     ) -> dict[str, list[SessionToneTarget]]:
         if len(image_paths) < 2 or strength <= 0.0:
+            return {}
+        if job_id is not None and job_id in self._cancelled:
             return {}
 
         def _path_version(path: Path) -> tuple[str, int, int]:
@@ -694,12 +720,16 @@ class JobManager:
         embedder = VisionSuiteFaceEmbedder(self.pipeline.local_compute.vision_suite)
         photo_faces = []
         for path in image_paths:
+            if job_id is not None and job_id in self._cancelled:
+                return {}
             try:
                 entry = await self.pipeline._get_or_build_preview_entry(path)
                 arr = np.asarray(entry.view, dtype=np.uint8)
                 photo_faces.append(extract_photo_identities(str(path), arr, entry.analyzed_faces, embedder=embedder))
             except Exception:
                 continue
+        if job_id is not None and job_id in self._cancelled:
+            return {}
         if len(photo_faces) < 2:
             return {}
         clustered = cluster_session_identities(photo_faces)
@@ -719,8 +749,11 @@ class JobManager:
         image_paths: list[Path],
         *,
         strength: float,
+        job_id: str | None = None,
     ) -> dict[str, FrameBalanceDelta]:
         if len(image_paths) < 2 or strength <= 0.0:
+            return {}
+        if job_id is not None and job_id in self._cancelled:
             return {}
 
         def _path_version(path: Path) -> tuple[str, int, int]:
@@ -740,6 +773,8 @@ class JobManager:
 
         frame_stats = []
         for path in image_paths:
+            if job_id is not None and job_id in self._cancelled:
+                return {}
             try:
                 entry = await self.pipeline._get_or_build_preview_entry(path)
                 arr = np.asarray(entry.view, dtype=np.uint8)
@@ -748,6 +783,8 @@ class JobManager:
                 )
             except Exception:
                 continue
+        if job_id is not None and job_id in self._cancelled:
+            return {}
         if len(frame_stats) < 2:
             return {}
         computed = compute_session_exposure_wb_deltas(frame_stats, strength=strength)
@@ -997,12 +1034,14 @@ class JobManager:
                 target_sources,
                 whitening_strength=avg_whiten,
                 strength=session_tone_strength,
+                job_id=job_id,
             )
         session_balance_deltas: dict[str, FrameBalanceDelta] = {}
-        if session_exposure_wb_sync and len(target_sources) >= 2:
+        if session_exposure_wb_sync and len(target_sources) >= 2 and job_id not in self._cancelled:
             session_balance_deltas = await self._compute_session_balance_deltas(
                 target_sources,
                 strength=session_exposure_wb_strength,
+                job_id=job_id,
             )
 
         if len(items) >= 2:
@@ -1274,12 +1313,14 @@ class JobManager:
                 target_sources,
                 whitening_strength=eff_whiten,
                 strength=session_tone_strength,
+                job_id=job_id,
             )
         session_balance_deltas: dict[str, FrameBalanceDelta] = {}
-        if session_exposure_wb_sync and len(target_sources) >= 2:
+        if session_exposure_wb_sync and len(target_sources) >= 2 and job_id not in self._cancelled:
             session_balance_deltas = await self._compute_session_balance_deltas(
                 target_sources,
                 strength=session_exposure_wb_strength,
+                job_id=job_id,
             )
 
         await self._maybe_prewarm_serial_batch(

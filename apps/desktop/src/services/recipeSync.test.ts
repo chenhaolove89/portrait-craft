@@ -316,4 +316,64 @@ describe("group retouching", () => {
     expect(undo.reverted).toBe(1);
     expect(undo.histories.second.entries[undo.histories.second.index].recipe.face_edits).toEqual([]);
   });
+
+  it("syncs adjustments.ai_skin in skinAndWhitening/skin/portrait, clears under child_safe, and restores on selective undo", () => {
+    const source = makeRecipe(0.1);
+    source.preset = "commercial_portrait";
+    source.adjustments.ai_skin = 55;
+
+    const target = makeRecipe(0);
+    target.preset = "commercial_portrait";
+
+    // skinAndWhitening (including Ctrl+Shift+C/V full category paste) syncs ai_skin
+    const syncedSkinGroup = syncRecipeFields(target, source, ["skinAndWhitening"]);
+    expect(syncedSkinGroup.adjustments.ai_skin).toBe(55);
+
+    const syncedLegacySkin = syncRecipeFields(target, source, ["skin"]);
+    expect(syncedLegacySkin.adjustments.ai_skin).toBe(55);
+
+    const syncedPortrait = syncRecipeFields(target, source, ["portrait"]);
+    expect(syncedPortrait.adjustments.ai_skin).toBe(55);
+
+    // Syncing a source without ai_skin clears target's existing ai_skin
+    const clearedSource = makeRecipe(0);
+    clearedSource.preset = "commercial_portrait";
+    const cleared = syncRecipeFields(syncedSkinGroup, clearedSource, ["skinAndWhitening"]);
+    expect(cleared.adjustments.ai_skin).toBeUndefined();
+
+    // Syncing onto or switching to child_safe clears ai_skin and selective undo restores it
+    const childSource = makeRecipe(0);
+    childSource.preset = "child_safe";
+    const adultBefore = makeRecipe(0);
+    adultBefore.preset = "commercial_portrait";
+    adultBefore.adjustments.ai_skin = 65;
+
+    const syncedFromAdultToChild = syncRecipeFields(childSource, adultBefore, ["skinAndWhitening"]);
+    expect(syncedFromAdultToChild.adjustments.ai_skin).toBeUndefined();
+
+    const original = { first: createHistory(childSource, now), second: createHistory(adultBefore, now) };
+    const { histories, batch } = syncPhotoHistories(original, {
+      sourcePath: "first",
+      sourceRecipe: childSource,
+      targets: ["second"],
+      fields: ["presetBase"],
+      defaultRecipe: makeRecipe(),
+    }, now);
+    const appliedChild = histories.second.entries[histories.second.index].recipe;
+    expect(appliedChild.preset).toBe("child_safe");
+    expect(appliedChild.adjustments.ai_skin).toBeUndefined();
+
+    // Subsequent unrelated manual edit still allows selective undo to restore ai_skin
+    const laterEdit = structuredClone(appliedChild);
+    laterEdit.adjustments.color.exposure = 0.4;
+    const withLater = {
+      ...histories,
+      second: appendHistory(histories.second, laterEdit, "Exposure tweak", now),
+    };
+    const undone = undoPhotoSync(withLater, batch!, now);
+    const restored = undone.histories.second.entries[undone.histories.second.index].recipe;
+    expect(restored.preset).toBe("commercial_portrait");
+    expect(restored.adjustments.color.exposure).toBe(0.4);
+    expect(restored.adjustments.ai_skin).toBe(65);
+  });
 });

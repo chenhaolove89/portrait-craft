@@ -293,8 +293,8 @@ export function DesktopProjectShell({
       .then(([tsRes, irohRes]) => {
         const tsOn =
           tsRes.status === "fulfilled" &&
-          ((tsRes.value.running && tsRes.value.backendState === "Running") ||
-            tsRes.value.systemTailscale.running);
+          tsRes.value.running &&
+          tsRes.value.backendState === "Running";
         const irohOn = irohRes.status === "fulfilled" && irohRes.value.running;
         setMobileP2pActive(tsOn || irohOn);
       })

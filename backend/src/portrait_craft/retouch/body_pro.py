@@ -405,6 +405,8 @@ def apply_hand_beautify(
     clothing_matte: NDArray[np.float32] | None = None,
     hands_skin_mask: NDArray[np.float32] | None = None,
     hand_ring_nail_guard: NDArray[np.float32] | None = None,
+    *,
+    allow_auto_detect: bool = True,
 ) -> tuple[RGBImage, bool]:
     """Soften hand/knuckle creases & redness and align hand skin tone smoothly with the portrait face.
 
@@ -458,7 +460,7 @@ def apply_hand_beautify(
             cv2.fillConvexPoly(hand_raw, cv2.convexHull(pts_i32), 255)
         cv2.circle(hand_raw, tuple(np.rint(wrist).astype(np.int32).tolist()), cap_r, 255, -1)
 
-    if hands_skin_mask is None or hand_ring_nail_guard is None:
+    if allow_auto_detect and (hands_skin_mask is None or hand_ring_nail_guard is None):
         from portrait_craft.retouch.foundation_vision import get_foundation_hand_analyzer
 
         auto_hand = get_foundation_hand_analyzer().build_semantic_masks(image)

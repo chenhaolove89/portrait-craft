@@ -314,12 +314,29 @@ export function PortraitRetouchSections({
                     : isPreserveTextureIdle
                       ? "开启磨皮后生效"
                       : undefined;
+      const reasonTitle =
+        lockedByChildSafe
+          ? "专属「幼童柔护」预设已锁定此项，切换任意常规预设即可解锁"
+          : cappedByChildSafe
+            ? "专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程"
+            : isBodyDep && bodyUnavailable
+              ? (!bodyToneAvailable ? "需待人体姿态模型就绪后启用" : "当前照片未检出可靠人体姿态，该滑块暂不可用")
+              : field === "body_skin_tone" && bodyToneDisabled
+                ? (!bodyToneAvailable ? "需待人体姿态模型就绪后启用" : "当前照片未检出可靠人体姿态，该滑块暂不可用")
+                : isClothingDep && clothingUnavailable
+                  ? "当前照片未检出衣物区域，该滑块暂不可用"
+                  : isTeethOverridden
+                    ? "已开启「牙齿亮白增强」，当前由该模块统一控制美白强度"
+                    : isPreserveTextureIdle
+                      ? "请先调高「水润磨皮」强度，原生肤质保留比例才会生效"
+                      : undefined;
       return (
         <OpticalSlider
           key={field}
           {...range}
           max={boundedMax}
           capLabel={reasonLabel}
+          capTitle={reasonTitle}
           defaultValue={defaultVal}
           value={val}
           disabled={disabled}
@@ -670,6 +687,7 @@ export function PortraitRetouchSections({
                       min={0}
                       max={outerCap}
                       capLabel={outerCap < 1 ? `护童 ≤${Math.round(outerCap * 100)}` : undefined}
+                      capTitle={outerCap < 1 ? "专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程" : undefined}
                       defaultValue={
                         settings.facial_details[field].enabled
                           ? fallbackStrength
@@ -836,6 +854,13 @@ export function PortraitRetouchSections({
                       ? "护童锁定"
                       : cappedByChildSafe
                         ? `护童 ≤${Math.round(boundedMax * 100)}`
+                        : undefined
+                  }
+                  capTitle={
+                    lockedByChildSafe
+                      ? "专属「幼童柔护」预设已锁定此项，切换任意常规预设即可解锁"
+                      : cappedByChildSafe
+                        ? "专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程"
                         : undefined
                   }
                   defaultValue={defaultVal}

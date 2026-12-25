@@ -8,10 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chenhaolove89/portrait-craft/native/tsnet-bridge/internal/policy"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
 
@@ -180,3 +184,150 @@ func TestLoopbackProxyEndToEndWithMobileGateway(t *testing.T) {
 		t.Fatalf("expected 101, got %d", wsResp.StatusCode)
 	}
 }
+
+type fakeStatusProber struct {
+	mu          sync.Mutex
+	status      *ipnstate.Status
+	pingResult  *ipnstate.PingResult
+	pingStarted chan struct{}
+	pingGate    chan struct{}
+	pingCalls   atomic.Int32
+}
+
+func (f *fakeStatusProber) Status(_ context.Context) (*ipnstate.Status, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status, nil
+}
+
+func (f *fakeStatusProber) Ping(ctx context.Context, _ netip.Addr, _ tailcfg.PingType) (*ipnstate.PingResult, error) {
+	n := f.pingCalls.Add(1)
+	if n == 1 && f.pingStarted != nil {
+		close(f.pingStarted)
+	}
+	if n == 1 && f.pingGate != nil {
+		select {
+		case <-f.pingGate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pingResult, nil
+}
+
+func TestStatusIsNonBlockingSnapshotUpdatedByBackgroundProbe(t *testing.T) {
+	targetIP := netip.MustParseAddr("100.90.10.22")
+	selfIP := netip.MustParseAddr("100.90.10.99")
+
+	prober := &fakeStatusProber{
+		status: &ipnstate.Status{
+			BackendState: "Running",
+			TailscaleIPs: []netip.Addr{selfIP},
+			Self: &ipnstate.PeerStatus{
+				HostName: "pixel-mobile",
+				DNSName:  "pixel-mobile.tail99.ts.net.",
+			},
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				key.NewNode().Public(): {
+					HostName:     "studio-pc",
+					DNSName:      "studio-pc.tail99.ts.net.",
+					TailscaleIPs: []netip.Addr{targetIP},
+					Relay:        "hkg",
+				},
+			},
+		},
+		pingResult: &ipnstate.PingResult{
+			Endpoint:       "114.22.10.5:41641",
+			LatencySeconds: 0.018,
+		},
+		pingStarted: make(chan struct{}),
+		pingGate:    make(chan struct{}),
+	}
+
+	node := NewClientNode()
+	watchCtx, cancel := context.WithCancel(context.Background())
+	triggerCh := make(chan struct{}, 1)
+
+	node.mu.Lock()
+	node.sessionID = 1
+	node.active = true
+	node.hostname = "portrait-craft-mobile"
+	node.targetHost = "100.90.10.22"
+	node.targetPort = 8765
+	node.localProxyURL = "http://127.0.0.1:41234"
+	node.backendState = "Starting"
+	node.cachedRoute = "negotiating"
+	node.cancelWatcher = cancel
+	node.probeTriggerCh = triggerCh
+	node.mu.Unlock()
+
+	go node.telemetryProbeLoop(watchCtx, prober, 1, triggerCh, 50*time.Millisecond)
+	defer node.Stop()
+
+	// Wait until the background goroutine is actively blocked inside Ping(PingDisco).
+	select {
+	case <-prober.pingStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("background telemetryProbeLoop did not start Ping in time")
+	}
+
+	// Status() MUST return immediately (< 50ms) even while Disco Ping is stalled on network I/O.
+	start := time.Now()
+	snap := node.Status(context.Background())
+	elapsed := time.Since(start)
+	if elapsed > 50*time.Millisecond {
+		t.Fatalf("Status() blocked for %v while Ping was in flight; expected sub-ms snapshot", elapsed)
+	}
+	if !snap.Active || snap.BackendState != "Running" {
+		t.Fatalf("expected active Running snapshot before ping completes, got %+v", snap)
+	}
+	if snap.DNSName != "pixel-mobile.tail99.ts.net" || len(snap.TailscaleIPs) != 1 || snap.TailscaleIPs[0] != "100.90.10.99" {
+		t.Fatalf("expected cached IPN identity fields before ping completes, got %+v", snap)
+	}
+
+	// Release the blocked Ping and wait for the background goroutine to update cached RTT/route.
+	close(prober.pingGate)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap = node.Status(context.Background())
+		if snap.RouteMode == "tailscale_p2p" && snap.RTTMs == 18 && snap.RemoteAddr == "114.22.10.5:41641" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if snap.RouteMode != "tailscale_p2p" || snap.RTTMs != 18 || snap.RemoteAddr != "114.22.10.5:41641" {
+		t.Fatalf("expected background ping to populate tailscale_p2p RTT=18ms, got %+v", snap)
+	}
+
+	// NotifyNetworkChange triggers an immediate background re-probe (e.g. handoff to DERP).
+	prober.mu.Lock()
+	prober.pingResult = &ipnstate.PingResult{
+		DERPRegionCode: "hkg",
+		LatencySeconds: 0.062,
+	}
+	prober.mu.Unlock()
+	node.NotifyNetworkChange()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap = node.Status(context.Background())
+		if snap.RouteMode == "tailscale_derp" && snap.DerpRegion == "HKG" && snap.RTTMs == 62 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if snap.RouteMode != "tailscale_derp" || snap.DerpRegion != "HKG" || snap.RTTMs != 62 {
+		t.Fatalf("expected NotifyNetworkChange re-probe to update DERP HKG 62ms, got %+v", snap)
+	}
+
+	// Stop clears cached fields cleanly.
+	node.Stop()
+	stopped := node.Status(context.Background())
+	if stopped.Active || stopped.RouteMode != "disconnected" || len(stopped.TailscaleIPs) != 0 {
+		t.Fatalf("expected clean disconnected snapshot after Stop, got %+v", stopped)
+	}
+}
+

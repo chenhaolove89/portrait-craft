@@ -345,11 +345,14 @@ class FtpTetherReceiver:
         fails, until = entry
         if fails >= _AUTH_MAX_FAILURES and time.monotonic() < until:
             return True
-        if time.monotonic() >= until:
+        if until > 0.0 and time.monotonic() >= until:
             self._failed_auth.pop(peer_ip, None)
         return False
 
     def _record_auth_failure(self, peer_ip: str) -> None:
+        if peer_ip not in self._failed_auth and len(self._failed_auth) >= 4096:
+            oldest_ip = next(iter(self._failed_auth))
+            self._failed_auth.pop(oldest_ip, None)
         fails, _ = self._failed_auth.get(peer_ip, (0, 0.0))
         fails += 1
         until = time.monotonic() + _AUTH_COOLDOWN_SECONDS if fails >= _AUTH_MAX_FAILURES else 0.0

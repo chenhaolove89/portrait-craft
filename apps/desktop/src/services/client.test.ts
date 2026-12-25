@@ -1,13 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  __setNativeSessionBindingForTests,
+  ApiHttpError,
   analyzeCulling,
   applyCullingStrategy,
+  connectJobWebSocket,
+  downloadHaldClutBlob,
+  exportPresetPackV2,
   fetchPresetThumbnails,
   getEyeCropUrl,
+  importCommercialPresetsV2,
+  importPresetPackV2,
   inspectSessionIdentities,
   inspectSessionIdentitiesForSync,
   MAX_CULL_APPLY_BATCH,
   MAX_SESSION_IDENTITY_PATHS,
+  swapBurstOpenEyes,
   waitForNativeBackendReady,
 } from "./client";
 
@@ -322,6 +330,118 @@ describe("preset thumbnails and session identities API client", () => {
     expect(merged.applied_count).toBe(MAX_CULL_APPLY_BATCH + 5);
     expect(Object.keys(merged.updated)).toHaveLength(MAX_CULL_APPLY_BATCH + 5);
 
+    vi.unstubAllGlobals();
+  });
+
+  it("routes preset upload/download through requestResponse without bogus JSON Content-Type and extracts clean error detail", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url.endsWith("/api/presets/v2/export-pack")) {
+        return new Response(new Uint8Array([80, 75, 3, 4]), { status: 200 });
+      }
+      if (url.endsWith("/api/presets/v2/import-pack")) {
+        return new Response(JSON.stringify({ detail: "无效 ZIP 预设包" }), {
+          status: 422,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/presets/v2/import")) {
+        return new Response(
+          JSON.stringify({ imported: [], skipped: [], warnings: [], errors: [], total_files: 1 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/presets/v2/migration/hald-clut")) {
+        return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const exported = await exportPresetPackV2(["p1"], "pack");
+    expect(exported.size).toBe(4);
+    expect((calls[0].init?.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
+
+    await expect(importPresetPackV2(new ArrayBuffer(8))).rejects.toThrow(ApiHttpError);
+    try {
+      await importPresetPackV2(new ArrayBuffer(8));
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiHttpError);
+      expect((err as ApiHttpError).message).toBe("无效 ZIP 预设包");
+      expect((err as ApiHttpError).message).not.toContain('{"detail"');
+    }
+    expect((calls[1].init?.headers as Record<string, string>)["Content-Type"]).toBe("application/zip");
+
+    const file = new File(["x"], "warm.xmp", { type: "application/xml" });
+    await importCommercialPresetsV2([file]);
+    expect((calls[3].init?.headers as Record<string, string>)["Content-Type"]).toBeUndefined();
+
+    const hald = await downloadHaldClutBlob(6, true);
+    expect(hald.size).toBe(4);
+
+    vi.unstubAllGlobals();
+  });
+
+  it("forwards AbortSignal in swapBurstOpenEyes", async () => {
+    let seenSignal: AbortSignal | null | undefined;
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      seenSignal = init?.signal;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          target_path: "a.jpg",
+          output_path: "a_open.jpg",
+          swapped_faces: 1,
+          skipped_faces: 0,
+          message: "ok",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const controller = new AbortController();
+    await swapBurstOpenEyes(
+      { target_path: "a.jpg", donor_paths: ["b.jpg"], output_dir: null },
+      controller.signal,
+    );
+    expect(seenSignal).toBe(controller.signal);
+
+    vi.unstubAllGlobals();
+  });
+
+  it("rebuilds WebSocket URL with updated nativeSessionToken on connectJobWebSocket reconnect", () => {
+    vi.useFakeTimers();
+    const urls: string[] = [];
+    const sockets: Array<{ onclose: (() => void) | null; close: () => void }> = [];
+    class FakeWebSocket {
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(url: string) {
+        urls.push(url);
+        sockets.push(this);
+      }
+      close() {}
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    __setNativeSessionBindingForTests("http://127.0.0.1:8765", "token_old_012345678901234567890123");
+
+    const handle = connectJobWebSocket("job_token_refresh", vi.fn(), vi.fn());
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain("admin_token=token_old_012345678901234567890123");
+
+    // Rotate session token before reconnect fires
+    __setNativeSessionBindingForTests("http://127.0.0.1:8765", "token_new_012345678901234567890123");
+    sockets[0].onclose?.();
+    vi.advanceTimersByTime(650);
+
+    expect(urls).toHaveLength(2);
+    expect(urls[1]).toContain("admin_token=token_new_012345678901234567890123");
+
+    handle.close();
+    __setNativeSessionBindingForTests(undefined, undefined);
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 });

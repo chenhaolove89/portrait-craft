@@ -826,7 +826,7 @@ def _apply_adjustment_array(
 
     # 2. Optical defringe (high-contrast edge CA removal) & Camera Calibration (front of color pipeline)
     if defringe_is_active(settings.defringe):
-        working = apply_defringe(working, settings.defringe)
+        working = apply_defringe(working, settings.defringe, reference_size=reference_size)
     if camera_calibration_is_active(settings.camera_calibration):
         working = apply_camera_calibration(working, settings.camera_calibration)
 
@@ -912,6 +912,8 @@ def _apply_adjustment_array(
             reference_size=reference_size,
             origin=origin,
             inpainter=bd_inpainter,
+            full_source_u8=full_source_u8,
+            full_subject_matte=subject_matte_full,
         )
     if settings.background_blur > 0:
         if matte is None:

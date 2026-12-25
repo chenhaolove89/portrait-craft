@@ -283,6 +283,16 @@ export function syncRecipeFields(
     }
   };
 
+  const syncAiSkin = () => {
+    if (!expectedAdjustments || equalValue(before.ai_skin ?? undefined, expectedAdjustments.ai_skin ?? undefined)) {
+      if (from.ai_skin !== undefined && from.ai_skin !== null) {
+        patches.ai_skin = structuredClone(from.ai_skin);
+      } else if ("ai_skin" in before) {
+        deletions.add("ai_skin");
+      }
+    }
+  };
+
   for (const field of fields) {
     switch (field) {
       case "presetBase":
@@ -301,12 +311,15 @@ export function syncRecipeFields(
         break;
       case "skin":
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, SKIN_KEYS, expected?.strength_overrides);
+        syncAiSkin();
         break;
       case "skinAndWhitening":
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, SKIN_WHITENING_GROUP_KEYS, expected?.strength_overrides);
+        syncAiSkin();
         break;
       case "portrait":
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, PORTRAIT_KEYS, expected?.strength_overrides);
+        syncAiSkin();
         break;
       case "wrinklesAndDetails": {
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, WRINKLE_DETAIL_GROUP_KEYS, expected?.strength_overrides);
@@ -474,18 +487,22 @@ export function syncRecipeFields(
   for (const key of deletions) {
     delete (adjustments as Record<string, unknown>)[key];
   }
-  if (
-    reconciled.isChildSafe &&
-    adjustments.facial_details?.outer_flyaway_removal &&
-    adjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
-  ) {
-    adjustments.facial_details = {
-      ...adjustments.facial_details,
-      outer_flyaway_removal: {
-        ...adjustments.facial_details.outer_flyaway_removal,
-        strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
-      },
-    };
+  if (reconciled.isChildSafe) {
+    if (
+      adjustments.facial_details?.outer_flyaway_removal &&
+      adjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
+    ) {
+      adjustments.facial_details = {
+        ...adjustments.facial_details,
+        outer_flyaway_removal: {
+          ...adjustments.facial_details.outer_flyaway_removal,
+          strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+        },
+      };
+    }
+    if (adjustments.ai_skin !== undefined) {
+      delete adjustments.ai_skin;
+    }
   }
   return (
     presetName === target.preset &&
@@ -577,6 +594,22 @@ export function undoSelectiveRecipeSync(
       },
     };
   }
+  const beforeAiSkin = before.adjustments.ai_skin;
+  const appliedAiSkin = applied.adjustments.ai_skin;
+  const activeAiSkin = active.adjustments.ai_skin;
+  const restoredAiSkin = nextAdjustments.ai_skin;
+  if (
+    beforeAiSkin !== undefined &&
+    beforeAiSkin !== null &&
+    !equalValue(beforeAiSkin, appliedAiSkin) &&
+    equalValue(activeAiSkin, appliedAiSkin) &&
+    !equalValue(restoredAiSkin, beforeAiSkin)
+  ) {
+    nextAdjustments = {
+      ...nextAdjustments,
+      ai_skin: structuredClone(beforeAiSkin),
+    };
+  }
 
   const reconciled = enforceChildSafeConstraints(
     restored.preset,
@@ -586,21 +619,26 @@ export function undoSelectiveRecipeSync(
   );
   nextStrengths = reconciled.strengthOverrides;
   nextFaceEdits = reconciled.faceEdits;
-  if (
-    reconciled.isChildSafe &&
-    nextAdjustments.facial_details?.outer_flyaway_removal &&
-    nextAdjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
-  ) {
-    nextAdjustments = {
-      ...nextAdjustments,
-      facial_details: {
-        ...nextAdjustments.facial_details,
-        outer_flyaway_removal: {
-          ...nextAdjustments.facial_details.outer_flyaway_removal,
-          strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+  if (reconciled.isChildSafe) {
+    if (
+      nextAdjustments.facial_details?.outer_flyaway_removal &&
+      nextAdjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
+    ) {
+      nextAdjustments = {
+        ...nextAdjustments,
+        facial_details: {
+          ...nextAdjustments.facial_details,
+          outer_flyaway_removal: {
+            ...nextAdjustments.facial_details.outer_flyaway_removal,
+            strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+          },
         },
-      },
-    };
+      };
+    }
+    if (nextAdjustments.ai_skin !== undefined) {
+      nextAdjustments = { ...nextAdjustments };
+      delete nextAdjustments.ai_skin;
+    }
   }
 
   if (

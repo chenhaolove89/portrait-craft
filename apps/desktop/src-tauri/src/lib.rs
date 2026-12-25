@@ -813,6 +813,23 @@ fn spawn_backend_process(
     ))
 }
 
+fn update_managed_backend_binding(
+    app: &tauri::AppHandle,
+    managed: &ManagedBackend,
+    port: u16,
+    token: Option<String>,
+) {
+    managed.set_binding(port, token);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if handle.state::<ManagedBackend>().is_exiting() {
+            return;
+        }
+        let tsnet_state = handle.state::<DesktopTsnetHostManager>();
+        tsnet_state.sync_managed_backend_from_runtime().await;
+    });
+}
+
 fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     if let Ok(url) = std::env::var("PORTRAIT_CRAFT_API_URL") {
         let trimmed = url.trim();
@@ -875,7 +892,12 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
 
         let chosen_port = negotiate_available_loopback_port(LOCAL_BACKEND_PORT);
         let ephemeral_token = generate_ephemeral_session_token();
-        managed.set_binding(chosen_port, Some(ephemeral_token.clone()));
+        update_managed_backend_binding(
+            &app_handle,
+            &managed,
+            chosen_port,
+            Some(ephemeral_token.clone()),
+        );
 
         match spawn_backend_process(
             sidecar_bin.as_deref(),
@@ -913,7 +935,7 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
             Err((err_msg, log_path)) => {
                 managed.set_log_path(log_path);
                 managed.set_last_error(Some(err_msg));
-                managed.set_binding(LOCAL_BACKEND_PORT, None);
+                update_managed_backend_binding(&app_handle, &managed, LOCAL_BACKEND_PORT, None);
                 managed.set_auto_started(false);
                 managed.set_launch_mode(if is_local_backend_reachable() {
                     "external"

@@ -201,4 +201,38 @@ describe("Desktop Mobile P2P + Embedded Tailscale UI & IPC client", () => {
     expect(res.backendState).toBe("Running");
     expect(res.unifiedPairingCode).toContain("PCM3:");
   });
+
+  it("does not report online or render PCM3 QR when only system Tailscale is running without embedded tsnet/iroh", () => {
+    const systemOnlyStatus: DesktopTsnetHostStatus = {
+      ...SAMPLE_TSNET_RUNNING,
+      running: false,
+      backendState: "Stopped",
+      tailscaleIps: [],
+      lanUrls: [],
+      systemTailscale: {
+        installed: true,
+        running: true,
+        hostname: "my-pc",
+        dnsName: "my-pc.tail9999.ts.net",
+        ips: ["100.64.0.10"],
+      },
+      // Even if a stale pairing code were present, UI must not treat system-only Tailscale as online
+      unifiedPairingCode: "PCM3:stale-code",
+      unifiedQrSvgDataUrl: "data:image/svg+xml;base64,STALE",
+    };
+    const html = renderToStaticMarkup(
+      <MobileP2pDialog
+        open
+        onClose={vi.fn()}
+        initialTsnetStatus={systemOnlyStatus}
+        loaders={{ isSupported: () => true }}
+      />,
+    );
+
+    expect(html).toContain("未开启");
+    expect(html).not.toContain("系统在线");
+    expect(html).not.toContain("复用系统 Tailscale");
+    expect(html).not.toContain("PCM3:stale-code");
+    expect(html).toContain("一键开启内嵌 Tailscale 异地联机");
+  });
 });

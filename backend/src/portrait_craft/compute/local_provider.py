@@ -34,6 +34,10 @@ from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.body import BodyRetouchResult
 from portrait_craft.retouch.brush import exclude_protect_mask
 from portrait_craft.retouch.clothing import ClothingSegmenter, MediaPipeClothingSegmenter
+from portrait_craft.retouch.demographics import (
+    FaceDemographics,
+    adapt_strengths_for_demographics,
+)
 from portrait_craft.retouch.dodge_burn import (
     apply_manual_dodge_burn,
     merge_manual_offset_into_psd_gray,
@@ -284,12 +288,13 @@ class LocalComputeProvider(ComputeProvider):
             and (subject_root / "selfie_segmentation.tflite").is_file()
         )
         models_ready = all(path.is_file() for path in model_paths)
-        guided_filter = hasattr(cv2.ximgproc, "guidedFilter")
+        ximgproc = getattr(cv2, "ximgproc", None)
+        guided_filter = ximgproc is not None and hasattr(ximgproc, "guidedFilter")
         iris_landmarks = getattr(self.engine.face_analyzer, "refine_landmarks", False)
         return {
             "provider": self.name,
             "mode": self.mode.value,
-            "status": "ready" if models_ready and guided_filter else "unavailable",
+            "status": "ready" if models_ready else "unavailable",
             "engine": "mediapipe-facemesh-pose-opencv-v2",
             "working_precision": "float32-srgb; localized 8-bit ML deltas composited at source precision",
             "offline_only": True,
@@ -405,16 +410,50 @@ class LocalComputeProvider(ComputeProvider):
         parsing_source: RGBImage | None = None,
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
         working_mask_by_face: dict[int, Any] | None = None,
+        demographics_by_face: dict[int, FaceDemographics] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
         gray_strengths = []
         tone_strengths = []
         for index in range(len(faces)):
             local = overrides.get(index)
-            gray = local.neutral_gray if local is not None else None
-            tone = local.body_skin_tone if local is not None else None
-            gray_strengths.append(preset.strengths.neutral_gray if gray is None else gray)
-            tone_strengths.append(preset.strengths.body_skin_tone if tone is None else tone)
+            strengths = preset.strengths
+            explicit_keys: set[str] = set()
+            role_override = None
+            if local is not None:
+                vals = local.strength_updates()
+                role_override = local.subject_role_override
+                explicit_keys = set(vals.keys())
+                if vals:
+                    strengths = strengths.model_copy(update=vals)
+            if demographics_by_face is not None and index in demographics_by_face:
+                eff_for_adapt = (
+                    strengths
+                    if strengths.auto_subject_adaptation
+                    else strengths.model_copy(update={"auto_subject_adaptation": True})
+                )
+                strengths = adapt_strengths_for_demographics(
+                    eff_for_adapt,
+                    demographics_by_face[index],
+                    explicit_override_keys=explicit_keys,
+                )
+            elif role_override is not None and role_override != "auto":
+                demo = FaceDemographics(
+                    age_group="child"
+                    if role_override == "child"
+                    else ("senior" if role_override == "senior" else "adult"),
+                    gender_hint="male"
+                    if role_override == "male"
+                    else ("female" if role_override == "female" else "neutral"),
+                    source="manual-override",
+                )
+                strengths = adapt_strengths_for_demographics(
+                    strengths.model_copy(update={"auto_subject_adaptation": True}),
+                    demo,
+                    explicit_override_keys=explicit_keys,
+                )
+            gray_strengths.append(strengths.neutral_gray)
+            tone_strengths.append(strengths.body_skin_tone)
         gray_max = max(gray_strengths, default=0.0)
         tone_max = max(tone_strengths, default=0.0)
         if max(gray_max, tone_max) <= 0:
@@ -653,6 +692,7 @@ class LocalComputeProvider(ComputeProvider):
                 parsing_source=source,
                 parsed_by_face=result.parsed_by_face,
                 working_mask_by_face=result.working_mask_by_face,
+                demographics_by_face=result.demographics_by_face,
             )
         layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
         if capture_geometry_outputs is not None:
@@ -796,8 +836,40 @@ class LocalComputeProvider(ComputeProvider):
             for face_index, face in enumerate(faces):
                 local_overrides = overrides.get(face_index)
                 strengths = preset.strengths
+                explicit_keys: set[str] = set()
+                role_override = None
                 if local_overrides is not None:
-                    strengths = strengths.model_copy(update=local_overrides.strength_updates())
+                    vals = local_overrides.strength_updates()
+                    role_override = local_overrides.subject_role_override
+                    explicit_keys = set(vals.keys())
+                    if vals:
+                        strengths = strengths.model_copy(update=vals)
+                if demographics_by_face is not None and face_index in demographics_by_face:
+                    eff_for_adapt = (
+                        strengths
+                        if strengths.auto_subject_adaptation
+                        else strengths.model_copy(update={"auto_subject_adaptation": True})
+                    )
+                    strengths = adapt_strengths_for_demographics(
+                        eff_for_adapt,
+                        demographics_by_face[face_index],
+                        explicit_override_keys=explicit_keys,
+                    )
+                elif role_override is not None and role_override != "auto":
+                    demo = FaceDemographics(
+                        age_group="child"
+                        if role_override == "child"
+                        else ("senior" if role_override == "senior" else "adult"),
+                        gender_hint="male"
+                        if role_override == "male"
+                        else ("female" if role_override == "female" else "neutral"),
+                        source="manual-override",
+                    )
+                    strengths = adapt_strengths_for_demographics(
+                        strengths.model_copy(update={"auto_subject_adaptation": True}),
+                        demo,
+                        explicit_override_keys=explicit_keys,
+                    )
                 if not strengths.allow_face_reshape:
                     continue
                 if face_geometry_strength(strengths) <= 0:
@@ -825,6 +897,7 @@ class LocalComputeProvider(ComputeProvider):
                         body_skin_override=body_skin_override,
                         parsing_source=np.asarray(view_full, dtype=np.uint8),
                         parsed_by_face=parsed_by_face,
+                        demographics_by_face=demographics_by_face,
                     )
                 cross_faces.append((box, face_f.rgb))
 

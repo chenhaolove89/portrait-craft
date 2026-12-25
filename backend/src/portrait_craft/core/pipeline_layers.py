@@ -101,6 +101,7 @@ def apply_post_grade_manual_edits(
     full_size: tuple[int, int],
     freq_sep_view: FreqSepSoloView = "composite",
     record_layers: bool = False,
+    inpainter: Any = None,
 ) -> tuple[WorkingImage, FrequencySeparationResult | None, list[LayerPlan]]:
     """Apply source-space manual healing/clone and frequency separation after grading."""
     extra_layers: list[LayerPlan] = []
@@ -113,6 +114,7 @@ def apply_post_grade_manual_edits(
             apply_repairs(
                 edited.rgb,
                 preset.adjustments.repairs,
+                inpainter=inpainter,
             )
         )
         if record_layers:
@@ -179,6 +181,7 @@ def render_local_mask_preview_overlay(
     faces: Sequence[AnalyzedFace] | None = None,
     vision_suite: Any = None,
     source_sha256: str | None = None,
+    subject_matte_override: NDArray[np.float32] | None = None,
 ) -> Image.Image | None:
     """Rasterize and frame a single local-adjustment mask overlay for canvas inspection."""
     if not local_mask_layer_id:
@@ -189,11 +192,17 @@ def render_local_mask_preview_overlay(
     )
     if target_layer is None:
         return None
-    layer_subj = (
-        subject_matte_fn(view_arr)
-        if local_layers_need_subject_matte([target_layer], preview_layer_id=target_layer.id)
-        else None
-    )
+    needs_subj = local_layers_need_subject_matte([target_layer], preview_layer_id=target_layer.id)
+    if needs_subj:
+        if (
+            subject_matte_override is not None
+            and subject_matte_override.shape == (canvas_size[1], canvas_size[0])
+        ):
+            layer_subj: NDArray[np.float32] | None = subject_matte_override
+        else:
+            layer_subj = subject_matte_fn(view_arr)
+    else:
+        layer_subj = None
     semantic_ctx: SemanticMaskContext | None = None
     if local_layers_need_semantic_context([target_layer], preview_layer_id=target_layer.id):
         semantic_ctx = SemanticMaskContext(

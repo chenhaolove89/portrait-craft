@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -85,30 +86,41 @@ type HostStatus struct {
 	LastError             string        `json:"lastError,omitempty"`
 }
 
+// UpdateBackendRequest atomically refreshes the upstream local backend host:port
+// and/or ephemeral desktop admin token without tearing down the active tsnet node.
+type UpdateBackendRequest struct {
+	BackendAddr        string  `json:"backendAddr,omitempty"`
+	UpstreamAdminToken *string `json:"upstreamAdminToken,omitempty"`
+	ClearUpstreamToken bool    `json:"clearUpstreamToken,omitempty"`
+}
+
 // Options constructs a HostNode instance.
 type Options struct {
-	StateDir      string
-	ConfigPath    string
-	BackendAddr   string
-	ControlSecret string
+	StateDir           string
+	ConfigPath         string
+	BackendAddr        string
+	UpstreamAdminToken string
+	ControlSecret      string
 }
 
 // HostNode manages the desktop embedded tsnet.Server and its local control plane.
 type HostNode struct {
 	stateDir      string
 	configPath    string
-	backendAddr   string
 	controlSecret string
 
-	mu            sync.RWMutex
-	cfg           PersistedHostConfig
-	running       bool
-	server        *tsnet.Server
-	localClient   *local.Client
-	listener      net.Listener
-	httpServer    *http.Server
-	cancelWatcher context.CancelFunc
-	metrics       *policy.Metrics
+	mu                 sync.RWMutex
+	backendAddr        string
+	upstreamAdminToken string
+	cfg                PersistedHostConfig
+	running            bool
+	server             *tsnet.Server
+	localClient        *local.Client
+	listener           net.Listener
+	httpServer         *http.Server
+	gateway            *policy.MobileGateway
+	cancelWatcher      context.CancelFunc
+	metrics            *policy.Metrics
 
 	backendState string
 	authURL      string
@@ -139,19 +151,25 @@ func NewHostNode(opts Options) (*HostNode, error) {
 		backendAddr = resolveBackendAddrFromEnv()
 	}
 
+	upstreamTok := strings.TrimSpace(opts.UpstreamAdminToken)
+	if upstreamTok == "" {
+		upstreamTok = strings.TrimSpace(os.Getenv("PORTRAIT_CRAFT_UPSTREAM_ADMIN_TOKEN"))
+	}
+
 	cfg, err := LoadOrCreateConfig(configPath)
 	if err != nil {
 		return nil, err
 	}
 
 	return &HostNode{
-		stateDir:      stateDir,
-		configPath:    configPath,
-		backendAddr:   backendAddr,
-		controlSecret: strings.TrimSpace(opts.ControlSecret),
-		cfg:           cfg,
-		metrics:       &policy.Metrics{},
-		backendState:  "Stopped",
+		stateDir:           stateDir,
+		configPath:         configPath,
+		backendAddr:        backendAddr,
+		upstreamAdminToken: upstreamTok,
+		controlSecret:      strings.TrimSpace(opts.ControlSecret),
+		cfg:                cfg,
+		metrics:            &policy.Metrics{},
+		backendState:       "Stopped",
 	}, nil
 }
 
@@ -297,6 +315,42 @@ func (h *HostNode) currentToken() string {
 	return tok
 }
 
+func (h *HostNode) currentBackendAddr() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.backendAddr
+}
+
+func (h *HostNode) currentUpstreamToken() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.upstreamAdminToken
+}
+
+func normalizeBackendHostPort(raw string) (string, error) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", errors.New("backend address cannot be empty")
+	}
+	if strings.Contains(cleaned, "://") {
+		u, err := url.Parse(cleaned)
+		if err != nil || u.Host == "" {
+			return "", fmt.Errorf("invalid backend address: %q", raw)
+		}
+		cleaned = u.Host
+	}
+	cleaned = strings.TrimSuffix(cleaned, "/")
+	hostPart, portStr, err := net.SplitHostPort(cleaned)
+	if err != nil || strings.TrimSpace(hostPart) == "" {
+		return "", fmt.Errorf("invalid backend host:port: %q", raw)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid backend port: %q", portStr)
+	}
+	return net.JoinHostPort(strings.TrimSpace(hostPart), strconv.Itoa(port)), nil
+}
+
 func checkTCPReachable(addr string) bool {
 	c, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
 	if err != nil {
@@ -363,12 +417,11 @@ func (h *HostNode) Start(ctx context.Context, req StartRequest) (HostStatus, err
 
 	metrics := &policy.Metrics{}
 	gw, err := policy.NewMobileGateway(policy.GatewayConfig{
-		BackendAddr: h.backendAddr,
-		TokenSource: h.currentToken,
-		UpstreamTokenSource: func() string {
-			return strings.TrimSpace(os.Getenv("PORTRAIT_CRAFT_UPSTREAM_ADMIN_TOKEN"))
-		},
-		Metrics: metrics,
+		BackendAddr:         h.currentBackendAddr(),
+		BackendAddrSource:   h.currentBackendAddr,
+		TokenSource:         h.currentToken,
+		UpstreamTokenSource: h.currentUpstreamToken,
+		Metrics:             metrics,
 	})
 	if err != nil {
 		_ = srv.Close()
@@ -394,6 +447,7 @@ func (h *HostNode) Start(ctx context.Context, req StartRequest) (HostStatus, err
 	h.localClient = lc
 	h.listener = ln
 	h.httpServer = httpSrv
+	h.gateway = gw
 	h.cancelWatcher = cancelWatch
 	h.metrics = metrics
 	h.running = true
@@ -490,6 +544,7 @@ func (h *HostNode) Stop() {
 	h.localClient = nil
 	h.listener = nil
 	h.httpServer = nil
+	h.gateway = nil
 	h.cancelWatcher = nil
 	h.running = false
 	h.backendState = "Stopped"
@@ -510,6 +565,37 @@ func (h *HostNode) Stop() {
 	if srv != nil {
 		_ = srv.Close()
 	}
+}
+
+// UpdateBackend updates the target local backend host:port and/or managed upstream
+// admin token in place so desktop backend restarts take effect immediately without
+// tearing down the embedded Tailscale node.
+func (h *HostNode) UpdateBackend(ctx context.Context, req UpdateBackendRequest) (HostStatus, error) {
+	var cleanAddr string
+	if strings.TrimSpace(req.BackendAddr) != "" {
+		normalized, err := normalizeBackendHostPort(req.BackendAddr)
+		if err != nil {
+			return HostStatus{}, err
+		}
+		cleanAddr = normalized
+	}
+
+	h.mu.Lock()
+	if cleanAddr != "" {
+		h.backendAddr = cleanAddr
+	}
+	if req.ClearUpstreamToken {
+		h.upstreamAdminToken = ""
+	} else if req.UpstreamAdminToken != nil {
+		h.upstreamAdminToken = strings.TrimSpace(*req.UpstreamAdminToken)
+	}
+	gw := h.gateway
+	h.mu.Unlock()
+
+	if gw != nil {
+		gw.CloseIdleConnections()
+	}
+	return h.Status(ctx), nil
 }
 
 // Logout logs out the current Tailscale identity and wipes local tailscale state
@@ -672,6 +758,7 @@ func (h *HostNode) ControlHandler() http.Handler {
 	mux.HandleFunc("/control/stop", h.handleControlStop)
 	mux.HandleFunc("/control/logout", h.handleControlLogout)
 	mux.HandleFunc("/control/rotate-token", h.handleControlRotateToken)
+	mux.HandleFunc("/control/update-backend", h.handleControlUpdateBackend)
 	mux.HandleFunc("/control/shutdown", h.handleControlShutdown)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -766,6 +853,26 @@ func (h *HostNode) handleControlRotateToken(w http.ResponseWriter, r *http.Reque
 	st, err := h.RotateToken(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *HostNode) handleControlUpdateBackend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"detail": "method not allowed"})
+		return
+	}
+	var req UpdateBackendRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "invalid JSON payload: " + err.Error()})
+			return
+		}
+	}
+	st, err := h.UpdateBackend(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"detail": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, st)

@@ -854,7 +854,7 @@ class HeavyAIVisionSuite:
             return out
 
         providers = self._providers()
-        if local_only and any(spec.id == "lama-inpaint-large" for spec, _ in candidates):
+        if any(spec.id == "lama-inpaint-large" for spec, _ in candidates):
             # The Fourier MatMul in this LaMa graph can abort the process on DirectML.
             providers = tuple(p for p in providers if p != "DmlExecutionProvider") or ("CPUExecutionProvider",)
         res = self.manager.pool.run_with_oom_guard(
@@ -1437,6 +1437,8 @@ class HeavyAIVisionSuite:
         *,
         source_sha256: str | None = None,
     ) -> HumanParsingMaps | None:
+        hp_maps: HumanParsingMaps | None = None
+        cloud_cache_meta: tuple[str, str, str] | None = None
         if self.cloud_bridge is not None:
             comm_only = self.manager.config.commercial_only
             cloud_spec = self.cloud_bridge.resolve_slot_model(
@@ -1457,7 +1459,7 @@ class HeavyAIVisionSuite:
                     "footwear",
                     "person",
                 }.issubset(cached_cloud):
-                    return HumanParsingMaps(
+                    hp_maps = HumanParsingMaps(
                         clothing=_dequantize_u8(cached_cloud["clothing"]),
                         body_skin=_dequantize_u8(cached_cloud["body_skin"]),
                         hands_skin=_dequantize_u8(cached_cloud["hands_skin"]),
@@ -1467,35 +1469,25 @@ class HeavyAIVisionSuite:
                         person=_dequantize_u8(cached_cloud["person"]),
                         model_id=cloud_id,
                     )
-                cloud_maps = self.cloud_bridge.predict_human_parsing(
-                    image, commercial_only=comm_only
-                )
-                if cloud_maps is not None:
-                    self.manager.map_cache.put(
-                        sha,
-                        "human_parsing",
-                        cloud_maps.model_id,
-                        {
-                            "clothing": _quantize_u8(cloud_maps.clothing),
-                            "body_skin": _quantize_u8(cloud_maps.body_skin),
-                            "hands_skin": _quantize_u8(cloud_maps.hands_skin),
-                            "face_neck_skin": _quantize_u8(cloud_maps.face_neck_skin),
-                            "hair": _quantize_u8(cloud_maps.hair),
-                            "footwear": _quantize_u8(cloud_maps.footwear),
-                            "person": _quantize_u8(cloud_maps.person),
-                        },
-                        variant,
+                else:
+                    cloud_maps = self.cloud_bridge.predict_human_parsing(
+                        image, commercial_only=comm_only
                     )
-                    return cloud_maps
+                    if cloud_maps is not None:
+                        hp_maps = cloud_maps
+                        cloud_cache_meta = (sha, cloud_maps.model_id, variant)
 
-        hp_maps = predict_human_parsing(
-            self.manager,
-            self._providers(),
-            image,
-            source_sha256=source_sha256,
-        )
+        if hp_maps is None:
+            hp_maps = predict_human_parsing(
+                self.manager,
+                self._providers(),
+                image,
+                source_sha256=source_sha256,
+            )
+
         if hp_maps is not None and float(hp_maps.hands_skin.max()) < 0.05:
-            # Enrich SCHP ATR-18 (which lacks a dedicated hands class) with Apache-2.0 21-pt HandLandmarker!
+            # Enrich SCHP ATR-18 (both cloud and local, which lack a dedicated hands class)
+            # with Apache-2.0 21-pt HandLandmarker!
             hand_masks = self._get_hand_analyzer().build_semantic_masks(image)
             if hand_masks is not None and hand_masks.hands_skin.shape == image.shape[:2]:
                 clean_hands = np.clip(
@@ -1513,6 +1505,24 @@ class HeavyAIVisionSuite:
                     person=np.maximum(hp_maps.person, clean_hands).astype(np.float32),
                     model_id=hp_maps.model_id,
                 )
+
+        if hp_maps is not None and cloud_cache_meta is not None:
+            sha_c, model_id_c, variant_c = cloud_cache_meta
+            self.manager.map_cache.put(
+                sha_c,
+                "human_parsing",
+                model_id_c,
+                {
+                    "clothing": _quantize_u8(hp_maps.clothing),
+                    "body_skin": _quantize_u8(hp_maps.body_skin),
+                    "hands_skin": _quantize_u8(hp_maps.hands_skin),
+                    "face_neck_skin": _quantize_u8(hp_maps.face_neck_skin),
+                    "hair": _quantize_u8(hp_maps.hair),
+                    "footwear": _quantize_u8(hp_maps.footwear),
+                    "person": _quantize_u8(hp_maps.person),
+                },
+                variant_c,
+            )
         return hp_maps
 
     def detect_faces(

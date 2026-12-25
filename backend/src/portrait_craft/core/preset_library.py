@@ -432,6 +432,36 @@ class PresetV2Library:
 
         return buffer.getvalue()
 
+    @staticmethod
+    def _read_pack_member_bounded(
+        zf: zipfile.ZipFile,
+        info: zipfile.ZipInfo,
+        *,
+        max_entry_bytes: int,
+        remaining_total: int,
+    ) -> tuple[bytes | None, int]:
+        """Stream-decompress a zip member while counting actual bytes to defeat forged Zip headers.
+
+        Returns `(payload_bytes, actual_bytes_read)` where `payload_bytes` is `None` only when
+        the single-entry limit was exceeded before hitting `remaining_total`.
+        Raises `ValueError` immediately if total uncompressed bytes exceed the archive safety limit.
+        """
+        chunks: list[bytes] = []
+        entry_read = 0
+        chunk_size = 65_536
+        with zf.open(info, "r") as stream:
+            while True:
+                chunk = stream.read(chunk_size)
+                if not chunk:
+                    break
+                entry_read += len(chunk)
+                if entry_read > remaining_total:
+                    raise ValueError("Uncompressed preset pack exceeds the 32 MB safety limit.")
+                if entry_read > max_entry_bytes:
+                    return None, entry_read
+                chunks.append(chunk)
+        return b"".join(chunks), entry_read
+
     def import_pack_zip(self, zip_bytes: bytes) -> dict[str, Any]:
         """Safely unpack a `.pcpack.zip`, importing bundled `.cube` LUTs and `.pcpreset` entries."""
         if len(zip_bytes) > MAX_PACK_ZIP_BYTES:
@@ -447,6 +477,7 @@ class PresetV2Library:
                 raise ValueError(f"Preset pack exceeds maximum entry count ({MAX_PACK_ENTRIES}).")
 
             total_uncompressed = 0
+            declared_uncompressed = 0
             cube_entries: list[tuple[str, bytes]] = []
             preset_entries: list[tuple[str, bytes]] = []
 
@@ -454,22 +485,44 @@ class PresetV2Library:
                 if info.is_dir():
                     continue
                 normalized = info.filename.replace("\\", "/")
-                if normalized.startswith("/") or ".." in normalized.split("/"):
+                if normalized.startswith("/") or "\x00" in normalized or ".." in normalized.split("/"):
                     raise ValueError(f"Unsafe path in preset pack: {info.filename}")
-                total_uncompressed += info.file_size
-                if total_uncompressed > MAX_PACK_ZIP_BYTES:
+                declared_uncompressed += max(0, int(info.file_size))
+                if declared_uncompressed > MAX_PACK_ZIP_BYTES:
+                    raise ValueError("Uncompressed preset pack exceeds the 32 MB safety limit.")
+
+                remaining = MAX_PACK_ZIP_BYTES - total_uncompressed
+                if remaining <= 0:
                     raise ValueError("Uncompressed preset pack exceeds the 32 MB safety limit.")
 
                 lower = normalized.lower()
                 if lower.endswith(".cube") and self.lut_library is not None:
-                    cube_entries.append((normalized, zf.read(info)))
+                    raw_cube, actual_read = self._read_pack_member_bounded(
+                        zf,
+                        info,
+                        max_entry_bytes=MAX_PACK_ZIP_BYTES,
+                        remaining_total=remaining,
+                    )
+                    total_uncompressed += actual_read
+                    if raw_cube is not None:
+                        cube_entries.append((normalized, raw_cube))
                 elif lower.endswith(".pcpreset") or (
                     lower.endswith(".json") and not lower.endswith("manifest.json")
                 ):
                     if info.file_size > MAX_PRESET_FILE_BYTES:
                         errors.append(f"{normalized}: 超出单个预设 512 KB 限制")
                         continue
-                    preset_entries.append((normalized, zf.read(info)))
+                    raw_json, actual_read = self._read_pack_member_bounded(
+                        zf,
+                        info,
+                        max_entry_bytes=MAX_PRESET_FILE_BYTES,
+                        remaining_total=remaining,
+                    )
+                    total_uncompressed += actual_read
+                    if raw_json is None:
+                        errors.append(f"{normalized}: 超出单个预设 512 KB 限制")
+                        continue
+                    preset_entries.append((normalized, raw_json))
 
             # Import bundled LUTs first so presets referencing them resolve cleanly
             for name, raw_cube in cube_entries:
@@ -490,6 +543,7 @@ class PresetV2Library:
                     if not isinstance(data, dict) or data.get("schema") != "portrait-craft.preset":
                         continue
                     candidate = PresetV2.model_validate(data)
+                    filtered_payload = filter_payload_by_scopes(candidate.payload, candidate.scopes)
                     new_id = candidate.id
                     if new_id in existing_ids or new_id.startswith("builtin:"):
                         new_id = f"user:{candidate.kind}:{uuid.uuid4().hex[:12]}"
@@ -498,6 +552,7 @@ class PresetV2Library:
                         update={
                             "id": new_id,
                             "builtin": False,
+                            "payload": filtered_payload,
                             "updated_at": now,
                         }
                     )

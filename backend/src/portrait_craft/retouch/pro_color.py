@@ -248,6 +248,8 @@ def _hue_band_weight(
 def apply_defringe(
     image: RGBImage,
     settings: DefringeSettings,
+    *,
+    reference_size: tuple[int, int] | None = None,
 ) -> RGBImage:
     """Remove axial/lateral purple and green chromatic aberration strictly at high-contrast edges.
 
@@ -264,7 +266,8 @@ def apply_defringe(
     # Scale chromatic-aberration detection & cleanup kernels smoothly with resolution
     # so 4K/6K exports clean wide purple/green fringes just as cleanly as the 1440px preview.
     h, w = luma.shape[:2]
-    defringe_scale = max(1.0, min(h, w) / 1200.0)
+    ref_min = min(reference_size) if reference_size is not None and min(reference_size) > 0 else min(h, w)
+    defringe_scale = max(1.0, ref_min / 1200.0)
     k_contrast_sz = min(19, max(7, int(round(7.0 * (defringe_scale ** 0.72))) | 1))
     k_grad_sz = min(15, max(5, int(round(5.0 * (defringe_scale ** 0.72))) | 1))
     clean_sigma = min(7.2, 2.4 * (defringe_scale ** 0.72))

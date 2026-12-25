@@ -377,6 +377,7 @@ export function AIModelCenterDialog({
   const [cloudCardSyncVersion, setCloudCardSyncVersion] = useState(0);
   const [recentlyCompleted, setRecentlyCompleted] = useState<CompletedItem[]>([]);
   const [downloadDetailsOpen, setDownloadDetailsOpen] = useState<boolean | null>(null);
+  const [pendingDeleteKey, setPendingDeleteKey] = useState<string | null>(null);
 
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
   const prevFailedIdsRef = useRef<Set<string>>(new Set());
@@ -386,6 +387,7 @@ export function AIModelCenterDialog({
   const pressedOutsideRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
+  const lastAppliedExternalAccelRef = useRef<AccelerationStatus | null>(externalAcceleration);
   const callbacksRef = useRef({
     onModelsSync,
     onAccelerationChange,
@@ -416,10 +418,12 @@ export function AIModelCenterDialog({
   }, []);
 
   useEffect(() => {
-    if (externalAcceleration && !acceleration) {
-      setAcceleration(externalAcceleration);
-    }
-  }, [externalAcceleration, acceleration]);
+    if (!externalAcceleration) return;
+    if (externalAcceleration === lastAppliedExternalAccelRef.current) return;
+    if (busyAction !== null || loading || waitingForEngine) return;
+    lastAppliedExternalAccelRef.current = externalAcceleration;
+    setAcceleration(externalAcceleration);
+  }, [externalAcceleration, busyAction, loading, waitingForEngine]);
 
   const applyModelsUpdate = useCallback(
     (allModels: AIModelSpec[]) => {
@@ -565,6 +569,7 @@ export function AIModelCenterDialog({
       setLoading(false);
       setWaitingForEngine(false);
       setBusyAction(null);
+      setPendingDeleteKey(null);
       const node = dialogRef.current;
       if (node?.open) node.close();
       return;
@@ -975,6 +980,7 @@ export function AIModelCenterDialog({
   };
 
   const handleDeleteModel = async (model: AIModelSpec) => {
+    setPendingDeleteKey(null);
     await runBusyAction(
       `del:${model.id}`,
       async (isCurrent) => {
@@ -1712,14 +1718,37 @@ export function AIModelCenterDialog({
                                   >
                                     <ShieldCheck size={12} aria-hidden="true" /> 校验
                                   </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-glass btn-xs"
-                                    disabled={busyAction !== null}
-                                    onClick={() => void handleDeleteModel(activeModelSpec)}
-                                  >
-                                    <Trash2 size={12} aria-hidden="true" /> 删除
-                                  </button>
+                                  {pendingDeleteKey === `slot:${slot}:${activeModelSpec.id}` ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn btn-danger-soft btn-xs"
+                                        disabled={busyAction !== null}
+                                        aria-label={`确认删除 ${activeModelSpec.name}`}
+                                        onClick={() => void handleDeleteModel(activeModelSpec)}
+                                      >
+                                        <Trash2 size={12} aria-hidden="true" /> 确认删除
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-glass btn-xs"
+                                        disabled={busyAction !== null}
+                                        onClick={() => setPendingDeleteKey(null)}
+                                      >
+                                        取消
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="btn btn-glass btn-xs"
+                                      disabled={busyAction !== null}
+                                      aria-label={`删除 ${activeModelSpec.name}`}
+                                      onClick={() => setPendingDeleteKey(`slot:${slot}:${activeModelSpec.id}`)}
+                                    >
+                                      <Trash2 size={12} aria-hidden="true" /> 删除
+                                    </button>
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -1913,14 +1942,37 @@ export function AIModelCenterDialog({
                               >
                                 <ShieldCheck size={12} aria-hidden="true" /> 校验
                               </button>
-                              <button
-                                type="button"
-                                className="btn btn-glass btn-xs"
-                                disabled={busyAction !== null}
-                                onClick={() => void handleDeleteModel(model)}
-                              >
-                                <Trash2 size={12} aria-hidden="true" /> 删除
-                              </button>
+                              {pendingDeleteKey === `catalog:${model.id}` ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger-soft btn-xs"
+                                    disabled={busyAction !== null}
+                                    aria-label={`确认删除 ${model.name}`}
+                                    onClick={() => void handleDeleteModel(model)}
+                                  >
+                                    <Trash2 size={12} aria-hidden="true" /> 确认删除
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-glass btn-xs"
+                                    disabled={busyAction !== null}
+                                    onClick={() => setPendingDeleteKey(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-glass btn-xs"
+                                  disabled={busyAction !== null}
+                                  aria-label={`删除 ${model.name}`}
+                                  onClick={() => setPendingDeleteKey(`catalog:${model.id}`)}
+                                >
+                                  <Trash2 size={12} aria-hidden="true" /> 删除
+                                </button>
+                              )}
                             </>
                           ) : (
                             <button

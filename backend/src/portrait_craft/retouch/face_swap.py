@@ -494,7 +494,7 @@ def _enhance_soft_donor_face_neural(
         local_inv,
         (rx1 - rx0, ry1 - ry0),
         flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_TRANSPARENT,
+        borderMode=cv2.BORDER_REPLICATE,
     )
     mask_512 = np.zeros((512, 512), dtype=np.float32)
     cv2.circle(mask_512, (256, 260), 195, 1.0, -1)

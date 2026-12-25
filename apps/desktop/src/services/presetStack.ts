@@ -365,6 +365,16 @@ export function neutralizeUntouchedPortraitScopes(
         }
       }
     }
+    if (scope === "portrait.skin") {
+      const baseAiSkin = baseline.preset === "child_safe" ? 0 : (baseline.adjustments.ai_skin ?? 0);
+      const curAiSkin = currentRecipe.preset === "child_safe" ? 0 : (currentRecipe.adjustments.ai_skin ?? 0);
+      if (baseAiSkin > EPSILON) {
+        baseCount += 1;
+        if (curAiSkin > EPSILON) {
+          matchedCount += 1;
+        }
+      }
+    }
     if (scope === "portrait.wrinkle_detail") {
       for (const fdKey of fdKeys) {
         const baseMod = baseline.adjustments.facial_details[fdKey];
@@ -592,6 +602,10 @@ export function enforceChildSafeOnRecipe(recipe: WorkbenchRecipe, childSafe: boo
       },
     };
   }
+  if (nextAdjustments.ai_skin !== undefined) {
+    nextAdjustments = { ...nextAdjustments };
+    delete nextAdjustments.ai_skin;
+  }
   return {
     ...recipe,
     strength_overrides: clamped,
@@ -614,6 +628,9 @@ export function resetScopesToNeutral(
       (nextStrengths as unknown as Record<string, unknown>)[field] = neutralS[field];
     }
     switch (scope) {
+      case "portrait.skin":
+        delete nextAdj.ai_skin;
+        break;
       case "portrait.wrinkle_detail":
         nextAdj.facial_details = neutralFacialDetails();
         break;
@@ -726,6 +743,29 @@ export function materializeSlotIntoRecipe(
             min,
             effMax,
           );
+        }
+      }
+    }
+  }
+
+  // 1b) Portrait AI skin optimization
+  if (scopeSet.has("portrait.skin")) {
+    if (slotChildSafe) {
+      delete nextAdj.ai_skin;
+    } else {
+      const hasBaseAiSkin = typeof baseAdj.ai_skin === "number" && Number.isFinite(baseAdj.ai_skin);
+      const baseAiSkin = hasBaseAiSkin ? clamp(baseAdj.ai_skin as number, 0, 100) : 0;
+      const rawDelta = deltas["a.ai_skin"];
+      if (rawDelta === null) {
+        delete nextAdj.ai_skin;
+      } else {
+        const dAiSkin = typeof rawDelta === "number" ? rawDelta : 0;
+        const effAiSkin = scaleScalar(0, baseAiSkin, s, dAiSkin, 0, 100);
+        const enabled = (hasBaseAiSkin && s > 0) || typeof rawDelta === "number";
+        if (enabled && (effAiSkin > EPSILON || (hasBaseAiSkin && baseAiSkin === 0 && s > 0) || typeof rawDelta === "number")) {
+          nextAdj.ai_skin = effAiSkin;
+        } else {
+          delete nextAdj.ai_skin;
         }
       }
     }
@@ -1595,6 +1635,14 @@ export function applyPresetV2ToRecipe(
     mergedAdjRec[nestedBlock] = targetBlock;
   }
 
+  if ("ai_skin" in pa) {
+    if (candAdj.ai_skin !== undefined) {
+      mergedAdj.ai_skin = candAdj.ai_skin as number;
+    } else {
+      delete mergedAdj.ai_skin;
+    }
+  }
+
   for (const scalarKey of [
     "background_blur",
     "background_blur_mode",
@@ -1667,6 +1715,17 @@ function pruneRedundantSlotDeltas(slot: ActivePresetSlot): ActivePresetSlot {
           pruned = true;
         }
       }
+    }
+  }
+
+  if (scopeSet.has("portrait.skin") && "a.ai_skin" in deltas) {
+    const hasBaseAiSkin = typeof baseAdj.ai_skin === "number" && Number.isFinite(baseAdj.ai_skin);
+    if (
+      (deltas["a.ai_skin"] === null && !hasBaseAiSkin) ||
+      (typeof deltas["a.ai_skin"] === "number" && Math.abs(deltas["a.ai_skin"]) <= EPSILON && hasBaseAiSkin)
+    ) {
+      delete deltas["a.ai_skin"];
+      pruned = true;
     }
   }
 
@@ -1983,6 +2042,41 @@ function reconcileSlotManualEdit(
         const bNum = typeof baseVal === "number" ? baseVal : neutral;
         if (updateScalarDelta(deltas, deltaKey, pv, nv, neutral, bNum, s, min, effMax)) {
           changed = true;
+        }
+      }
+    }
+  }
+
+  if (scopeSet.has("portrait.skin")) {
+    if (childSafeActive) {
+      if ("a.ai_skin" in deltas) {
+        delete deltas["a.ai_skin"];
+        changed = true;
+      }
+    } else {
+      const pHas = typeof prevRecipe.adjustments.ai_skin === "number" && Number.isFinite(prevRecipe.adjustments.ai_skin);
+      const nHas = typeof nextRecipe.adjustments.ai_skin === "number" && Number.isFinite(nextRecipe.adjustments.ai_skin);
+      const pVal = pHas ? clamp(prevRecipe.adjustments.ai_skin as number, 0, 100) : 0;
+      const nVal = nHas ? clamp(nextRecipe.adjustments.ai_skin as number, 0, 100) : 0;
+      const bHas = typeof baseAdj.ai_skin === "number" && Number.isFinite(baseAdj.ai_skin);
+      const bVal = bHas ? clamp(baseAdj.ai_skin as number, 0, 100) : 0;
+      if (pHas !== nHas || Math.abs(pVal - nVal) > EPSILON) {
+        changed = true;
+        const effBaseActive = bHas && s > 0;
+        if (!nHas) {
+          if (effBaseActive) {
+            deltas["a.ai_skin"] = null;
+          } else {
+            delete deltas["a.ai_skin"];
+          }
+        } else {
+          const expected = clamp(bVal * s, 0, 100);
+          const d = round4(nVal - expected);
+          if (Math.abs(d) <= EPSILON && effBaseActive) {
+            delete deltas["a.ai_skin"];
+          } else {
+            deltas["a.ai_skin"] = d;
+          }
         }
       }
     }
@@ -2607,6 +2701,9 @@ export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
       }
       return cur !== def;
     });
+    if (!changed && scope === "portrait.skin" && !isChildSafe) {
+      changed = (recipe.adjustments.ai_skin ?? 0) > EPSILON;
+    }
     if (!changed && scope === "portrait.wrinkle_detail") {
       const fd = recipe.adjustments.facial_details;
       const outerFlyawayStrength = isChildSafe
@@ -2695,6 +2792,16 @@ export function extractPresetPayloadFromRecipe(
     for (const field of SCOPE_STRENGTH_FIELDS[scope]) {
       (strengths as Record<string, unknown>)[field] = recipe.strength_overrides[field];
     }
+  }
+
+  if (
+    scopeSet.has("portrait.skin") &&
+    recipe.preset !== "child_safe" &&
+    typeof recipe.adjustments.ai_skin === "number" &&
+    Number.isFinite(recipe.adjustments.ai_skin) &&
+    recipe.adjustments.ai_skin > EPSILON
+  ) {
+    adjustments.ai_skin = clamp(recipe.adjustments.ai_skin, 0, 100);
   }
 
   if (scopeSet.has("portrait.wrinkle_detail")) {

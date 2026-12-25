@@ -197,6 +197,8 @@ struct SidecarProcess {
     control_addr: SocketAddr,
     control_secret: String,
     binary_path: PathBuf,
+    state_dir: PathBuf,
+    tsnet_config_path: PathBuf,
     access_token: String,
     backend_addr: SocketAddr,
     upstream_admin_token: Option<String>,
@@ -642,9 +644,17 @@ async fn local_control_request(
     Ok((code, decoded_body))
 }
 
+fn backend_accepts_direct_network(
+    backend_addr: SocketAddr,
+    has_managed_session_token: bool,
+) -> bool {
+    !backend_addr.ip().is_loopback() && !has_managed_session_token
+}
+
 fn build_unified_pairing(
     token: &str,
-    backend_port: u16,
+    backend_addr: SocketAddr,
+    has_managed_session_token: bool,
     lan_urls: &[String],
     tsnet_status: Option<&SidecarHostStatus>,
     sys_ts: &SystemTailscaleInfo,
@@ -654,33 +664,30 @@ fn build_unified_pairing(
         return (None, None);
     }
 
-    let tailscale_ticket = if let Some(ts) = tsnet_status {
-        if ts.running && ts.backend_state == "Running" && !ts.tailscale_ips.is_empty() {
-            Some(UnifiedTailscaleTicket {
-                hostname: ts.hostname.clone(),
-                dns_name: ts.dns_name.clone().filter(|s| !s.is_empty()),
-                ips: ts.tailscale_ips.clone(),
-                port: ts.listen_port,
-                control_url: ts.control_url.clone().filter(|s| !s.is_empty()),
-                embedded_tsnet: true,
-            })
-        } else if sys_ts.running && !sys_ts.ips.is_empty() {
-            Some(UnifiedTailscaleTicket {
-                hostname: sys_ts
-                    .hostname
-                    .clone()
-                    .or_else(current_hostname)
-                    .unwrap_or_else(|| "portrait-craft-pc".to_string()),
-                dns_name: sys_ts.dns_name.clone(),
-                ips: sys_ts.ips.clone(),
-                port: backend_port,
-                control_url: None,
-                embedded_tsnet: false,
-            })
-        } else {
-            None
-        }
-    } else if sys_ts.running && !sys_ts.ips.is_empty() {
+    // Desktop's managed backend binds strictly to 127.0.0.1:<port> with an ephemeral
+    // loopback session token. Never write loopback-only/managed backend addresses into
+    // `lanUrls` or system Tailscale coordinates, which would otherwise fail 100% with
+    // ECONNREFUSED/403 on mobile clients.
+    let direct_network_ok =
+        backend_accepts_direct_network(backend_addr, has_managed_session_token);
+    let effective_lan_urls: Vec<String> = if direct_network_ok {
+        lan_urls.to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let tailscale_ticket = if let Some(ts) = tsnet_status.filter(|ts| {
+        ts.running && ts.backend_state == "Running" && !ts.tailscale_ips.is_empty()
+    }) {
+        Some(UnifiedTailscaleTicket {
+            hostname: ts.hostname.clone(),
+            dns_name: ts.dns_name.clone().filter(|s| !s.is_empty()),
+            ips: ts.tailscale_ips.clone(),
+            port: ts.listen_port,
+            control_url: ts.control_url.clone().filter(|s| !s.is_empty()),
+            embedded_tsnet: true,
+        })
+    } else if direct_network_ok && sys_ts.running && !sys_ts.ips.is_empty() {
         Some(UnifiedTailscaleTicket {
             hostname: sys_ts
                 .hostname
@@ -689,7 +696,7 @@ fn build_unified_pairing(
                 .unwrap_or_else(|| "portrait-craft-pc".to_string()),
             dns_name: sys_ts.dns_name.clone(),
             ips: sys_ts.ips.clone(),
-            port: backend_port,
+            port: backend_addr.port(),
             control_url: None,
             embedded_tsnet: false,
         })
@@ -713,7 +720,7 @@ fn build_unified_pairing(
         }
     });
 
-    if tailscale_ticket.is_none() && iroh_ticket.is_none() && lan_urls.is_empty() {
+    if tailscale_ticket.is_none() && iroh_ticket.is_none() && effective_lan_urls.is_empty() {
         return (None, None);
     }
 
@@ -721,7 +728,7 @@ fn build_unified_pairing(
         v: 3,
         host: current_hostname(),
         token: token.trim().to_string(),
-        lan_urls: lan_urls.to_vec(),
+        lan_urls: effective_lan_urls,
         tailscale: tailscale_ticket,
         iroh: iroh_ticket,
     };
@@ -866,12 +873,168 @@ impl DesktopTsnetHostManager {
             control_addr,
             control_secret: secret.clone(),
             binary_path: binary_path.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
+            tsnet_config_path: tsnet_config_path.to_path_buf(),
             access_token: shared_token.to_string(),
             backend_addr,
             upstream_admin_token: upstream_admin_token.map(ToOwned::to_owned),
         });
 
         Ok((control_addr, secret))
+    }
+
+    async fn try_update_sidecar_backend_in_place(
+        &self,
+        ctrl_addr: SocketAddr,
+        ctrl_secret: &str,
+        backend_addr: SocketAddr,
+        upstream_admin_token: Option<&str>,
+    ) -> bool {
+        let req_json = serde_json::json!({
+            "backendAddr": backend_addr.to_string(),
+            "upstreamAdminToken": upstream_admin_token.unwrap_or(""),
+            "clearUpstreamToken": upstream_admin_token.is_none(),
+        })
+        .to_string();
+
+        let Ok((code, _)) = local_control_request(
+            ctrl_addr,
+            ctrl_secret,
+            "POST",
+            "/control/update-backend",
+            Some(&req_json),
+        )
+        .await
+        else {
+            return false;
+        };
+
+        if !(200..300).contains(&code) {
+            return false;
+        }
+
+        let mut guard = self.inner.lock().await;
+        if let Some(proc_ref) = guard.as_mut() {
+            if proc_ref.control_addr == ctrl_addr {
+                proc_ref.backend_addr = backend_addr;
+                proc_ref.upstream_admin_token = upstream_admin_token.map(ToOwned::to_owned);
+            }
+        }
+        true
+    }
+
+    async fn sync_backend_binding_locked(
+        &self,
+        backend_addr: SocketAddr,
+        upstream_admin_token: Option<String>,
+    ) {
+        let active_meta = {
+            let mut guard = self.inner.lock().await;
+            if let Some(proc_ref) = guard.as_mut() {
+                if proc_ref.child.try_wait().ok().flatten().is_some() {
+                    *guard = None;
+                    None
+                } else if proc_ref.backend_addr == backend_addr
+                    && proc_ref.upstream_admin_token == upstream_admin_token
+                {
+                    None
+                } else {
+                    Some((
+                        proc_ref.control_addr,
+                        proc_ref.control_secret.clone(),
+                        proc_ref.binary_path.clone(),
+                        proc_ref.state_dir.clone(),
+                        proc_ref.tsnet_config_path.clone(),
+                        proc_ref.access_token.clone(),
+                    ))
+                }
+            } else {
+                None
+            }
+        };
+
+        let Some((ctrl_addr, ctrl_secret, binary_path, state_dir, tsnet_cfg_path, access_token)) =
+            active_meta
+        else {
+            return;
+        };
+
+        if self
+            .try_update_sidecar_backend_in_place(
+                ctrl_addr,
+                &ctrl_secret,
+                backend_addr,
+                upstream_admin_token.as_deref(),
+            )
+            .await
+        {
+            return;
+        }
+
+        // Backward-compatible fallback for older sidecar binaries lacking /control/update-backend.
+        let was_running = local_control_request(
+            ctrl_addr,
+            &ctrl_secret,
+            "GET",
+            "/control/status",
+            None,
+        )
+        .await
+        .ok()
+        .and_then(|(code, body)| {
+            if code == 200 {
+                serde_json::from_str::<SidecarHostStatus>(&body).ok()
+            } else {
+                None
+            }
+        })
+        .map(|st| st.running)
+        .unwrap_or(false);
+
+        self.shutdown_locked().await;
+
+        if was_running && binary_path.is_file() {
+            if let Ok((new_ctrl_addr, new_ctrl_secret)) = self
+                .ensure_sidecar_spawned(
+                    &binary_path,
+                    &state_dir,
+                    &tsnet_cfg_path,
+                    backend_addr,
+                    &access_token,
+                    upstream_admin_token.as_deref(),
+                )
+                .await
+            {
+                let persisted = load_persisted_tsnet_config(&tsnet_cfg_path);
+                let listen_port = persisted.listen_port.unwrap_or(DEFAULT_TSNET_LISTEN_PORT);
+                let req_json = serde_json::json!({
+                    "hostname": persisted.hostname.unwrap_or_default(),
+                    "controlUrl": persisted.control_url.unwrap_or_default(),
+                    "authKey": "",
+                    "listenPort": listen_port,
+                    "autoStart": Some(persisted.auto_start),
+                })
+                .to_string();
+                let _ = local_control_request(
+                    new_ctrl_addr,
+                    &new_ctrl_secret,
+                    "POST",
+                    "/control/start",
+                    Some(&req_json),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Push the latest managed backend address and loopback session token into any live
+    /// tsnet sidecar immediately after backend autostart or restart to avoid 403/502 races.
+    pub async fn sync_managed_backend_from_runtime(&self) {
+        let _lifecycle = self.lifecycle.lock().await;
+        let backend_addr = p2p_host::resolve_local_backend_addr();
+        let upstream_admin_token = p2p_host::get_managed_session_token();
+        self.sync_backend_binding_locked(backend_addr, upstream_admin_token)
+            .await;
     }
 
     async fn read_status_locked(
@@ -886,10 +1049,16 @@ impl DesktopTsnetHostManager {
         let p2p_cfg = load_or_create_config(p2p_config_path)?;
         let (shared_token, using_env_token) = effective_token_for(&p2p_cfg);
         let upstream_admin_token = crate::p2p_host::get_managed_session_token();
+        let has_managed_session_token = upstream_admin_token.is_some();
         let tsnet_cfg_path = state_dir.join("portrait-tsnet-host.json");
         sync_shared_token_to_tsnet_config(&tsnet_cfg_path, &shared_token);
 
-        let (lan_urls, cgnat_ips) = discover_lan_urls_and_cgnat_ips(backend_addr.port());
+        let (discovered_lan_urls, cgnat_ips) = discover_lan_urls_and_cgnat_ips(backend_addr.port());
+        let lan_urls = if backend_accepts_direct_network(backend_addr, has_managed_session_token) {
+            discovered_lan_urls
+        } else {
+            Vec::new()
+        };
         let sys_ts = probe_system_tailscale(&cgnat_ips);
         let binary_opt = discover_tsnet_sidecar_binary(resource_dir, triple);
 
@@ -932,7 +1101,8 @@ impl DesktopTsnetHostManager {
                         .unwrap_or(&shared_token);
                     let (unified_code, unified_qr) = build_unified_pairing(
                         effective_tok,
-                        backend_addr.port(),
+                        backend_addr,
+                        has_managed_session_token,
                         &lan_urls,
                         Some(&sidecar),
                         &sys_ts,
@@ -971,7 +1141,8 @@ impl DesktopTsnetHostManager {
         let persisted = load_persisted_tsnet_config(&tsnet_cfg_path);
         let (unified_code, unified_qr) = build_unified_pairing(
             &shared_token,
-            backend_addr.port(),
+            backend_addr,
+            has_managed_session_token,
             &lan_urls,
             None,
             &sys_ts,
@@ -1027,11 +1198,15 @@ impl DesktopTsnetHostManager {
             let mut guard = self.inner.lock().await;
             if let Some(proc_ref) = guard.as_mut() {
                 let still_alive = proc_ref.child.try_wait().ok().flatten().is_none();
-                let binding_matches = proc_ref.access_token == shared_token
-                    && proc_ref.backend_addr == backend_addr
+                let token_matches = proc_ref.access_token == shared_token;
+                let backend_matches = proc_ref.backend_addr == backend_addr
                     && proc_ref.upstream_admin_token == upstream_admin_token;
-                if still_alive && !binding_matches {
-                    Some((proc_ref.control_addr, proc_ref.control_secret.clone()))
+                if still_alive && (!token_matches || !backend_matches) {
+                    Some((
+                        proc_ref.control_addr,
+                        proc_ref.control_secret.clone(),
+                        token_matches,
+                    ))
                 } else {
                     None
                 }
@@ -1040,41 +1215,52 @@ impl DesktopTsnetHostManager {
             }
         };
 
-        if let Some((ctrl_addr, ctrl_secret)) = drifted_ctrl {
-            let was_running = local_control_request(
-                ctrl_addr,
-                &ctrl_secret,
-                "GET",
-                "/control/status",
-                None,
-            )
-            .await
-            .ok()
-            .and_then(|(code, body)| {
-                if code == 200 {
-                    serde_json::from_str::<SidecarHostStatus>(&body).ok()
-                } else {
-                    None
-                }
-            })
-            .map(|st| st.running)
-            .unwrap_or(false);
-
-            self.shutdown_locked().await;
-            if was_running && discover_tsnet_sidecar_binary(resource_dir, triple).is_some() {
-                if let Ok(rebound) = self
-                    .start_locked(
-                        resource_dir,
-                        triple,
-                        state_dir,
-                        p2p_config_path,
+        if let Some((ctrl_addr, ctrl_secret, token_matches)) = drifted_ctrl {
+            let updated_in_place = token_matches
+                && self
+                    .try_update_sidecar_backend_in_place(
+                        ctrl_addr,
+                        &ctrl_secret,
                         backend_addr,
-                        None,
-                        iroh_status,
+                        upstream_admin_token.as_deref(),
                     )
-                    .await
-                {
-                    return Ok(rebound);
+                    .await;
+            if !updated_in_place {
+                let was_running = local_control_request(
+                    ctrl_addr,
+                    &ctrl_secret,
+                    "GET",
+                    "/control/status",
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|(code, body)| {
+                    if code == 200 {
+                        serde_json::from_str::<SidecarHostStatus>(&body).ok()
+                    } else {
+                        None
+                    }
+                })
+                .map(|st| st.running)
+                .unwrap_or(false);
+
+                self.shutdown_locked().await;
+                if was_running && discover_tsnet_sidecar_binary(resource_dir, triple).is_some() {
+                    if let Ok(rebound) = self
+                        .start_locked(
+                            resource_dir,
+                            triple,
+                            state_dir,
+                            p2p_config_path,
+                            backend_addr,
+                            None,
+                            iroh_status,
+                        )
+                        .await
+                    {
+                        return Ok(rebound);
+                    }
                 }
             }
         }
@@ -1596,5 +1782,89 @@ mod tests {
         // Huge hex chunk length must fail cleanly without arithmetic overflow.
         let overflow = b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n";
         assert!(decode_chunked_body(overflow).is_err());
+    }
+
+    #[test]
+    fn omits_fake_lan_and_system_tailscale_for_loopback_managed_backend() {
+        let token = "shared_48_char_session_token_0123456789abcdef012";
+        let loopback_backend: SocketAddr = "127.0.0.1:18765".parse().unwrap();
+        let fake_lan = vec!["http://192.168.1.88:18765".to_string()];
+        let sys_ts = SystemTailscaleInfo {
+            installed: true,
+            running: true,
+            hostname: Some("studio-pc".to_string()),
+            dns_name: Some("studio-pc.tail99.ts.net".to_string()),
+            ips: vec!["100.88.12.34".to_string()],
+        };
+
+        // 1. Loopback managed backend with neither embedded tsnet nor iroh running -> no fake PCM3 code.
+        let (code_none, qr_none) = build_unified_pairing(
+            token,
+            loopback_backend,
+            true,
+            &fake_lan,
+            None,
+            &sys_ts,
+            None,
+        );
+        assert!(code_none.is_none());
+        assert!(qr_none.is_none());
+
+        // 2. Loopback managed backend with embedded tsnet Running -> only real embedded tsnet coordinate, empty lanUrls.
+        let sidecar = SidecarHostStatus {
+            running: true,
+            backend_state: "Running".to_string(),
+            needs_login: false,
+            auth_url: None,
+            hostname: "portrait-studio".to_string(),
+            dns_name: Some("portrait-studio.tail99.ts.net".to_string()),
+            tailscale_ips: vec!["100.90.10.22".to_string()],
+            listen_port: 8765,
+            control_url: None,
+            backend_addr: loopback_backend.to_string(),
+            backend_reachable: true,
+            auto_start: true,
+            using_env_token: false,
+            access_token: Some(token.to_string()),
+            active_streams: 0,
+            authenticated_requests: 0,
+            rejected_attempts: 0,
+            peers: Vec::new(),
+            last_error: None,
+        };
+        let (code_ts, _) = build_unified_pairing(
+            token,
+            loopback_backend,
+            true,
+            &fake_lan,
+            Some(&sidecar),
+            &sys_ts,
+            None,
+        );
+        let decoded = decode_pcm3_pairing_code(code_ts.as_deref().expect("embedded tsnet PCM3"))
+            .expect("decode embedded tsnet PCM3");
+        assert!(decoded.lan_urls.is_empty());
+        let ts_ticket = decoded.tailscale.expect("tailscale ticket");
+        assert!(ts_ticket.embedded_tsnet);
+        assert_eq!(ts_ticket.ips, vec!["100.90.10.22".to_string()]);
+        assert_eq!(ts_ticket.port, 8765);
+
+        // 3. Explicitly non-loopback unmanaged backend -> direct LAN & system Tailscale fallback allowed.
+        let external_lan_backend: SocketAddr = "192.168.1.88:8765".parse().unwrap();
+        let (code_ext, _) = build_unified_pairing(
+            token,
+            external_lan_backend,
+            false,
+            &["http://192.168.1.88:8765".to_string()],
+            None,
+            &sys_ts,
+            None,
+        );
+        let decoded_ext = decode_pcm3_pairing_code(code_ext.as_deref().expect("external PCM3"))
+            .expect("decode external PCM3");
+        assert_eq!(decoded_ext.lan_urls, vec!["http://192.168.1.88:8765".to_string()]);
+        let ext_ts = decoded_ext.tailscale.expect("system tailscale fallback");
+        assert!(!ext_ts.embedded_tsnet);
+        assert_eq!(ext_ts.port, 8765);
     }
 }

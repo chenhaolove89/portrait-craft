@@ -1957,6 +1957,7 @@ export interface PresetPartialColorGrading {
 }
 
 export interface PresetPartialAdjustments {
+  ai_skin?: number | null;
   color?: Partial<ColorAdjustments>;
   color_grading?: PresetPartialColorGrading;
   camera_calibration?: Partial<CameraCalibrationSettings>;

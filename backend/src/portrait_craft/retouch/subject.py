@@ -85,7 +85,22 @@ class MediaPipeSubjectMasker:
         alpha = smoothstep(conf_f, 0.36, 0.78)
         guide = cv2.cvtColor(thumbnail, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
         gf_radius = max(6, round(min(size) / 48))
-        refined = cv2.ximgproc.guidedFilter(guide, alpha, gf_radius, 0.001)
+        ximgproc = getattr(cv2, "ximgproc", None)
+        if ximgproc is not None and hasattr(ximgproc, "guidedFilter"):
+            refined = ximgproc.guidedFilter(guide, alpha, gf_radius, 0.001)
+        else:
+            ksize = (gf_radius * 2 + 1, gf_radius * 2 + 1)
+            mean_g = cv2.boxFilter(guide, cv2.CV_32F, ksize)
+            mean_p = cv2.boxFilter(alpha, cv2.CV_32F, ksize)
+            corr_g = cv2.boxFilter(guide * guide, cv2.CV_32F, ksize)
+            corr_gp = cv2.boxFilter(guide * alpha, cv2.CV_32F, ksize)
+            var_g = np.maximum(0.0, corr_g - mean_g * mean_g)
+            cov_gp = corr_gp - mean_g * mean_p
+            a_coef = cov_gp / (var_g + np.float32(0.001))
+            b_coef = mean_p - a_coef * mean_g
+            mean_a = cv2.boxFilter(a_coef, cv2.CV_32F, ksize)
+            mean_b = cv2.boxFilter(b_coef, cv2.CV_32F, ksize)
+            refined = (mean_a * guide + mean_b).astype(np.float32)
         if not np.all(np.isfinite(refined)):
             refined = np.nan_to_num(refined, nan=0.0, posinf=1.0, neginf=0.0)
         refined = np.clip((refined - 0.06) / 0.90, 0.0, 1.0).astype(np.float32)

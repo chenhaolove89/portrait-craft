@@ -285,6 +285,8 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
 
   const latestOnApplyRef = useRef(onApply);
   latestOnApplyRef.current = onApply;
+  const latestFaceEditsRef = useRef(faceEdits);
+  latestFaceEditsRef.current = faceEdits;
 
   async function run() {
     if (busy || !base || drawing.current) return;
@@ -296,7 +298,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
     try {
       if (result) {
         const saved = await applyCleanup(source, result.result_id, controller.signal);
-        const edits = await remapCleanupFaces(source, saved.cleanup_id, faceEdits, controller.signal);
+        const edits = await remapCleanupFaces(source, saved.cleanup_id, latestFaceEditsRef.current, controller.signal);
         if (!controller.signal.aborted) latestOnApplyRef.current(saved.cleanup_id, edits);
       } else {
         const candidate = await runPersonalGenerativeEdit({
@@ -314,15 +316,30 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
 
   return (
     <dialog ref={dialog} className="cleanup-dialog" aria-label="AI 局部消除"
-      onKeyDown={(e) => e.stopPropagation()}
-      onCancel={(e) => { e.preventDefault(); onClose(); }}>
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Escape" && busy) {
+          e.preventDefault();
+        }
+      }}
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!busy) onClose();
+      }}>
       <header>
         <strong>AI 局部消除</strong>
         {result ? <span>{result.model_id} · {(result.fraction * 100).toFixed(2)}%</span> : <>
           {selected && <output className={area > .1 ? "cleanup-over" : ""}>已选约 {(area * 100).toFixed(2)}%</output>}
           <span>原片坐标 · 单次 ≤ 10% · 累计 ≤ 15%</span>
         </>}
-        <button type="button" className="btn btn-glass" aria-label="取消并关闭" onClick={onClose}><X size={16} /></button>
+        <button
+          type="button"
+          className="btn btn-glass"
+          aria-label="取消并关闭"
+          disabled={!!busy}
+          title={busy ? `${busy}，请稍候` : "取消并关闭"}
+          onClick={() => { if (!busy) onClose(); }}
+        ><X size={16} /></button>
       </header>
       <div className="cleanup-stage">
         {base && <div className="cleanup-image">

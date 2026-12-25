@@ -192,6 +192,8 @@ def _extend_studio_backdrop_edges(
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
     inpainter: object | None = None,
+    full_source_u8: RGBImage | None = None,
+    full_subject_matte: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float32]:
     """Seamlessly extend studio backdrop illumination across peripheral black corners, stands & floor seams."""
     s = float(np.clip(strength, 0.0, 1.0))
@@ -216,35 +218,141 @@ def _extend_studio_backdrop_edges(
     interior_bg = (pure_bg > 0.75) & (edge_dist > 0.17)
     if int(np.count_nonzero(interior_bg)) < 64:
         interior_bg = (pure_bg > 0.70) & (edge_dist > 0.08)
-    if int(np.count_nonzero(interior_bg)) < 32:
-        return arr
 
     lab = rgb_to_lab_float(arr)
     light, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
 
-    med_l = float(np.median(light[interior_bg]))
-    med_a = float(np.median(a_ch[interior_bg]))
-    med_b = float(np.median(b_ch[interior_bg]))
-    dist_to_med = np.sqrt(
-        (light - np.float32(med_l)) ** 2
-        + np.float32(1.35) * ((a_ch - np.float32(med_a)) ** 2 + (b_ch - np.float32(med_b)) ** 2)
-    ).astype(np.float32)
+    is_roi = (w, h) != (ref_w, ref_h) or ox != 0 or oy != 0
+    use_full_ref = (
+        is_roi
+        and full_source_u8 is not None
+        and full_subject_matte is not None
+        and full_source_u8.size > 0
+        and full_subject_matte.size > 0
+    )
+    full_noise_std: float | None = None
 
-    interior_dev = dist_to_med[interior_bg]
-    p75_dev = float(np.percentile(interior_dev, 75))
-    # Avoid aggressively rewriting busy outdoor street/foliage edges.
-    conf_t = max(0.0, min(1.0, (p75_dev - 18.0) / 14.0))
-    studio_conf = 1.0 - conf_t * conf_t * (3.0 - 2.0 * conf_t)
-    if studio_conf <= 0.05:
-        return arr
+    if use_full_ref:
+        assert full_source_u8 is not None and full_subject_matte is not None
+        fh, fw = full_source_u8.shape[:2]
+        f_matte = np.clip(full_subject_matte.astype(np.float32), np.float32(0.0), np.float32(1.0))
+        if f_matte.shape[:2] != (fh, fw):
+            f_matte = cv2.resize(f_matte, (fw, fh), interpolation=cv2.INTER_LINEAR)
+        max_full = max(fh, fw)
+        if max_full > 768:
+            ds_scale = 768.0 / float(max_full)
+            sw, sh = max(32, round(fw * ds_scale)), max(32, round(fh * ds_scale))
+            f_src_small = cv2.resize(full_source_u8, (sw, sh), interpolation=cv2.INTER_AREA)
+            f_matte_small = cv2.resize(f_matte, (sw, sh), interpolation=cv2.INTER_AREA)
+        else:
+            sw, sh = fw, fh
+            f_src_small = full_source_u8
+            f_matte_small = f_matte
+        f_bg = np.clip(np.float32(1.0) - f_matte_small, np.float32(0.0), np.float32(1.0))
+        f_pure_bg = smoothstep(f_bg, 0.75, 0.96)
+        f_xs = np.arange(sw, dtype=np.float32) / np.float32(max(1, sw - 1))
+        f_ys = np.arange(sh, dtype=np.float32) / np.float32(max(1, sh - 1))
+        f_edge_dist = np.minimum(
+            np.minimum(f_xs[None, :], np.float32(1.0) - f_xs[None, :]),
+            np.minimum(f_ys[:, None], np.float32(1.0) - f_ys[:, None]),
+        ).astype(np.float32)
+        f_interior_bg = (f_pure_bg > 0.75) & (f_edge_dist > 0.17)
+        if int(np.count_nonzero(f_interior_bg)) < 64:
+            f_interior_bg = (f_pure_bg > 0.70) & (f_edge_dist > 0.08)
+        if int(np.count_nonzero(f_interior_bg)) < 32:
+            return arr
 
-    tol_e = max(9.0, min(24.0, float(np.percentile(interior_dev, 82)) * 1.85))
+        f_arr = (
+            f_src_small.astype(np.float32)
+            if f_src_small.dtype == np.float32
+            else (f_src_small.astype(np.float32) * np.float32(1.0 / 255.0))
+        )
+        f_lab = rgb_to_lab_float(f_arr)
+        f_light, f_a, f_b = f_lab[:, :, 0], f_lab[:, :, 1], f_lab[:, :, 2]
+        med_l = float(np.median(f_light[f_interior_bg]))
+        med_a = float(np.median(f_a[f_interior_bg]))
+        med_b = float(np.median(f_b[f_interior_bg]))
+        f_dist_to_med = np.sqrt(
+            (f_light - np.float32(med_l)) ** 2
+            + np.float32(1.35) * ((f_a - np.float32(med_a)) ** 2 + (f_b - np.float32(med_b)) ** 2)
+        ).astype(np.float32)
+        interior_dev = f_dist_to_med[f_interior_bg]
+        p75_dev = float(np.percentile(interior_dev, 75))
+        # Avoid aggressively rewriting busy outdoor street/foliage edges.
+        conf_t = max(0.0, min(1.0, (p75_dev - 18.0) / 14.0))
+        studio_conf = 1.0 - conf_t * conf_t * (3.0 - 2.0 * conf_t)
+        if studio_conf <= 0.05:
+            return arr
+        tol_e = max(9.0, min(24.0, float(np.percentile(interior_dev, 82)) * 1.85))
+        f_grain_sig = max(1.0, min(2.4, float(min(sw, sh)) * 0.0012))
+        f_hf = f_light - cv2.GaussianBlur(f_light, (0, 0), f_grain_sig)
+        full_noise_std = float(np.clip(np.std(f_hf[f_interior_bg]), 0.12, 1.2))
+        # Align ungraded full-frame backdrop median with any pre-backdrop color grading applied to `arr`.
+        if (
+            full_source_u8.shape[:2] == (ref_h, ref_w)
+            and ox >= 0
+            and oy >= 0
+            and ox + w <= fw
+            and oy + h <= fh
+        ):
+            src_crop_raw = full_source_u8[oy : oy + h, ox : ox + w]
+            src_crop_f = (
+                src_crop_raw.astype(np.float32)
+                if src_crop_raw.dtype == np.float32
+                else (src_crop_raw.astype(np.float32) * np.float32(1.0 / 255.0))
+            )
+            src_crop_lab = rgb_to_lab_float(src_crop_f)
+            src_dist = np.sqrt(
+                (src_crop_lab[:, :, 0] - np.float32(med_l)) ** 2
+                + np.float32(1.35)
+                * (
+                    (src_crop_lab[:, :, 1] - np.float32(med_a)) ** 2
+                    + (src_crop_lab[:, :, 2] - np.float32(med_b)) ** 2
+                )
+            )
+            clean_roi_bg = (pure_bg > 0.70) & (src_dist <= tol_e * 1.5)
+            if int(np.count_nonzero(clean_roi_bg)) >= 16:
+                med_l = float(
+                    np.clip(
+                        med_l + float(np.median(light[clean_roi_bg] - src_crop_lab[:, :, 0][clean_roi_bg])),
+                        0.0,
+                        100.0,
+                    )
+                )
+                med_a = float(med_a + float(np.median(a_ch[clean_roi_bg] - src_crop_lab[:, :, 1][clean_roi_bg])))
+                med_b = float(med_b + float(np.median(b_ch[clean_roi_bg] - src_crop_lab[:, :, 2][clean_roi_bg])))
+        dist_to_med = np.sqrt(
+            (light - np.float32(med_l)) ** 2
+            + np.float32(1.35) * ((a_ch - np.float32(med_a)) ** 2 + (b_ch - np.float32(med_b)) ** 2)
+        ).astype(np.float32)
+    else:
+        if int(np.count_nonzero(interior_bg)) < 32:
+            return arr
+
+        med_l = float(np.median(light[interior_bg]))
+        med_a = float(np.median(a_ch[interior_bg]))
+        med_b = float(np.median(b_ch[interior_bg]))
+        dist_to_med = np.sqrt(
+            (light - np.float32(med_l)) ** 2
+            + np.float32(1.35) * ((a_ch - np.float32(med_a)) ** 2 + (b_ch - np.float32(med_b)) ** 2)
+        ).astype(np.float32)
+
+        interior_dev = dist_to_med[interior_bg]
+        p75_dev = float(np.percentile(interior_dev, 75))
+        # Avoid aggressively rewriting busy outdoor street/foliage edges.
+        conf_t = max(0.0, min(1.0, (p75_dev - 18.0) / 14.0))
+        studio_conf = 1.0 - conf_t * conf_t * (3.0 - 2.0 * conf_t)
+        if studio_conf <= 0.05:
+            return arr
+
+        tol_e = max(9.0, min(24.0, float(np.percentile(interior_dev, 82)) * 1.85))
+
     inlier_w = (
         pure_bg
         * (np.float32(1.0) - smoothstep(dist_to_med, tol_e, tol_e * 2.1))
         * smoothstep(edge_dist, 0.03, 0.16)
     ).astype(np.float32)
-    if float(inlier_w.max()) < 0.05:
+    if not use_full_ref and float(inlier_w.max()) < 0.05:
         return arr
 
     # Multi-scale weighted extrapolation preserves original studio lighting falloff gradients.
@@ -289,16 +397,20 @@ def _extend_studio_backdrop_edges(
     inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None) if inpainter is not None else None
     has_nn_inp = bool(getattr(inpainter, "has_neural_inpainter", False))
     ref_u8 = (interior_bg & (clutter_dil == 0)).astype(np.uint8) * 255
-    if has_nn_inp and callable(inpaint_tiles_fn) and np.any(ref_u8):
+    has_ref_context = bool(np.any(ref_u8)) or (use_full_ref and bool(np.any((pure_bg > 0.70) & (clutter_dil == 0))))
+    if has_nn_inp and callable(inpaint_tiles_fn) and has_ref_context:
         arr_u8 = np.rint(np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
         inp_u8 = inpaint_tiles_fn(arr_u8, clutter_dil, max(4.0, float(dil_r)), reference_mask=None)
         inp_f = inp_u8.astype(np.float32) * np.float32(1.0 / 255.0)
         converted = np.clip(arr + (inp_f - arr) * fill_w[:, :, None], np.float32(0.0), np.float32(1.0))
     else:
         # T0 offline fallback when no neural ONNX inpaint model is installed
-        grain_sig = max(1.0, min(2.4, ref_min * 0.0012))
-        interior_hf = light - cv2.GaussianBlur(light, (0, 0), grain_sig)
-        noise_std = float(np.clip(np.std(interior_hf[interior_bg]), 0.12, 1.2))
+        if int(np.count_nonzero(interior_bg)) >= 16:
+            grain_sig = max(1.0, min(2.4, ref_min * 0.0012))
+            interior_hf = light - cv2.GaussianBlur(light, (0, 0), grain_sig)
+            noise_std = float(np.clip(np.std(interior_hf[interior_bg]), 0.12, 1.2))
+        else:
+            noise_std = full_noise_std if full_noise_std is not None else 0.35
         grain_seed = int(round(med_l * 100.0)) + 137
         max_ref = max(ref_w, ref_h)
         if max_ref > 1440:
@@ -345,6 +457,8 @@ def apply_backdrop_refinement(
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
     inpainter: object | None = None,
+    full_source_u8: RGBImage | None = None,
+    full_subject_matte: NDArray[np.float32] | None = None,
 ) -> RGBImage | NDArray[np.float32]:
     """Apply studio backdrop cleanup and/or decontaminated background replacement."""
     if not backdrop_is_active(settings):
@@ -390,6 +504,8 @@ def apply_backdrop_refinement(
                 reference_size=reference_size,
                 origin=origin,
                 inpainter=inpainter,
+                full_source_u8=full_source_u8,
+                full_subject_matte=full_subject_matte,
             )
         if settings.cleanup_strength > 1e-4:
             out_f = _clean_studio_backdrop(out_f, alpha, settings.cleanup_strength, ref_min)

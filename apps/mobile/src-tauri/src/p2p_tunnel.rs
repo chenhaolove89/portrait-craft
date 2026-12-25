@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -312,19 +312,30 @@ async fn dial_remote_connection(
     .map_err(|e| format!("P2P QUIC 连接失败：{e}"))
 }
 
+#[derive(Default)]
+struct CachedConnection {
+    generation: u64,
+    conn: Option<Connection>,
+}
+
 async fn open_authenticated_stream(
     endpoint: &Endpoint,
     target_addr: &EndpointAddr,
-    shared_conn: &Arc<Mutex<Option<Connection>>>,
+    shared_conn: &Arc<Mutex<CachedConnection>>,
+    reconnect_lock: &Arc<Mutex<()>>,
     token: &str,
 ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), String> {
     // Fast path: reuse healthy cached QUIC connection.
-    let cached = {
+    let (seen_gen, cached) = {
         let guard = shared_conn.lock().await;
-        guard
-            .as_ref()
-            .filter(|c| c.close_reason().is_none())
-            .cloned()
+        (
+            guard.generation,
+            guard
+                .conn
+                .as_ref()
+                .filter(|c| c.close_reason().is_none())
+                .cloned(),
+        )
     };
 
     if let Some(conn) = cached {
@@ -335,11 +346,41 @@ async fn open_authenticated_stream(
         }
     }
 
-    // Reconnect and retry once on dropped connection (e.g. Wi-Fi <-> 5G handoff).
+    // Double-checked reconnect lock: serialize concurrent reconnects on network handoff
+    // (e.g. Wi-Fi <-> 5G) to prevent reconnect storms and close any superseded QUIC connection.
+    let _reconnect_guard = reconnect_lock.lock().await;
+    let rechecked = {
+        let guard = shared_conn.lock().await;
+        if guard.generation != seen_gen {
+            guard
+                .conn
+                .as_ref()
+                .filter(|c| c.close_reason().is_none())
+                .cloned()
+        } else {
+            None
+        }
+    };
+
+    if let Some(conn) = rechecked {
+        if let Ok((mut send, recv)) = conn.open_bi().await {
+            if write_stream_auth_preamble(&mut send, token).await.is_ok() {
+                return Ok((send, recv));
+            }
+        }
+    }
+
+    // Reconnect and retry once on dropped connection.
     let fresh = dial_remote_connection(endpoint, target_addr).await?;
-    {
+    let previous = {
         let mut guard = shared_conn.lock().await;
-        *guard = Some(fresh.clone());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.conn.replace(fresh.clone())
+    };
+    if let Some(old_conn) = previous {
+        if old_conn.close_reason().is_none() {
+            old_conn.close(0u32.into(), b"client_reconnect");
+        }
     }
     let (mut send, recv) = fresh
         .open_bi()
@@ -353,19 +394,27 @@ async fn handle_local_proxy_stream(
     mut tcp_stream: TcpStream,
     endpoint: Endpoint,
     target_addr: EndpointAddr,
-    shared_conn: Arc<Mutex<Option<Connection>>>,
+    shared_conn: Arc<Mutex<CachedConnection>>,
+    reconnect_lock: Arc<Mutex<()>>,
     token: String,
 ) {
     let _ = tcp_stream.set_nodelay(true);
-    let (mut quic_send, mut quic_recv) =
-        match open_authenticated_stream(&endpoint, &target_addr, &shared_conn, &token).await {
-            Ok(pair) => pair,
-            Err(_) => {
-                let _ = tcp_stream.write_all(BAD_GATEWAY_HTTP_RESPONSE).await;
-                let _ = tcp_stream.shutdown().await;
-                return;
-            }
-        };
+    let (mut quic_send, mut quic_recv) = match open_authenticated_stream(
+        &endpoint,
+        &target_addr,
+        &shared_conn,
+        &reconnect_lock,
+        &token,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = tcp_stream.write_all(BAD_GATEWAY_HTTP_RESPONSE).await;
+            let _ = tcp_stream.shutdown().await;
+            return;
+        }
+    };
 
     let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
     let c2s = async move {
@@ -386,17 +435,36 @@ struct ActiveClientTunnel {
     target_endpoint_id: String,
     relay_url: Option<String>,
     local_port: u16,
-    shared_conn: Arc<Mutex<Option<Connection>>>,
+    shared_conn: Arc<Mutex<CachedConnection>>,
     accept_task: JoinHandle<()>,
 }
 
 /// Managed mobile-side P2P client tunnel state exposed via Tauri IPC commands.
 #[derive(Default)]
 pub struct P2pTunnelManager {
+    lifecycle: Mutex<()>,
     inner: Mutex<Option<ActiveClientTunnel>>,
 }
 
 impl P2pTunnelManager {
+    async fn teardown_tunnel(active: ActiveClientTunnel) {
+        active.accept_task.abort();
+        if let Some(conn) = active.shared_conn.lock().await.conn.take() {
+            conn.close(0u32.into(), b"client_disconnect");
+        }
+        active.endpoint.close().await;
+    }
+
+    async fn disconnect_locked(&self) {
+        let previous = {
+            let mut guard = self.inner.lock().await;
+            guard.take()
+        };
+        if let Some(active) = previous {
+            Self::teardown_tunnel(active).await;
+        }
+    }
+
     pub async fn connect(&self, config: P2pConnectConfig) -> Result<P2pTunnelStatus, String> {
         let target_id_text = config.endpoint_id.trim().to_string();
         let target_id = EndpointId::from_str(&target_id_text)
@@ -410,8 +478,10 @@ impl P2pTunnelManager {
         let custom_relay = parse_optional_relay_url(config.custom_relay_url.as_deref())?;
         let disable_relay = config.disable_relay.unwrap_or(false);
 
-        // Cleanly tear down any previous tunnel before establishing a fresh one.
-        self.disconnect().await;
+        // Serialize connect/disconnect transitions so an in-flight connect can never leak an
+        // Endpoint/accept_task or resurrect a tunnel after disconnect().
+        let _lifecycle = self.lifecycle.lock().await;
+        self.disconnect_locked().await;
 
         let endpoint = if disable_relay {
             Endpoint::builder(presets::Minimal)
@@ -464,24 +534,34 @@ impl P2pTunnelManager {
                 return Err(format!("绑定手机本地回环隧道端口失败：{e}"));
             }
         };
-        let local_port = listener
-            .local_addr()
-            .map_err(|e| format!("读取本地回环端口失败：{e}"))?
-            .port();
+        let local_port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(e) => {
+                initial_conn.close(0u32.into(), b"proxy_bind_failed");
+                endpoint.close().await;
+                return Err(format!("读取本地回环端口失败：{e}"));
+            }
+        };
 
-        let shared_conn = Arc::new(Mutex::new(Some(initial_conn)));
+        let shared_conn = Arc::new(Mutex::new(CachedConnection {
+            generation: 1,
+            conn: Some(initial_conn),
+        }));
+        let reconnect_lock = Arc::new(Mutex::new(()));
         let loop_endpoint = endpoint.clone();
         let loop_target = target_addr.clone();
         let loop_shared = shared_conn.clone();
+        let loop_reconnect = reconnect_lock.clone();
         let loop_token = token.clone();
         let accept_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let ep = loop_endpoint.clone();
                 let target = loop_target.clone();
                 let conn_slot = loop_shared.clone();
+                let reconn = loop_reconnect.clone();
                 let tok = loop_token.clone();
                 tokio::spawn(async move {
-                    handle_local_proxy_stream(stream, ep, target, conn_slot, tok).await;
+                    handle_local_proxy_stream(stream, ep, target, conn_slot, reconn, tok).await;
                 });
             }
         });
@@ -495,9 +575,12 @@ impl P2pTunnelManager {
             shared_conn,
             accept_task,
         };
-        {
+        let replaced = {
             let mut guard = self.inner.lock().await;
-            *guard = Some(active);
+            guard.replace(active)
+        };
+        if let Some(stale) = replaced {
+            Self::teardown_tunnel(stale).await;
         }
 
         Ok(P2pTunnelStatus {
@@ -520,7 +603,7 @@ impl P2pTunnelManager {
 
         let conn_snapshot = {
             let cguard = active.shared_conn.lock().await;
-            cguard.clone()
+            cguard.conn.clone()
         };
 
         let (route_mode, selected_remote_addr, rtt_ms) = match conn_snapshot {
@@ -541,17 +624,8 @@ impl P2pTunnelManager {
     }
 
     pub async fn disconnect(&self) {
-        let previous = {
-            let mut guard = self.inner.lock().await;
-            guard.take()
-        };
-        if let Some(active) = previous {
-            active.accept_task.abort();
-            if let Some(conn) = active.shared_conn.lock().await.take() {
-                conn.close(0u32.into(), b"client_disconnect");
-            }
-            active.endpoint.close().await;
-        }
+        let _lifecycle = self.lifecycle.lock().await;
+        self.disconnect_locked().await;
     }
 }
 
@@ -783,38 +857,129 @@ fn is_allowed_mobile_p2p_route(method: &str, path: &str, is_ws_upgrade: bool) ->
     }
 }
 
-fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn sanitize_and_authorize_p2p_http_head(
+    head_bytes: &[u8],
+) -> Result<(Vec<u8>, bool), &'static [u8]> {
     let head_str = std::str::from_utf8(head_bytes).map_err(|_| BAD_REQUEST_HTTP_RESPONSE)?;
-    let mut lines = head_str.split("\r\n");
+    let trimmed_head = head_str
+        .strip_suffix("\r\n\r\n")
+        .ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
+    let mut lines = trimmed_head.split("\r\n");
     let request_line = lines.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
-    let mut parts = request_line.split_whitespace();
+    if request_line.is_empty() || request_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(BAD_REQUEST_HTTP_RESPONSE);
+    }
+    let mut parts = request_line.split(' ');
     let method = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
     let target = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
     let version = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+    if parts.next().is_some()
+        || method.is_empty()
+        || !method.bytes().all(is_http_tchar)
+        || target.is_empty()
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
         return Err(BAD_REQUEST_HTTP_RESPONSE);
     }
 
     let path = target.split('?').next().unwrap_or(target);
     let mut header_lines: Vec<&str> = Vec::new();
-    let mut is_ws_upgrade = false;
+    let mut upgrade_count: usize = 0;
+    let mut upgrade_is_websocket = false;
+    let mut connection_has_upgrade = false;
+    let mut ws_key_count: usize = 0;
+    let mut has_ws_key = false;
+    let mut ws_version_count: usize = 0;
+    let mut ws_version_13 = false;
+    let mut has_body_framing = false;
+
     for line in lines {
         if line.is_empty() {
-            break;
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
         }
         let Some((name, value)) = line.split_once(':') else {
             return Err(BAD_REQUEST_HTTP_RESPONSE);
         };
-        let name_lower = name.trim().to_ascii_lowercase();
-        let value_trim = value.trim();
-        if name_lower == "upgrade" && value_trim.eq_ignore_ascii_case("websocket") {
-            is_ws_upgrade = true;
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
         }
-        if name_lower == "x-portrait-craft-client" {
-            continue;
+        if value
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
+        }
+        let name_lower = name.to_ascii_lowercase();
+        let value_trim = value.trim();
+        match name_lower.as_str() {
+            "upgrade" => {
+                upgrade_count += 1;
+                if upgrade_count > 1 || !value_trim.eq_ignore_ascii_case("websocket") {
+                    return Err(BAD_REQUEST_HTTP_RESPONSE);
+                }
+                upgrade_is_websocket = true;
+                // Strip client Upgrade lines and emit a single canonical Upgrade header below.
+                continue;
+            }
+            "connection" => {
+                if value_trim
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                {
+                    connection_has_upgrade = true;
+                }
+                // Always strip client Connection headers so keep-alive can never be smuggled.
+                continue;
+            }
+            "keep-alive" => {
+                // Hop-by-hop Keep-Alive header must never be forwarded upstream.
+                continue;
+            }
+            "sec-websocket-key" => {
+                ws_key_count += 1;
+                if ws_key_count > 1 || value_trim.is_empty() {
+                    return Err(BAD_REQUEST_HTTP_RESPONSE);
+                }
+                has_ws_key = true;
+            }
+            "sec-websocket-version" => {
+                ws_version_count += 1;
+                if ws_version_count > 1 || value_trim != "13" {
+                    return Err(BAD_REQUEST_HTTP_RESPONSE);
+                }
+                ws_version_13 = true;
+            }
+            "content-length" | "transfer-encoding" => {
+                has_body_framing = true;
+            }
+            "x-portrait-craft-client" => {
+                // Strip any client-spoofed scope header before injecting our trusted marker.
+                continue;
+            }
+            _ => {}
         }
         header_lines.push(line);
     }
+
+    let is_ws_upgrade = if upgrade_count > 0 {
+        if version != "HTTP/1.1"
+            || method != "GET"
+            || !upgrade_is_websocket
+            || !connection_has_upgrade
+            || !has_ws_key
+            || !ws_version_13
+            || has_body_framing
+        {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
+        }
+        true
+    } else {
+        false
+    };
 
     if !is_allowed_mobile_p2p_route(method, path, is_ws_upgrade) {
         return Err(FORBIDDEN_ROUTE_HTTP_RESPONSE);
@@ -824,21 +989,55 @@ fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'
     out.extend_from_slice(request_line.as_bytes());
     out.extend_from_slice(b"\r\n");
     for line in header_lines {
-        if !is_ws_upgrade {
-            if let Some((name, _)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("connection") {
-                    continue;
-                }
-            }
-        }
         out.extend_from_slice(line.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if !is_ws_upgrade {
+    if is_ws_upgrade {
+        out.extend_from_slice(b"Upgrade: websocket\r\n");
+        out.extend_from_slice(b"Connection: Upgrade\r\n");
+    } else {
         out.extend_from_slice(b"Connection: close\r\n");
     }
     out.extend_from_slice(b"X-Portrait-Craft-Client: mobile-p2p\r\n\r\n");
-    Ok(out)
+    Ok((out, is_ws_upgrade))
+}
+
+fn is_http_101_response_head(head_bytes: &[u8]) -> bool {
+    let Ok(head_str) = std::str::from_utf8(head_bytes) else {
+        return false;
+    };
+    let Some(status_line) = head_str.split("\r\n").next() else {
+        return false;
+    };
+    let mut parts = status_line.split(' ');
+    let version = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    version.eq_ignore_ascii_case("HTTP/1.1") && code == "101"
+}
+
+async fn read_http_head_from_tcp(
+    tcp_read: &mut tokio::net::tcp::OwnedReadHalf,
+) -> Result<(Vec<u8>, Vec<u8>), ()> {
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    let mut chunk = [0u8; 2048];
+    let header_end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(pos + 4);
+            }
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                return Err(());
+            }
+            match tcp_read.read(&mut chunk).await {
+                Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                _ => return Err(()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| ())??;
+    let trailing = buf.split_off(header_end);
+    Ok((buf, trailing))
 }
 
 async fn read_http_head_from_quic(
@@ -911,14 +1110,20 @@ async fn handle_host_bi_stream(
         }
     };
 
-    let sanitized_head = match sanitize_and_authorize_p2p_http_head(&raw_head) {
-        Ok(bytes) => bytes,
+    let (sanitized_head, is_ws_upgrade) = match sanitize_and_authorize_p2p_http_head(&raw_head) {
+        Ok(parsed) => parsed,
         Err(err_resp) => {
             let _ = quic_send.write_all(err_resp).await;
             let _ = quic_send.finish();
             return;
         }
     };
+
+    if is_ws_upgrade && !trailing_body.is_empty() {
+        let _ = quic_send.write_all(BAD_REQUEST_HTTP_RESPONSE).await;
+        let _ = quic_send.finish();
+        return;
+    }
 
     let backend_stream = match TcpStream::connect(backend_addr).await {
         Ok(s) => s,
@@ -936,7 +1141,32 @@ async fn handle_host_bi_stream(
         let _ = quic_send.finish();
         return;
     }
-    if !trailing_body.is_empty() && backend_write.write_all(&trailing_body).await.is_err() {
+
+    if is_ws_upgrade {
+        let (resp_head, resp_trailing) = match read_http_head_from_tcp(&mut backend_read).await {
+            Ok(parts) => parts,
+            Err(_) => {
+                let _ = quic_send.write_all(BAD_GATEWAY_HTTP_RESPONSE).await;
+                let _ = quic_send.finish();
+                return;
+            }
+        };
+        if quic_send.write_all(&resp_head).await.is_err() {
+            let _ = quic_send.finish();
+            return;
+        }
+        if !resp_trailing.is_empty() && quic_send.write_all(&resp_trailing).await.is_err() {
+            let _ = quic_send.finish();
+            return;
+        }
+        if !is_http_101_response_head(&resp_head) {
+            // Upgrade was refused by backend: forward error response only and never pass client bytes.
+            let _ = backend_write.shutdown().await;
+            let _ = tokio::io::copy(&mut backend_read, &mut quic_send).await;
+            let _ = quic_send.finish();
+            return;
+        }
+    } else if !trailing_body.is_empty() && backend_write.write_all(&trailing_body).await.is_err() {
         let _ = quic_send.write_all(BAD_GATEWAY_HTTP_RESPONSE).await;
         let _ = quic_send.finish();
         return;
@@ -960,7 +1190,56 @@ mod tests {
     use super::*;
     use rand::Rng;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn test_hardens_http_head_and_rejects_ws_smuggling() {
+        let (allowed, is_ws) = sanitize_and_authorize_p2p_http_head(
+            b"POST /api/remote/preview-webp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=100\r\n\r\n",
+        )
+        .expect("mobile preview route allowed");
+        assert!(!is_ws);
+        let allowed_str = String::from_utf8_lossy(&allowed);
+        assert!(allowed_str.contains("Connection: close\r\n"));
+        assert!(!allowed_str.to_ascii_lowercase().contains("keep-alive"));
+        assert!(allowed_str.contains("X-Portrait-Craft-Client: mobile-p2p\r\n"));
+
+        let (ws_ok, ws_flag) = sanitize_and_authorize_p2p_http_head(
+            b"GET /ws/tether/sess_01?admin_token=abc HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .expect("valid RFC 6455 websocket upgrade allowed");
+        assert!(ws_flag);
+        let ws_ok_str = String::from_utf8_lossy(&ws_ok);
+        assert!(ws_ok_str.contains("Upgrade: websocket\r\n"));
+        assert!(ws_ok_str.contains("Connection: Upgrade\r\n"));
+        assert!(!ws_ok_str.to_ascii_lowercase().contains("keep-alive"));
+
+        assert!(is_http_101_response_head(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        ));
+        assert!(!is_http_101_response_head(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(!is_http_101_response_head(
+            b"HTTP/1.0 101 Switching Protocols\r\n\r\n"
+        ));
+
+        for bad in [
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 2\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"GET /ws/tether/sess_01 HTTP/1.0\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: 1\n\nDELETE /projects/p1 HTTP/1.1\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: 1\rConnection: keep-alive\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection : keep-alive\r\n\r\n"[..],
+            &b"GET\t/health\tHTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"[..],
+        ] {
+            assert!(
+                sanitize_and_authorize_p2p_http_head(bad).is_err(),
+                "expected rejection for {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
 
     #[test]
     fn test_pcm2_ticket_roundtrip_and_constant_time_eq() {

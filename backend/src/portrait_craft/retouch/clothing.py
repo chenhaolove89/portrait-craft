@@ -48,7 +48,38 @@ class ClothingSegmenter(Protocol):
     @property
     def available(self) -> bool: ...
 
-    def matte(self, image: RGBImage, *, include_body_skin: bool = False) -> SemanticMatte: ...
+    def matte(
+        self,
+        image: RGBImage,
+        *,
+        include_body_skin: bool = False,
+        source_sha256: str | None = None,
+    ) -> SemanticMatte: ...
+
+
+def _guided_filter_safe(
+    guide: NDArray[np.float32],
+    src: NDArray[np.float32],
+    radius: int,
+    eps: float,
+) -> NDArray[np.float32]:
+    ximgproc = getattr(cv2, "ximgproc", None)
+    if ximgproc is not None and hasattr(ximgproc, "guidedFilter"):
+        return ximgproc.guidedFilter(guide, src, radius, eps)
+    ksize = (max(1, int(radius) * 2 + 1), max(1, int(radius) * 2 + 1))
+    g = guide.astype(np.float32, copy=False)
+    p = src.astype(np.float32, copy=False)
+    mean_g = cv2.boxFilter(g, cv2.CV_32F, ksize)
+    mean_p = cv2.boxFilter(p, cv2.CV_32F, ksize)
+    corr_g = cv2.boxFilter(g * g, cv2.CV_32F, ksize)
+    corr_gp = cv2.boxFilter(g * p, cv2.CV_32F, ksize)
+    var_g = np.maximum(0.0, corr_g - mean_g * mean_g)
+    cov_gp = corr_gp - mean_g * mean_p
+    a = cov_gp / (var_g + np.float32(eps))
+    b = mean_p - a * mean_g
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, ksize)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, ksize)
+    return (mean_a * g + mean_b).astype(np.float32)
 
 
 def refine_semantic_matte(
@@ -91,15 +122,15 @@ def refine_semantic_matte(
     )
     guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
     radius = max(2, round(min(height, width) / 256))
-    clothing = cv2.ximgproc.guidedFilter(guide, clothing, radius, 0.001)
-    person = cv2.ximgproc.guidedFilter(guide, person, radius + 1, 0.002)
+    clothing = _guided_filter_safe(guide, clothing, radius, 0.001)
+    person = _guided_filter_safe(guide, person, radius + 1, 0.002)
     destination = output_size or (width, height)
     hair_conf = cv2.resize(
         np.clip(confidence_masks[HAIR_CLASS_INDEX], 0, 1),
         size,
         interpolation=cv2.INTER_LINEAR,
     )
-    hair_matte = cv2.ximgproc.guidedFilter(guide, hair_conf, radius, 0.001)
+    hair_matte = _guided_filter_safe(guide, hair_conf, radius, 0.001)
     face_skin_conf = cv2.resize(
         np.clip(confidence_masks[FACE_SKIN_CLASS_INDEX], 0, 1),
         size,
@@ -166,11 +197,17 @@ class MediaPipeClothingSegmenter:
             return True
         return self.model_path.is_file()
 
-    def matte(self, image: RGBImage, *, include_body_skin: bool = False) -> SemanticMatte:
+    def matte(
+        self,
+        image: RGBImage,
+        *,
+        include_body_skin: bool = False,
+        source_sha256: str | None = None,
+    ) -> SemanticMatte:
         if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("Clothing segmentation expects an RGB uint8 image.")
         if self._vision_suite is not None:
-            hp = self._vision_suite.predict_human_parsing(image)
+            hp = self._vision_suite.predict_human_parsing(image, source_sha256=source_sha256)
             if hp is not None:
                 body_skin = (
                     np.ascontiguousarray(

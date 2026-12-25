@@ -59,6 +59,14 @@ describe("viewport zoom and ROI math", () => {
       clothing_mask: "mask-cloth",
       portrait_mask: "mask-skin",
       portrait_mask_target: "skin",
+      local_mask: "mask-local-b64",
+      local_mask_layer_id: "layer-1",
+      semantic_mask: "mask-semantic-b64",
+      semantic_mask_key: "sem-key-1",
+      active_lut_3d_b64: "lut-3d-b64",
+      active_lut_asset_id: "lut-asset-1",
+      active_color_match_lut_b64: "cm-lut-b64",
+      active_color_match_key: "cm-key-1",
     };
     const rawRoi: EditPreview = {
       ...baseFit,
@@ -66,6 +74,14 @@ describe("viewport zoom and ROI math", () => {
       clothing_mask: null,
       portrait_mask: null,
       portrait_mask_target: null,
+      local_mask: null,
+      local_mask_layer_id: null,
+      semantic_mask: null,
+      semantic_mask_key: null,
+      active_lut_3d_b64: null,
+      active_lut_asset_id: null,
+      active_color_match_lut_b64: null,
+      active_color_match_key: null,
       roi_box: [1000, 600, 800, 600],
       full_resolution_roi: true,
     };
@@ -75,6 +91,14 @@ describe("viewport zoom and ROI math", () => {
     expect(merged.portrait_mask).toBe("mask-skin");
     expect(merged.portrait_mask_target).toBe("skin");
     expect(merged.clothing_mask).toBe("mask-cloth");
+    expect(merged.local_mask).toBe("mask-local-b64");
+    expect(merged.local_mask_layer_id).toBe("layer-1");
+    expect(merged.semantic_mask).toBe("mask-semantic-b64");
+    expect(merged.semantic_mask_key).toBe("sem-key-1");
+    expect(merged.active_lut_3d_b64).toBe("lut-3d-b64");
+    expect(merged.active_lut_asset_id).toBe("lut-asset-1");
+    expect(merged.active_color_match_lut_b64).toBe("cm-lut-b64");
+    expect(merged.active_color_match_key).toBe("cm-key-1");
 
     expect(isPreviewMaskPending("skin", rawRoi, baseFit)).toBe(false);
     expect(isPreviewMaskPending("skin", merged, null)).toBe(false);

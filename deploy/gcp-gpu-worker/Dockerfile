@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --no-cache-dir --break-system-packages uv
 
 WORKDIR /app
-COPY backend/pyproject.toml backend/uv.lock backend/README.md /app/backend/
+COPY backend/pyproject.toml backend/uv.lock /app/backend/
 COPY backend/src /app/backend/src
 
 WORKDIR /app/backend

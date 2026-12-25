@@ -239,7 +239,7 @@ export function App({
     void Promise.allSettled([fetchMobileTsnetStatus(), fetchMobileP2pStatus()])
       .then(([tsRes, irohRes]) => {
         if (cancelled) return;
-        const tsOn = tsRes.status === "fulfilled" && ((tsRes.value.running && tsRes.value.backendState === "Running") || tsRes.value.systemTailscale.running);
+        const tsOn = tsRes.status === "fulfilled" && tsRes.value.running && tsRes.value.backendState === "Running";
         const irohOn = irohRes.status === "fulfilled" && irohRes.value.running;
         setMobileP2pActive(tsOn || irohOn);
       })

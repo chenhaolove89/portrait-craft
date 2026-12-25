@@ -788,6 +788,7 @@ export function EditWorkbench({
                       previewReady &&
                       (!clothingMaskAvailable || (clothingCoverage !== null && clothingCoverage < 0.001));
                     const hslCap = hslDisabled ? "未检出衣物" : undefined;
+                    const hslCapTitle = hslDisabled ? "当前照片未检出衣物区域，衣物分区 HSL 暂不可用" : undefined;
                     return (
                       <>
                         <OpticalSlider
@@ -798,6 +799,7 @@ export function EditWorkbench({
                           scale={1}
                           disabled={hslDisabled}
                           capLabel={hslCap}
+                          capTitle={hslCapTitle}
                           defaultValue={defaultBand.hue}
                           value={band.hue}
                           onChange={(value) => updateBand("hue", value)}
@@ -808,6 +810,7 @@ export function EditWorkbench({
                           max={1}
                           disabled={hslDisabled}
                           capLabel={hslCap}
+                          capTitle={hslCapTitle}
                           defaultValue={defaultBand.saturation}
                           value={band.saturation}
                           onChange={(value) => updateBand("saturation", value)}
@@ -818,6 +821,7 @@ export function EditWorkbench({
                           max={1}
                           disabled={hslDisabled}
                           capLabel={hslCap}
+                          capTitle={hslCapTitle}
                           defaultValue={defaultBand.lightness}
                           value={band.lightness}
                           onChange={(value) => updateBand("lightness", value)}
@@ -828,6 +832,7 @@ export function EditWorkbench({
                           max={1}
                           disabled={hslDisabled}
                           capLabel={hslCap}
+                          capTitle={hslCapTitle}
                           defaultValue={defaultBand.saturation_limit}
                           value={band.saturation_limit}
                           onChange={(value) => updateBand("saturation_limit", value)}

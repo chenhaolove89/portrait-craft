@@ -425,9 +425,27 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
             put("appVersionName", getAppVersionName())
             put("canInstallPackages", canInstallPackages())
             put("tsnetAvailable", resolveTsnetBridgeClass() != null)
+            put("tsnetAsyncBridge", true)
             put("multiBrandUsb", true)
             put("ftpReceiverAvailable", true)
         }.toString()
+    }
+
+    private fun dispatchTsnetAsyncResult(callbackId: String, resultJson: String) {
+        val wv = attachedWebView ?: return
+        val quotedId = JSONObject.quote(callbackId)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        val quotedPayload = JSONObject.quote(resultJson)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        activity.runOnUiThread {
+            try {
+                val js = "window.__PORTRAIT_CRAFT_TSNET_RESOLVE__ && window.__PORTRAIT_CRAFT_TSNET_RESOLVE__($quotedId, $quotedPayload);"
+                wv.evaluateJavascript(js, null)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     @JavascriptInterface
@@ -454,6 +472,27 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     }
 
     @JavascriptInterface
+    fun startTsnetClientAsync(configJson: String, callbackId: String) {
+        val safeId = callbackId.trim()
+        if (safeId.isEmpty()) return
+        try {
+            httpExecutor.execute {
+                val result = startTsnetClient(configJson)
+                dispatchTsnetAsyncResult(safeId, result)
+            }
+        } catch (ex: Throwable) {
+            val errJson = JSONObject().apply {
+                put("available", resolveTsnetBridgeClass() != null)
+                put("active", false)
+                put("backendState", "Error")
+                put("routeMode", "disconnected")
+                put("lastError", ex.message ?: "后台线程调度启动内嵌 Tailscale 失败")
+            }.toString()
+            dispatchTsnetAsyncResult(safeId, errJson)
+        }
+    }
+
+    @JavascriptInterface
     fun stopTsnetClient(): String {
         return invokeTsnetStatic("stopClient")
     }
@@ -461,6 +500,27 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     @JavascriptInterface
     fun logoutTsnetClient(): String {
         return invokeTsnetStatic("logout")
+    }
+
+    @JavascriptInterface
+    fun logoutTsnetClientAsync(callbackId: String) {
+        val safeId = callbackId.trim()
+        if (safeId.isEmpty()) return
+        try {
+            httpExecutor.execute {
+                val result = logoutTsnetClient()
+                dispatchTsnetAsyncResult(safeId, result)
+            }
+        } catch (ex: Throwable) {
+            val errJson = JSONObject().apply {
+                put("available", resolveTsnetBridgeClass() != null)
+                put("active", false)
+                put("backendState", "Error")
+                put("routeMode", "disconnected")
+                put("lastError", ex.message ?: "后台线程调度退出 Tailscale 失败")
+            }.toString()
+            dispatchTsnetAsyncResult(safeId, errJson)
+        }
     }
 
     @JavascriptInterface

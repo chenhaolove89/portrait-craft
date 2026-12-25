@@ -128,8 +128,12 @@ class OptionalOnnxLamaInpainter:
 
     @property
     def available(self) -> bool:
-        if self._vision_suite is not None and self._vision_suite.manager.resolve_slot_candidates("inpaint"):
-            return True
+        if self._vision_suite is not None:
+            if hasattr(self._vision_suite, "manager"):
+                if self._vision_suite.manager.resolve_slot_candidates("inpaint"):
+                    return True
+            elif callable(getattr(self._vision_suite, "inpaint_roi", None)):
+                return True
         with self._lock:
             if self._checked:
                 return self._available
@@ -227,6 +231,7 @@ class OptionalOnnxLamaInpainter:
         radius: float,
         *,
         reference_mask: Mask | None = None,
+        clip_mask: Mask | None = None,
         tile_size: int = 512,
         max_tiles: int = 6,
     ) -> RGBImage:
@@ -234,7 +239,8 @@ class OptionalOnnxLamaInpainter:
 
         Clusters mask components into compact `<= tile_size` context windows, reflect-pads sub-512 crops
         to exact `tile_size x tile_size` so ZERO resize interpolation blurs surrounding pores/weave/hair,
-        and blends strictly inside the feathered mask boundary. Falls back cleanly when no ONNX model is installed.
+        and blends strictly inside the feathered mask boundary. `reference_mask` is reserved solely for
+        texture-preserving fallback grain sampling; pass `clip_mask` explicitly to restrict writable pixels.
         """
         binary = ((mask > 0).astype(np.uint8)) * 255
         if not np.any(binary):
@@ -355,9 +361,9 @@ class OptionalOnnxLamaInpainter:
 
             soft = cv2.GaussianBlur(sub_msk.astype(np.float32) / 255.0, (0, 0), 1.0)
             alpha = np.where(sub_msk > 0, np.maximum(soft, 0.90), soft * 0.45)
-            if reference_mask is not None and reference_mask.shape == (h, w):
-                ref_sub = reference_mask[wy0:wy1, wx0:wx1]
-                alpha = np.where(ref_sub > 0, alpha, 0.0)
+            if clip_mask is not None and clip_mask.shape == (h, w):
+                clip_sub = clip_mask[wy0:wy1, wx0:wx1]
+                alpha = np.where(clip_sub > 0, alpha, 0.0)
             active = alpha > 1e-3
             if np.any(active):
                 blended = (

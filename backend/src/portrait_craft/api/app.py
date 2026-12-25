@@ -820,6 +820,35 @@ def create_app(
         )
     private_headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
+    def _ensure_remote_local_paths_allowed(
+        *raw_paths: str | Path | None,
+        require_asset: bool = False,
+    ) -> None:
+        """Enforce remote asset isolation when `asset_gateway.allow_local_paths` is False."""
+        gw = deps.asset_gateway
+        if gw is None or gw.allow_local_paths:
+            return
+        if require_asset:
+            raise PathSecurityError(
+                "Direct local_path access is disabled in remote server mode; supply `asset` (nas_path or object_key)."
+            )
+        managed_roots: list[Path] = [gw.root_dir, *gw._nas_mounts.values()]
+        if deps.path_guard.read_roots:
+            managed_roots.extend(deps.path_guard.read_roots)
+        if deps.path_guard.write_roots:
+            managed_roots.extend(deps.path_guard.write_roots)
+        for raw in raw_paths:
+            if raw is None:
+                continue
+            text = str(raw).strip()
+            if not text:
+                continue
+            resolved = deps.path_guard.resolve_safe(text)
+            if not any(resolved == root or resolved.is_relative_to(root) for root in managed_roots):
+                raise PathSecurityError(
+                    f"Direct local path '{text}' is outside managed server directories in remote mode."
+                )
+
     @api.post("/images/fingerprints", response_model=list[SourceFingerprint])
     async def fingerprint_images(payload: FingerprintRequest, request: Request) -> list[SourceFingerprint]:
         authorize_review_admin(request)
@@ -827,6 +856,7 @@ def create_app(
 
         async def fingerprint(raw_path: str) -> SourceFingerprint:
             async with semaphore:
+                _ensure_remote_local_paths_allowed(raw_path)
                 source = deps.path_guard.validate_readable_path(
                     raw_path, must_exist=True, expect_dir=False,
                 )
@@ -1464,12 +1494,14 @@ def create_app(
         try:
             if payload.asset is not None and deps.asset_gateway is not None:
                 source = deps.asset_gateway.resolve_to_local_path(payload.asset)
-            elif payload.input_path.strip():
-                source = deps.path_guard.validate_readable_path(
-                    payload.input_path, must_exist=True, expect_dir=False,
-                )
             else:
-                raise ValueError("PrecomputeRequest requires either `input_path` or `asset`.")
+                _ensure_remote_local_paths_allowed(payload.input_path, require_asset=True)
+                if payload.input_path.strip():
+                    source = deps.path_guard.validate_readable_path(
+                        payload.input_path, must_exist=True, expect_dir=False,
+                    )
+                else:
+                    raise ValueError("PrecomputeRequest requires either `input_path` or `asset`.")
             async with deps.gpu_scheduler.acquire(PriorityLevel.SINGLE_RENDER, label="edit_precompute"):
                 entry = await deps.pipeline._get_or_build_preview_entry(source)
                 import numpy as np
@@ -2008,6 +2040,7 @@ def create_app(
     @api.post("/api/presets/v2/thumbnails")
     async def preset_thumbnails_v2(payload: PresetV2ThumbnailsRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             lookup = deps.preset_library.all_by_id()
             configs = []
             cache_tokens: list[str] = []
@@ -2067,6 +2100,7 @@ def create_app(
     @api.post("/api/presets/thumbnails")
     async def preset_thumbnails(payload: PresetThumbnailsRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             source, thumbnails = await deps.pipeline.render_preset_thumbnails(
                 payload.input_path,
                 payload.presets,
@@ -2084,6 +2118,7 @@ def create_app(
     @api.post("/api/session/identities")
     async def session_identities(payload: SessionIdentitiesRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(*payload.paths)
             return await deps.pipeline.inspect_session_identities(
                 payload.paths,
                 similarity_threshold=payload.similarity_threshold,
@@ -2098,6 +2133,7 @@ def create_app(
     @api.post("/edit/semantic-mask")
     async def edit_preview_semantic_mask(request: PreviewSemanticMaskRequest) -> dict[str, str | None]:
         try:
+            _ensure_remote_local_paths_allowed(request.input_path)
             preset = resolve_preset(
                 request.preset, request.strength_overrides,
                 adjustments=request.adjustments, face_edits=request.face_edits,
@@ -2156,9 +2192,13 @@ def create_app(
                         )
                     }
                 )
-            resolved_input: str | Path = request.input_path
             if request.asset is not None and deps.asset_gateway is not None:
-                resolved_input = deps.asset_gateway.resolve_to_local_path(request.asset)
+                resolved_input: str | Path = deps.asset_gateway.resolve_to_local_path(request.asset)
+            else:
+                _ensure_remote_local_paths_allowed(request.input_path, require_asset=True)
+                resolved_input = request.input_path
+            if request.color_match is not None and request.color_match.reference_path.strip():
+                _ensure_remote_local_paths_allowed(request.color_match.reference_path)
             async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="edit_preview"):
                 preview = await deps.pipeline.render_preview_details(
                     resolved_input,
@@ -2207,8 +2247,8 @@ def create_app(
         active_lut_3d_b64: str | None = None
         active_lut_asset_id: str | None = None
         if preset.adjustments.lut is not None:
-            with contextlib.suppress(Exception):
-                lut_obj = deps.lut_library.load_lut(preset.adjustments.lut.asset_id)
+            with contextlib.suppress(FileNotFoundError, ValueError, KeyError):
+                lut_obj = deps.lut_library.get(preset.adjustments.lut.asset_id)
                 active_lut_3d_b64 = _pack_cube_lut_17_rgba_b64(lut_obj)
                 active_lut_asset_id = preset.adjustments.lut.asset_id
 
@@ -2355,6 +2395,7 @@ def create_app(
         from portrait_craft.core.pipeline_layers import predict_interactive_mask_overlay
 
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             overlay, iou_score, model_id, source_size, coverage = await predict_interactive_mask_overlay(
                 deps.pipeline,
                 payload.input_path,
@@ -2383,6 +2424,7 @@ def create_app(
     @api.post("/api/preview/prefetch", response_model=PreviewPrefetchResponse)
     async def preview_prefetch(payload: PreviewPrefetchRequest) -> PreviewPrefetchResponse:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             preset = (
                 resolve_preset(
                     payload.preset,
@@ -2410,6 +2452,7 @@ def create_app(
     @api.post("/api/edit/lens-profile")
     async def edit_lens_profile(payload: AutoPilotRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             source = deps.pipeline.path_guard.validate_readable_path(
                 payload.input_path, must_exist=True, expect_dir=False,
             )
@@ -2432,6 +2475,7 @@ def create_app(
     @api.post("/api/edit/autopilot", response_model=AutoPilotResult)
     async def edit_autopilot(payload: AutoPilotRequest) -> AutoPilotResult:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             return await deps.pipeline.analyze_autopilot(payload.input_path, payload.cleanup_id)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2444,6 +2488,7 @@ def create_app(
     @api.post("/api/edit/auto-upright")
     async def edit_auto_upright(payload: AutoPilotRequest) -> Any:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             return await deps.pipeline.analyze_auto_upright(payload.input_path, payload.cleanup_id)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2456,6 +2501,7 @@ def create_app(
     @api.post("/api/edit/sample-white-balance")
     async def sample_white_balance(request: SampleWhiteBalanceRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(request.input_path)
             preset = resolve_preset(
                 request.preset,
                 request.strength_overrides,
@@ -2500,6 +2546,7 @@ def create_app(
             validated_color_match = request.color_match
             if validated_color_match is not None and validated_color_match.reference_path.strip():
                 ref_raw = validated_color_match.reference_path.strip()
+                _ensure_remote_local_paths_allowed(ref_raw)
                 resolved_ref = deps.pipeline.path_guard.validate_readable_path(
                     ref_raw, must_exist=False, expect_dir=False,
                 )
@@ -2521,6 +2568,7 @@ def create_app(
     @api.post("/api/color-match/export-lut")
     async def export_color_match_lut(payload: ExportColorMatchLutRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path, payload.color_match.reference_path)
             cube_text, asset = await deps.pipeline.export_color_match_lut(
                 payload.color_match,
                 input_path=payload.input_path,
@@ -2552,6 +2600,7 @@ def create_app(
     @api.post("/api/id-photo/auto-frame", response_model=IdPhotoAutoFrameResult)
     async def id_photo_auto_frame(payload: IdPhotoAutoFrameRequest) -> IdPhotoAutoFrameResult:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             return await auto_frame_for_pipeline(
                 deps.pipeline,
                 payload.input_path,
@@ -2570,6 +2619,7 @@ def create_app(
     @api.post("/api/id-photo/export-sheet", response_model=IdPhotoExportResult)
     async def id_photo_export_sheet(payload: IdPhotoExportSheetRequest) -> IdPhotoExportResult:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path, payload.output_dir)
             preset = resolve_preset(
                 payload.preset,
                 payload.strength_overrides,
@@ -2598,6 +2648,7 @@ def create_app(
     @api.post("/api/export/social-card")
     async def export_social_card(payload: SocialCardExportRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path, payload.output_dir)
             preset = resolve_preset(
                 payload.preset,
                 payload.strength_overrides,
@@ -2734,6 +2785,7 @@ def create_app(
     @api.post("/inspect")
     async def post_inspect(payload: InspectRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.folder)
             return await deps.tools.inspect_folder(
                 folder=payload.folder,
                 recursive=payload.recursive,
@@ -2744,6 +2796,7 @@ def create_app(
     @api.post("/inspect/paths")
     async def post_inspect_paths(payload: InspectPathsRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(*payload.paths)
             return await deps.tools.inspect_paths(
                 paths=payload.paths,
                 recursive=payload.recursive,
@@ -2762,6 +2815,7 @@ def create_app(
         recursive: bool = Query(False),
     ) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(folder)
             return await deps.tools.inspect_folder(folder=folder, recursive=recursive)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2770,7 +2824,14 @@ def create_app(
     async def submit_job(payload: BatchRequest | SingleRetouchRequest) -> BatchJobStatus:
         try:
             if isinstance(payload, SingleRetouchRequest):
+                _ensure_remote_local_paths_allowed(payload.input_path, payload.output_dir)
                 return await deps.job_manager.submit_single(payload)
+            _ensure_remote_local_paths_allowed(
+                payload.input_dir,
+                payload.output_dir,
+                payload.source_root_dir,
+                *(payload.input_paths or ()),
+            )
             return await deps.job_manager.submit_batch(payload)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2782,6 +2843,10 @@ def create_app(
     @api.post("/deliveries", response_model=BatchJobStatus, status_code=202)
     async def submit_delivery(payload: DeliveryRequest) -> BatchJobStatus:
         try:
+            _ensure_remote_local_paths_allowed(
+                payload.output_dir,
+                *(item.input_path for item in payload.items),
+            )
             return await deps.job_manager.submit_delivery(payload)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2835,6 +2900,7 @@ def create_app(
     @api.post("/tether/sessions", response_model=TetherSession, status_code=201)
     async def start_tether(payload: TetherRequest) -> TetherSession:
         try:
+            _ensure_remote_local_paths_allowed(payload.watch_dir, payload.session_dir)
             return await deps.tether_manager.start_session(payload)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2890,6 +2956,7 @@ def create_app(
                 proj = deps.projects.get(payload.project_id)
                 if (not resolved_target_dir or not resolved_target_dir.strip()) and proj.input_dir:
                     resolved_target_dir = proj.input_dir
+            _ensure_remote_local_paths_allowed(resolved_target_dir)
             return await deps.ftp_tether.start(
                 target_dir=resolved_target_dir,
                 project_id=payload.project_id,
@@ -2931,6 +2998,7 @@ def create_app(
         max_edge: int | None = Query(default=None, ge=64, le=2400),
     ) -> Response:
         try:
+            _ensure_remote_local_paths_allowed(path)
             resolved = deps.path_guard.validate_readable_path(
                 path, must_exist=True, expect_dir=False,
             )
@@ -2979,6 +3047,7 @@ def create_app(
                 detail="Provide either 'folder' or 'paths' for smart culling.",
             )
         try:
+            _ensure_remote_local_paths_allowed(payload.folder, *(payload.paths or ()))
             if payload.async_mode:
                 job = await deps.culling.start_job(
                     folder=payload.folder,
@@ -3021,6 +3090,7 @@ def create_app(
         fmt: Literal["jpeg", "webp"] = Query(default="jpeg"),
     ) -> Response:
         try:
+            _ensure_remote_local_paths_allowed(path)
             data = await deps.culling.render_eye_crop(
                 path,
                 x=x,
@@ -3056,6 +3126,7 @@ def create_app(
                 detail="Provide 'analyses', 'folder', or 'paths' to apply culling decisions.",
             )
         try:
+            _ensure_remote_local_paths_allowed(payload.folder, *(payload.paths or ()))
             return await deps.culling.apply_strategy(
                 analyses=payload.analyses,
                 folder=payload.folder,
@@ -3076,6 +3147,7 @@ def create_app(
     @api.post("/editor/open")
     async def open_editor(payload: OpenEditorRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.path, require_asset=True)
             return await deps.tools.open_in_editor(payload.path)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

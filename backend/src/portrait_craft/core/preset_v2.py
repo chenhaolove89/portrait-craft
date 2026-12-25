@@ -180,6 +180,7 @@ COLOR_TONE_KEYS: tuple[str, ...] = (
 
 NON_PORTABLE_ADJUSTMENT_KEYS: frozenset[str] = frozenset(
     {
+        "cleanup_id",
         "framing",
         "local_adjustments",
         "repairs",

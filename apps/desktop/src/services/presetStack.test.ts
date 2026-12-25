@@ -7,10 +7,12 @@ import {
   computeSlotBaselineRecipe,
   createEmptyPresetStack,
   detectChangedScopes,
+  enforceChildSafeOnRecipe,
   extractPresetPayloadFromRecipe,
   isRecipeUnretouched,
   reconcileManualEdit,
   resetPresetSlotToBaseline,
+  resetScopesToNeutral,
   setPresetSlotStrength,
   togglePresetSlotEnabled,
 } from "./presetStack";
@@ -455,5 +457,76 @@ describe("presetStack white-box composable engine", () => {
     const targetLatest = histories["D:/b.jpg"].entries[histories["D:/b.jpg"].index];
     expect(targetLatest.recipe.adjustments.color.exposure).toBeCloseTo(0.8, 3);
     expect(targetLatest.preset_stack?.scene?.presetId).toBe(studioGrey.id);
+  });
+
+  it("handles adjustments.ai_skin across detectChangedScopes, extract, materialize, reset, preset switch, and child_safe", () => {
+    const base = createNeutralRecipe(initialRecipe());
+    const withAiSkin = {
+      ...base,
+      adjustments: { ...base.adjustments, ai_skin: 60 },
+    };
+
+    // 1. detectChangedScopes & extractPresetPayloadFromRecipe capture ai_skin under portrait.skin
+    expect(detectChangedScopes(withAiSkin)).toContain("portrait.skin");
+    const extracted = extractPresetPayloadFromRecipe(withAiSkin, ["portrait.skin"]);
+    expect(extracted.adjustments.ai_skin).toBe(60);
+
+    // 2. resetScopesToNeutral clears ai_skin for portrait.skin
+    const reset = resetScopesToNeutral(withAiSkin, ["portrait.skin"]);
+    expect(reset.adjustments.ai_skin).toBeUndefined();
+
+    // 3. enforceChildSafeOnRecipe clears ai_skin
+    const childEnforced = enforceChildSafeOnRecipe(withAiSkin, true);
+    expect(childEnforced.adjustments.ai_skin).toBeUndefined();
+
+    // 4. Materializing a portrait preset v2 with ai_skin writes, scales, reconciles manual edits, and clears when switched
+    const aiSkinPreset: PresetV2 = {
+      schema: "portrait-craft.preset",
+      version: 2,
+      id: "user:portrait:ai_skin_test",
+      kind: "portrait",
+      name: "AI 肤质测试预设",
+      category: "测试",
+      tags: [],
+      description: "",
+      builtin: false,
+      favorite: false,
+      author: { name: "Tester" },
+      origin: { source: "native" },
+      scopes: ["portrait.skin"],
+      default_strength: 1.0,
+      child_safe: false,
+      payload: extracted,
+      created_at: "2026-12-25T00:00:00Z",
+      updated_at: "2026-12-25T00:00:00Z",
+    };
+
+    const applied = applyPresetV2ToRecipe(base, createEmptyPresetStack(), aiSkinPreset);
+    expect(applied.recipe.adjustments.ai_skin).toBe(60);
+
+    // Scaling slot strength to 50% scales ai_skin to 30
+    const half = setPresetSlotStrength(applied.recipe, applied.stack, "portrait", 0.5);
+    expect(half.recipe.adjustments.ai_skin).toBe(30);
+
+    // Manual edit +20 delta survives strength rescaling
+    const manual = {
+      ...half.recipe,
+      adjustments: { ...half.recipe.adjustments, ai_skin: 50 },
+    };
+    const reconciled = reconcileManualEdit(half.recipe, manual, half.stack);
+    expect(reconciled.portrait?.modified).toBe(true);
+    const fullWithDelta = setPresetSlotStrength(manual, reconciled, "portrait", 1.0);
+    expect(fullWithDelta.recipe.adjustments.ai_skin).toBe(80);
+
+    // Switching to another portrait preset without ai_skin leaves zero residue
+    const commercial = lookup.get("builtin:portrait:commercial_glamour")!;
+    const switched = applyPresetV2ToRecipe(fullWithDelta.recipe, fullWithDelta.stack, commercial, lookup);
+    expect(switched.recipe.adjustments.ai_skin).toBeUndefined();
+
+    // Switching directly from ai_skin recipe to child_safe portrait preset v2 clears ai_skin
+    const childPortrait = lookup.get("builtin:portrait:child_safe")!;
+    const switchedChild = applyPresetV2ToRecipe(applied.recipe, applied.stack, childPortrait, lookup);
+    expect(switchedChild.recipe.preset).toBe("child_safe");
+    expect(switchedChild.recipe.adjustments.ai_skin).toBeUndefined();
   });
 });

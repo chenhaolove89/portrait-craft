@@ -297,6 +297,7 @@ func IsAllowedMobileRoute(method, path, rawPath string, isWSUpgrade bool) bool {
 // GatewayConfig configures the mobile-scoped reverse proxy handler.
 type GatewayConfig struct {
 	BackendAddr         string
+	BackendAddrSource   func() string
 	TokenSource         func() string
 	UpstreamTokenSource func() string
 	Metrics             *Metrics
@@ -308,10 +309,28 @@ type GatewayConfig struct {
 // and WebSocket traffic to the loopback Python backend.
 type MobileGateway struct {
 	backendAddr         string
+	defaultTargetURL    *url.URL
+	backendAddrSource   func() string
 	tokenSource         func() string
 	upstreamTokenSource func() string
 	metrics             *Metrics
+	transport           *http.Transport
 	proxy               *httputil.ReverseProxy
+}
+
+func parseBackendTarget(raw string) (*url.URL, error) {
+	addr := strings.TrimSpace(raw)
+	if addr == "" {
+		return nil, errors.New("empty backend address")
+	}
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + addr
+	}
+	targetURL, err := url.Parse(addr)
+	if err != nil || targetURL.Host == "" {
+		return nil, errors.New("invalid backend address")
+	}
+	return targetURL, nil
 }
 
 // NewMobileGateway constructs a hardened mobile reverse proxy targeting
@@ -321,12 +340,9 @@ func NewMobileGateway(cfg GatewayConfig) (*MobileGateway, error) {
 	if addr == "" {
 		addr = "127.0.0.1:8765"
 	}
-	if !strings.Contains(addr, "://") {
-		addr = "http://" + addr
-	}
-	targetURL, err := url.Parse(addr)
-	if err != nil || targetURL.Host == "" {
-		return nil, errors.New("invalid backend address")
+	targetURL, err := parseBackendTarget(addr)
+	if err != nil {
+		return nil, err
 	}
 
 	metrics := cfg.Metrics
@@ -334,17 +350,32 @@ func NewMobileGateway(cfg GatewayConfig) (*MobileGateway, error) {
 		metrics = &Metrics{}
 	}
 
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: 120 * time.Second,
+	}
+
 	gw := &MobileGateway{
 		backendAddr:         targetURL.Host,
+		defaultTargetURL:    targetURL,
+		backendAddrSource:   cfg.BackendAddrSource,
 		tokenSource:         cfg.TokenSource,
 		upstreamTokenSource: cfg.UpstreamTokenSource,
 		metrics:             metrics,
+		transport:           transport,
 	}
 
 	gw.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(targetURL)
-			pr.Out.Host = targetURL.Host
+			liveURL, liveHost := gw.currentBackendTarget()
+			pr.SetURL(liveURL)
+			pr.Out.Host = liveHost
 			// Strip any client-spoofed scope header before stamping our trusted value.
 			pr.Out.Header.Del(ClientScopeHeader)
 			pr.Out.Header.Set(ClientScopeHeader, ClientScopeValue)
@@ -356,22 +387,31 @@ func NewMobileGateway(cfg GatewayConfig) (*MobileGateway, error) {
 				pr.Out.Header.Set("X-Review-Admin-Token", upstreamTok)
 			}
 		},
-		Transport: &http.Transport{
-			Proxy: nil,
-			DialContext: (&net.Dialer{
-				Timeout:   5 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			MaxIdleConns:          32,
-			IdleConnTimeout:       60 * time.Second,
-			ResponseHeaderTimeout: 120 * time.Second,
-		},
+		Transport: transport,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			writeJSONError(w, http.StatusBadGateway, "Local workstation backend is unreachable")
 		},
 	}
 
 	return gw, nil
+}
+
+func (g *MobileGateway) currentBackendTarget() (*url.URL, string) {
+	if g.backendAddrSource != nil {
+		if dynamicAddr := strings.TrimSpace(g.backendAddrSource()); dynamicAddr != "" {
+			if parsed, err := parseBackendTarget(dynamicAddr); err == nil {
+				return parsed, parsed.Host
+			}
+		}
+	}
+	return g.defaultTargetURL, g.backendAddr
+}
+
+// CloseIdleConnections drops pooled upstream HTTP connections (e.g. after a local backend restart).
+func (g *MobileGateway) CloseIdleConnections() {
+	if g.transport != nil {
+		g.transport.CloseIdleConnections()
+	}
 }
 
 func writeJSONError(w http.ResponseWriter, status int, detail string) {
@@ -515,7 +555,8 @@ func (g *MobileGateway) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	backendConn, err := net.DialTimeout("tcp", g.backendAddr, 5*time.Second)
+	_, liveBackendAddr := g.currentBackendTarget()
+	backendConn, err := net.DialTimeout("tcp", liveBackendAddr, 5*time.Second)
 	if err != nil {
 		_, _ = io.WriteString(
 			clientConn,
@@ -528,7 +569,7 @@ func (g *MobileGateway) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Clone request headers, canonicalize Upgrade/Connection, strip spoofed scope
 	// header, inject mobile-p2p and upstream managed backend session token.
 	outReq := r.Clone(r.Context())
-	outReq.Host = g.backendAddr
+	outReq.Host = liveBackendAddr
 	outReq.Header.Del("Upgrade")
 	outReq.Header.Set("Upgrade", "websocket")
 	outReq.Header.Del("Connection")

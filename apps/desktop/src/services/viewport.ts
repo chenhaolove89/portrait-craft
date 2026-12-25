@@ -140,6 +140,14 @@ export function mergeRoiPreviewMetadata(
     clothing_mask: roiPreview.clothing_mask ?? basePreview.clothing_mask,
     portrait_mask: roiPreview.portrait_mask ?? basePreview.portrait_mask,
     portrait_mask_target: roiPreview.portrait_mask_target ?? basePreview.portrait_mask_target,
+    local_mask: roiPreview.local_mask ?? basePreview.local_mask,
+    local_mask_layer_id: roiPreview.local_mask_layer_id ?? basePreview.local_mask_layer_id,
+    semantic_mask: roiPreview.semantic_mask ?? basePreview.semantic_mask,
+    semantic_mask_key: roiPreview.semantic_mask_key ?? basePreview.semantic_mask_key,
+    active_lut_3d_b64: roiPreview.active_lut_3d_b64 ?? basePreview.active_lut_3d_b64,
+    active_lut_asset_id: roiPreview.active_lut_asset_id ?? basePreview.active_lut_asset_id,
+    active_color_match_lut_b64: roiPreview.active_color_match_lut_b64 ?? basePreview.active_color_match_lut_b64,
+    active_color_match_key: roiPreview.active_color_match_key ?? basePreview.active_color_match_key,
   };
 }
 

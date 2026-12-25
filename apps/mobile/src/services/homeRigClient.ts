@@ -10,6 +10,7 @@ import {
   type MobileReshapeStrengths,
   type MobileSceneAiSettings,
   type MobileV2PresetSelection,
+  type P2pTunnelStatus,
   type PairingPayload,
   type PerFaceOverrideMap,
   type PreviewCropRect,
@@ -778,36 +779,72 @@ export async function connectWithManualP2p(
   return conn;
 }
 
+export interface RefreshHomeRigStatusOptions {
+  /** When true (manual user refresh), actively probe HTTP reachability even on active tunnels. */
+  verifyReachability?: boolean;
+}
+
+function formatRefreshErrorReason(err: unknown, fallback: string): string {
+  const detail = err instanceof Error ? err.message.trim() : String(err ?? "").trim();
+  return detail || fallback;
+}
+
 /** Poll native tunnel status (embedded tsnet / backup iroh / direct LAN) to reflect live route & RTT. */
 export async function refreshHomeRigP2pStatus(
   conn: HomeRigConnection,
   statusGetter: typeof getP2pTunnelStatus = getP2pTunnelStatus,
   tsnetStatusGetter: typeof getEmbeddedTsnetStatus = getEmbeddedTsnetStatus,
   fetchImpl: typeof fetch = fetch,
+  options?: RefreshHomeRigStatusOptions,
 ): Promise<HomeRigConnection> {
+  const verifyReachability = Boolean(options?.verifyReachability);
+
   if (conn.transportMode === "embedded_tsnet") {
-    const st = await tsnetStatusGetter();
+    let st: TsnetClientStatus;
+    try {
+      st = await tsnetStatusGetter();
+    } catch (err) {
+      return {
+        ...conn,
+        connected: false,
+        latencyMs: null,
+        tsnetNeedsLogin: false,
+        tsnetRouteMode: "disconnected",
+        lastError: formatRefreshErrorReason(err, "获取内嵌 Tailscale 状态失败，请重试。"),
+      };
+    }
+
     if (st.needsLogin) {
       return {
         ...conn,
         connected: false,
+        latencyMs: null,
         tsnetNeedsLogin: true,
         tsnetAuthUrl: st.authUrl ?? conn.tsnetAuthUrl ?? null,
         tsnetRouteMode: "needs_login",
+        lastError: null,
       };
     }
+
     if (st.active && st.localProxyUrl) {
       let nodeInfo = conn.nodeInfo;
       let latencyMs = st.rttMs ?? conn.latencyMs;
       let connected = conn.connected;
-      if (!connected || !nodeInfo) {
+      let lastError: string | null = null;
+      if (verifyReachability || !connected || !nodeInfo) {
         try {
           const probed = await probeHomeRig(st.localProxyUrl, conn.token, fetchImpl, 5000);
           nodeInfo = probed.nodeInfo;
           latencyMs = st.rttMs ?? probed.latencyMs;
           connected = true;
-        } catch {
-          // Keep current state until next refresh.
+          lastError = null;
+        } catch (err) {
+          connected = false;
+          latencyMs = null;
+          lastError = formatRefreshErrorReason(
+            err,
+            "无法通过内嵌 Tailscale 连接到家庭电脑，请确认电脑端服务在线。",
+          );
         }
       }
       return {
@@ -816,6 +853,7 @@ export async function refreshHomeRigP2pStatus(
         connected,
         nodeInfo,
         latencyMs,
+        lastError,
         tsnetNeedsLogin: false,
         tsnetAuthUrl: null,
         tsnetRouteMode: st.routeMode,
@@ -823,7 +861,15 @@ export async function refreshHomeRigP2pStatus(
         tsnetRemoteAddr: st.remoteAddr ?? null,
       };
     }
-    return conn;
+
+    return {
+      ...conn,
+      connected: false,
+      latencyMs: null,
+      tsnetNeedsLogin: false,
+      tsnetRouteMode: st.routeMode || "disconnected",
+      lastError: st.lastError || "内嵌 Tailscale 隧道未运行或已断开，请重新连接。",
+    };
   }
 
   if (!conn.connected) {
@@ -831,12 +877,64 @@ export async function refreshHomeRigP2pStatus(
   }
 
   if (conn.transportMode === "p2p_hole_punch") {
-    const status = await statusGetter();
-    if (!status.active) {
-      return conn;
+    let status: P2pTunnelStatus;
+    try {
+      status = await statusGetter();
+    } catch (err) {
+      return {
+        ...conn,
+        connected: false,
+        latencyMs: null,
+        p2pRouteMode: "disconnected",
+        lastError: formatRefreshErrorReason(err, "获取备用 iroh P2P 隧道状态失败。"),
+      };
     }
+
+    if (!status.active) {
+      return {
+        ...conn,
+        connected: false,
+        latencyMs: null,
+        p2pRouteMode: "disconnected",
+        lastError: "备用 iroh P2P 隧道已断开，请重新连接。",
+      };
+    }
+
+    if (verifyReachability) {
+      const probeUrl = status.localProxyUrl || conn.baseUrl;
+      try {
+        const probed = await probeHomeRig(probeUrl, conn.token, fetchImpl, 5000);
+        return {
+          ...conn,
+          baseUrl: probed.baseUrl,
+          connected: true,
+          lastError: null,
+          nodeInfo: probed.nodeInfo,
+          p2pRouteMode: status.routeMode,
+          p2pRemoteAddr: status.selectedRemoteAddr,
+          p2pRelayUrl: status.relayUrl ?? conn.p2pRelayUrl ?? null,
+          latencyMs: status.rttMs ?? probed.latencyMs,
+        };
+      } catch (err) {
+        return {
+          ...conn,
+          connected: false,
+          latencyMs: null,
+          p2pRouteMode: status.routeMode,
+          p2pRemoteAddr: status.selectedRemoteAddr,
+          p2pRelayUrl: status.relayUrl ?? conn.p2pRelayUrl ?? null,
+          lastError: formatRefreshErrorReason(
+            err,
+            "无法通过 P2P 隧道访问家庭电脑，请确认电脑已开机且后端在线。",
+          ),
+        };
+      }
+    }
+
     return {
       ...conn,
+      connected: true,
+      lastError: null,
       p2pRouteMode: status.routeMode,
       p2pRemoteAddr: status.selectedRemoteAddr,
       p2pRelayUrl: status.relayUrl ?? conn.p2pRelayUrl ?? null,
@@ -848,11 +946,21 @@ export async function refreshHomeRigP2pStatus(
     const probed = await probeHomeRig(conn.baseUrl, conn.token, fetchImpl, 2500);
     return {
       ...conn,
+      connected: true,
+      lastError: null,
       latencyMs: probed.latencyMs,
       nodeInfo: probed.nodeInfo,
     };
-  } catch {
-    return conn;
+  } catch (err) {
+    return {
+      ...conn,
+      connected: false,
+      latencyMs: null,
+      lastError: formatRefreshErrorReason(
+        err,
+        "无法连接到家庭电脑，请确认电脑在线或重新配对。",
+      ),
+    };
   }
 }
 

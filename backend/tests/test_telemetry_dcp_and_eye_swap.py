@@ -140,7 +140,7 @@ async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(
     service.update_config(
         TelemetryConfigUpdate(
             mode="training_flywheel",
-            endpoint_url="http://127.0.0.1:8900",
+            endpoint_url="https://flywheel.oracle.example.com",
             api_key=secret_token,
             auto_upload=False,
         )
@@ -266,17 +266,28 @@ async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(
     assert float(local_diff[30, 30].mean()) < 0.01
     assert float(local_diff[128, 128, 0]) > 0.14
 
-    # Verify URL validator allows HTTPS + Tailscale / LAN HTTP while blocking IMDS & public HTTP
+    # Verify URL validator allows public HTTPS while blocking HTTP, loopback, LAN, CGNAT, and cloud IMDS
     assert validate_telemetry_endpoint_url("https://flywheel.oracle.example.com/") == "https://flywheel.oracle.example.com"
-    assert validate_telemetry_endpoint_url("http://100.88.12.34:8900") == "http://100.88.12.34:8900"
-    assert validate_telemetry_endpoint_url("http://oracle-node.tail123.ts.net:8900") == "http://oracle-node.tail123.ts.net:8900"
-    assert validate_telemetry_endpoint_url("http://192.168.1.66:8900") == "http://192.168.1.66:8900"
     import pytest
 
-    with pytest.raises(ValueError):
-        validate_telemetry_endpoint_url("http://8.8.8.8:8900")
-    with pytest.raises(ValueError):
-        validate_telemetry_endpoint_url("http://169.254.169.254/latest/meta-data")
+    for blocked_url in (
+        "http://8.8.8.8:8900",
+        "http://127.0.0.1:8900",
+        "http://100.88.12.34:8900",
+        "http://oracle-node.tail123.ts.net:8900",
+        "http://192.168.1.66:8900",
+        "https://127.0.0.1:8900",
+        "https://192.168.1.66:8900",
+        "https://100.88.12.34:8900",
+        "http://169.254.169.254/latest/meta-data",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[fd00:ec2::254]/latest/meta-data",
+        "https://[fe80::1]/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://metadata.goog/computeMetadata/v1/",
+    ):
+        with pytest.raises(ValueError):
+            validate_telemetry_endpoint_url(blocked_url)
 
 
 def test_ephemeral_loopback_session_token_protects_api_and_permits_img_media(tmp_path: Path) -> None:
@@ -1049,7 +1060,7 @@ async def test_oracle_receiver_hardening_rbac_disk_guard_and_rate_limit(tmp_path
     service.update_config(
         TelemetryConfigUpdate(
             mode="anonymous_recipe",
-            endpoint_url="http://127.0.0.1:8900",
+            endpoint_url="https://flywheel.oracle.example.com",
             api_key=ingest_tok,
             auto_upload=False,
         )

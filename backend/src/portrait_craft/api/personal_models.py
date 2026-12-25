@@ -961,13 +961,12 @@ def register_personal_model_routes(
         """Atomically persist a generated full-res RGBA/RGB PNG layer with unique non-overwriting filename."""
         try:
             source = deps.path_guard.validate_read_path(payload.source_path, must_exist=True)
-            target_dir = (
-                deps.path_guard.validate_read_path(
-                    payload.output_dir, must_exist=True, expect_dir=True
-                )
-                if payload.output_dir
-                else source.parent
-            )
+            if payload.output_dir:
+                target_dir = deps.path_guard.validate_write_path(payload.output_dir)
+                if not target_dir.is_dir():
+                    raise ValueError(f"Output directory does not exist: {target_dir}")
+            else:
+                target_dir = source.parent
             safe_suffix = _SAFE_SUFFIX_RE.sub("-", payload.suffix).strip("-") or "ai-layer"
             out_path = _allocate_unique_path(
                 target_dir,
@@ -1002,13 +1001,12 @@ def register_personal_model_routes(
         """Assemble a non-destructive layered PSD (full-res base photo + AI layer), falling back gracefully to PNG."""
         try:
             source = deps.path_guard.validate_read_path(payload.source_path, must_exist=True)
-            target_dir = (
-                deps.path_guard.validate_read_path(
-                    payload.output_dir, must_exist=True, expect_dir=True
-                )
-                if payload.output_dir
-                else source.parent
-            )
+            if payload.output_dir:
+                target_dir = deps.path_guard.validate_write_path(payload.output_dir)
+                if not target_dir.is_dir():
+                    raise ValueError(f"Output directory does not exist: {target_dir}")
+            else:
+                target_dir = source.parent
             safe_suffix = _SAFE_SUFFIX_RE.sub("-", payload.suffix).strip("-") or "ai-generative"
             layer_img = await _resolve_layer_image(source, payload.result_id)
             base_img = await _load_srgb_image(source)

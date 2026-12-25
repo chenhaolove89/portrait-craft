@@ -63,33 +63,47 @@ type ClientStatus struct {
 // DialFunc matches tsnet.Server.Dial so unit tests can inject an in-memory dialer.
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
+// statusProber abstracts the subset of *local.Client used by the background
+// telemetry goroutine so unit tests can verify non-blocking Status() snapshots.
+type statusProber interface {
+	Status(ctx context.Context) (*ipnstate.Status, error)
+	Ping(ctx context.Context, ip netip.Addr, pingType tailcfg.PingType) (*ipnstate.PingResult, error)
+}
+
+const defaultTelemetryProbeInterval = 3 * time.Second
+
 // ClientNode manages the mobile embedded tsnet client and its loopback HTTP+WS proxy.
 type ClientNode struct {
 	mu            sync.RWMutex
+	sessionID     uint64
 	active        bool
 	stateDir      string
 	hostname      string
+	dnsName       string
+	tailscaleIPs  []string
 	controlURL    string
 	targetHost    string
 	targetPort    int
 	token         string
 	localProxyURL string
 
-	server        *tsnet.Server
-	localClient   *local.Client
-	proxyListener net.Listener
-	proxyServer   *http.Server
-	cancelWatcher context.CancelFunc
+	server         *tsnet.Server
+	localClient    *local.Client
+	proxyListener  net.Listener
+	proxyServer    *http.Server
+	cancelWatcher  context.CancelFunc
+	probeTriggerCh chan struct{}
+	probeInterval  time.Duration
 
 	backendState string
 	authURL      string
 	lastError    string
 
-	lastPingAt    time.Time
-	cachedRoute   string
-	cachedDerp    string
-	cachedRemote  string
-	cachedRTTMs   int64
+	lastPingAt   time.Time
+	cachedRoute  string
+	cachedDerp   string
+	cachedRemote string
+	cachedRTTMs  int64
 
 	sfGroup singleflight.Group
 }
@@ -97,8 +111,9 @@ type ClientNode struct {
 // NewClientNode creates an idle mobile tsnet client node.
 func NewClientNode() *ClientNode {
 	return &ClientNode{
-		backendState: "Stopped",
-		cachedRoute:  "disconnected",
+		backendState:  "Stopped",
+		cachedRoute:   "disconnected",
+		probeInterval: defaultTelemetryProbeInterval,
 	}
 }
 
@@ -202,11 +217,16 @@ func (c *ClientNode) Start(ctx context.Context, cfg StartConfig) (ClientStatus, 
 	}
 
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	probeTriggerCh := make(chan struct{}, 1)
 
 	c.mu.Lock()
+	c.sessionID++
+	sessionID := c.sessionID
 	c.active = true
 	c.stateDir = stateDir
 	c.hostname = hostname
+	c.dnsName = ""
+	c.tailscaleIPs = nil
 	c.controlURL = cleanControl
 	c.targetHost = targetHost
 	c.targetPort = targetPort
@@ -217,6 +237,8 @@ func (c *ClientNode) Start(ctx context.Context, cfg StartConfig) (ClientStatus, 
 	c.proxyListener = ln
 	c.proxyServer = proxySrv
 	c.cancelWatcher = cancelWatch
+	c.probeTriggerCh = probeTriggerCh
+	probeInterval := c.probeInterval
 	c.backendState = "Starting"
 	c.authURL = ""
 	c.lastError = ""
@@ -233,13 +255,17 @@ func (c *ClientNode) Start(ctx context.Context, cfg StartConfig) (ClientStatus, 
 		}
 	}()
 
-	go c.watchIPNLoop(watchCtx, lc)
+	go c.watchIPNLoop(watchCtx, lc, sessionID, probeTriggerCh)
+	go c.telemetryProbeLoop(watchCtx, lc, sessionID, probeTriggerCh, probeInterval)
 
 	// Wait briefly (up to 4s) for either Running or interactive login AuthURL.
+	// Only refresh local IPN state here (never block startup on network Disco ping).
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
+		_, _, _, _ = c.refreshIPNStatusSnapshot(ctx, lc, sessionID)
 		st := c.Status(ctx)
 		if st.BackendState == "Running" && len(st.TailscaleIPs) > 0 {
+			triggerNonBlocking(probeTriggerCh)
 			return st, nil
 		}
 		if st.NeedsLogin && st.AuthURL != "" {
@@ -260,7 +286,17 @@ func (c *ClientNode) Start(ctx context.Context, cfg StartConfig) (ClientStatus, 
 	return c.Status(ctx), nil
 }
 
-func (c *ClientNode) watchIPNLoop(ctx context.Context, lc *local.Client) {
+func triggerNonBlocking(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (c *ClientNode) watchIPNLoop(ctx context.Context, lc *local.Client, sessionID uint64, triggerCh chan struct{}) {
 	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
 	if err != nil {
 		return
@@ -272,12 +308,20 @@ func (c *ClientNode) watchIPNLoop(ctx context.Context, lc *local.Client) {
 		if err != nil {
 			return
 		}
+		shouldTriggerProbe := false
 		c.mu.Lock()
+		if !c.active || c.sessionID != sessionID || ctx.Err() != nil {
+			c.mu.Unlock()
+			return
+		}
 		if n.State != nil {
 			c.backendState = n.State.String()
 			if *n.State == ipn.Running {
 				c.authURL = ""
 				c.lastError = ""
+				shouldTriggerProbe = true
+			} else if *n.State == ipn.NeedsLogin || *n.State == ipn.NeedsMachineAuth {
+				c.cachedRoute = "needs_login"
 			}
 		}
 		if n.BrowseToURL != nil && strings.TrimSpace(*n.BrowseToURL) != "" {
@@ -287,7 +331,191 @@ func (c *ClientNode) watchIPNLoop(ctx context.Context, lc *local.Client) {
 			c.lastError = strings.TrimSpace(*n.ErrMessage)
 		}
 		c.mu.Unlock()
+
+		if shouldTriggerProbe {
+			triggerNonBlocking(triggerCh)
+		}
 	}
+}
+
+func (c *ClientNode) telemetryProbeLoop(
+	ctx context.Context,
+	prober statusProber,
+	sessionID uint64,
+	triggerCh <-chan struct{},
+	interval time.Duration,
+) {
+	if prober == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = defaultTelemetryProbeInterval
+	}
+
+	// Run an initial background probe right away without delaying Status().
+	c.probeTelemetryOnce(ctx, prober, sessionID, true, interval)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-triggerCh:
+			c.probeTelemetryOnce(ctx, prober, sessionID, true, interval)
+		case <-ticker.C:
+			c.probeTelemetryOnce(ctx, prober, sessionID, false, interval)
+		}
+	}
+}
+
+func (c *ClientNode) refreshIPNStatusSnapshot(
+	ctx context.Context,
+	prober statusProber,
+	sessionID uint64,
+) (backendState string, needsLogin bool, peerIP netip.Addr, ok bool) {
+	if prober == nil || ctx.Err() != nil {
+		return "", false, netip.Addr{}, false
+	}
+
+	c.mu.RLock()
+	active := c.active && c.sessionID == sessionID
+	targetHost := c.targetHost
+	c.mu.RUnlock()
+	if !active {
+		return "", false, netip.Addr{}, false
+	}
+
+	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	st, err := prober.Status(queryCtx)
+	cancel()
+	if err != nil || st == nil {
+		return "", false, netip.Addr{}, false
+	}
+
+	ips := make([]string, 0, len(st.TailscaleIPs))
+	for _, ip := range st.TailscaleIPs {
+		ips = append(ips, ip.String())
+	}
+
+	var selfHostname, selfDNSName string
+	if st.Self != nil {
+		selfHostname = st.Self.HostName
+		if st.Self.DNSName != "" {
+			selfDNSName = strings.TrimSuffix(st.Self.DNSName, ".")
+		}
+	}
+
+	peer, foundIP := FindTargetPeer(st, targetHost)
+	routeMode, derpRegion, remoteAddr := ClassifyPeerRoute(peer)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.active || c.sessionID != sessionID || ctx.Err() != nil {
+		return "", false, netip.Addr{}, false
+	}
+
+	if st.BackendState != "" {
+		c.backendState = st.BackendState
+	}
+	effectiveState := c.backendState
+	effectiveNeedsLogin := effectiveState == "NeedsLogin" || effectiveState == "NeedsMachineAuth"
+	if st.AuthURL != "" {
+		c.authURL = st.AuthURL
+	}
+	if effectiveState == "Running" {
+		c.authURL = ""
+	}
+	c.tailscaleIPs = ips
+	if selfHostname != "" {
+		c.hostname = selfHostname
+	}
+	if selfDNSName != "" {
+		c.dnsName = selfDNSName
+	}
+
+	if effectiveNeedsLogin {
+		c.cachedRoute = "needs_login"
+		c.cachedDerp = ""
+		c.cachedRemote = ""
+		c.cachedRTTMs = 0
+	} else if routeMode != "" {
+		if routeMode != "negotiating" || c.lastPingAt.IsZero() {
+			c.cachedRoute = routeMode
+			c.cachedDerp = derpRegion
+			c.cachedRemote = remoteAddr
+		}
+	}
+
+	return effectiveState, effectiveNeedsLogin, foundIP, true
+}
+
+func (c *ClientNode) probeTelemetryOnce(
+	ctx context.Context,
+	prober statusProber,
+	sessionID uint64,
+	forcePing bool,
+	interval time.Duration,
+) {
+	backendState, needsLogin, peerIP, ok := c.refreshIPNStatusSnapshot(ctx, prober, sessionID)
+	if !ok || needsLogin || backendState != "Running" || !peerIP.IsValid() {
+		return
+	}
+
+	if interval <= 0 {
+		interval = defaultTelemetryProbeInterval
+	}
+
+	c.mu.RLock()
+	active := c.active && c.sessionID == sessionID
+	lastPingAt := c.lastPingAt
+	c.mu.RUnlock()
+	if !active {
+		return
+	}
+	if !forcePing && !lastPingAt.IsZero() && time.Since(lastPingAt) < interval {
+		return
+	}
+
+	val, _, _ := c.sfGroup.Do("disco-ping", func() (any, error) {
+		pingCtx, pCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		defer pCancel()
+		res, pingErr := prober.Ping(pingCtx, peerIP, tailcfg.PingDisco)
+		if pingErr != nil || res == nil || res.Err != "" {
+			return nil, pingErr
+		}
+		return res, nil
+	})
+	pr, ok := val.(*ipnstate.PingResult)
+	if !ok || pr == nil {
+		return
+	}
+
+	rtt := int64(pr.LatencySeconds * 1000)
+	if rtt < 1 && pr.LatencySeconds > 0 {
+		rtt = 1
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.active || c.sessionID != sessionID || ctx.Err() != nil {
+		return
+	}
+	if pr.Endpoint != "" {
+		c.cachedRoute = "tailscale_p2p"
+		c.cachedRemote = pr.Endpoint
+		c.cachedDerp = ""
+	} else if pr.DERPRegionCode != "" || pr.DERPRegionID != 0 {
+		c.cachedRoute = "tailscale_derp"
+		derp := strings.ToUpper(pr.DERPRegionCode)
+		if derp == "" {
+			derp = fmt.Sprintf("DERP-%d", pr.DERPRegionID)
+		}
+		c.cachedDerp = derp
+	}
+	c.cachedRTTMs = rtt
+	c.lastPingAt = time.Now()
 }
 
 func (c *ClientNode) setError(msg string) {
@@ -302,6 +530,7 @@ func (c *ClientNode) NotifyNetworkChange() {
 	_, _, _ = c.sfGroup.Do("network-change", func() (any, error) {
 		c.mu.Lock()
 		srv := c.server
+		triggerCh := c.probeTriggerCh
 		c.lastPingAt = time.Time{}
 		c.mu.Unlock()
 
@@ -310,6 +539,7 @@ func (c *ClientNode) NotifyNetworkChange() {
 				mon.InjectEvent()
 			}
 		}
+		triggerNonBlocking(triggerCh)
 		return nil, nil
 	})
 }
@@ -321,19 +551,24 @@ func (c *ClientNode) Stop() {
 	proxySrv := c.proxyServer
 	ln := c.proxyListener
 	cancel := c.cancelWatcher
+	c.sessionID++
 	c.active = false
 	c.localProxyURL = ""
+	c.dnsName = ""
+	c.tailscaleIPs = nil
 	c.server = nil
 	c.localClient = nil
 	c.proxyServer = nil
 	c.proxyListener = nil
 	c.cancelWatcher = nil
+	c.probeTriggerCh = nil
 	c.backendState = "Stopped"
 	c.authURL = ""
 	c.cachedRoute = "disconnected"
 	c.cachedDerp = ""
 	c.cachedRemote = ""
 	c.cachedRTTMs = 0
+	c.lastPingAt = time.Time{}
 	c.mu.Unlock()
 
 	if cancel != nil {
@@ -371,12 +606,14 @@ func (c *ClientNode) Logout(ctx context.Context) ClientStatus {
 	return c.Status(ctx)
 }
 
-// Status returns live telemetry for UI badges (LAN / Tailscale P2P / Tailscale DERP + RTT).
-func (c *ClientNode) Status(ctx context.Context) ClientStatus {
+// Status returns an instant, non-blocking in-memory snapshot of live telemetry for UI badges.
+// IPN state and Disco ping RTT are refreshed asynchronously by background goroutines so
+// synchronous Android @JavascriptInterface calls never stall the WebView JS thread.
+func (c *ClientNode) Status(_ context.Context) ClientStatus {
 	c.mu.RLock()
 	active := c.active
-	lc := c.localClient
 	hostname := c.hostname
+	dnsName := c.dnsName
 	controlURL := c.controlURL
 	localProxy := c.localProxyURL
 	targetHost := c.targetHost
@@ -388,7 +625,8 @@ func (c *ClientNode) Status(ctx context.Context) ClientStatus {
 	cachedDerp := c.cachedDerp
 	cachedRemote := c.cachedRemote
 	cachedRTT := c.cachedRTTMs
-	lastPingAt := c.lastPingAt
+	ips := make([]string, len(c.tailscaleIPs))
+	copy(ips, c.tailscaleIPs)
 	c.mu.RUnlock()
 
 	targetAddr := ""
@@ -396,112 +634,36 @@ func (c *ClientNode) Status(ctx context.Context) ClientStatus {
 		targetAddr = net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort))
 	}
 
-	out := ClientStatus{
+	needsLogin := cachedState == "NeedsLogin" || cachedState == "NeedsMachineAuth"
+	authURL := cachedAuth
+	if cachedState == "Running" {
+		authURL = ""
+	}
+	routeMode := cachedRoute
+	if !active {
+		routeMode = "disconnected"
+	} else if needsLogin {
+		routeMode = "needs_login"
+	}
+
+	return ClientStatus{
 		Available:     true,
 		Active:        active,
 		BackendState:  cachedState,
-		NeedsLogin:    cachedState == "NeedsLogin" || cachedState == "NeedsMachineAuth",
-		AuthURL:       cachedAuth,
+		NeedsLogin:    needsLogin,
+		AuthURL:       authURL,
 		LocalProxyURL: localProxy,
 		TargetAddr:    targetAddr,
 		Hostname:      hostname,
-		TailscaleIPs:  []string{},
+		DNSName:       dnsName,
+		TailscaleIPs:  ips,
 		ControlURL:    controlURL,
-		RouteMode:     cachedRoute,
+		RouteMode:     routeMode,
 		DerpRegion:    cachedDerp,
 		RemoteAddr:    cachedRemote,
 		RTTMs:         cachedRTT,
 		LastError:     lastErr,
 	}
-
-	if !active || lc == nil {
-		out.RouteMode = "disconnected"
-		return out
-	}
-
-	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	st, err := lc.Status(queryCtx)
-	if err != nil || st == nil {
-		return out
-	}
-
-	if st.BackendState != "" {
-		out.BackendState = st.BackendState
-	}
-	out.NeedsLogin = out.BackendState == "NeedsLogin" || out.BackendState == "NeedsMachineAuth"
-	if st.AuthURL != "" {
-		out.AuthURL = st.AuthURL
-	}
-	if out.BackendState == "Running" {
-		out.AuthURL = ""
-	}
-	for _, ip := range st.TailscaleIPs {
-		out.TailscaleIPs = append(out.TailscaleIPs, ip.String())
-	}
-	if st.Self != nil {
-		if st.Self.HostName != "" {
-			out.Hostname = st.Self.HostName
-		}
-		if st.Self.DNSName != "" {
-			out.DNSName = strings.TrimSuffix(st.Self.DNSName, ".")
-		}
-	}
-
-	if out.NeedsLogin {
-		out.RouteMode = "needs_login"
-		return out
-	}
-
-	peer, peerIP := FindTargetPeer(st, targetHost)
-	routeMode, derpRegion, remoteAddr := ClassifyPeerRoute(peer)
-	if routeMode != "" {
-		out.RouteMode = routeMode
-		out.DerpRegion = derpRegion
-		out.RemoteAddr = remoteAddr
-	}
-
-	// Throttle disco ping to at most once every 3s, coalesced with singleflight.
-	if out.BackendState == "Running" && peerIP.IsValid() && time.Since(lastPingAt) >= 3*time.Second {
-		val, _, _ := c.sfGroup.Do("disco-ping", func() (any, error) {
-			pingCtx, pCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
-			defer pCancel()
-			res, pingErr := lc.Ping(pingCtx, peerIP, tailcfg.PingDisco)
-			if pingErr != nil || res == nil || res.Err != "" {
-				return nil, pingErr
-			}
-			return res, nil
-		})
-		if pr, ok := val.(*ipnstate.PingResult); ok && pr != nil {
-			rtt := int64(pr.LatencySeconds * 1000)
-			if rtt < 1 && pr.LatencySeconds > 0 {
-				rtt = 1
-			}
-			if pr.Endpoint != "" {
-				out.RouteMode = "tailscale_p2p"
-				out.RemoteAddr = pr.Endpoint
-				out.DerpRegion = ""
-			} else if pr.DERPRegionCode != "" || pr.DERPRegionID != 0 {
-				out.RouteMode = "tailscale_derp"
-				out.DerpRegion = strings.ToUpper(pr.DERPRegionCode)
-				if out.DerpRegion == "" {
-					out.DerpRegion = fmt.Sprintf("DERP-%d", pr.DERPRegionID)
-				}
-			}
-			out.RTTMs = rtt
-
-			c.mu.Lock()
-			c.lastPingAt = time.Now()
-			c.cachedRoute = out.RouteMode
-			c.cachedDerp = out.DerpRegion
-			c.cachedRemote = out.RemoteAddr
-			c.cachedRTTMs = out.RTTMs
-			c.mu.Unlock()
-		}
-	}
-
-	return out
 }
 
 // FindTargetPeer locates the workstation PeerStatus matching a Tailscale IP,

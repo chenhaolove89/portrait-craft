@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { RotateCcw } from "lucide-react";
 import { defaultColorGrading } from "../services/recipes";
@@ -84,7 +84,22 @@ function SingleColorWheel({
     startX: number;
     startY: number;
     didDrag: boolean;
+    lastEmitted: ColorWheelSettings;
   } | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const pendingEmitRef = useRef<ColorWheelSettings | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const cancelPendingFrame = () => {
+    if (rafIdRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(rafIdRef.current);
+    }
+    rafIdRef.current = null;
+    pendingEmitRef.current = null;
+  };
+
+  useEffect(() => () => cancelPendingFrame(), []);
 
   const displayValue = draftValue ?? value;
   const activeRadius = size * 0.5 - 4;
@@ -116,11 +131,13 @@ function SingleColorWheel({
     if (event.button !== 0 || !event.isPrimary || dragRef.current) return;
     event.preventDefault();
     event.currentTarget.focus?.();
+    cancelPendingFrame();
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
       didDrag: false,
+      lastEmitted: value,
     };
     setDragging(true);
     try {
@@ -138,26 +155,42 @@ function SingleColorWheel({
     }
     drag.didDrag = true;
     const next = computeFromPointer(event);
-    if (next) setDraftValue(next);
+    if (!next) return;
+    setDraftValue(next);
+    pendingEmitRef.current = next;
+    if (rafIdRef.current === null && typeof window !== "undefined") {
+      rafIdRef.current = window.requestAnimationFrame(() => {
+        rafIdRef.current = null;
+        const pending = pendingEmitRef.current;
+        pendingEmitRef.current = null;
+        const activeDrag = dragRef.current;
+        if (!pending || !activeDrag) return;
+        if (!wheelValuesDiffer(pending, activeDrag.lastEmitted)) return;
+        activeDrag.lastEmitted = pending;
+        onChangeRef.current(pending);
+      });
+    }
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    cancelPendingFrame();
     dragRef.current = null;
     setDragging(false);
     setDraftValue(null);
     releaseCapture(event.currentTarget, event.pointerId);
     if (!drag.didDrag) return;
     const next = computeFromPointer(event);
-    if (next && wheelValuesDiffer(next, value)) {
-      onChange(next);
+    if (next && wheelValuesDiffer(next, drag.lastEmitted)) {
+      onChangeRef.current(next);
     }
   };
 
   const handlePointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    cancelPendingFrame();
     dragRef.current = null;
     setDragging(false);
     setDraftValue(null);

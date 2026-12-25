@@ -391,12 +391,26 @@ export function CenterViewport({
 
   const hasStagedPreview = stagedPreviewActive ?? (previewCurrent && !previewBusy && !previewReady);
 
-  useEffect(() => {
+  const [roiRetryTick, setRoiRetryTick] = useState(0);
+
+  const handleRetryPreview = () => {
     lastRoiRequestKey.current = "";
-  }, [basePreview?.after, cropActive, hasStagedPreview, previewCurrent]);
+    setRoiRetryTick((tick) => tick + 1);
+    onPreview();
+  };
+
+  const handleRetryBackend = () => {
+    lastRoiRequestKey.current = "";
+    setRoiRetryTick((tick) => tick + 1);
+    onRetryBackend?.();
+  };
 
   useEffect(() => {
-    if (!sourcePath || !highResActive || !basePreview || !previewCurrent || hasStagedPreview || cropActive) return;
+    lastRoiRequestKey.current = "";
+  }, [basePreview?.after, cropActive, hasStagedPreview, highResActive, previewCurrent, previewError]);
+
+  useEffect(() => {
+    if (!sourcePath || !highResActive || !basePreview || !previewCurrent || hasStagedPreview || cropActive || previewError) return;
     if (roiReady) return;
     const reqKey = JSON.stringify([
       sourcePath,
@@ -413,7 +427,7 @@ export function CenterViewport({
       onRequestRoiRef.current(visibleCropRect);
     }, 110);
     return () => window.clearTimeout(timer);
-  }, [basePreview, cropActive, hasStagedPreview, highResActive, previewCurrent, roiReady, sourcePath, visibleCropRect, zoomMode]);
+  }, [basePreview, cropActive, hasStagedPreview, highResActive, previewCurrent, previewError, roiReady, roiRetryTick, sourcePath, visibleCropRect, zoomMode]);
 
   const effectiveView = holdingBefore && basePreview ? "before" : view;
   const showingBefore = !basePreview || effectiveView === "before";
@@ -1936,7 +1950,7 @@ export function CenterViewport({
                     <button
                       type="button"
                       className="btn btn-glass-accent btn-xs"
-                      onClick={onRetryBackend}
+                      onClick={handleRetryBackend}
                     >
                       重新连接
                     </button>
@@ -1959,7 +1973,7 @@ export function CenterViewport({
                   <button
                     type="button"
                     className="btn btn-glass-accent btn-xs"
-                    onClick={onPreview}
+                    onClick={handleRetryPreview}
                   >
                     重试渲染
                   </button>
@@ -2490,7 +2504,7 @@ export function CenterViewport({
                 aria-label="刷新预览"
                 title="立即刷新渲染"
                 disabled={!sourcePath || previewBusy}
-                onClick={onPreview}
+                onClick={handleRetryPreview}
               >
                 <RefreshCw size={13} aria-hidden="true" />
               </button>

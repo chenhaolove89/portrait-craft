@@ -365,7 +365,7 @@ class ImporterRegistry:
                     fidelity_summary=f"旧版 v1 配方已转换为开放 v2 格式（{len(p.scopes)} 个板块）",
                 )
             )
-        if not presets and res.get("skipped", 0) > 0:
+        if not presets and res.get("skipped_count", 0) > 0:
             reports.append(
                 ImportReport(
                     filename=filename,
@@ -461,7 +461,7 @@ class ImporterRegistry:
                     manifest = json.loads(manifest_bytes.decode("utf-8-sig"))
                     if isinstance(manifest, dict) and manifest.get("schema") == "portrait-craft.preset-pack":
                         pack_res = self.preset_library.import_pack_zip(archive_bytes)
-                        result.imported_count = int(pack_res.get("imported_presets", 0))
+                        result.imported_count = int(pack_res.get("imported_count", 0))
                         result.imported_luts = int(pack_res.get("imported_luts", 0))
                         result.presets = list(pack_res.get("presets", []))
                         for item_dict in result.presets:

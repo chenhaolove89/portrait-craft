@@ -99,6 +99,7 @@ from portrait_craft.core.preview_cache import (
     _FullResCacheEntry,
     _geometry_is_active,
     _geometry_signature,
+    _invoke_clothing_matte,
     _invoke_subject_matte,
     _PreviewCacheEntry,
     _resolve_framed_roi,
@@ -765,86 +766,123 @@ class RetouchPipeline:
         view_arr = np.asarray(view, dtype=np.uint8)
 
         def cached_subject_matte(image: RGBImage) -> NDArray[np.float32]:
-            if (
-                entry.subject_matte is None
-                or entry.subject_matte.shape != image.shape[:2]
-                or entry.subject_geometry_key != geometry_key
-            ):
+            with entry.lock:
                 if (
-                    not geometry_active
-                    and entry.pre_subject_matte is not None
-                    and entry.pre_subject_matte.shape == image.shape[:2]
+                    entry.subject_matte is None
+                    or entry.subject_matte.shape != image.shape[:2]
+                    or entry.subject_geometry_key != geometry_key
                 ):
-                    entry.subject_matte = entry.pre_subject_matte
-                else:
-                    entry.subject_matte = _invoke_subject_matte(
-                        self.local_compute.subject_masker,
-                        image if geometry_active else view_arr,
-                        source_sha256=source_sha,
-                    )
-                    if not geometry_active:
-                        entry.pre_subject_matte = entry.subject_matte
-                entry.subject_geometry_key = geometry_key
-            return entry.subject_matte
+                    if (
+                        not geometry_active
+                        and entry.pre_subject_matte is not None
+                        and entry.pre_subject_matte.shape == image.shape[:2]
+                    ):
+                        entry.subject_matte = entry.pre_subject_matte
+                    else:
+                        entry.subject_matte = _invoke_subject_matte(
+                            self.local_compute.subject_masker,
+                            image if geometry_active else view_arr,
+                            source_sha256=source_sha,
+                        )
+                        if not geometry_active:
+                            entry.pre_subject_matte = entry.subject_matte
+                    entry.subject_geometry_key = geometry_key
+                return entry.subject_matte
 
         def cached_depth_map(image: RGBImage) -> NDArray[np.float32] | None:
-            if (
-                entry.depth_map is None
-                or entry.depth_map.shape != image.shape[:2]
-                or entry.depth_geometry_key != geometry_key
-            ):
-                entry.depth_map = self.local_compute.depth_map(
-                    image if geometry_active else view_arr, source_sha256=source_sha,
-                )
-                entry.depth_geometry_key = geometry_key
-            return entry.depth_map
+            with entry.lock:
+                if (
+                    entry.depth_map is None
+                    or entry.depth_map.shape != image.shape[:2]
+                    or entry.depth_geometry_key != geometry_key
+                ):
+                    entry.depth_map = self.local_compute.depth_map(
+                        image if geometry_active else view_arr, source_sha256=source_sha,
+                    )
+                    entry.depth_geometry_key = geometry_key
+                return entry.depth_map
 
         def cached_surface_normals(image: RGBImage) -> NDArray[np.float32] | None:
-            if (
-                entry.surface_normals is None
-                or entry.surface_normals.shape[:2] != image.shape[:2]
-                or entry.surface_normals_geometry_key != geometry_key
-            ):
-                entry.surface_normals = self.local_compute.surface_normals(
-                    image if geometry_active else view_arr, source_sha256=source_sha,
-                )
-                entry.surface_normals_geometry_key = geometry_key
-            return entry.surface_normals
+            with entry.lock:
+                if (
+                    entry.surface_normals is None
+                    or entry.surface_normals.shape[:2] != image.shape[:2]
+                    or entry.surface_normals_geometry_key != geometry_key
+                ):
+                    entry.surface_normals = self.local_compute.surface_normals(
+                        image if geometry_active else view_arr, source_sha256=source_sha,
+                    )
+                    entry.surface_normals_geometry_key = geometry_key
+                return entry.surface_normals
 
         def cached_clothing_matte(image: RGBImage) -> NDArray[np.float32]:
             if not self.local_compute.clothing_segmenter.available:
                 return np.zeros(image.shape[:2], dtype=np.float32)
-            if (
-                entry.clothing_matte is None
-                or entry.clothing_matte.clothing.shape != image.shape[:2]
-                or entry.clothing_geometry_key != geometry_key
-            ):
-                entry.clothing_matte = self.local_compute.clothing_segmenter.matte(image)
-                entry.clothing_geometry_key = geometry_key
+            with entry.lock:
+                if (
+                    entry.clothing_matte is None
+                    or entry.clothing_matte.clothing.shape != image.shape[:2]
+                    or entry.clothing_geometry_key != geometry_key
+                ):
+                    if (
+                        not geometry_active
+                        and entry.pre_clothing_matte is not None
+                        and entry.pre_clothing_matte.clothing.shape == image.shape[:2]
+                    ):
+                        entry.clothing_matte = entry.pre_clothing_matte
+                    else:
+                        entry.clothing_matte = _invoke_clothing_matte(
+                            self.local_compute.clothing_segmenter,
+                            image if geometry_active else view_arr,
+                            include_body_skin=False,
+                            source_sha256=source_sha,
+                        )
+                        if not geometry_active:
+                            entry.pre_clothing_matte = entry.clothing_matte
+                    entry.clothing_geometry_key = geometry_key
+                matte_obj = entry.clothing_matte
             if clothing_results is not None:
-                clothing_results.append(entry.clothing_matte)
-            return entry.clothing_matte.clothing
+                clothing_results.append(matte_obj)
+            return matte_obj.clothing
 
         def cached_semantic_matte(image: RGBImage) -> SemanticMatte | None:
             if not self.local_compute.clothing_segmenter.available:
                 return None
-            if (
-                entry.clothing_matte is None
-                or entry.clothing_matte.clothing.shape != image.shape[:2]
-                or entry.clothing_geometry_key != geometry_key
-                or entry.clothing_matte.body_skin is None
-            ):
-                entry.clothing_matte = self.local_compute.clothing_segmenter.matte(
-                    image,
-                    include_body_skin=True,
-                )
-                entry.clothing_geometry_key = geometry_key
-            return entry.clothing_matte
+            with entry.lock:
+                if (
+                    entry.clothing_matte is None
+                    or entry.clothing_matte.clothing.shape != image.shape[:2]
+                    or entry.clothing_geometry_key != geometry_key
+                    or entry.clothing_matte.body_skin is None
+                ):
+                    if (
+                        not geometry_active
+                        and entry.pre_clothing_matte is not None
+                        and entry.pre_clothing_matte.clothing.shape == image.shape[:2]
+                        and entry.pre_clothing_matte.body_skin is not None
+                    ):
+                        entry.clothing_matte = entry.pre_clothing_matte
+                    else:
+                        entry.clothing_matte = _invoke_clothing_matte(
+                            self.local_compute.clothing_segmenter,
+                            image if geometry_active else view_arr,
+                            include_body_skin=True,
+                            source_sha256=source_sha,
+                        )
+                        if not geometry_active:
+                            entry.pre_clothing_matte = entry.clothing_matte
+                    entry.clothing_geometry_key = geometry_key
+                return entry.clothing_matte
 
         if _outer_flyaway_requested(preset):
-            if entry.pre_subject_matte is None or entry.pre_subject_matte.shape != view_arr.shape[:2]:
-                entry.pre_subject_matte = self.local_compute.subject_masker.matte(view_arr)
-            pre_subject = entry.pre_subject_matte
+            with entry.lock:
+                if entry.pre_subject_matte is None or entry.pre_subject_matte.shape != view_arr.shape[:2]:
+                    entry.pre_subject_matte = _invoke_subject_matte(
+                        self.local_compute.subject_masker,
+                        view_arr,
+                        source_sha256=entry.source_sha256,
+                    )
+                pre_subject = entry.pre_subject_matte
         else:
             pre_subject = None
         need_clothing_for_retouch = (
@@ -852,20 +890,28 @@ class RetouchPipeline:
             and self.local_compute.clothing_segmenter.available
         )
         if need_clothing_for_retouch:
-            if (
-                entry.pre_clothing_matte is None
-                or entry.pre_clothing_matte.clothing.shape != view_arr.shape[:2]
-            ):
-                entry.pre_clothing_matte = self.local_compute.clothing_segmenter.matte(view_arr)
-            pre_clothing = entry.pre_clothing_matte.clothing
+            with entry.lock:
+                if (
+                    entry.pre_clothing_matte is None
+                    or entry.pre_clothing_matte.clothing.shape != view_arr.shape[:2]
+                ):
+                    entry.pre_clothing_matte = _invoke_clothing_matte(
+                        self.local_compute.clothing_segmenter,
+                        view_arr,
+                        include_body_skin=False,
+                        source_sha256=entry.source_sha256,
+                    )
+                pre_clothing = entry.pre_clothing_matte.clothing
         else:
             pre_clothing = None
 
-        if (
-            abs(preset.adjustments.dehaze) > 1e-4
-            or local_layers_need_dehaze(preset.adjustments.local_adjustments)
-        ) and entry.atmospheric_light is None:
-            entry.atmospheric_light = estimate_atmospheric_light(before.rgb)
+        with entry.lock:
+            if (
+                abs(preset.adjustments.dehaze) > 1e-4
+                or local_layers_need_dehaze(preset.adjustments.local_adjustments)
+            ) and entry.atmospheric_light is None:
+                entry.atmospheric_light = estimate_atmospheric_light(before.rgb)
+            entry_airlight = entry.atmospheric_light
 
         preview_geom_outputs: dict[str, Any] = {}
         edited, _ = await self._render_precision(
@@ -885,7 +931,7 @@ class RetouchPipeline:
             source_sha256=source_sha,
             precomputed_subject_matte=pre_subject,
             precomputed_clothing_matte=pre_clothing,
-            atmospheric_light=entry.atmospheric_light,
+            atmospheric_light=entry_airlight,
             apply_post_crop_vignette=False,
             stage1_cache_entry=entry,
             capture_geom_outputs=preview_geom_outputs,
@@ -929,15 +975,17 @@ class RetouchPipeline:
             full_size=before.size,
             freq_sep_view=freq_sep_view,
             record_layers=False,
+            inpainter=self.local_compute.engine.inpainter,
         )
         frame = Frame.create(before.size, preset.adjustments.framing)
         native_frame = Frame.create(entry.native_size, preset.adjustments.framing)
         framing_sig = preset.adjustments.framing.model_dump_json()
-        if entry.framed_before_cache is not None and entry.framed_before_cache[0] == framing_sig:
-            framed_before = entry.framed_before_cache[1]
-        else:
-            framed_before = frame.apply(entry.original_view or view)
-            entry.framed_before_cache = (framing_sig, framed_before)
+        with entry.lock:
+            if entry.framed_before_cache is not None and entry.framed_before_cache[0] == framing_sig:
+                framed_before = entry.framed_before_cache[1]
+            else:
+                framed_before = frame.apply(entry.original_view or view)
+                entry.framed_before_cache = (framing_sig, framed_before)
         regions = build_framed_face_regions(faces.subject_regions, frame, framed_before.size)
         diagnostics = _build_face_diagnostics(regions, entry.base_face_metrics, preset)
         framed_after = edited.framed(frame)
@@ -950,19 +998,31 @@ class RetouchPipeline:
                     origin=(0, 0),
                 )
             )
+        if local_mask_layer_id and geometry_active:
+            warped_retouched = preview_geom_outputs.get("warped_retouched")
+            overlay_view_arr = (
+                np.asarray(warped_retouched.to_image(), dtype=np.uint8)
+                if warped_retouched is not None
+                else np.asarray(edited.to_image(), dtype=np.uint8)
+            )
+            overlay_faces = preview_geom_outputs.get("warped_faces") or entry.analyzed_faces
+        else:
+            overlay_view_arr = view_arr
+            overlay_faces = entry.analyzed_faces
         local_mask_overlay = render_local_mask_preview_overlay(
             preset,
             local_mask_layer_id,
             canvas_size=before.size,
             frame=frame,
             edited_rgb=edited.rgb,
-            view_arr=view_arr,
+            view_arr=overlay_view_arr,
             subject_matte_fn=cached_subject_matte,
             semantic_matte_fn=cached_semantic_matte,
             depth_map_fn=cached_depth_map,
-            faces=entry.analyzed_faces,
+            faces=overlay_faces,
             vision_suite=self.local_compute.vision_suite,
             source_sha256=source_sha,
+            subject_matte_override=preview_geom_outputs.get("subject_matte"),
         )
 
         include_semantic_mask = include_semantic_mask or self._preview_cache_size == 0
@@ -1135,73 +1195,75 @@ class RetouchPipeline:
                     and capture_gray_canvas is None
                 )
                 s1_sig = build_stage1_retouch_signature(preset) if can_cache_stage1 else None
-                cached_retouched = (
-                    stage1_cache_entry.stage1_retouched
-                    if can_cache_stage1
-                    and stage1_cache_entry is not None
-                    and stage1_cache_entry.stage1_sig == s1_sig
-                    else None
-                )
+                entry_guard = stage1_cache_entry.lock if stage1_cache_entry is not None else contextlib.nullcontext()
                 working_base = base
-                if cached_retouched is not None and stage1_cache_entry is not None:
-                    retouched = WorkingImage(cached_retouched.rgb.copy())
-                    layers_local = list(stage1_cache_entry.stage1_layers or ())
-                    geom_outputs: dict[str, Any] = dict(stage1_cache_entry.stage1_geom_outputs or {})
-                    pre_restored = stage1_cache_entry.stage1_pre_restored
-                else:
-                    pre_restored = False
-                    if restore_is_active(preset.adjustments.restore):
-                        restored_rgb, _ = apply_ai_restore(
-                            base.rgb,
-                            preset.adjustments.restore,
-                            vision_suite=effective_provider.vision_suite,
-                        )
-                        working_base = WorkingImage(np.ascontiguousarray(restored_rgb, dtype=np.float32))
-                        pre_restored = True
-
-                    resolved_precomputed_matte = precomputed_subject_matte
-                    outer_cfg = preset.adjustments.facial_details.outer_flyaway_removal
-                    if resolved_precomputed_matte is None and outer_cfg.enabled and outer_cfg.strength > 0:
-                        resolved_precomputed_matte = subject_matte(
-                            np.asarray(working_base.to_image(), dtype=np.uint8)
-                        )
-
-                    geom_outputs = {}
-                    resolved_bodies = analyzed_bodies
-                    if resolved_bodies is None and not effective_provider.body_pose_available:
-                        resolved_bodies = []
-                    use_entry_caches = stage1_cache_entry is not None and not pre_restored
-                    retouched, layers_local = effective_provider.retouch_precision(
-                        working_base,
-                        preset,
-                        faces,
-                        faces=analyzed_faces,
-                        bodies=resolved_bodies,
-                        mask_preview=mask_preview,
-                        capture_gray_canvas=capture_gray_canvas,
-                        background_luma_override=(
-                            stage1_cache_entry.background_luma if use_entry_caches and stage1_cache_entry is not None else None
-                        ),
-                        face_crop_cache=(
-                            stage1_cache_entry.face_crop_cache if use_entry_caches and stage1_cache_entry is not None else None
-                        ),
-                        subject_matte=resolved_precomputed_matte,
-                        clothing_matte=precomputed_clothing_matte,
-                        session_tone_targets=session_tone_targets,
-                        capture_geometry_outputs=geom_outputs,
-                        perception_cache=(
-                            stage1_cache_entry.perception_cache if use_entry_caches and stage1_cache_entry is not None else None
-                        ),
+                with entry_guard:
+                    cached_retouched = (
+                        stage1_cache_entry.stage1_retouched
+                        if can_cache_stage1
+                        and stage1_cache_entry is not None
+                        and stage1_cache_entry.stage1_sig == s1_sig
+                        else None
                     )
-                    if use_entry_caches and stage1_cache_entry is not None:
-                        while len(stage1_cache_entry.face_crop_cache) > 24:
-                            stage1_cache_entry.face_crop_cache.popitem(last=False)
-                    if can_cache_stage1 and stage1_cache_entry is not None:
-                        stage1_cache_entry.stage1_retouched = WorkingImage(retouched.rgb.copy())
-                        stage1_cache_entry.stage1_layers = list(layers_local)
-                        stage1_cache_entry.stage1_geom_outputs = dict(geom_outputs)
-                        stage1_cache_entry.stage1_pre_restored = pre_restored
-                        stage1_cache_entry.stage1_sig = s1_sig
+                    if cached_retouched is not None and stage1_cache_entry is not None:
+                        retouched = WorkingImage(cached_retouched.rgb.copy())
+                        layers_local = list(stage1_cache_entry.stage1_layers or ())
+                        geom_outputs: dict[str, Any] = dict(stage1_cache_entry.stage1_geom_outputs or {})
+                        pre_restored = stage1_cache_entry.stage1_pre_restored
+                    else:
+                        pre_restored = False
+                        if restore_is_active(preset.adjustments.restore):
+                            restored_rgb, _ = apply_ai_restore(
+                                base.rgb,
+                                preset.adjustments.restore,
+                                vision_suite=effective_provider.vision_suite,
+                            )
+                            working_base = WorkingImage(np.ascontiguousarray(restored_rgb, dtype=np.float32))
+                            pre_restored = True
+
+                        resolved_precomputed_matte = precomputed_subject_matte
+                        outer_cfg = preset.adjustments.facial_details.outer_flyaway_removal
+                        if resolved_precomputed_matte is None and outer_cfg.enabled and outer_cfg.strength > 0:
+                            resolved_precomputed_matte = subject_matte(
+                                np.asarray(working_base.to_image(), dtype=np.uint8)
+                            )
+
+                        geom_outputs = {}
+                        resolved_bodies = analyzed_bodies
+                        if resolved_bodies is None and not effective_provider.body_pose_available:
+                            resolved_bodies = []
+                        use_entry_caches = stage1_cache_entry is not None and not pre_restored
+                        retouched, layers_local = effective_provider.retouch_precision(
+                            working_base,
+                            preset,
+                            faces,
+                            faces=analyzed_faces,
+                            bodies=resolved_bodies,
+                            mask_preview=mask_preview,
+                            capture_gray_canvas=capture_gray_canvas,
+                            background_luma_override=(
+                                stage1_cache_entry.background_luma if use_entry_caches and stage1_cache_entry is not None else None
+                            ),
+                            face_crop_cache=(
+                                stage1_cache_entry.face_crop_cache if use_entry_caches and stage1_cache_entry is not None else None
+                            ),
+                            subject_matte=resolved_precomputed_matte,
+                            clothing_matte=precomputed_clothing_matte,
+                            session_tone_targets=session_tone_targets,
+                            capture_geometry_outputs=geom_outputs,
+                            perception_cache=(
+                                stage1_cache_entry.perception_cache if use_entry_caches and stage1_cache_entry is not None else None
+                            ),
+                        )
+                        if use_entry_caches and stage1_cache_entry is not None:
+                            while len(stage1_cache_entry.face_crop_cache) > 24:
+                                stage1_cache_entry.face_crop_cache.popitem(last=False)
+                        if can_cache_stage1 and stage1_cache_entry is not None:
+                            stage1_cache_entry.stage1_retouched = WorkingImage(retouched.rgb.copy())
+                            stage1_cache_entry.stage1_layers = list(layers_local)
+                            stage1_cache_entry.stage1_geom_outputs = dict(geom_outputs)
+                            stage1_cache_entry.stage1_pre_restored = pre_restored
+                            stage1_cache_entry.stage1_sig = s1_sig
                 if "warped_subject_matte" in geom_outputs:
                     cached_matte_holder[:] = [geom_outputs["warped_subject_matte"]]
                 elif "displacement_patch" in geom_outputs and cached_matte_holder:
@@ -1287,6 +1349,8 @@ class RetouchPipeline:
                         capture_geom_outputs["warped_faces"] = resolved_faces
                     if cached_matte_holder:
                         capture_geom_outputs["subject_matte"] = cached_matte_holder[0]
+                    if geometry_active:
+                        capture_geom_outputs["warped_retouched"] = retouched
                 return adjusted_local, layers_local, (adjusted_local.rgb is not graded.rgb) or pre_restored
 
             adjusted, layers, adjustments_changed = await asyncio.to_thread(_run_local_precision)
@@ -1349,14 +1413,15 @@ class RetouchPipeline:
         view_arr = np.asarray(entry.view, dtype=np.uint8)
 
         def _run_autopilot() -> AutoPilotResult:
-            matte = entry.pre_subject_matte
-            if matte is None or matte.shape != view_arr.shape[:2]:
-                matte = _invoke_subject_matte(
-                    self.local_compute.subject_masker,
-                    view_arr,
-                    source_sha256=entry.source_sha256,
-                )
-                entry.pre_subject_matte = matte
+            with entry.lock:
+                matte = entry.pre_subject_matte
+                if matte is None or matte.shape != view_arr.shape[:2]:
+                    matte = _invoke_subject_matte(
+                        self.local_compute.subject_masker,
+                        view_arr,
+                        source_sha256=entry.source_sha256,
+                    )
+                    entry.pre_subject_matte = matte
             return compute_autopilot(
                 entry.before.rgb,
                 entry.analyzed_faces,
@@ -1378,14 +1443,15 @@ class RetouchPipeline:
         view_arr = np.asarray(entry.view, dtype=np.uint8)
 
         def _run_upright() -> AutoUprightResult:
-            matte = entry.pre_subject_matte
-            if matte is None or matte.shape != view_arr.shape[:2]:
-                matte = _invoke_subject_matte(
-                    self.local_compute.subject_masker,
-                    view_arr,
-                    source_sha256=entry.source_sha256,
-                )
-                entry.pre_subject_matte = matte
+            with entry.lock:
+                matte = entry.pre_subject_matte
+                if matte is None or matte.shape != view_arr.shape[:2]:
+                    matte = _invoke_subject_matte(
+                        self.local_compute.subject_masker,
+                        view_arr,
+                        source_sha256=entry.source_sha256,
+                    )
+                    entry.pre_subject_matte = matte
             return estimate_auto_upright(entry.before.rgb, subject_matte=matte)
 
         return await asyncio.to_thread(_run_upright)
@@ -1517,10 +1583,11 @@ class RetouchPipeline:
         with self._preview_cache_lock:
             cached_preview = self._preview_cache.get(preview_key)
         if cached_preview is not None:
-            thumb_working = cached_preview.before.resized(max_edge)
-            ref_size = cached_preview.before.size
-            ref_faces = cached_preview.analyzed_faces
-            ref_subject = cached_preview.subject_matte
+            with cached_preview.lock:
+                thumb_working = cached_preview.before.resized(max_edge)
+                ref_size = cached_preview.before.size
+                ref_faces = cached_preview.analyzed_faces
+                ref_subject = cached_preview.pre_subject_matte
         else:
             decoded = await self._load_source_working_srgb(source, half_size=True)
             det_working = decoded.resized(512)
@@ -1656,6 +1723,7 @@ class RetouchPipeline:
             full_size=base_image.size,
             freq_sep_view="composite",
             record_layers=False,
+            inpainter=self.local_compute.engine.inpainter,
         )
         frame = Frame.create(base_image.size, preset.adjustments.framing)
         before_framed = original_image.framed(frame).resized(preset.export_max_edge)
@@ -1822,6 +1890,7 @@ class RetouchPipeline:
             full_size=base_image.size,
             freq_sep_view="composite",
             record_layers=True,
+            inpainter=self.local_compute.engine.inpainter,
         )
         layers.extend(manual_layers)
 

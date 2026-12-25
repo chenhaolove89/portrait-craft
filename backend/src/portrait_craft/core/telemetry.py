@@ -137,39 +137,83 @@ def resolve_builtin_telemetry_defaults() -> tuple[str, str]:
     return url, key
 
 
-def _is_trusted_private_or_tailscale_host(host: str) -> bool:
-    """Permit HTTP only on loopback, RFC1918 private LAN, or WireGuard-encrypted Tailscale CGNAT (`100.64.0.0/10`, `*.ts.net`), blocking cloud IMDS `169.254.0.0/16` and public plaintext HTTP."""
-    if host in {"127.0.0.1", "localhost", "::1"}:
-        return True
-    if host.endswith(".ts.net"):
-        return True
-    import ipaddress
+_TELEMETRY_BLOCKED_HOSTS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+    }
+)
 
+
+def _url_origin(raw_url: str) -> tuple[str, str, int] | None:
+    """Return canonical `(scheme, hostname, effective_port)` for origin equality checks."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if scheme not in {"http", "https"} or not host:
+        return None
     try:
-        ip = ipaddress.ip_address(host)
+        port = parsed.port
     except ValueError:
-        return False
-    if ip.is_link_local:
-        return False
-    if ip.is_loopback or ip.is_private:
-        return True
-    return bool(isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.IPv4Network("100.64.0.0/10"))
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
 
 
 def validate_telemetry_endpoint_url(raw_url: str) -> str:
-    """Validate telemetry receiver URL (HTTPS required for public Internet; HTTP allowed on loopback/Tailscale/private LAN)."""
+    """Validate telemetry receiver URL (HTTPS public global endpoint only; blocks SSRF to non-public IPs/metadata)."""
+    import ipaddress
+    import socket
+
     cleaned = raw_url.strip().rstrip("/")
     if not cleaned:
         return ""
+    if len(cleaned) > 1024 or any(ch in cleaned for ch in ("\r", "\n", "\x00", " ")):
+        raise ValueError("Telemetry endpoint URL contains invalid characters or exceeds length limit.")
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if scheme not in {"https", "http"} or not host:
-        raise ValueError("Telemetry endpoint must be a valid https:// URL (or http:// on loopback / Tailscale / LAN).")
-    if host == "169.254.169.254":
-        raise ValueError("Cloud metadata link-local addresses are prohibited.")
-    if scheme != "https" and not _is_trusted_private_or_tailscale_host(host):
-        raise ValueError("Public remote Oracle telemetry server URL must use https:// (or Tailscale 100.x / .ts.net).")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if scheme != "https" or not host:
+        raise ValueError("Telemetry endpoint must be a valid public https:// URL.")
+    if (
+        host in _TELEMETRY_BLOCKED_HOSTS
+        or host.endswith(".internal")
+        or host.endswith(".local")
+        or host.endswith(".localhost")
+    ):
+        raise ValueError("Local, internal, and cloud metadata telemetry endpoints are prohibited.")
+
+    raw_ip_host = host.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(raw_ip_host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if not ip.is_global or ip.is_multicast:
+            raise ValueError("Non-public or non-global IP addresses are prohibited for telemetry endpoints.")
+        return cleaned
+
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return cleaned
+    for info in infos:
+        resolved_text = str(info[4][0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(resolved_text)
+        except ValueError:
+            continue
+        if not resolved_ip.is_global or resolved_ip.is_multicast:
+            raise ValueError("Telemetry endpoint resolved to a non-public IP address.")
     return cleaned
 
 
@@ -690,22 +734,29 @@ class TelemetryService:
                 pil_src.save(bundle_dir / src_webp_name, format="WEBP", quality=93, method=4)
                 source_saved_file = src_webp_name
 
-            # Align source frame with export framing (crop / rotate / aspect_ratio / export_max_edge) so before/after
-            # ROI patches register pixel-for-pixel even when cropped, straightened, or resized!
+            # Align source frame with export framing (crop / rotate / flip / aspect_ratio / export_max_edge) so before/after
+            # ROI patches register pixel-for-pixel even for 180-degree rotations, flips, or square 90/270 rotations!
             unframed_h, unframed_w = src_arr.shape[:2]
             aligned_src = src_arr
             active_frame: Any = None
+            framing_applied = False
             with contextlib.suppress(Exception):
+                from portrait_craft.core.edit_settings import Framing
                 from portrait_craft.core.framing import Frame
                 from portrait_craft.core.precision import WorkingImage
 
                 active_frame = Frame.create((unframed_w, unframed_h), preset.adjustments.framing)
-                if dst_arr is not None and aligned_src.shape != dst_arr.shape:
+                needs_frame_align = (
+                    preset.adjustments.framing != Framing()
+                    or (dst_arr is not None and aligned_src.shape != dst_arr.shape)
+                )
+                if dst_arr is not None and needs_frame_align:
                     src_work = WorkingImage(src_arr.astype(np.float32) / 255.0)
                     framed_work = src_work.framed(active_frame).resized(preset.export_max_edge)
                     cand_arr = np.asarray(framed_work.to_image(), dtype=np.uint8)
                     if cand_arr.shape == dst_arr.shape:
                         aligned_src = cand_arr
+                        framing_applied = True
 
             has_watermark = bool(getattr(getattr(preset, "watermark", None), "enabled", False))
             if (
@@ -721,7 +772,7 @@ class TelemetryService:
                     aligned_src.shape[0],
                     preset,
                     effective_face_regions,
-                    frame=active_frame if aligned_src is not src_arr else None,
+                    frame=active_frame if framing_applied else None,
                 )
                 for p_idx, (cx, cy, kind) in enumerate(centers):
                     b_crop = _crop_512_png_bytes(aligned_src, cx, cy)
@@ -762,11 +813,18 @@ class TelemetryService:
             encoding="utf-8",
         )
 
-        # Enforce max queue cap (drop oldest bundles if > MAX_QUEUE_BUNDLES)
-        _, _, all_bundles = self._queue_metrics()
-        while len(all_bundles) > MAX_QUEUE_BUNDLES:
-            oldest = all_bundles.pop(0)
-            shutil.rmtree(oldest, ignore_errors=True)
+        # Enforce max queue cap under lock (drop oldest idle bundles, never deleting in-flight uploads)
+        with self._lock:
+            _, _, all_bundles = self._queue_metrics()
+            excess = len(all_bundles) - MAX_QUEUE_BUNDLES
+            if excess > 0:
+                evictable = [
+                    b
+                    for b in all_bundles
+                    if b.name != bundle_id and b.name not in self._uploading_bundles
+                ]
+                for oldest in evictable[:excess]:
+                    shutil.rmtree(oldest, ignore_errors=True)
         return bundle_id
 
     async def test_connection(
@@ -780,7 +838,17 @@ class TelemetryService:
         target = validate_telemetry_endpoint_url(raw_url)
         if not target:
             raise ValueError("请先填写甲骨文遥测服务器地址（例如 https://telemetry.example.com）。")
-        token = (api_key.strip() if api_key is not None and api_key.strip() else cfg.api_key).strip()
+        explicit_key = api_key.strip() if api_key is not None else ""
+        if explicit_key:
+            token = explicit_key
+        else:
+            saved_origin = _url_origin(cfg.endpoint_url)
+            target_origin = _url_origin(target)
+            token = (
+                cfg.api_key.strip()
+                if saved_origin is not None and target_origin == saved_origin
+                else ""
+            )
         headers: dict[str, str] = {}
         if token:
             headers["Authorization"] = f"Bearer {token}"

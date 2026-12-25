@@ -120,8 +120,43 @@ def build_server_app(
         "true",
         "yes",
     }
+    managed_read_subdirs: list[Path] = [
+        resolved_data / "asset_gateway",
+        resolved_data / "assets",
+        resolved_data / "ftp_captures",
+        resolved_data / "exports",
+        *merged_mounts.values(),
+    ]
+    managed_write_subdirs: list[Path] = [
+        resolved_data / "exports",
+        resolved_data / "ftp_captures",
+    ]
+    env_read_raw = os.getenv("PORTRAIT_CRAFT_READ_ROOTS", "").strip()
+    env_write_raw = os.getenv("PORTRAIT_CRAFT_WRITE_ROOTS", "").strip()
+    if not allow_local:
+        configured_read_roots: list[Path] | None = managed_read_subdirs
+        configured_write_roots: list[Path] | None = managed_write_subdirs
+    else:
+        configured_read_roots = (
+            [
+                *[Path(p.strip()).expanduser().resolve(strict=False) for p in env_read_raw.replace(",", ";").split(";") if p.strip()],
+                *managed_read_subdirs,
+            ]
+            if env_read_raw
+            else None
+        )
+        configured_write_roots = (
+            [
+                *[Path(p.strip()).expanduser().resolve(strict=False) for p in env_write_raw.replace(",", ";").split(";") if p.strip()],
+                *managed_write_subdirs,
+            ]
+            if env_write_raw
+            else None
+        )
     container = create_container(
         data_dir=resolved_data,
+        read_roots=configured_read_roots,
+        write_roots=configured_write_roots,
         asset_dir=resolved_data / "luts",
         preset_dir=resolved_data / "presets",
         review_dir=resolved_data / "reviews",

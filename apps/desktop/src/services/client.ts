@@ -516,14 +516,43 @@ export class ApiHttpError extends Error {
   }
 }
 
+function shouldSetDefaultJsonContentType(body: RequestInit["body"]): boolean {
+  if (body === undefined || body === null) return true;
+  if (typeof FormData !== "undefined" && body instanceof FormData) return false;
+  if (typeof Blob !== "undefined" && body instanceof Blob) return false;
+  if (typeof ArrayBuffer !== "undefined" && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+    return false;
+  }
+  if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return false;
+  return true;
+}
+
+function buildRequestHeaders(init?: RequestInit): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (shouldSetDefaultJsonContentType(init?.body)) {
+    headers["Content-Type"] = "application/json";
+  }
+  Object.assign(headers, getSessionAuthHeaders());
+  if (init?.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [key, value] of init.headers) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, init.headers);
+    }
+  }
+  return headers;
+}
+
 async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
   let response = await fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...getSessionAuthHeaders(),
-      ...(init?.headers || {}),
-    },
+    headers: buildRequestHeaders(init),
   });
   // Cold-start self-healing: if an early request raced before native session token sync completed,
   // refresh native backend binding once and retry transparently.
@@ -534,11 +563,7 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
     if (nativeSessionToken !== prevToken || nativeApiBase !== prevBase) {
       response = await fetch(`${getApiBaseUrl()}${path}`, {
         ...init,
-        headers: {
-          "Content-Type": "application/json",
-          ...getSessionAuthHeaders(),
-          ...(init?.headers || {}),
-        },
+        headers: buildRequestHeaders(init),
       });
     }
   }
@@ -1116,9 +1141,6 @@ export function connectJobWebSocket(
   onUpdate: (job: BatchJobStatus) => void,
   onClose?: () => void
 ): JobSocketHandle {
-  const wsUrl = appendSessionTokenQuery(
-    `${toWsBaseUrl(getApiBaseUrl())}/ws/jobs/${encodeURIComponent(jobId)}`,
-  );
   let closedByCaller = false;
   let reachedTerminal = false;
   let reconnectAttempts = 0;
@@ -1128,6 +1150,9 @@ export function connectJobWebSocket(
 
   const openSocket = () => {
     if (closedByCaller || reachedTerminal) return;
+    const wsUrl = appendSessionTokenQuery(
+      `${toWsBaseUrl(getApiBaseUrl())}/ws/jobs/${encodeURIComponent(jobId)}`,
+    );
     const ws = new WebSocket(wsUrl);
     activeWs = ws;
     ws.onmessage = (event) => {
@@ -1157,7 +1182,19 @@ export function connectJobWebSocket(
       if (reconnectAttempts < maxReconnects) {
         reconnectAttempts += 1;
         const delayMs = Math.min(8000, 600 * (2 ** (reconnectAttempts - 1)));
-        reconnectTimer = setTimeout(openSocket, delayMs);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (closedByCaller || reachedTerminal) return;
+          if (isTauri()) {
+            void getNativeBackendStatus().finally(() => {
+              if (!closedByCaller && !reachedTerminal) {
+                openSocket();
+              }
+            });
+          } else {
+            openSocket();
+          }
+        }, delayMs);
         return;
       }
       listJobs()
@@ -1840,29 +1877,19 @@ export async function exportPresetPackV2(
   presetIds: string[],
   packName = "portrait-craft-pack",
 ): Promise<Blob> {
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/export-pack`, {
+  const response = await requestResponse("/api/presets/v2/export-pack", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...getSessionAuthHeaders() },
     body: JSON.stringify({ preset_ids: presetIds, pack_name: packName }),
   });
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    throw new Error(text || `导出预设包失败 (${response.status})`);
-  }
   return response.blob();
 }
 
 export async function importPresetPackV2(zipData: ArrayBuffer | Blob): Promise<PresetPackImportResponse> {
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/import-pack`, {
+  return requestJson<PresetPackImportResponse>("/api/presets/v2/import-pack", {
     method: "POST",
-    headers: { "Content-Type": "application/zip", ...getSessionAuthHeaders() },
+    headers: { "Content-Type": "application/zip" },
     body: zipData,
   });
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    throw new ApiHttpError(response.status, text || `导入预设包失败 (${response.status})`);
-  }
-  return response.json() as Promise<PresetPackImportResponse>;
 }
 
 export async function importCommercialPresetsV2(files: File[]): Promise<PresetBatchImportResponse> {
@@ -1872,25 +1899,10 @@ export async function importCommercialPresetsV2(files: File[]): Promise<PresetBa
       ((file as File & { webkitRelativePath?: string }).webkitRelativePath || "").trim() || file.name;
     form.append("files", file, relativeName);
   }
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/import`, {
+  return requestJson<PresetBatchImportResponse>("/api/presets/v2/import", {
     method: "POST",
-    headers: getSessionAuthHeaders(),
     body: form,
   });
-  if (!response.ok) {
-    let detail = `导入商业预设失败 (HTTP ${response.status})`;
-    const raw = await response.text().catch(() => "");
-    if (raw) {
-      try {
-        const payload = JSON.parse(raw) as { detail?: string };
-        detail = typeof payload.detail === "string" && payload.detail ? payload.detail : raw;
-      } catch {
-        detail = raw;
-      }
-    }
-    throw new ApiHttpError(response.status, detail);
-  }
-  return response.json() as Promise<PresetBatchImportResponse>;
 }
 
 export function fetchSupportedImportFormats(): Promise<{
@@ -1976,20 +1988,6 @@ export function fetchPresetV2Thumbnails(
   });
 }
 
-async function throwFormApiError(response: Response, fallbackPrefix: string): Promise<never> {
-  let detail = `${fallbackPrefix} (HTTP ${response.status})`;
-  const raw = await response.text().catch(() => "");
-  if (raw) {
-    try {
-      const payload = JSON.parse(raw) as { detail?: string };
-      detail = typeof payload.detail === "string" && payload.detail ? payload.detail : raw;
-    } catch {
-      detail = raw;
-    }
-  }
-  throw new ApiHttpError(response.status, detail);
-}
-
 export function getHaldClutDownloadUrl(level: 6 | 8 = 6, markers = true): string {
   return appendSessionTokenQuery(
     `${getApiBaseUrl()}/api/presets/v2/migration/hald-clut?level=${level}&markers=${markers ? "true" : "false"}`,
@@ -1997,12 +1995,9 @@ export function getHaldClutDownloadUrl(level: 6 | 8 = 6, markers = true): string
 }
 
 export async function downloadHaldClutBlob(level: 6 | 8 = 6, markers = true): Promise<Blob> {
-  const response = await fetch(getHaldClutDownloadUrl(level, markers), {
-    headers: getSessionAuthHeaders(),
-  });
-  if (!response.ok) {
-    await throwFormApiError(response, "生成标准色卡失败");
-  }
+  const response = await requestResponse(
+    `/api/presets/v2/migration/hald-clut?level=${level}&markers=${markers ? "true" : "false"}`,
+  );
   return response.blob();
 }
 
@@ -2022,15 +2017,10 @@ export async function extractHaldClutPreset(params: {
   form.append("keep_residual_lut", String(params.keepResidualLut ?? true));
   form.append("save", String(params.save ?? true));
 
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/hald-clut/extract`, {
+  return requestJson<HaldExtractResponse>("/api/presets/v2/migration/hald-clut/extract", {
     method: "POST",
-    headers: getSessionAuthHeaders(),
     body: form,
   });
-  if (!response.ok) {
-    await throwFormApiError(response, "色卡提取与白盒拆解失败");
-  }
-  return response.json() as Promise<HaldExtractResponse>;
 }
 
 export function decomposeLutAsset(params: {
@@ -2066,15 +2056,10 @@ export async function inferPresetsFromImagePair(params: {
   if (params.namePrefix?.trim()) form.append("name_prefix", params.namePrefix.trim());
   form.append("save", String(params.save ?? false));
 
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/pair-infer`, {
+  return requestJson<PairInferResponse>("/api/presets/v2/migration/pair-infer", {
     method: "POST",
-    headers: getSessionAuthHeaders(),
     body: form,
   });
-  if (!response.ok) {
-    await throwFormApiError(response, "双图样片反推失败");
-  }
-  return response.json() as Promise<PairInferResponse>;
 }
 
 export async function parseCommercialPanel(params: {
@@ -2095,15 +2080,10 @@ export async function parseCommercialPanel(params: {
   if (params.presetName?.trim()) form.append("preset_name", params.presetName.trim());
   form.append("save", String(params.save ?? false));
 
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/panel-parse`, {
+  return requestJson<PanelParseResponse>("/api/presets/v2/migration/panel-parse", {
     method: "POST",
-    headers: getSessionAuthHeaders(),
     body: form,
   });
-  if (!response.ok) {
-    await throwFormApiError(response, "商业软件参数映射解析失败");
-  }
-  return response.json() as Promise<PanelParseResponse>;
 }
 
 export function fetchCommercialParamMap(): Promise<CommercialParamMap> {
@@ -2152,9 +2132,13 @@ export function clearTelemetryQueue(): Promise<TelemetryStatusResponse> {
   });
 }
 
-export function swapBurstOpenEyes(payload: BurstEyeSwapRequest): Promise<BurstEyeSwapResponse> {
+export function swapBurstOpenEyes(
+  payload: BurstEyeSwapRequest,
+  signal?: AbortSignal,
+): Promise<BurstEyeSwapResponse> {
   return requestJson<BurstEyeSwapResponse>("/api/culling/swap-open-eyes", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }

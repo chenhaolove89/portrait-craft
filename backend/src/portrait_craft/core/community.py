@@ -102,28 +102,27 @@ def validate_remote_https_url(
     if not host:
         raise ValueError("远程链接缺少有效域名。")
     if not allow_private_for_tests:
-        if host in {"localhost", "localhost.localdomain"} or host.endswith(".local") or host.endswith(".internal"):
+        clean_host = host.rstrip(".")
+        if (
+            clean_host in {"localhost", "localhost.localdomain", "metadata.google.internal", "metadata.goog"}
+            or clean_host.endswith(".local")
+            or clean_host.endswith(".internal")
+        ):
             raise ValueError("出于安全防护，禁止访问本机或内网域名。")
         try:
-            ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                raise ValueError("出于安全防护，禁止访问内网或回环 IP 地址。")
+            ip = ipaddress.ip_address(clean_host.split("%", 1)[0])
+            if not ip.is_global or ip.is_multicast:
+                raise ValueError("出于安全防护，禁止访问非公网或内网 IP 地址。")
         except ValueError as ip_err:
             # Either invalid IP (meaning it's a DNS hostname) OR our explicit SSRF rejection
             if "出于安全防护" in str(ip_err):
                 raise
             try:
-                infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+                infos = socket.getaddrinfo(clean_host, parsed.port or 443, type=socket.SOCK_STREAM)
                 for info in infos:
-                    resolved = ipaddress.ip_address(info[4][0])
-                    if (
-                        resolved.is_private
-                        or resolved.is_loopback
-                        or resolved.is_link_local
-                        or resolved.is_reserved
-                        or resolved.is_multicast
-                    ):
-                        raise ValueError("出于安全防护，目标域名解析到了内网或回环地址，已拦截。")
+                    resolved = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+                    if not resolved.is_global or resolved.is_multicast:
+                        raise ValueError("出于安全防护，目标域名解析到了非公网或内网地址，已拦截。")
             except socket.gaierror:
                 # Let httpx handle unreachable DNS cleanly (offline graceful degradation)
                 pass

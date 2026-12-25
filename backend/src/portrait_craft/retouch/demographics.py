@@ -55,6 +55,7 @@ class FaceDemographics:
     confidence: float = 0.0
     facial_hair_mask: NDArray[np.float32] | None = None
     estimated_years: float | None = None
+    source: str = "geometric-prior"
 
 
 class FaceAttributeClassifier(Protocol):
@@ -99,6 +100,7 @@ class VisionSuiteFaceAttributeClassifier:
             has_facial_hair=False,
             confidence=pred.confidence,
             estimated_years=pred.age_years,
+            source=pred.model_id or self.name,
         )
 
 
@@ -224,7 +226,13 @@ def estimate_face_demographics(
     # Explicit user role override always takes precedence over automated inference
     if role_override is not None and role_override != "auto":
         if role_override == "child":
-            return FaceDemographics(age_group="child", gender_hint="neutral", has_facial_hair=False, confidence=1.0)
+            return FaceDemographics(
+                age_group="child",
+                gender_hint="neutral",
+                has_facial_hair=False,
+                confidence=1.0,
+                source="manual-override",
+            )
         if role_override == "senior":
             return FaceDemographics(
                 age_group="senior",
@@ -232,6 +240,7 @@ def estimate_face_demographics(
                 has_facial_hair=has_stubble,
                 confidence=1.0,
                 facial_hair_mask=full_stubble,
+                source="manual-override",
             )
         if role_override == "male":
             return FaceDemographics(
@@ -240,6 +249,7 @@ def estimate_face_demographics(
                 has_facial_hair=has_stubble,
                 confidence=1.0,
                 facial_hair_mask=full_stubble,
+                source="manual-override",
             )
         if role_override == "female":
             return FaceDemographics(
@@ -247,12 +257,15 @@ def estimate_face_demographics(
                 gender_hint="female",
                 has_facial_hair=False,
                 confidence=1.0,
+                source="manual-override",
             )
 
     # Pluggable commercial ONNX attribute classifier when configured
     if classifier is not None:
         pred = classifier.classify(image, face)
         if pred is not None:
+            if pred.source == "geometric-prior":
+                pred.source = getattr(classifier, "name", None) or "attribute-classifier"
             if has_stubble and full_stubble is not None:
                 if pred.facial_hair_mask is None:
                     pred.facial_hair_mask = full_stubble
@@ -269,6 +282,7 @@ def estimate_face_demographics(
             has_facial_hair=has_stubble,
             confidence=0.7 if has_stubble else 0.0,
             facial_hair_mask=full_stubble,
+            source="geometric-prior",
         )
 
     def v_dist(a: NDArray[np.float32], b: NDArray[np.float32]) -> float:
