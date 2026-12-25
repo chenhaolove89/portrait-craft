@@ -12,6 +12,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
+from portrait_craft.compute.local_provider import build_grade_skin_matte
 from portrait_craft.core.color import SRGB_ICC
 from portrait_craft.core.edit_settings import ColorAdjustments
 from portrait_craft.core.framing import Frame
@@ -25,8 +26,6 @@ from portrait_craft.retouch.lighting import estimate_background_luma
 from portrait_craft.retouch.local_masks import layer_has_active_mask
 from portrait_craft.retouch.relight import relight_is_active
 from portrait_craft.retouch.restore import face_restore_is_active, restore_is_active
-
-from portrait_craft.compute.local_provider import build_grade_skin_matte
 
 if TYPE_CHECKING:
     from portrait_craft.compute.local_provider import LocalComputeProvider
