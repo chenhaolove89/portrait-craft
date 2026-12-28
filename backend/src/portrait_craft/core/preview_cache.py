@@ -38,7 +38,12 @@ from portrait_craft.retouch.engine import CachedFaceCrop, face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.freq_sep import estimate_freq_sep_roi_halo
 from portrait_craft.retouch.geometry import face_geometry_strength
-from portrait_craft.retouch.identity import cluster_session_identities, extract_photo_identities
+from portrait_craft.retouch.identity import (
+    FaceEmbedder,
+    SessionPhotoFaces,
+    cluster_session_identities,
+    extract_photo_identities,
+)
 from portrait_craft.retouch.liquify import (
     DisplacementPatch,
     apply_displacement_single_remap,
@@ -430,34 +435,46 @@ def _invoke_clothing_matte(
     return segmenter.matte(image)
 
 
+@dataclass(slots=True)
+class SessionPhotoPreview:
+    """Small cross-photo features only. Never retain the decoded image or its masks."""
+
+    input_path: str
+    identities: SessionPhotoFaces
+    regions: list[PreviewFaceRegion]
+
+
+def extract_session_photo(
+    raw: str, key: str, entry: _PreviewCacheEntry, embedder: FaceEmbedder,
+) -> SessionPhotoPreview:
+    arr = np.asarray(entry.view, dtype=np.uint8)
+    vw, vh = entry.view.size
+    identities = extract_photo_identities(key, arr, entry.analyzed_faces, embedder=embedder)
+    regions = [
+        PreviewFaceRegion(
+            face_index=face_index,
+            x=region["x"] / max(1, vw),
+            y=region["y"] / max(1, vh),
+            width=region["width"] / max(1, vw),
+            height=region["height"] / max(1, vh),
+        )
+        for face_index, region in enumerate(entry.face_summary.subject_regions)
+    ]
+    return SessionPhotoPreview(raw, identities, regions)
+
+
 def build_session_identities_response(
-    resolved_entries: list[tuple[str, str, _PreviewCacheEntry]],
+    photos: list[SessionPhotoPreview],
     *,
     similarity_threshold: float,
-    embedder: Any = None,
 ) -> dict[str, Any]:
-    """Extract & cluster session identities from preview cache entries into API JSON shape."""
-    photo_inputs = []
-    photo_regions: dict[str, list[PreviewFaceRegion]] = {}
-    for _raw, key, entry in resolved_entries:
-        arr = np.asarray(entry.view, dtype=np.uint8)
-        vw, vh = entry.view.size
-        photo_inputs.append(extract_photo_identities(key, arr, entry.analyzed_faces, embedder=embedder))
-        photo_regions[key] = [
-            PreviewFaceRegion(
-                face_index=face_index,
-                x=region["x"] / max(1, vw),
-                y=region["y"] / max(1, vh),
-                width=region["width"] / max(1, vw),
-                height=region["height"] / max(1, vh),
-            )
-            for face_index, region in enumerate(entry.face_summary.subject_regions)
-        ]
-
-    clustered = cluster_session_identities(photo_inputs, similarity_threshold=similarity_threshold)
+    """Cluster compact session features into the API response."""
+    clustered = cluster_session_identities(
+        [photo.identities for photo in photos], similarity_threshold=similarity_threshold,
+    )
     photos_payload: list[dict[str, Any]] = []
-    for raw, key, _entry in resolved_entries:
-        regions = photo_regions.get(key, [])
+    for photo in photos:
+        raw, key, regions = photo.input_path, photo.identities.photo_id, photo.regions
         items = clustered.assignments.get(key, [])
         faces_payload = [
             {

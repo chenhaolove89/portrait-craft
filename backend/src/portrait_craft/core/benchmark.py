@@ -33,6 +33,10 @@ from portrait_craft.retouch.identity import (
     extract_photo_identities,
     remap_session_tone_targets,
 )
+from portrait_craft.retouch.session_balance import (
+    analyze_frame_exposure_wb,
+    session_lighting_groups,
+)
 from portrait_craft.retouch.skin_sculpt import build_accessory_guards, effective_face_width
 from portrait_craft.retouch.skin_tone import compute_ita_metrics, detect_makeup_and_contour_mask
 from portrait_craft.retouch.tonal_math import rgb_to_lab
@@ -350,11 +354,14 @@ async def run_benchmark(
         from portrait_craft.retouch.identity import VisionSuiteFaceEmbedder
 
         embedder = VisionSuiteFaceEmbedder(pipeline.local_compute.vision_suite)
+        frame_stats = []
         for path in image_paths:
             try:
                 entry = await pipeline._get_or_build_preview_entry(path)
                 arr = np.asarray(entry.view, dtype=np.uint8)
                 before_photo_dims[str(path)] = (arr.shape[1], arr.shape[0])
+                if session_tone_consistency and len(image_paths) >= 4:
+                    frame_stats.append(analyze_frame_exposure_wb(str(path), arr, entry.analyzed_faces))
                 before_photo_identities.append(
                     extract_photo_identities(str(path), arr, entry.analyzed_faces, embedder=embedder)
                 )
@@ -372,6 +379,7 @@ async def run_benchmark(
                 strength=session_tone_strength,
                 min_occurrences=2,
                 whitening_strength=eff_whiten,
+                lighting_groups=session_lighting_groups(frame_stats),
             )
 
     results: list[ImageBenchmarkResult] = []

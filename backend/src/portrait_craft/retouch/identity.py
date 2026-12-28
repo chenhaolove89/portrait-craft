@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -797,20 +797,22 @@ def build_session_tone_targets(
     strength: float = 0.65,
     min_occurrences: int = 2,
     whitening_strength: float = 0.0,
+    lighting_groups: Mapping[str, int] | None = None,
 ) -> dict[str, list[SessionToneTarget]]:
-    """Create per-photo SessionToneTarget lists for identities appearing multiple times."""
+    """Keep identity labels stable, but estimate skin targets within each lighting group."""
     eff_strength = float(min(1.0, max(0.0, strength)))
     targets: dict[str, list[SessionToneTarget]] = {}
     if eff_strength <= 0.0:
         return targets
 
-    cluster_items: dict[str, list[AssignedFaceIdentity]] = {}
-    for items in identity_result.assignments.values():
+    lighting = lighting_groups or {}
+    cluster_items: dict[tuple[str, int], list[AssignedFaceIdentity]] = {}
+    for photo_id, items in identity_result.assignments.items():
         for item in items:
-            cluster_items.setdefault(item.person_id, []).append(item)
+            cluster_items.setdefault((item.person_id, lighting.get(photo_id, 0)), []).append(item)
 
-    cluster_targets: dict[str, tuple[float, float, float, float]] = {}
-    for person_id, items in cluster_items.items():
+    cluster_targets: dict[tuple[str, int], tuple[float, float, float, float]] = {}
+    for key, items in cluster_items.items():
         if len(items) < min_occurrences:
             continue
         est_l: list[float] = []
@@ -837,7 +839,7 @@ def build_session_tone_targets(
         target_a = float(np.median(est_a))
         target_b = float(np.median(est_b))
         target_ita = math.atan2(target_l - 50.0, max(target_b, 1.0)) * (180.0 / math.pi)
-        cluster_targets[person_id] = (
+        cluster_targets[key] = (
             round(target_l, 2),
             round(target_a, 2),
             round(target_b, 2),
@@ -847,7 +849,7 @@ def build_session_tone_targets(
     for photo_id, items in identity_result.assignments.items():
         photo_targets: list[SessionToneTarget] = []
         for item in items:
-            resolved = cluster_targets.get(item.person_id)
+            resolved = cluster_targets.get((item.person_id, lighting.get(photo_id, 0)))
             if resolved is None:
                 continue
             target_l, target_a, target_b, target_ita = resolved

@@ -7,7 +7,7 @@ wedding / studio batch without flattening deliberate creative grades or overridi
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import cv2
@@ -120,21 +120,77 @@ def analyze_frame_exposure_wb(
     )
 
 
+def session_lighting_groups(stats: Sequence[FrameBalanceStats]) -> dict[str, int]:
+    """Separate repeated lighting conditions, independent of selection or file order.
+
+    A gap in exposure alone can be flash jitter. Require a gap on a neutral Lab
+    axis with nearby supporting frames on both sides, plus an exposure change
+    unless the color gap itself is large. A lone outlier stays in the session.
+    """
+    if len(stats) < 4:
+        return {}
+    pending = [list(stats)]
+    groups: dict[str, int] = {}
+    group_id = 0
+    while pending:
+        frames = pending.pop()
+        best_gap = 0.0
+        split = None
+        for axis in ("neutral_b", "neutral_a"):
+            ordered = sorted(frames, key=lambda f: getattr(f, axis))
+            values = [getattr(f, axis) for f in ordered]
+            for i in range(2, len(ordered) - 1):
+                gap = values[i] - values[i - 1]
+                if gap < 8.0 or gap <= best_gap:
+                    continue
+                if max(values[i - 1] - values[i - 2], values[i + 1] - values[i]) > gap / 2:
+                    continue
+                if gap < 12.0:
+                    left_ev = float(np.median([f.effective_ev for f in ordered[:i]]))
+                    right_ev = float(np.median([f.effective_ev for f in ordered[i:]]))
+                    if abs(left_ev - right_ev) < 0.65:
+                        continue
+                best_gap = gap
+                split = ordered[:i], ordered[i:]
+        if split is not None:
+            pending.extend(split)
+        else:
+            groups.update((f.photo_id, group_id) for f in frames)
+            group_id += 1
+    return groups
+
+
 def compute_session_exposure_wb_deltas(
     stats: Sequence[FrameBalanceStats],
     *,
     strength: float = 0.65,
     anchor_index: int | None = None,
+    lighting_groups: Mapping[str, int] | None = None,
 ) -> dict[str, FrameBalanceDelta]:
-    """Compute bounded per-photo exposure, temperature, and tint deltas toward session median/anchor."""
+    """Balance each lighting group independently. An anchor only controls its own group."""
     s = float(np.clip(strength, 0.0, 1.0))
     if len(stats) < 2 or s <= 0.0:
         return {}
 
-    if anchor_index is not None and 0 <= anchor_index < len(stats):
-        target_ev = stats[anchor_index].effective_ev
-        target_a = stats[anchor_index].neutral_a
-        target_b = stats[anchor_index].neutral_b
+    if lighting_groups is None:
+        lighting_groups = session_lighting_groups(stats)
+    grouped: dict[int, list[FrameBalanceStats]] = {}
+    for item in stats:
+        grouped.setdefault(lighting_groups.get(item.photo_id, 0), []).append(item)
+    anchor = stats[anchor_index] if anchor_index is not None and 0 <= anchor_index < len(stats) else None
+    deltas = {}
+    for group in grouped.values():
+        deltas.update(_balance_group(group, s, anchor if anchor in group else None))
+    return deltas
+
+
+def _balance_group(
+    stats: Sequence[FrameBalanceStats], s: float, anchor: FrameBalanceStats | None,
+) -> dict[str, FrameBalanceDelta]:
+    if anchor is not None:
+        target_ev = anchor.effective_ev
+        target_a = anchor.neutral_a
+        target_b = anchor.neutral_b
     else:
         target_ev = float(np.median([item.effective_ev for item in stats]))
         target_a = float(np.median([item.neutral_a for item in stats]))

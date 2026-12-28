@@ -40,6 +40,8 @@ from portrait_craft.retouch.makeup import (
     apply_manual_makeup,
 )
 from portrait_craft.retouch.session_balance import (
+    FrameBalanceDelta,
+    FrameBalanceStats,
     analyze_frame_exposure_wb,
     apply_balance_delta_to_preset,
     compute_session_exposure_wb_deltas,
@@ -145,6 +147,29 @@ def _synthetic_portrait(
     image = np.clip(canvas, 0, 255).astype(np.uint8)
     face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
     return image, face
+
+
+def test_mixed_lighting_preserves_each_look_and_only_corrects_within_it() -> None:
+    warm = [FrameBalanceStats(f"warm{i}", -3.1, 4.0, 10.0, True) for i in range(2)]
+    cool = [FrameBalanceStats(f"cool{i}", -1.9, -1.0, -3.0, True) for i in range(2)]
+    frames = [warm[0], cool[0], warm[1], cool[1]]
+    zero = FrameBalanceDelta(0, 0, 0)
+    assert compute_session_exposure_wb_deltas(frames) == {f.photo_id: zero for f in frames}
+    warm.append(FrameBalanceStats("warm2", -2.9, 5.0, 11.0, True))
+    cool.append(FrameBalanceStats("cool2", -2.1, -2.0, -4.0, True))
+    expected = compute_session_exposure_wb_deltas(warm) | compute_session_exposure_wb_deltas(cool)
+    assert expected["warm2"].delta_exposure < 0 < expected["cool2"].delta_exposure
+    assert compute_session_exposure_wb_deltas(list(reversed(warm + cool))) == expected
+    anchored = compute_session_exposure_wb_deltas(warm + cool, anchor_index=2)
+    assert anchored == compute_session_exposure_wb_deltas(warm, anchor_index=2) | compute_session_exposure_wb_deltas(cool)
+
+
+def test_exposure_jitter_and_one_color_outlier_still_share_one_reference() -> None:
+    frames = [FrameBalanceStats(str(i), ev, 0, 0, True) for i, ev in enumerate((-3, -3, -1, -1))]
+    deltas = compute_session_exposure_wb_deltas(frames)
+    assert deltas["0"].delta_exposure > 0 > deltas["2"].delta_exposure
+    frames.append(FrameBalanceStats("outlier", -4, 2, 15, True))
+    assert compute_session_exposure_wb_deltas(frames)["outlier"].delta_exposure > 0
 
 
 def test_session_exposure_wb_balance_converges_and_zero_is_noop() -> None:

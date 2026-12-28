@@ -51,10 +51,12 @@ from portrait_craft.core.pipeline import (
 )
 from portrait_craft.core.precision import read_working_srgb
 from portrait_craft.core.presets import resolve_preset
+from portrait_craft.core.preview_cache import _PreviewCacheEntry
 from portrait_craft.core.security import PathGuard
 from portrait_craft.core.watermark import deduplicate_stem, render_export_stem
 from portrait_craft.retouch.color_match import PreparedColorMatch
 from portrait_craft.retouch.identity import (
+    SessionPhotoFaces,
     VisionSuiteFaceEmbedder,
     build_session_tone_targets,
     cluster_session_identities,
@@ -62,9 +64,11 @@ from portrait_craft.retouch.identity import (
 )
 from portrait_craft.retouch.session_balance import (
     FrameBalanceDelta,
+    FrameBalanceStats,
     analyze_frame_exposure_wb,
     apply_balance_delta_to_preset,
     compute_session_exposure_wb_deltas,
+    session_lighting_groups,
 )
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "partial_failed", "failed", "cancelled"})
@@ -106,6 +110,9 @@ def _resolve_heavy_high_mp_concurrency() -> int:
         return 1
 
 
+_SessionAdjustments = tuple[dict[str, list[SessionToneTarget]], dict[str, FrameBalanceDelta]]
+
+
 class JobManager:
     """Manages queued/running retouching jobs and live status subscribers."""
 
@@ -131,11 +138,8 @@ class JobManager:
         self._cancelled: set[str] = set()
         self._subscribers: dict[str, set[asyncio.Queue[None]]] = {}
         self._active_outputs: set[str] = set()
-        self._session_tone_cache: dict[
-            tuple[tuple[str, ...], float, float], dict[str, list[SessionToneTarget]]
-        ] = {}
-        self._session_balance_cache: dict[
-            tuple[tuple[tuple[str, int, int], ...], float], dict[str, FrameBalanceDelta]
+        self._session_adjustment_cache: dict[
+            tuple[tuple[tuple[str, int, int], ...], float, float, float], _SessionAdjustments
         ] = {}
         if self._state_db_path is not None:
             self._init_state_db()
@@ -734,18 +738,21 @@ class JobManager:
             self._requests.pop(stale_id, None)
             self._cancelled.discard(stale_id)
 
-    async def _compute_session_tone_targets(
+    async def _compute_session_adjustments(
         self,
         image_paths: list[Path],
         *,
         whitening_strength: float,
-        strength: float,
-        job_id: str | None = None,
-    ) -> dict[str, list[SessionToneTarget]]:
-        if len(image_paths) < 2 or strength <= 0.0:
-            return {}
-        if job_id is not None and job_id in self._cancelled:
-            return {}
+        tone_strength: float,
+        balance_strength: float,
+        job_id: str,
+    ) -> _SessionAdjustments:
+        """Analyze the full session once, including when delivering chunks or retrying a subset."""
+        if (tone_strength <= 0 and balance_strength <= 0) or job_id in self._cancelled:
+            return {}, {}
+        paths = list(dict.fromkeys(image_paths))
+        if len(paths) < 2:
+            return {}, {}
 
         def _path_version(path: Path) -> tuple[str, int, int]:
             try:
@@ -755,88 +762,70 @@ class JobManager:
                 return (str(path), -1, -1)
 
         cache_key = (
-            tuple(sorted(_path_version(path) for path in image_paths)),
-            round(float(whitening_strength), 4),
-            round(float(strength), 4),
+            tuple(_path_version(path) for path in paths),
+            whitening_strength if tone_strength > 0 else 0.0,
+            tone_strength,
+            balance_strength,
         )
-        cached = self._session_tone_cache.get(cache_key)
+        cached = self._session_adjustment_cache.get(cache_key)
         if cached is not None:
             return cached
-        embedder = VisionSuiteFaceEmbedder(self.pipeline.local_compute.vision_suite)
+
+        embedder = VisionSuiteFaceEmbedder(self.pipeline.local_compute.vision_suite) if tone_strength > 0 else None
+        measure_light = balance_strength > 0 or len(paths) >= 4
+
+        def _measure(
+            key: str, entry: _PreviewCacheEntry,
+        ) -> tuple[FrameBalanceStats | None, SessionPhotoFaces | None]:
+            arr = np.asarray(entry.view, dtype=np.uint8)
+            stats = analyze_frame_exposure_wb(key, arr, entry.analyzed_faces) if measure_light else None
+            faces = (
+                extract_photo_identities(key, arr, entry.analyzed_faces, embedder=embedder)
+                if embedder is not None else None
+            )
+            return stats, faces
+
         photo_faces = []
-        for path in image_paths:
-            if job_id is not None and job_id in self._cancelled:
-                return {}
-            try:
-                entry = await self.pipeline._get_or_build_preview_entry(path)
-                arr = np.asarray(entry.view, dtype=np.uint8)
-                photo_faces.append(extract_photo_identities(str(path), arr, entry.analyzed_faces, embedder=embedder))
-            except Exception:
-                continue
-        if job_id is not None and job_id in self._cancelled:
-            return {}
-        if len(photo_faces) < 2:
-            return {}
-        clustered = cluster_session_identities(photo_faces)
-        computed = build_session_tone_targets(
-            clustered,
-            strength=strength,
-            min_occurrences=2,
-            whitening_strength=whitening_strength,
-        )
-        if len(self._session_tone_cache) >= 16:
-            self._session_tone_cache.pop(next(iter(self._session_tone_cache)))
-        self._session_tone_cache[cache_key] = computed
-        return computed
-
-    async def _compute_session_balance_deltas(
-        self,
-        image_paths: list[Path],
-        *,
-        strength: float,
-        job_id: str | None = None,
-    ) -> dict[str, FrameBalanceDelta]:
-        if len(image_paths) < 2 or strength <= 0.0:
-            return {}
-        if job_id is not None and job_id in self._cancelled:
-            return {}
-
-        def _path_version(path: Path) -> tuple[str, int, int]:
-            try:
-                st = path.stat()
-                return (str(path), st.st_mtime_ns, st.st_size)
-            except OSError:
-                return (str(path), -1, -1)
-
-        cache_key = (
-            tuple(sorted(_path_version(path) for path in image_paths)),
-            round(float(strength), 4),
-        )
-        cached = self._session_balance_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
         frame_stats = []
-        for path in image_paths:
-            if job_id is not None and job_id in self._cancelled:
-                return {}
+        complete = True
+        for path in paths:
+            if job_id in self._cancelled:
+                return {}, {}
             try:
                 entry = await self.pipeline._get_or_build_preview_entry(path)
-                arr = np.asarray(entry.view, dtype=np.uint8)
-                frame_stats.append(
-                    analyze_frame_exposure_wb(str(path), arr, entry.analyzed_faces)
-                )
+                stats, faces = await asyncio.to_thread(_measure, str(path), entry)
+                del entry
+                if stats is not None:
+                    frame_stats.append(stats)
+                if faces is not None:
+                    photo_faces.append(faces)
             except Exception:
+                # Let normal per-image processing report the error. Don't cache an incomplete analysis.
+                complete = False
                 continue
-        if job_id is not None and job_id in self._cancelled:
-            return {}
-        if len(frame_stats) < 2:
-            return {}
-        computed = compute_session_exposure_wb_deltas(frame_stats, strength=strength)
-        if len(self._session_balance_cache) >= 16:
-            self._session_balance_cache.pop(next(iter(self._session_balance_cache)))
-        self._session_balance_cache[cache_key] = computed
-        return computed
+        if job_id in self._cancelled:
+            return {}, {}
+
+        lighting = session_lighting_groups(frame_stats)
+        targets: dict[str, list[SessionToneTarget]] = {}
+        if len(photo_faces) >= 2:
+            clustered = await asyncio.to_thread(cluster_session_identities, photo_faces)
+            if job_id in self._cancelled:
+                return {}, {}
+            targets = build_session_tone_targets(
+                clustered,
+                strength=tone_strength,
+                whitening_strength=whitening_strength,
+                lighting_groups=lighting,
+            )
+        deltas = compute_session_exposure_wb_deltas(
+            frame_stats, strength=balance_strength, lighting_groups=lighting,
+        )
+        if complete:
+            if len(self._session_adjustment_cache) >= 16:
+                self._session_adjustment_cache.pop(next(iter(self._session_adjustment_cache)))
+            self._session_adjustment_cache[cache_key] = (targets, deltas)
+        return targets, deltas
 
     async def cancel_job(self, job_id: str) -> BatchJobStatus:
         job = self._jobs.get(job_id)
@@ -925,9 +914,7 @@ class JobManager:
                         whitening_values.append(
                             min(0.25, raw_w) if resolved_item_preset.child_safe else raw_w
                         )
-                    delivery_updates["session_whitening_strength"] = round(
-                        sum(whitening_values) / max(1, len(whitening_values)), 4
-                    )
+                    delivery_updates["session_whitening_strength"] = sum(whitening_values) / len(whitening_values)
             return await self.submit_delivery(
                 original.model_copy(update=delivery_updates),
                 preferred_stems=retry_stems if len(job.results) == len(original.items) else None,
@@ -1057,7 +1044,7 @@ class JobManager:
         await write_manifest(manifest_path, manifest, sources, self.path_guard)
         self._notify(job)
         save_lock = asyncio.Lock()
-        session_targets: dict[str, list[SessionToneTarget]] = {}
+        avg_whiten = 0.0
         target_sources = session_sources if session_sources and len(session_sources) >= 2 else sources
         if session_tone_consistency and len(target_sources) >= 2:
             avg_whiten = (
@@ -1071,19 +1058,13 @@ class JobManager:
                 )
                 / max(1, len(items))
             )
-            session_targets = await self._compute_session_tone_targets(
-                target_sources,
-                whitening_strength=avg_whiten,
-                strength=session_tone_strength,
-                job_id=job_id,
-            )
-        session_balance_deltas: dict[str, FrameBalanceDelta] = {}
-        if session_exposure_wb_sync and len(target_sources) >= 2 and job_id not in self._cancelled:
-            session_balance_deltas = await self._compute_session_balance_deltas(
-                target_sources,
-                strength=session_exposure_wb_strength,
-                job_id=job_id,
-            )
+        session_targets, session_balance_deltas = await self._compute_session_adjustments(
+            target_sources,
+            whitening_strength=avg_whiten,
+            tone_strength=session_tone_strength if session_tone_consistency else 0.0,
+            balance_strength=session_exposure_wb_strength if session_exposure_wb_sync else 0.0,
+            job_id=job_id,
+        )
 
         if len(items) >= 2:
             union_slots = sorted(
@@ -1348,26 +1329,14 @@ class JobManager:
         target_sources = (
             session_sources if session_sources and len(session_sources) >= 2 else image_paths
         )
-        session_targets: dict[str, list[SessionToneTarget]] = {}
-        if session_tone_consistency and len(target_sources) >= 2:
-            eff_whiten = (
-                min(0.25, preset.strengths.skin_whitening)
-                if preset.child_safe
-                else preset.strengths.skin_whitening
-            )
-            session_targets = await self._compute_session_tone_targets(
-                target_sources,
-                whitening_strength=eff_whiten,
-                strength=session_tone_strength,
-                job_id=job_id,
-            )
-        session_balance_deltas: dict[str, FrameBalanceDelta] = {}
-        if session_exposure_wb_sync and len(target_sources) >= 2 and job_id not in self._cancelled:
-            session_balance_deltas = await self._compute_session_balance_deltas(
-                target_sources,
-                strength=session_exposure_wb_strength,
-                job_id=job_id,
-            )
+        avg_whiten = min(0.25, preset.strengths.skin_whitening) if preset.child_safe else preset.strengths.skin_whitening
+        session_targets, session_balance_deltas = await self._compute_session_adjustments(
+            target_sources,
+            whitening_strength=avg_whiten,
+            tone_strength=session_tone_strength if session_tone_consistency else 0.0,
+            balance_strength=session_exposure_wb_strength if session_exposure_wb_sync else 0.0,
+            job_id=job_id,
+        )
 
         await self._maybe_prewarm_serial_batch(
             job_id,

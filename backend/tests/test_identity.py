@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
+from weakref import WeakValueDictionary
 
 import cv2
 import numpy as np
+import pytest
 from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_EYEBROW,
@@ -142,6 +145,28 @@ def _draw_person(
     lip_pts = np.rint(lm[sorted({i for e in FACEMESH_LIPS for i in e})]).astype(np.int32)
     cv2.fillConvexPoly(canvas, cv2.convexHull(lip_pts), lip_color)
     return LandmarkSkinMaskBuilder().build(canvas.shape, lm)
+
+
+async def test_identity_request_releases_decoded_previews_during_analysis(tmp_path, monkeypatch) -> None:
+    pipeline = create_container(read_roots=[tmp_path], write_roots=[tmp_path]).pipeline
+    live = WeakValueDictionary()
+    peak = 0
+    paths = [tmp_path / f"photo-{i}.png" for i in range(64)]
+    for path in paths:
+        path.touch()
+
+    async def preview(path):
+        nonlocal peak
+        view = Image.new("RGB", (64, 48))
+        live[path] = view
+        peak = max(peak, len(live))
+        return SimpleNamespace(view=view, analyzed_faces=[], face_summary=SimpleNamespace(subject_regions=[]))
+
+    monkeypatch.setattr(pipeline, "_get_or_build_preview_entry", preview)
+    result = await pipeline.inspect_session_identities([str(p) for p in paths])
+    assert [p["input_path"] for p in result["photos"]] == [str(p) for p in paths]
+    # Worker threads may transiently hold a few completed calls while the event loop resumes.
+    assert peak < 8
 
 
 def test_cross_photo_identity_clustering_and_swapped_position_face_edit_remapping() -> None:
@@ -339,6 +364,63 @@ async def test_delivery_job_shares_session_tone_targets_across_chunk_boundary(tm
     after_l_updated = compute_ita_metrics(rgb_to_lab(out_b_updated), face_dark.skin_mask).l_med
     # Previously path_a pulled dark B brighter (after_l > before_l); now darker path_a pulls B darker.
     assert after_l_updated < after_l - 2.0
+
+
+@pytest.mark.parametrize("sync_wb", [False, True])
+async def test_mixed_session_export_and_single_item_delivery_match_separate_lighting_groups(tmp_path, sync_wb) -> None:
+    src = tmp_path / "mixed"
+    src.mkdir()
+    paths = []
+    for index, (background, scale) in enumerate([
+        ((160, 142, 120), 0.77), ((179, 191, 209), 1.06),
+        ((166, 148, 126), 0.83), ((173, 185, 203), 1.00),
+    ]):
+        image = np.full((260, 260, 3), background, dtype=np.uint8)
+        face = _draw_person(image, 130, 130, variant="narrow_a", exposure_scale=scale)
+        path = src / f"{index}.png"
+        Image.fromarray(image).save(path)
+        paths.append(str(path))
+
+    class _FixedLandmarks(FaceAnalyzer):
+        name = "same-subject"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return [face]
+
+    container = create_container(read_roots=[src], write_roots=[tmp_path])
+    container.local_compute.engine.face_analyzer = _FixedLandmarks()
+    manager = container.job_manager
+    recipe = dict(preset="natural_portrait", export_format="png", export_bit_depth=16,
+                  create_psd=False, create_proof=False)
+    session = dict(session_tone_consistency=True, session_exposure_wb_sync=sync_wb)
+
+    async def pixels(job):
+        done = await manager.wait_for_job(job.job_id, timeout=60.0)
+        assert done.status == "completed"
+        result = {}
+        for item in done.results:
+            arr = cv2.imdecode(np.fromfile(item.output_export_path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+            assert arr.dtype == np.uint16
+            result[item.source_path] = arr
+        return result
+
+    async def batch(name, subset):
+        return await pixels(await manager.submit_batch(BatchRequest(
+            input_paths=subset, output_dir=str(tmp_path / name), **recipe, **session,
+        )))
+
+    mixed = await batch("all", paths)
+    separate = await batch("warm", paths[::2]) | await batch("cool", paths[1::2])
+    assert set(mixed) == set(separate) == set(paths)
+    for path in paths:
+        np.testing.assert_array_equal(mixed[path], separate[path])
+
+    # Reverse the full session to force an independent analysis for a one-photo delivery chunk.
+    chunk = await pixels(await manager.submit_delivery(DeliveryRequest(
+        items=[DeliveryItem(input_path=paths[2], recipe=ExportRecipe(**recipe))],
+        output_dir=str(tmp_path / "chunk"), session_source_paths=paths[::-1], **session,
+    )))
+    np.testing.assert_array_equal(chunk[paths[2]], separate[paths[2]])
 
 
 async def test_process_image_remaps_session_tone_targets_when_export_finds_extra_left_face(

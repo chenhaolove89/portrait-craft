@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -14,8 +15,8 @@ from portrait_craft.core.inspect import SUPPORTED_IMAGE_EXTENSIONS
 from portrait_craft.core.models import LayerPlan, PresetConfig, PreviewFaceRegion
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.preview_cache import (
-    _PreviewCacheEntry,
     build_session_identities_response,
+    extract_session_photo,
 )
 from portrait_craft.core.proofs import _local_layers, _local_preview_mask, _semantic_layers
 from portrait_craft.retouch.freq_sep import (
@@ -217,7 +218,7 @@ async def inspect_session_identities_for_paths(
     similarity_threshold: float = 0.72,
 ) -> dict[str, Any]:
     """Cluster faces across a list of local portrait paths without mutating originals."""
-    resolved_entries: list[tuple[str, str, _PreviewCacheEntry]] = []
+    resolved_paths = []
     for raw in paths:
         resolved = pipeline.path_guard.validate_readable_path(
             raw,
@@ -226,13 +227,16 @@ async def inspect_session_identities_for_paths(
         )
         if resolved.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported image format: {resolved.suffix}")
-        entry = await pipeline._get_or_build_preview_entry(resolved)
-        resolved_entries.append((raw, str(resolved), entry))
+        resolved_paths.append((raw, resolved))
+
     from portrait_craft.retouch.identity import VisionSuiteFaceEmbedder
 
     embedder = VisionSuiteFaceEmbedder(pipeline.local_compute.vision_suite)
-    return build_session_identities_response(
-        resolved_entries,
-        similarity_threshold=similarity_threshold,
-        embedder=embedder,
+    photos = []
+    for raw, resolved in resolved_paths:
+        entry = await pipeline._get_or_build_preview_entry(resolved)
+        photos.append(await asyncio.to_thread(extract_session_photo, raw, str(resolved), entry, embedder))
+        del entry
+    return await asyncio.to_thread(
+        build_session_identities_response, photos, similarity_threshold=similarity_threshold,
     )
