@@ -8,7 +8,18 @@ from typing import BinaryIO
 import numpy as np
 
 
+def optimize_matte(source: Path, target: Path) -> None:
+    sizes = {"birefnet_portrait_fp16.onnx": 1024, "birefnet_hr_matting.onnx": 2048}
+    _prepare_graph(source, target, matte_edge=sizes[source.name])
+
+
 def promote_fp16(source: Path, target: Path, *, depth_edge: int | None = None) -> None:
+    _prepare_graph(source, target, depth_edge=depth_edge)
+
+
+def _prepare_graph(
+    source: Path, target: Path, *, depth_edge: int | None = None, matte_edge: int | None = None,
+) -> None:
     """Write a separate working graph. Caller owns its lifetime, never modify installed weights."""
     import onnx
     from onnx import AttributeProto, TensorProto, helper, numpy_helper
@@ -21,14 +32,21 @@ def promote_fp16(source: Path, target: Path, *, depth_edge: int | None = None) -
         raise ValueError("Expected an inference graph with embedded dense tensors")
     if depth_edge is not None:
         _specialize_depth(graph, depth_edge)
+    if matte_edge is not None:
+        from portrait_craft.ai_runtime.apple_matte import compact_matte
+
+        compact_matte(graph, matte_edge)
     converted = 0
 
     def promote(tensor: TensorProto, stream: BinaryIO | None = None) -> None:
         nonlocal converted
         if tensor.external_data or tensor.data_location == TensorProto.EXTERNAL:
             raise ValueError("External weights are unsupported")
-        if tensor.data_type == TensorProto.FLOAT16:
-            values = numpy_helper.to_array(tensor).astype(np.float32)
+        if tensor.data_type == TensorProto.FLOAT16 or (
+            matte_edge == 2048 and stream is not None and tensor.data_type == TensorProto.FLOAT
+            and len(tensor.raw_data) >= 65536
+        ):
+            values = numpy_helper.to_array(tensor).astype(np.float32, copy=False)
             if stream is not None and values.nbytes >= 65536 and tensor.HasField("raw_data"):
                 # Stream each converted weight into a private sidecar. Serializing a full
                 # FP32 copy in protobuf can cost several GB of temporary unified memory.
@@ -60,7 +78,7 @@ def promote_fp16(source: Path, target: Path, *, depth_edge: int | None = None) -
                     promote(tensor)
             if (attr.name == "dtype" or (attr.name == "to" and node.op_type == "Cast")) and attr.i == TensorProto.FLOAT16:
                 attr.i = TensorProto.FLOAT
-    if not converted:
+    if not converted and matte_edge != 2048:
         raise ValueError("No FP16 tensors found")
     for vi in graph.value_info:
         if vi.type.tensor_type.elem_type == TensorProto.FLOAT16:

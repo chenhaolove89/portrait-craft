@@ -38,69 +38,47 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-      - name: Measure metal-check
+      - name: Measure face-pipeline
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --model rtmpose-m-wholebody --capture --runs 3
-      - name: Save metal-check measurements
+        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --tier pro --slot face_parsing --slot face_restore --cycles 2 --require-mlx
+      - name: Save face-pipeline measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-metal-check-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/all.json
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Measure memory
-        if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --tier pro --cycles 2 --slot demographics --slot face_embed --slot scene_parsing --slot interactive_seg --slot culling_iq --slot body_pose --slot inpaint --require-mlx
-      - name: Save memory measurements
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-memory-${{ github.run_attempt }}
+          name: apple-face-pipeline-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/pipeline-pro.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure fixed-pro
+      - name: Measure portrait-features
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --model segformer-b5-face-parsing-fp16 --model codeformer-fp16 --model metric3d-v2-vits-normal-fp16 --ep mlx_fp32_fixed --runs 2
-      - name: Save fixed-pro measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --portrait --ep mlx_fp32_fixed --model metric3d-v2-vits-normal-fp16 --model metric3d-v2-vitl-normal-fp16 --model siglip2-so400m-vision-fp16 --runs 2
+      - name: Save portrait-features measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-fixed-pro-${{ github.run_attempt }}
+          name: apple-portrait-features-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/all.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure fixed-ultra
+      - name: Measure compact-portrait
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --model codeformer-fp32 --ep mlx_fixed --runs 2
-      - name: Save fixed-ultra measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --portrait --ep mlx_matte --model birefnet-portrait-fp16 --runs 1
+      - name: Save compact-portrait measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-fixed-ultra-${{ github.run_attempt }}
+          name: apple-compact-portrait-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/all.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure large
+      - name: Measure compact-hr
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --model siglip2-so400m-vision-fp16 --model metric3d-v2-vitl-normal-fp16 --ep mlx_fp32_fixed --runs 1
-      - name: Save large measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 715 --portrait --ep mlx_matte --model birefnet-hr-matting --compact-reference --runs 1
+      - name: Save compact-hr measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-large-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/all.json
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Measure streamed-matte
-        if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --model birefnet-portrait-fp16 --ep mlx_fp32 --runs 1
-      - name: Save streamed-matte measurements
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-streamed-matte-${{ github.run_attempt }}
+          name: apple-compact-hr-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/all.json
           if-no-files-found: warn
           retention-days: 14

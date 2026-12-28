@@ -60,7 +60,7 @@ def specs(group: str) -> list[ModelSpec]:
 
 
 def make_feeds(
-    spec: ModelSpec, inputs: list[Any], edge: int | None = None
+    spec: ModelSpec, inputs: list[Any], edge: int | None = None, *, portrait: bool = False
 ) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(738)
     size = (edge or 256) if spec.slot == "restore" else spec.input_size
@@ -88,6 +88,16 @@ def make_feeds(
             for d, default in zip(item.shape, (1, 3, height, width), strict=True)
         )
         value = rng.random(shape, dtype=np.float32)
+        if portrait and shape[1] == 3:
+            import cv2
+
+            sample = LAB.parents[2] / "apps/mobile/public/assets/sample-portrait.jpg"
+            source = cv2.imread(str(sample))
+            if source is None:
+                raise ValueError("Missing project sample")
+            method = cv2.INTER_AREA if source.shape[0] > shape[2] or source.shape[1] > shape[3] else cv2.INTER_CUBIC
+            rgb = cv2.resize(source, (shape[3], shape[2]), interpolation=method)[:, :, ::-1]
+            value = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None], np.float32) / 255.0
         if shape[1] == 1:
             value[:] = 0
             value[:, :, 160:270, 180:260] = 1
@@ -112,7 +122,8 @@ def make_feeds(
 
 
 def measure(
-    path: Path, spec: ModelSpec, mode: str, work: Path, runs: int, edge: int | None
+    path: Path, spec: ModelSpec, mode: str, work: Path, runs: int, edge: int | None,
+    *, portrait: bool = False, compact_reference: bool = False,
 ) -> dict:
     import onnxruntime as ort
 
@@ -123,6 +134,14 @@ def measure(
     options.enable_profiling = True
     options.profile_file_prefix = str(work / mode)
     providers: list[Any] = [CPU]
+    if mode == "mlx_matte" or (mode == "cpu" and compact_reference):
+        from portrait_craft.ai_runtime.apple_precision import optimize_matte
+
+        start = time.perf_counter()
+        compact = work / f"{mode}_compact.onnx"
+        optimize_matte(path, compact)
+        promote_ms = (time.perf_counter() - start) * 1000
+        path = compact
     if mode.startswith("mlx"):
         if mode.startswith("mlx_fp32"):
             from portrait_craft.ai_runtime.apple_precision import promote_fp16
@@ -162,7 +181,8 @@ def measure(
     load_ms = 1000 * (time.perf_counter() - start)
     session.disable_fallback()
     inputs = session.get_inputs()
-    feeds = make_feeds(spec, inputs, edge)
+    feeds = make_feeds(spec, inputs, edge, portrait=portrait)
+    output_names = [out.name for out in session.get_outputs()]
     dims = {
         d: actual
         for item in inputs
@@ -206,7 +226,7 @@ def measure(
         report["peak_rss_mb"] = round(
             resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
         )
-    if mode.startswith("mlx_fp32"):
+    if mode.startswith("mlx_fp32") or mode == "mlx_matte" or compact_reference:
         report["promote_ms"] = promote_ms
     del session
     trace = json.loads(profile.read_text())
@@ -232,6 +252,23 @@ def measure(
         report["within_review_tolerance"] = None
         return report
     report.update(_errors(result, reference))
+    if spec.slot == "culling_iq":
+        index = next(
+            (i for i, n in enumerate(output_names) if "embed" in n.lower() or "pooler" in n.lower()),
+            next((i for i, t in enumerate(result) if t.ndim == 2), 0),
+        )
+
+        def embedding(x: np.ndarray) -> np.ndarray:
+            vec = x[0].astype(np.float32)
+            if x.ndim == 3:
+                vec = vec.mean(axis=0)
+            norm = np.linalg.norm(vec)
+            if norm < 1e-6:
+                raise ValueError("Empty visual embedding")
+            return vec / norm
+
+        a, b = embedding(result[index]), embedding(reference[index])
+        report["embedding"] = {**_errors([a], [b]), "cosine": float(a @ b)}
     if spec.slot == "matte":
 
         def alpha(value):
@@ -294,6 +331,8 @@ def worker(path: Path, spec: ModelSpec, work: Path, mode: str, args: Any) -> dic
                     "--runs",
                     str(args.runs),
                     *(["--edge", str(args.edge)] if args.edge else []),
+                    *(["--portrait"] if args.portrait else []),
+                    *(["--compact-reference"] if args.compact_reference else []),
                 ],
                 timeout=args.timeout,
                 env=env,
@@ -335,7 +374,7 @@ def main() -> int:
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument(
         "--ep",
-        choices=["mlx", "mlx_fp32", "mlx_fp32_fixed", "mlx_fixed", "CPUAndGPU_fixed"],
+        choices=["mlx", "mlx_fp32", "mlx_fp32_fixed", "mlx_fixed", "mlx_matte", "CPUAndGPU_fixed"],
         default="mlx",
     )
     parser.add_argument(
@@ -348,6 +387,8 @@ def main() -> int:
     )
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--portrait", action="store_true", help="Use the repository sample portrait")
+    parser.add_argument("--compact-reference", action="store_true", help="Compare to compacted HR graph on CPU")
     parser.add_argument("--graph", type=Path)
     parser.add_argument("--mode")
     parser.add_argument("--work", type=Path)
@@ -361,10 +402,13 @@ def main() -> int:
         parser.error("Select existing model IDs and 1-100 runs")
     if args.graph:
         row = measure(
-            args.graph, selection[0], args.mode, args.work, args.runs, args.edge
+            args.graph, selection[0], args.mode, args.work, args.runs, args.edge,
+            portrait=args.portrait, compact_reference=args.compact_reference,
         )
         (args.work / f"{args.mode}.json").write_text(json.dumps(row, allow_nan=False))
         return 0
+    if args.compact_reference and (args.ep != "mlx_matte" or any(m.id != "birefnet-hr-matting" for m in selection)):
+        parser.error("Only use compact CPU reference for the HR matting comparison")
     if not args.cpu_only and (
         not is_apple_silicon()
         or (
@@ -385,6 +429,8 @@ def main() -> int:
     report = {
         "platform": platform.platform(),
         "ort": ort.__version__,
+        "fixture": "project-sample" if args.portrait else "seed-738",
+        "compact_cpu_reference": args.compact_reference,
         "models": {},
         "device": device_info(),
         "errors": [],
