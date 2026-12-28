@@ -47,6 +47,7 @@ import {
   computeVisibleCropRect,
   isCropContainedInRoi,
   resolveEffectiveScale,
+  scheduleRoiRequest,
 } from "../services/viewport";
 import type { ViewportSize, ZoomMode } from "../services/viewport";
 import type {
@@ -98,7 +99,7 @@ interface CenterViewportProps {
   holdingBefore: boolean;
   onHoldingBefore: (holding: boolean) => void;
   panKeyActive: boolean;
-  onRequestRoi: (cropRect: PreviewCropRect) => void;
+  onRequestRoi?: (cropRect: PreviewCropRect) => void | (() => void);
   onRequestSemanticMask?: () => void;
   onDropFiles: (paths: string[], rawFiles?: File[]) => void;
   isDraggingOver?: boolean;
@@ -278,9 +279,6 @@ export function CenterViewport({
     captureTarget: HTMLElement | null;
     fromComparePane: boolean;
   } | null>(null);
-  const lastRoiRequestKey = useRef("");
-  const onRequestRoiRef = useRef(onRequestRoi);
-  onRequestRoiRef.current = onRequestRoi;
 
   const basePreview = fitPreview ?? editPreview;
   const framedSize: [number, number] = useMemo(() => {
@@ -293,7 +291,6 @@ export function CenterViewport({
   useEffect(() => {
     setWipePercent(50);
     setPan({ x: 0, y: 0 });
-    lastRoiRequestKey.current = "";
     hoverNormRef.current = null;
     setPixelReadout(null);
   }, [sourcePath]);
@@ -394,40 +391,33 @@ export function CenterViewport({
   const [roiRetryTick, setRoiRetryTick] = useState(0);
 
   const handleRetryPreview = () => {
-    lastRoiRequestKey.current = "";
     setRoiRetryTick((tick) => tick + 1);
     onPreview();
   };
 
   const handleRetryBackend = () => {
-    lastRoiRequestKey.current = "";
     setRoiRetryTick((tick) => tick + 1);
     onRetryBackend?.();
   };
 
+  // Keep the same request through unrelated renders and small pan movements.
+  // The editor stays mounted behind the library, where onRequestRoi is absent.
+  const requestRoiRef = useRef({ onRequestRoi, visibleCropRect });
+  requestRoiRef.current = { onRequestRoi, visibleCropRect };
+  const needsRoi = Boolean(
+    onRequestRoi && sourcePath && highResActive && basePreview && previewCurrent &&
+    !hasStagedPreview && !cropActive && !previewError && !roiReady,
+  );
+  const cropKey = needsRoi ? [
+    visibleCropRect.x, visibleCropRect.y, visibleCropRect.width, visibleCropRect.height,
+  ].map((v) => Math.round(v * 200)).join(",") : null;
   useEffect(() => {
-    lastRoiRequestKey.current = "";
-  }, [basePreview?.after, cropActive, hasStagedPreview, highResActive, previewCurrent, previewError]);
-
-  useEffect(() => {
-    if (!sourcePath || !highResActive || !basePreview || !previewCurrent || hasStagedPreview || cropActive || previewError) return;
-    if (roiReady) return;
-    const reqKey = JSON.stringify([
-      sourcePath,
-      basePreview.after.slice(-48),
-      Math.round(visibleCropRect.x * 200),
-      Math.round(visibleCropRect.y * 200),
-      Math.round(visibleCropRect.width * 200),
-      Math.round(visibleCropRect.height * 200),
-      zoomMode,
-    ]);
-    if (reqKey === lastRoiRequestKey.current) return;
-    const timer = window.setTimeout(() => {
-      lastRoiRequestKey.current = reqKey;
-      onRequestRoiRef.current(visibleCropRect);
-    }, 110);
-    return () => window.clearTimeout(timer);
-  }, [basePreview, cropActive, hasStagedPreview, highResActive, previewCurrent, previewError, roiReady, roiRetryTick, sourcePath, visibleCropRect, zoomMode]);
+    if (!cropKey) return;
+    return scheduleRoiRequest(() => {
+      const latest = requestRoiRef.current;
+      return latest.onRequestRoi?.(latest.visibleCropRect);
+    });
+  }, [basePreview?.after, cropKey, roiRetryTick, sourcePath, zoomMode]);
 
   const effectiveView = holdingBefore && basePreview ? "before" : view;
   const showingBefore = !basePreview || effectiveView === "before";
