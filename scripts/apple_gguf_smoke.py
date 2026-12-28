@@ -61,8 +61,18 @@ def download_models() -> None:
 class ObservedRunner(SdCppRunner):
     def build_command(self, *args, **kwargs):
         cmd, plan = super().build_command(*args, **kwargs)
-        cmd[cmd.index("--backend") + 1] = "diffusion=metal,vae=cpu"
-        cmd[cmd.index("--params-backend") + 1] = "diffusion=disk,vae=cpu"
+        # DGL loaders in this pinned revision do not honor CLI component mappings.
+        # Only edit a lab copy of the already verified upstream graph.
+        source = Path(cmd[cmd.index("--script") + 1]).read_text(encoding="utf-8")
+        for op, backend, params in (("vae", "cpu", "cpu"), ("dit", "metal", "disk")):
+            original = f"load_{op}({op}_path)"
+            assert source.count(original) == 1
+            source = source.replace(
+                original, f'load_{op}({op}_path, backend = "{backend}", params_backend = "{params}")',
+            )
+        program = LAB / "seedvr-metal-lab.dgl"
+        program.write_text(source, encoding="utf-8")
+        cmd[cmd.index("--script") + 1] = str(program)
         return [*cmd, "--verbose"], plan
 
     def _execute_command(self, command, **kwargs):
@@ -71,6 +81,10 @@ class ObservedRunner(SdCppRunner):
             return result
         code, output = result
         lines = output.decode(errors="replace").splitlines()
+        self.workspaces = [
+            line[:220] for line in lines if re.search(r"compute buffer.*(?:MTL[0-9]+|CPU)", line, re.IGNORECASE)
+        ]
+        print("\n".join(self.workspaces[:12]), flush=True)
         self.evidence = [
             line[:220] for line in lines
             if re.search(r"metal|backend|compute buffer|params buffer|[Vv][Aa][Ee] (en|de)code|sampl.* s|MTL0",
@@ -112,15 +126,15 @@ def main() -> None:
     assert result.image.shape == image.shape and result.image.dtype == np.uint8
     difference = float(np.abs(result.image.astype(np.float32) - image).mean())
     assert 0.01 < difference < 80 and result.image.std() > 10
-    if not any("metal" in s.lower() for s in runner.evidence):
-        raise ValueError("No Metal evidence in execution log")
+    if not all(any(device in line for line in runner.workspaces) for device in ("MTL0", "CPU")):
+        raise ValueError("Missing Metal or CPU workspace evidence in the inference log")
     report = {
         "chip": snapshot.gpu.name, "ram_mb": snapshot.ram_total_mb,
         "backend": plan.backend, "vae": "cpu", "runtime": "sd-cli", "recipe": spec.id,
         "input": [256, 256], "raw_output": [512, 512], "restored": list(result.image.shape),
         "mean_change_8bit": difference, "elapsed_s": round(time.monotonic() - start, 2),
         "peak_child_rss_mb": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20),
-        "metal_log_lines": sum("metal" in s.lower() for s in runner.evidence),
+        "workspace_evidence": runner.workspaces[:16],
     }
     print(json.dumps(report, indent=2))
     (LAB / "seedvr-smoke.json").write_text(json.dumps(report, indent=2) + "\n")
