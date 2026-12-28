@@ -22,7 +22,7 @@ const STORE_PHOTOS = "project_photos";
 const STORE_PHOTO_BLOBS = "photo_blobs";
 const ACTIVE_PROJECT_KEY = "portrait_craft_mobile_active_project_v1";
 
-type PhotoEdits = Pick<
+export type PhotoEdits = Pick<
   MobileProjectPhotoRecord,
   | "recipe"
   | "strengths"
@@ -33,6 +33,8 @@ type PhotoEdits = Pick<
   | "backendPreset"
   | "v2Selection"
 >;
+
+export type PhotoUpload = Required<Pick<MobileProjectPhotoRecord, "remotePath" | "remoteSha256" | "uploadedFullRaw">>;
 
 interface PersistedPhotoBlobRecord {
   id: string;
@@ -368,7 +370,21 @@ export class MobileProjectStore {
     });
   }
 
-  public async savePhotoEdits(projectId: string, photoId: string, edits: PhotoEdits): Promise<MobileProject | null> {
+  public savePhotoEdits(
+    projectId: string, photoId: string, edits: PhotoEdits, editedAt = new Date().toISOString(),
+  ): Promise<MobileProject | null> {
+    return this.patchPhoto(projectId, photoId, { ...edits, editedAt });
+  }
+
+  // A slow upload must not overwrite a newer grade or move a photo to the end of the filmstrip.
+  public savePhotoUpload(projectId: string, photoId: string, upload: PhotoUpload): Promise<MobileProject | null> {
+    const { remotePath, remoteSha256, uploadedFullRaw } = upload;
+    return this.patchPhoto(projectId, photoId, { remotePath, remoteSha256, uploadedFullRaw });
+  }
+
+  private async patchPhoto(
+    projectId: string, photoId: string, edits: (PhotoEdits & { editedAt: string }) | PhotoUpload,
+  ): Promise<MobileProject | null> {
     const updatedAt = new Date().toISOString();
     if (!this.useIndexedDb) {
       const photo = this.memoryPhotos.get(photoId);
@@ -403,11 +419,14 @@ export class MobileProjectStore {
     extras?: {
       reshape?: MobileReshapeStrengths;
       sceneAi?: MobileSceneAiSettings;
+      editedAt?: string;
     },
   ): Promise<MobileProjectPhotoRecord[]> {
     const existing = await this.loadProjectPhotos(projectId);
+    const editedAt = extras?.editedAt ?? new Date().toISOString();
     const updatedList = existing.map((rec) => ({
       ...rec,
+      editedAt,
       recipe: cloneValue(recipe),
       strengths: cloneValue(strengths),
       ...(extras?.reshape ? { reshape: cloneValue(extras.reshape) } : {}),
