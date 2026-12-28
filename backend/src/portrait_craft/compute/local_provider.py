@@ -202,13 +202,20 @@ def build_grade_skin_matte(
     valid_masks = [face.skin_mask for face in faces if face.skin_mask.shape == (h_g, w_g)]
     if not valid_masks:
         return None
-    merged_u8 = np.maximum.reduce(valid_masks)
+    # Do not stack a full-resolution mask per person just to take the maximum.
+    merged_u8 = valid_masks[0]
+    if len(valid_masks) > 1:
+        merged_u8 = merged_u8.copy()
+        for mask in valid_masks[1:]:
+            np.maximum(merged_u8, mask, out=merged_u8)
     if not np.any(merged_u8):
         return None
-    skin_f = cv2.GaussianBlur(merged_u8.astype(np.float32) * (1.0 / 255.0), (0, 0), 2.5)
+    skin_f = merged_u8.astype(np.float32)
+    skin_f *= np.float32(1.0 / 255.0)
+    cv2.GaussianBlur(skin_f, (0, 0), 2.5, dst=skin_f)
     if float(skin_f.max()) <= 1e-3:
         return None
-    return np.clip(skin_f, 0.0, 1.0).astype(np.float32)
+    return np.clip(skin_f, 0.0, 1.0, out=skin_f)
 
 
 class LocalComputeProvider(ComputeProvider):
@@ -969,70 +976,73 @@ class LocalComputeProvider(ComputeProvider):
         # build_grade_skin_matte decides whether the full frame has usable skin.
         # A crop of that matte can contain only clothing or a faint feathered edge.
         # Rechecking its maximum here would apply a subject-wide grade on zoom.
-        use_skin_scope = skin_matte is not None and skin_matte.shape == image.rgb.shape[:2]
         src = image.rgb
         arr = src.copy()
+        if skin_matte is not None and skin_matte.shape != src.shape[:2]:
+            skin_matte = None
+        if subject_matte is not None and subject_matte.shape != src.shape[:2]:
+            subject_matte = None
 
         def _blend_masked(target: NDArray[np.float32], base_arr: NDArray[np.float32], mask: NDArray[np.float32]) -> None:
-            for y0 in range(0, target.shape[0], 192):
-                alpha = np.clip(mask[y0 : y0 + 192], np.float32(0.0), np.float32(1.0))[..., None]
-                target[y0 : y0 + 192] = base_arr[y0 : y0 + 192] * (np.float32(1.0) - alpha) + target[y0 : y0 + 192] * alpha
+            alpha = np.clip(mask, np.float32(0.0), np.float32(1.0))[..., None]
+            target[:] = base_arr * (np.float32(1.0) - alpha) + target * alpha
+
+        # Keep temporary arrays bounded on camera originals. Shadows use the
+        # subject, while the later warmth/highlight pass uses just visible skin.
+        rows = 192
+        height, width = src.shape[:2]
 
         if strengths.shadow_lift > 0:
-            luma = (
-                np.float32(0.2126) * arr[:, :, 0]
-                + np.float32(0.7152) * arr[:, :, 1]
-                + np.float32(0.0722) * arr[:, :, 2]
-            )
-            # Anchor pure blacks (hair, pupils, black rims) at 0 while softly wrapping shaded skin.
-            shadow_bell = smoothstep(luma, 0.025, 0.16)
-            shadow_bell *= np.float32(1.0) - smoothstep(luma, 0.34, 0.70)
-            shadow_bell *= np.float32(strengths.shadow_lift * 0.14)
-            arr += shadow_bell[..., None]
-            if use_skin_scope:
-                shadow_mask = (
-                    subject_matte
-                    if (subject_matte is not None and subject_matte.shape == arr.shape[:2])
-                    else skin_matte
+            shadow_mask = subject_matte if subject_matte is not None else skin_matte
+            for y in range(0, height, rows):
+                strip = arr[y:y + rows]
+                luma = (
+                    np.float32(0.2126) * strip[:, :, 0]
+                    + np.float32(0.7152) * strip[:, :, 1]
+                    + np.float32(0.0722) * strip[:, :, 2]
                 )
-                assert shadow_mask is not None
-                _blend_masked(arr, src, shadow_mask)
+                # Anchor pure blacks (hair, pupils, black rims).
+                shadow_bell = smoothstep(luma, 0.025, 0.16)
+                shadow_bell *= np.float32(1.0) - smoothstep(luma, 0.34, 0.70)
+                shadow_bell *= np.float32(strengths.shadow_lift * 0.14)
+                strip += shadow_bell[..., None]
+                if skin_matte is not None and shadow_mask is not None:
+                    _blend_masked(strip, src[y:y + rows], shadow_mask[y:y + rows])
 
-        if use_skin_scope:
-            assert skin_matte is not None
-            skin_base = arr.copy()
-            skin_work = arr
-        else:
-            skin_base = src
-            skin_work = arr
-
+        hl_lut = None
         if strengths.highlight_recovery > 0:
             # 512-point (2 KB L1-resident) exact 1D LUT avoids allocating full-frame smoothstep temporaries.
             lut_x = np.linspace(0.0, 1.0, 512, dtype=np.float32)
             over = np.maximum(np.float32(0.0), lut_x - np.float32(0.68))
             roll = smoothstep(lut_x, 0.68, 0.96)
             hl_lut = (lut_x - over * roll * np.float32(strengths.highlight_recovery * 0.38)).astype(np.float32)
-            for y0 in range(0, skin_work.shape[0], 192):
-                strip = skin_work[y0 : y0 + 192]
-                pos = np.clip(strip * np.float32(511.0), np.float32(0.0), np.float32(511.0))
-                fl = np.minimum(np.floor(pos), np.float32(510.0))
-                frac = pos - fl
-                idx = fl.astype(np.int32)
-                base = hl_lut[idx]
-                skin_work[y0 : y0 + 192] = base + (hl_lut[idx + 1] - base) * frac
-        if strengths.warmth_shift != 0:
-            warmth = strengths.warmth_shift
-            skin_work[:, :, 0] += np.float32(warmth * 0.06)
-            skin_work[:, :, 1] += np.float32(warmth * 0.015)
-            skin_work[:, :, 2] -= np.float32(warmth * 0.05)
-
-        if use_skin_scope and (strengths.highlight_recovery > 0 or strengths.warmth_shift != 0):
-            assert skin_matte is not None
-            _blend_masked(skin_work, skin_base, skin_matte)
-        elif not use_skin_scope and subject_matte is not None and subject_matte.shape == arr.shape[:2]:
-            # Confine portrait-domain lighting & warmth strictly inside the AI foreground subject matte
-            # so background sky, walls, and surroundings remain 100% untouched when only a portrait preset is active.
-            _blend_masked(arr, src, subject_matte)
+        warmth = strengths.warmth_shift
+        if hl_lut is not None or warmth != 0:
+            left, top, w, h = 0, 0, width, height
+            if skin_matte is not None:
+                # Include every nonzero feather weight. No ROI-local threshold.
+                left, top, w, h = cv2.boundingRect((skin_matte != 0).view(np.uint8))
+            for y in range(top, top + h, rows):
+                box = np.s_[y:min(y + rows, top + h), left:left + w]
+                strip = arr[box]
+                before = strip.copy() if skin_matte is not None and strengths.shadow_lift > 0 else src[box]
+                if hl_lut is not None:
+                    pos = np.clip(strip * np.float32(511.0), np.float32(0.0), np.float32(511.0))
+                    fl = np.minimum(np.floor(pos), np.float32(510.0))
+                    frac = pos - fl
+                    idx = fl.astype(np.int32)
+                    base = hl_lut[idx]
+                    strip[:] = base + (hl_lut[idx + 1] - base) * frac
+                if warmth != 0:
+                    strip[:, :, 0] += np.float32(warmth * 0.06)
+                    strip[:, :, 1] += np.float32(warmth * 0.015)
+                    strip[:, :, 2] -= np.float32(warmth * 0.05)
+                if skin_matte is not None:
+                    _blend_masked(strip, before, skin_matte[box])
+        if skin_matte is None and subject_matte is not None:
+            # No detected skin: constrain the combined grade to the subject once.
+            for y in range(0, height, rows):
+                _blend_masked(arr[y:y + rows], src[y:y + rows], subject_matte[y:y + rows])
         return WorkingImage(arr)
 
     async def color_grade(

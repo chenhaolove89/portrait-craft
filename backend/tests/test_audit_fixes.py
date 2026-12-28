@@ -20,7 +20,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
 )
 from PIL import Image
 
-from portrait_craft.compute.local_provider import LocalComputeProvider
+from portrait_craft.compute.local_provider import LocalComputeProvider, build_grade_skin_matte
 from portrait_craft.core.edit_settings import ColorAdjustments, EditSettings
 from portrait_craft.core.models import FaceDetectionSummary, PresetConfig, RetouchStrengths
 from portrait_craft.core.precision import WorkingImage
@@ -144,6 +144,45 @@ def test_skin_grade_matches_export_on_clothing_and_faint_mask_edges() -> None:
     # With no face anywhere, the original subject-wide grade is still wanted.
     no_faces = provider.color_grade_precision(frame, preset, subject_matte=subject)
     assert not np.array_equal(no_faces.rgb[32:], full.rgb[32:])
+
+
+def test_grade_strips_match_full_frame_with_overlapping_skin_masks() -> None:
+    provider = LocalComputeProvider()
+    rng = np.random.default_rng(103)
+    shape = (431, 206)
+    frame = WorkingImage(rng.random((*shape, 3), dtype=np.float32))
+    original = frame.rgb.copy()
+    subject = rng.random(shape, dtype=np.float32)
+    masks = [np.zeros(shape, dtype=np.uint8) for _ in range(3)]
+    masks[0][24:215, 50:147] = 124
+    masks[1][189:391, 100:160] = 240
+    masks[2][383:401, 90:115] = 81
+    saved = [mask.copy() for mask in masks]
+    faces = [
+        AnalyzedFace(np.zeros((478, 2), dtype=np.float32), mask, (0, 0, 206, 431))
+        for mask in masks
+    ]
+    skin = build_grade_skin_matte(faces, shape)
+    assert skin is not None
+    merged = np.maximum.reduce(saved).astype(np.float32) * (1.0 / 255.0)
+    expected = cv2.GaussianBlur(merged, (0, 0), 2.5)
+    np.testing.assert_array_equal(skin, expected)
+    for face, mask in zip(faces, saved, strict=True):
+        np.testing.assert_array_equal(face.skin_mask, mask)
+
+    preset = get_preset("natural_portrait").model_copy(deep=True)
+    preset.strengths.shadow_lift = 0.42
+    preset.strengths.warmth_shift = -0.15
+    preset.strengths.highlight_recovery = 0.77
+    for face_mask in (skin, None):
+        full = provider.color_grade_precision(frame, preset, subject_matte=subject, skin_matte=face_mask)
+        for box in (np.s_[18:221, 12:182], np.s_[171:420, 61:188], np.s_[289:400, 3:17]):
+            patch_grade = provider.color_grade_precision(
+                WorkingImage(frame.rgb[box].copy()), preset, subject_matte=subject[box],
+                skin_matte=face_mask[box] if face_mask is not None else None,
+            )
+            np.testing.assert_array_equal(patch_grade.rgb, full.rgb[box])
+    np.testing.assert_array_equal(frame.rgb, original)
 
 
 async def test_clothing_adjustment_without_model_does_not_raise_404(tmp_path: Path) -> None:
