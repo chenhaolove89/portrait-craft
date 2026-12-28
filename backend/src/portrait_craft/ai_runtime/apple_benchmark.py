@@ -159,6 +159,10 @@ def _session(
     source: str | bytes = str(path)
     if units == MLX:
         configure_mlx(opts)
+        if crop is not None:
+            opts.add_free_dimension_override_by_name("batch", 1)
+            opts.add_free_dimension_override_by_name("height", crop[0])
+            opts.add_free_dimension_override_by_name("width", crop[1])
         providers.insert(0, MLX)
     elif units and path.parent != MODELS:
         providers.insert(0, coreml_provider(path, units=units, profile=trace, cache_root=work / "cache"))
@@ -256,11 +260,14 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cpu-only", action="store_true", help="Check the reference path on any OS")
     mode.add_argument("--mlx", action="store_true", help="Measure the Metal-backed MLX provider")
+    parser.add_argument("--fixed-crops", action="store_true", help="Also measure fixed-size MLX portrait crops")
     parser.add_argument("--edge", type=int, choices=(128, 256, 384, 512), default=256)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--onnx", action="append", type=Path, help="Limit to specified local ONNX graph(s)")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    if args.fixed_crops and (not args.mlx or args.onnx):
+        parser.error("Use --fixed-crops with --mlx and bundled models")
     if not 1 <= args.runs <= 100:
         parser.error("--runs must be between 1 and 100")
     if not args.cpu_only and not is_apple_silicon():
@@ -301,8 +308,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.cpu_only:
             continue
         modes = [(MLX, False)] if args.mlx else [("CPUAndGPU", False), ("ALL", False)]
-        if not args.mlx and row["cpu"]["variable_crop"]:
-            modes.extend([("CPUAndGPU", True), ("ALL", True)])
+        if row["cpu"]["variable_crop"]:
+            if not args.mlx:
+                modes.extend([("CPUAndGPU", True), ("ALL", True)])
+            elif args.fixed_crops:
+                modes.append((MLX, True))
         for units, fixed in modes:
             mode = f"{units}_fixed" if fixed else units
             try:

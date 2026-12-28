@@ -51,7 +51,7 @@ _DENOISE_DIMS = {
     # The upstream export labels axes 2 and 3 as width, height, in that order.
     "nafnet_sidd_width64.onnx": ("batch", 3, "width", "height"),
 }
-_REWRITE = _PROMOTE | _PRESERVE_CASTS | _COMPACT_MATTE | {"da3_mono_large_fp16.onnx"}
+_REWRITE = _PROMOTE | _PRESERVE_CASTS | _COMPACT_MATTE
 _TRIAL_MODELS = frozenset({
     "codeformer-fp16", "metric3d-v2-vits-normal-fp16", "metric3d-v2-vitl-normal-fp16",
     "siglip2-so400m-vision-fp16", "birefnet-portrait-fp16", "birefnet-hr-matting",
@@ -201,7 +201,7 @@ class AppleSession:
         configure_mlx(opts)
         for name, value in _FIXED_INPUTS.get(path.name, {}).items():
             opts.add_free_dimension_override_by_name(name, value)
-        if path.name in _DEPTH and path.name not in _REWRITE:
+        if path.name in _DEPTH:
             # Resolving the original DA3 selector lets ORT eliminate inactive branches
             # and keeps Q4 weights packed.
             opts.add_free_dimension_override_by_name("height", shape[2])
@@ -226,7 +226,7 @@ class AppleSession:
             elif path.name in _COMPACT_MATTE:
                 apple_precision.optimize_matte(path, target)
             else:
-                apple_precision.promote_fp16(path, target, depth_edge=shape[-1] if path.name in _DEPTH else None)
+                apple_precision.promote_fp16(path, target)
             path = target
         try:
             session = ort.InferenceSession(str(path), sess_options=opts, providers=[MLX, CPU])
