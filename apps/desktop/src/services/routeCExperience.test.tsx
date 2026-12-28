@@ -10,7 +10,8 @@ import { WebglDarkroomCanvas } from "../components/WebglDarkroomCanvas";
 import { autoFrameIdPhoto, exportIdPhotoSheet, fetchIdPhotoSpecs } from "./client";
 import { FALLBACK_PRESETS } from "./fallbackPresets";
 import { fromPreset } from "./recipes";
-import { computeDarkroomGpuDelta, createWebglDarkroomRenderer, needsBackendRetouchPreview } from "./webglDarkroom";
+import { computeDarkroomGpuDelta, createWebglDarkroomRenderer } from "./webglDarkroom";
+import { needsBackendRetouchPreview } from "./retouchPreview";
 
 const originalFetch = globalThis.fetch;
 

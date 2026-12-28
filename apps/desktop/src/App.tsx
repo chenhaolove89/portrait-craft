@@ -1,21 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { ArrowRight, Copy, Undo2, Upload, X } from "lucide-react";
 import { AIModelCenterDialog } from "./components/AIModelCenterDialog";
 import { AppSettingsDialog } from "./components/AppSettingsDialog";
 import type { AppSettingsTab } from "./components/AppSettingsDialog";
 import { MobileP2pDialog } from "./components/MobileP2pDialog";
-import { CenterViewport } from "./components/CenterViewport";
 import { CollaborationPanel } from "./components/CollaborationPanel";
-import { ColorMatchPanel } from "./components/ColorMatchPanel";
 import { DeliveryJobs } from "./components/DeliveryJobs";
 import { DeliveryPanel } from "./components/DeliveryPanel";
 import { EditQueueGate } from "./components/EditQueueGate";
-import { EditWorkbench } from "./components/EditWorkbench";
 import { Filmstrip } from "./components/Filmstrip";
 import { PhotoLibrary } from "./components/PhotoLibrary";
 import { DeepLinkInstallDialog } from "./components/DeepLinkInstallDialog";
-import { PresetStackPanel } from "./components/PresetStackPanel";
 import { ProjectVersionPanel } from "./components/ProjectVersionPanel";
 import { RecipeSyncDialog } from "./components/RecipeSyncDialog";
 import type { SyncRunOptions } from "./components/RecipeSyncDialog";
@@ -45,7 +41,7 @@ import { isModelAvailableInEditor, summarizeModelDownloads } from "./services/ai
 import type { AIDownloadSummary } from "./services/aiModelStatus";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
-import { needsBackendRetouchPreview } from "./services/webglDarkroom";
+import { needsBackendRetouchPreview } from "./services/retouchPreview";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
 import { batchFlagPhotos, withPhotoCleanup, recipeForNewPhoto, resolveWorkflowCounts, selectEditPoolImages } from "./services/workflowPipeline";
 import type { AgentEditProposal } from "./services/agentEdits";
@@ -123,6 +119,12 @@ import type {
   WorkbenchRecipe,
 } from "./types/api";
 
+const loadEditPanels = () => import("./components/editPanels");
+const CenterViewport = lazy(async () => ({ default: (await loadEditPanels()).CenterViewport }));
+const EditWorkbench = lazy(async () => ({ default: (await loadEditPanels()).EditWorkbench }));
+const PresetStackPanel = lazy(async () => ({ default: (await loadEditPanels()).PresetStackPanel }));
+const ColorMatchPanel = lazy(async () => ({ default: (await loadEditPanels()).ColorMatchPanel }));
+
 interface RenderedPreview {
   clothingRequested?: boolean;
   modelKey: string;
@@ -186,6 +188,10 @@ export function App({
     }
   }, [activeProject?.output_dir]);
   const [mode, setMode] = useState<WorkbenchMode>("library");
+  // Keep panel state (zoom, selected tool, scroll) across later mode switches.
+  const [editorOpened, setEditorOpened] = useState(false);
+  useEffect(() => { if (mode === "edit") setEditorOpened(true); }, [mode]);
+  const mountEditor = mode === "edit" || editorOpened;
   const [assistantOpen, setAssistantOpen] = useState(Boolean(initialAssistantOpen));
   const [appSettingsOpen, setAppSettingsOpen] = useState(false);
   const [appSettingsTab, setAppSettingsTab] = useState<AppSettingsTab>("general");
@@ -1952,6 +1958,11 @@ export function App({
             />
           </div>
           <div className="workbench-editor" hidden={mode !== "edit"}>
+            {mountEditor && <Suspense fallback={
+              <div className="viewer-retouch-loading-mask" role="status" aria-label="加载精修工具">
+                <span className="viewer-retouch-spinner" />
+              </div>
+            }>
             {editPoolEmptyGate ? (
               <EditQueueGate
                 totalCount={workflowCounts.total}
@@ -2082,6 +2093,7 @@ export function App({
               onNotice={setEditorFeedback}
             />
             )}
+            </Suspense>}
             {mode === "edit" && !editPoolEmptyGate && <>
               {groupActions}
               <Filmstrip
@@ -2225,6 +2237,7 @@ export function App({
             </GalleryInspector>
           </div>
           <div className={`inspector-page edit-inspector ${editPoolEmptyGate ? "is-pool-empty" : ""}`} hidden={mode !== "edit"}>
+            {mountEditor && <Suspense fallback={null}>
             <EditWorkbench
               recipe={recipe}
               onRequestSemanticMask={requestSemanticMask}
@@ -2386,6 +2399,7 @@ export function App({
               cleanupDisabled={isTrialActive}
               onNotice={setEditorFeedback}
             />
+            </Suspense>}
           </div>
           <div className="inspector-page" hidden={mode !== "delivery"}>
             <DeliveryInspector

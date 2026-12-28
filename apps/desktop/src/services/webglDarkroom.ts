@@ -17,6 +17,7 @@ import {
 } from "./localSpatialMath";
 import { BODY_GEOMETRY_FIELDS, FACE_GEOMETRY_FIELDS } from "./parameterRegistry";
 import { defaultColorGrading } from "./recipes";
+import { GPU_RETOUCH_SMOOTH_WEIGHTS, GPU_RETOUCH_WHITEN_WEIGHTS, isGpuLiveRetouchKey } from "./retouchPreview";
 
 const IDENTITY_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
 const LUT_SIZE = 256;
@@ -644,46 +645,6 @@ function resolveSingleLocalLayerGpuDelta(
     };
   }
   return { ok: true, delta: targetDelta };
-}
-
-// The packed skin channel covers the whole face. It cannot identify acne,
-// individual facial features, neck wrinkles, or skin below the chin.
-const GPU_RETOUCH_SMOOTH_WEIGHTS: Readonly<Record<string, number>> = {
-  skin_smoothing: 1.0,
-  neutral_gray: 1.0,
-  preserve_texture: -0.45,
-};
-
-const GPU_RETOUCH_WHITEN_WEIGHTS: Readonly<Record<string, number>> = {
-  skin_whitening: 1.0,
-};
-
-const GPU_RETOUCH_TONE_KEYS = new Set([
-  "warmth_shift",
-  "highlight_recovery",
-  "shadow_lift",
-]);
-
-function isGpuLiveRetouchKey(key: string): boolean {
-  return (
-    key in GPU_RETOUCH_SMOOTH_WEIGHTS ||
-    key in GPU_RETOUCH_WHITEN_WEIGHTS ||
-    GPU_RETOUCH_TONE_KEYS.has(key)
-  );
-}
-
-export function needsBackendRetouchPreview(current: WorkbenchRecipe, rendered: WorkbenchRecipe | null): boolean {
-  if (!rendered) return false;
-  if (current.face_edits !== rendered.face_edits &&
-    JSON.stringify(current.face_edits) !== JSON.stringify(rendered.face_edits)) return true;
-  const next = current.strength_overrides;
-  const prev = rendered.strength_overrides;
-  if (next === prev) return false;
-  const keys = new Set([...Object.keys(next), ...Object.keys(prev)] as (keyof typeof next)[]);
-  for (const key of keys) {
-    if (next[key] !== prev[key] && !isGpuLiveRetouchKey(key)) return true;
-  }
-  return false;
 }
 
 function clampRange(value: number, min: number, max: number): number {

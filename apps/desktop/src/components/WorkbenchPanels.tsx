@@ -54,7 +54,7 @@ import {
 import type { FilenamePreviewInput } from "../services/deliveryNaming";
 import { DeliveryArtFrameCard } from "./DeliveryArtFrameCard";
 import { DeliveryWatermarkNamingCard } from "./DeliveryWatermarkNamingCard";
-import { ExportSettings } from "./EditWorkbench";
+import { ExportSettings } from "./workbench/ExportSettings";
 import { EyeLoupePanel } from "./EyeLoupePanel";
 import { PhotoThumbnail } from "./PhotoLibrary";
 import { UpdateCheckSection } from "./UpdateCheckSection";

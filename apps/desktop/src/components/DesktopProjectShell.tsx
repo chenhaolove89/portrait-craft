@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import App from "../App";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import {
   ApiHttpError,
   cancelAIModelDownloads,
@@ -74,6 +74,11 @@ import { FirstRunModelSetupDialog } from "./FirstRunModelSetupDialog";
 import { MobileP2pDialog } from "./MobileP2pDialog";
 import { ProjectHubView } from "./ProjectHubView";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
+
+// Keep the editor off the project hub's startup path. Fetch it alongside the
+// workspace so opening a project does not add a second network round trip.
+const loadEditor = () => import("../App");
+const App = lazy(loadEditor);
 
 export interface DesktopProjectShellProps {
   legacyWorkspace: PersistedWorkspace | null;
@@ -423,11 +428,9 @@ export function DesktopProjectShell({
         try {
           await flushPendingWorkspaceSave();
         } catch {
-          const discard = await import("@tauri-apps/plugin-dialog")
-            .then(({ confirm }) => confirm("最新修改尚未保存，仍要退出并放弃这些修改吗？", {
-              kind: "warning", okLabel: "放弃修改并退出", cancelLabel: "返回编辑",
-            }))
-            .catch(() => false);
+          const discard = await confirm("最新修改尚未保存，仍要退出并放弃这些修改吗？", {
+            kind: "warning", okLabel: "放弃修改并退出", cancelLabel: "返回编辑",
+          }).catch(() => false);
           if (!discard) event.preventDefault();
         }
       });
@@ -450,6 +453,7 @@ export function DesktopProjectShell({
         const [ws, updatedProj] = await Promise.all([
           fetchProjectWorkspace(project.project_id),
           updateProject(project.project_id, { mark_opened: true }).catch(() => project),
+          loadEditor(),
         ]);
         if (openProjectSeqRef.current !== seq) return;
         const hydrated = projectWorkspaceToAppInitialState(updatedProj, ws);
@@ -1120,7 +1124,7 @@ export function DesktopProjectShell({
       setHubError(null);
       try {
         await flushPendingWorkspaceSave();
-        const loaded = await openWorkbench();
+        const [loaded] = await Promise.all([openWorkbench(), loadEditor()]);
         if (openProjectSeqRef.current !== seq) return;
         setActiveSession(null);
         setQuickDraftMode({
