@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import shutil
-import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -13,13 +11,8 @@ from typing import Any
 import numpy as np
 import tifffile
 
+from portrait_craft.adapters.cli_process import run_cli
 from portrait_craft.adapters.photocraft import AdapterExecutionError
-
-
-def _windows_no_window_kwargs() -> dict[str, int]:
-    if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
 
 
 class DarktableAdapter:
@@ -66,16 +59,9 @@ class DarktableAdapter:
             }
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                str(cli),
-                "--version",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **_windows_no_window_kwargs(),
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
-            output = stdout.decode("utf-8", errors="replace").strip()
-            err_out = stderr.decode("utf-8", errors="replace").strip()
+            proc = await run_cli([str(cli), "--version"], timeout=10.0)
+            output = proc.stdout.decode("utf-8", errors="replace").strip()
+            err_out = proc.stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode != 0:
                 return {
                     "tool": "darktable",
@@ -180,22 +166,14 @@ class DarktableAdapter:
                 xmp_path=xmp_path,
                 style=style,
             )
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **_windows_no_window_kwargs(),
-            )
             try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                proc = await run_cli(cmd, timeout=timeout)
             except TimeoutError as exc:
-                proc.kill()
-                await proc.communicate()
                 raise AdapterExecutionError(
                     f"darktable-cli timed out after {timeout:g} seconds: {raw_path}"
                 ) from exc
-            out_text = stdout.decode("utf-8", errors="replace")
-            err_text = stderr.decode("utf-8", errors="replace")
+            out_text = proc.stdout.decode("utf-8", errors="replace")
+            err_text = proc.stderr.decode("utf-8", errors="replace")
             if proc.returncode != 0:
                 raise AdapterExecutionError(
                     f"darktable-cli failed (code {proc.returncode}): {err_text or out_text}"
