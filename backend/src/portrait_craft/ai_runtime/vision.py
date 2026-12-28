@@ -1212,11 +1212,16 @@ class HeavyAIVisionSuite:
                 and loaded.provider == "DmlExecutionProvider"
                 and snap.gpu.vram_total_mb <= 8192
             )
+            # The 8/16 GB Windows presets assume dedicated VRAM. Apple needs room for
+            # the input photo, overlapping tiles and the full-resolution blend buffers.
+            max_tile = 256 if small_dml_tiles else 1024
+            if snap.gpu.vendor == "apple":
+                max_tile = 256 if snap.ram_total_mb < 24576 else 512
             tile_sz, overlap = select_adaptive_tile_size(
                 avail_mb,
                 requested_tile,
                 min_tile=max(256, align * 4),
-                max_tile=256 if small_dml_tiles else 1024,
+                max_tile=max_tile,
             )
             shape = getattr(input_meta, "shape", None)
             fixed_hw = (

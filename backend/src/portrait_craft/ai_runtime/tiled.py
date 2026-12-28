@@ -154,5 +154,8 @@ def run_tiled_rgb_inference(
             accum[y0:y1, x0:x1] += pred_valid * window
             weight_sum[y0:y1, x0:x1] += window
 
-    out = accum / np.maximum(weight_sum, 1e-6)
-    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+    # Both buffers are local and contiguous. Reuse them instead of allocating two
+    # more full-size float RGB photos at the point of maximum memory pressure.
+    np.maximum(weight_sum, 1e-6, out=weight_sum)
+    np.divide(accum, weight_sum, out=accum)
+    return np.clip(accum, 0.0, 1.0, out=accum)

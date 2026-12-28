@@ -36,6 +36,63 @@ def test_apple_shared_memory_does_not_exceed_metal_recommendation(monkeypatch: p
     assert profile.selected_provider == COREML
 
 
+def _mac_manager(tmp_path: Path, memory: int):
+    from portrait_craft.ai_runtime.manager import ModelManager
+
+    return ModelManager(
+        models_dir=tmp_path / "models",
+        cache_dir=tmp_path / "cache",
+        profiler=hardware.HardwareProfiler(
+            ram_probe=lambda: (memory, memory // 2),
+            gpu_probe=lambda *_: hardware.GPUDeviceInfo(
+                vendor="apple", backend="coreml", vram_total_mb=int(memory * 0.65),
+            ),
+            ort_probe=lambda: (True, "1.32.0", [COREML, CPU]),
+        ),
+    )
+
+
+@pytest.mark.parametrize("memory,tier", [(8192, "lite"), (16384, "pro"), (24576, "pro_max"), (32768, "ultra")])
+def test_apple_pool_reserves_memory_for_photos(tmp_path: Path, memory: int, tier: str) -> None:
+    manager = _mac_manager(tmp_path, memory)
+    assert manager.snapshot.effective_tier == tier
+    assert manager.pool.unified_memory
+    assert manager.pool.vram_budget_mb <= manager.snapshot.gpu.vram_total_mb
+    assert manager.pool.serial_mode
+    if memory < 24576:
+        manager.set_runtime_config(execution_mode="resident")
+        assert manager.pool.serial_mode and not manager.pool.keep_resident
+        assert manager.pool.max_loaded_models == 1
+    else:
+        assert manager.pool.max_loaded_models <= 2
+
+
+@pytest.mark.parametrize("reason", ["serial", "budget", "idle"])
+def test_apple_releases_auxiliary_session_with_primary(tmp_path: Path, reason: str) -> None:
+    now = [0.0]
+    closed = []
+    pool = ModelPool(
+        unified_memory=True, serial_mode=reason == "serial", max_loaded_models=1 if reason == "budget" else 3,
+        clock=lambda: now[0],
+        session_factory=lambda path, providers: SimpleNamespace(
+            get_providers=lambda: providers, close=lambda: closed.append(path.name),
+        ),
+    )
+    catalog = _mac_manager(tmp_path, 16384).catalog
+    sam = catalog.get("sam2-1-hiera-tiny")
+    other = catalog.get("lama-inpaint-large")
+    assert sam and other
+    pool.acquire(sam, tmp_path / "encoder.onnx", providers=[CPU])
+    assert pool.used_vram_mb == sam.est_vram_mb
+    pool.acquire_auxiliary(f"{sam.id}:mask_decoder", tmp_path / "decoder.onnx", providers=[CPU])
+    if reason == "idle":
+        now[0] += 240
+        assert pool.evict_idle() == [sam.id]
+    else:
+        pool.acquire(other, tmp_path / "other.onnx", providers=[COREML, CPU])
+    assert sorted(closed) == ["decoder.onnx", "encoder.onnx"]
+
+
 def test_all_bundled_graphs_accept_their_apple_input_shapes(tmp_path: Path) -> None:
     """Run the batch override and byte-loading path with real ORT, without claiming GPU coverage."""
     import onnxruntime as ort

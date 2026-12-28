@@ -393,6 +393,7 @@ class ModelManager:
             max_loaded_models=max_loaded,
             keep_resident=keep_resident,
             serial_mode=serial_mode,
+            unified_memory=self._snapshot.gpu.vendor == "apple",
             idle_unload_seconds=self._config.idle_unload_seconds,
         )
         self.map_cache = map_cache or AssetMapCache(cache_dir=resolved_cache)
@@ -454,6 +455,13 @@ class ModelManager:
         """Derive (vram_budget_mb, max_loaded_models, keep_resident, serial_mode) from execution_mode."""
         active = snapshot.active_profile
         mode = self._config.execution_mode
+        if snapshot.gpu.vendor == "apple":
+            # Even a CPU retry allocates from the same physical pool as Metal and photo buffers.
+            # Keep a single active model on 8/16 GB Macs, including after importing a resident preset.
+            if snapshot.ram_total_mb < 24576:
+                return active.vram_budget_mb, 1, False, True
+            if mode == "serial":
+                return active.vram_budget_mb, min(active.max_loaded_models, 2), False, True
         if mode == "serial":
             vram = snapshot.gpu.vram_total_mb
             # Strict serial mode only runs one heavy GPU model at a time, so 8 GB cards

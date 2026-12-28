@@ -159,8 +159,8 @@ def _open_onnx_session(
         for name, size in dimensions.items():
             opts.add_free_dimension_override_by_name(name, size)
     # DirectML requires disabling mem_pattern and running sequentially; CPU-only also avoids BFC hoarding.
-    opts.enable_mem_pattern = not (cpu_only or uses_dml)
-    opts.enable_cpu_mem_arena = not cpu_only
+    opts.enable_mem_pattern = not (cpu_only or uses_dml or COREML in selected)
+    opts.enable_cpu_mem_arena = not cpu_only and COREML not in selected
     if uses_dml:
         exec_mode = getattr(ort, "ExecutionMode", None)
         if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
@@ -255,6 +255,7 @@ class ModelPool:
         max_loaded_models: int = 3,
         keep_resident: bool = False,
         serial_mode: bool = False,
+        unified_memory: bool = False,
         lightweight_vram_mb: int = 200,
         idle_unload_seconds: float = 180.0,
         session_factory: SessionFactory | None = None,
@@ -264,6 +265,7 @@ class ModelPool:
         self.max_loaded_models = max(1, max_loaded_models)
         self.keep_resident = keep_resident
         self.serial_mode = bool(serial_mode)
+        self.unified_memory = unified_memory
         self.lightweight_vram_mb = max(0, int(lightweight_vram_mb))
         self.idle_unload_seconds = max(5.0, float(idle_unload_seconds))
         self._session_factory = session_factory or default_onnx_session_factory
@@ -349,6 +351,7 @@ class ModelPool:
             if item.pin_count > 0:
                 continue
             removed = self._sessions.pop(model_id)
+            self._close_aux_locked(model_id=model_id)
             _close_session(removed)
             self._evictions += 1
             evicted_count += 1
@@ -370,6 +373,7 @@ class ModelPool:
             if item.pin_count > 0:
                 continue
             evicted = self._sessions.pop(model_id)
+            self._close_aux_locked(model_id=model_id)
             _close_session(evicted)
             self._evictions += 1
             return True
@@ -407,6 +411,7 @@ class ModelPool:
             ]
             for model_id in stale:
                 item = self._sessions.pop(model_id)
+                self._close_aux_locked(model_id=model_id)
                 _close_session(item)
                 self._evictions += 1
                 evicted_ids.append(model_id)
@@ -546,7 +551,7 @@ class ModelPool:
                     return existing
                 self.unload(spec.id)
 
-            est_mb = 0 if (requested == ["CPUExecutionProvider"]) else spec.est_vram_mb
+            est_mb = 0 if requested == [CPU] and not self.unified_memory else spec.est_vram_mb
             if self.serial_mode and self._is_heavy_vram(est_mb):
                 self._evict_other_heavy_locked(keep_model_id=spec.id)
             self._enforce_budget_locked(required_mb=est_mb, reserve_slot=True)
@@ -567,7 +572,7 @@ class ModelPool:
                     raise
 
             actual_provider = session_active_provider(sess, requested)
-            actual_vram_mb = 0 if actual_provider == "CPUExecutionProvider" else spec.est_vram_mb
+            actual_vram_mb = 0 if actual_provider == CPU and not self.unified_memory else spec.est_vram_mb
             loaded = LoadedSession(
                 model_id=spec.id,
                 slot=spec.slot,
@@ -640,10 +645,9 @@ class ModelPool:
                 for tile in dedup_tiles:
                     loaded = None
                     try:
-                        serial_heavy = (
-                            self.serial_mode
-                            and not force_cpu
-                            and self._is_heavy_vram(spec.est_vram_mb)
+                        # CPU fallback and GPU sessions compete for the same RAM on Apple Silicon.
+                        serial_heavy = self.serial_mode and (
+                            self.unified_memory or (not force_cpu and self._is_heavy_vram(spec.est_vram_mb))
                         )
                         if serial_heavy:
                             with contextlib.ExitStack() as stack:

@@ -251,7 +251,10 @@ def _default_ram_probe() -> tuple[int, int]:
             )
             if res.returncode == 0 and res.stdout.strip().isdigit():
                 total = int(res.stdout.strip()) // (1024 * 1024)
-                return total, max(1024, int(total * 0.65))
+                from portrait_craft.core.metal_lut import memory_info
+
+                memory = memory_info()
+                return total, min(total, memory[0]) if memory is not None else max(1024, int(total * 0.65))
         except Exception:
             pass
     return 16384, 8192

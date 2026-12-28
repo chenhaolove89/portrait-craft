@@ -85,6 +85,20 @@ def task_gpu_counter() -> int | None:
     return None
 
 
+def memory_info() -> tuple[int, int, int] | None:
+    """Return reclaimable RAM, task physical footprint and its lifetime peak (MiB)."""
+    try:
+        query = _native_library().pc_memory_info
+        query.argtypes = [ctypes.POINTER(ctypes.c_uint64)] * 3
+        query.restype = ctypes.c_int
+        available, footprint, peak = (ctypes.c_uint64() for _ in range(3))
+        if query(ctypes.byref(available), ctypes.byref(footprint), ctypes.byref(peak)) == 0:
+            return available.value >> 20, footprint.value >> 20, peak.value >> 20
+    except (OSError, AttributeError, RuntimeError):
+        pass
+    return None
+
+
 def device_info() -> tuple[int, int, bool] | None:
     """Return Metal's recommended working set and process allocations (MiB), plus BF16."""
     try:

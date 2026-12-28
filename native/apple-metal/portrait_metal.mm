@@ -57,6 +57,26 @@ extern "C" int pc_task_gpu_counter(uint64_t *value) {
     return 0;
 }
 
+// Reclaimable RAM is an estimate. Include inactive pages, exclude compressed pages.
+extern "C" int pc_memory_info(uint64_t *available, uint64_t *footprint, uint64_t *peak) {
+    if (!available || !footprint || !peak) return 1;
+    vm_statistics64_data_t vm = {};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    mach_port_t host = mach_host_self();
+    kern_return_t status = host_statistics64(host, HOST_VM_INFO64,
+                                             reinterpret_cast<host_info64_t>(&vm), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (status != KERN_SUCCESS) return 2;
+    *available = (uint64_t(vm.free_count) + vm.inactive_count) * vm_page_size;
+    task_vm_info_data_t info = {};
+    count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return 3;
+    *footprint = info.phys_footprint;
+    *peak = info.ledger_phys_footprint_peak;
+    return 0;
+}
+
 // Query the device without forcing shader compilation at startup.
 extern "C" int pc_metal_device_info(uint64_t *workingSet, uint64_t *allocated, int *bf16) {
     @autoreleasepool {
