@@ -27,6 +27,8 @@ import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field
 
+from portrait_craft.ai_runtime.apple_cli import APPLE_RUNTIME_DIRS, compatible_apple_cli
+from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.hardware import (
     GPUDeviceInfo,
     HardwareTier,
@@ -150,7 +152,7 @@ def build_hardware_plan(
       - Uses disk/RAM streaming offload + VAE tiling on 8 GB cards to prevent OOM.
     """
     if gpu is None:
-        backend: Literal["cuda0", "vulkan", "metal", "cpu"] = "cuda0"
+        backend: Literal["cuda0", "vulkan", "metal", "cpu"] = "metal" if is_apple_silicon() else "cuda0"
         turing = False
         vram_mb = 8192
     else:
@@ -178,6 +180,17 @@ def build_hardware_plan(
             vae_tiling=True,
             attention_arg="auto",
             turing_guard_active=turing,
+        )
+
+    if backend == "metal":
+        # CPU and GPU use one allocation pool. Keep space for decoded photos, the
+        # editor and macOS, including when a higher tier was selected manually.
+        budget = min(vram_mb or 8192, {"pro": 8192, "pro_max": 12288}.get(tier, 16384))
+        return SdCppHardwarePlan(
+            backend="metal", params_backend="disk",
+            max_vram=f"{max(1, budget * 0.75 / 1024):.2f}",
+            max_ram=f"{max(1, budget * 0.25 / 1024):.2f}",
+            use_mmap=True, vae_tiling=True, attention_arg="auto",
         )
 
     if tier == "pro" or (0 < vram_mb < 10752):
@@ -240,14 +253,17 @@ def resolve_sdcpp_binary(runtime_root: Path) -> Path | None:
     if not root.is_dir():
         return None
 
-    preferred_names = ("sd-cli.exe", "sd-cli") if os.name == "nt" else ("sd-cli", "sd-cli.exe")
-    for subdir in _RUNTIME_SUBDIRS:
+    apple = is_apple_silicon()
+    preferred_names = ("sd-cli",) if apple else (_BINARY_NAMES if os.name == "nt" else ("sd-cli", "sd-cli.exe"))
+    for subdir in (APPLE_RUNTIME_DIRS if apple else _RUNTIME_SUBDIRS):
         base = (root / subdir).resolve()
         if not base.is_relative_to(root) or not base.is_dir():
             continue
         for binary_name in preferred_names:
             candidate = (base / binary_name).resolve()
             if candidate.is_relative_to(root) and candidate.is_file():
+                if apple and not compatible_apple_cli(candidate):
+                    continue
                 return candidate
     return None
 

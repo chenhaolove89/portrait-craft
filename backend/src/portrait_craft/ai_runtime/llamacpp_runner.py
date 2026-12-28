@@ -22,6 +22,9 @@ from typing import Any
 
 import httpx
 
+from portrait_craft.ai_runtime.apple_cli import APPLE_RUNTIME_DIRS, compatible_apple_cli
+from portrait_craft.ai_runtime.coreml import is_apple_silicon
+
 _LOG = logging.getLogger(__name__)
 
 _LLAMA_SERVER_NAMES: tuple[str, ...] = ("llama-server.exe", "llama-server")
@@ -36,23 +39,26 @@ _RUNTIME_SUBDIRS: tuple[Path, ...] = (
 
 def discover_llama_server_binary(models_root: Path | None = None) -> Path | None:
     """Locate `llama-server` binary from env override, models runtime dirs, or system PATH."""
+    apple = is_apple_silicon()
+    names = ("llama-server",) if apple else _LLAMA_SERVER_NAMES
+    folders = APPLE_RUNTIME_DIRS if apple else _RUNTIME_SUBDIRS
     env_bin = os.environ.get("PORTRAIT_CRAFT_LLAMACPP_BIN", "").strip()
     if env_bin:
         cand = Path(env_bin)
-        if cand.is_file():
+        if cand.is_file() and (not apple or compatible_apple_cli(cand)):
             return cand
 
     if models_root is not None:
-        for sub in _RUNTIME_SUBDIRS:
+        for sub in folders:
             folder = models_root / sub
-            for bname in _LLAMA_SERVER_NAMES:
+            for bname in names:
                 cand = folder / bname
-                if cand.is_file():
+                if cand.is_file() and (not apple or compatible_apple_cli(cand)):
                     return cand
 
-    for bname in _LLAMA_SERVER_NAMES:
+    for bname in names:
         found = shutil.which(bname)
-        if found:
+        if found and (not apple or compatible_apple_cli(Path(found))):
             return Path(found)
     return None
 
