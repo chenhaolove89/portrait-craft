@@ -283,6 +283,72 @@ async def test_preview_entry_caches_bodies_and_accessory_guards_across_drags(tmp
     assert guard_calls == 1
 
 
+def test_skin_repair_is_reused_only_upstream_of_tone_and_matches_cold_frames() -> None:
+    img, mask, landmarks = _synthetic_face_image_and_landmarks(128)
+    face = AnalyzedFace(landmarks, mask, (32, 21, 96, 107))
+    engine = engine_mod.LocalRetouchEngine()
+    source = Image.fromarray(img)
+    summary = engine.summarize([face], img.shape, provider="synthetic", bodies=[])
+    perception, crops = {}, {}
+    preset = get_preset("natural_portrait").model_copy(deep=True)
+    preset.strengths.auto_subject_adaptation = False
+    preset.adjustments.facial_details.flyaway_removal.enabled = False
+
+    def render(**kwargs):
+        return engine.retouch(
+            source, preset, summary, faces=[face], bodies=[], apply_geometry=False, **kwargs,
+        )
+
+    def warm():
+        return render(perception_cache=perception, face_crop_cache=crops)
+
+    def compare_with_cold(result):
+        cold = render()
+        np.testing.assert_array_equal(np.asarray(result.image), np.asarray(cold.image))
+        assert result.blemish_candidates == cold.blemish_candidates
+        assert result.layers == cold.layers
+
+    with patch.object(engine_mod, "smooth_skin", wraps=engine_mod.smooth_skin) as smoothing:
+        before = warm()
+        preset.strengths.skin_whitening = 0.76
+        brighter = warm()
+        preset.strengths.skin_tone_unify = 0.79
+        tuned = warm()
+        assert smoothing.call_count == 1
+        assert not np.array_equal(np.asarray(before.image), np.asarray(brighter.image))
+        compare_with_cold(tuned)
+
+        for field in ("skin_smoothing", "blemish_removal", "fine_wrinkle_removal", "shine_removal"):
+            smoothing.reset_mock()
+            setattr(preset.strengths, field, 0.63)
+            changed = warm()
+            assert smoothing.call_count == 1
+            compare_with_cold(changed)
+        smoothing.reset_mock()
+        target = np.zeros_like(mask)
+        render(perception_cache=perception, face_crop_cache=crops, mask_preview=("skin", target))
+        assert smoothing.call_count == 1
+        assert np.any(target)
+
+        # Native-resolution ROIs keep their own crop cache. The fit repair
+        # must not be used, even when this small image fits inside the ROI.
+        smoothing.reset_mock()
+        preset.strengths.skin_whitening = 0.41
+        roi = render(perception_cache=perception, face_crop_cache=crops, roi_bounds=(0, 0, 128, 128))
+        assert smoothing.call_count == 1
+        compare_with_cold(roi)
+
+        # Turning on the detail pack must also invalidate a previous repair.
+        smoothing.reset_mock()
+        preset.adjustments.facial_details.flyaway_removal.enabled = True
+        preset.strengths.skin_whitening = 0.39
+        with patch.object(engine_mod, "remove_flyaways", wraps=engine_mod.remove_flyaways) as flyaways:
+            changed = warm()
+            assert flyaways.call_count == smoothing.call_count == 1
+            compare_with_cold(changed)
+        assert sum(k[0] == "skin_repair" for k in perception) == 1
+
+
 async def test_roi_clothing_adjustment_without_model_does_not_crash(tmp_path: Path) -> None:
     """P0: 1:1 ROI with clothing adjustments must not raise TypeError when clothing_segmenter is unavailable."""
     from portrait_craft.core.models import PreviewCropRect

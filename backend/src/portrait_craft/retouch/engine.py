@@ -127,6 +127,15 @@ class CachedFaceCrop:
 
 
 @dataclass(slots=True)
+class _CachedSkinRepair:
+    signature: tuple[object, ...]
+    skin_source: RGBImage
+    repaired: RGBImage
+    blemishes: int
+    flyaways: int
+
+
+@dataclass(slots=True)
 class EngineResult:
     image: Image.Image
     layers: list[LayerPlan]
@@ -186,6 +195,34 @@ def _boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -
     return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
 
 
+def _skin_repair_key(
+    s: RetouchStrengths, preset: PresetConfig, role_override: str | None,
+) -> tuple[object, ...]:
+    """Inputs through smooth_skin, before adaptive tone, lighting and makeup."""
+    details = preset.adjustments.facial_details
+    corr = preset.adjustments.mask_corrections
+    return (
+        preset.look,
+        preset.child_safe,
+        role_override,
+        s.auto_subject_adaptation,
+        s.eyeglass_glare_removal,
+        s.blemish_removal,
+        s.freckle_reduction,
+        s.mole_removal,
+        s.shine_removal,
+        s.eye_bag_removal,
+        s.fine_wrinkle_removal,
+        s.nasolabial_fold,
+        s.smile_line_sculpt,
+        s.skin_smoothing,
+        s.preserve_texture,
+        details.flyaway_removal.enabled,
+        details.flyaway_removal.strength,
+        corr.model_dump_json(),
+    )
+
+
 def _face_cache_key(
     face_index: int,
     strengths: RetouchStrengths,
@@ -200,7 +237,6 @@ def _face_cache_key(
 ) -> tuple[object, ...]:
     s = strengths
     details = preset.adjustments.facial_details
-    corr = preset.adjustments.mask_corrections
     target_sig = (
         (
             round(session_target.target_l_med, 2),
@@ -213,34 +249,21 @@ def _face_cache_key(
     )
     return (
         face_index,
-        preset.look,
-        preset.child_safe,
-        role_override,
+        _skin_repair_key(s, preset, role_override),
         round(face_light_strength, 4),
         round(dodge_burn_strength, 4),
         round(background_luma, 4),
         use_detail_teeth,
         target_sig,
         round(group_target_l, 2) if group_target_l is not None else None,
-        s.skin_smoothing,
         s.skin_whitening,
         s.skin_tone_unify,
-        s.blemish_removal,
-        s.freckle_reduction,
-        s.mole_removal,
-        s.shine_removal,
-        s.eyeglass_glare_removal,
-        s.eye_bag_removal,
-        s.nasolabial_fold,
-        s.fine_wrinkle_removal,
-        s.smile_line_sculpt,
         s.double_chin_removal,
         s.neck_wrinkle_removal,
         s.under_eye_cleanup,
         s.dodge_burn,
         s.warmth_shift,
         s.shadow_lift,
-        s.preserve_texture,
         s.eye_white,
         s.eye_redness_removal,
         s.teeth_whitening,
@@ -283,13 +306,10 @@ def _face_cache_key(
         s.contact_lens_shade,
         s.dewy_skin_highlight,
         s.allow_face_reshape,
-        s.auto_subject_adaptation,
         s.underarm_cleanup,
         s.hand_beautify,
         s.clothing_dewrinkle,
         s.clothing_lint_removal,
-        details.flyaway_removal.enabled,
-        details.flyaway_removal.strength,
         details.outer_flyaway_removal.enabled,
         details.outer_flyaway_removal.strength,
         details.teeth_whitening.enabled,
@@ -297,7 +317,6 @@ def _face_cache_key(
         details.catchlight.enabled,
         details.catchlight.strength,
         details.catchlight_style,
-        corr.model_dump_json(),
     )
 
 
@@ -882,170 +901,201 @@ class LocalRetouchEngine:
                 face_parsing=crop_parsing,
             )
 
-            flyaways = remove_flyaways(
-                crop,
-                local_landmarks,
-                enabled=details.flyaway_removal.enabled,
-                strength=details.flyaway_removal.strength,
-                edit_mask=partial(
-                    correct_mask, strokes=corrections.hairline,
-                    size=source_size, origin=(cx0, cy0),
-                ) if corrections.hairline else None,
-                face_parsing=crop_parsing,
-                inpainter=self.inpainter,
-            )
-            if mask_preview is not None and in_roi:
-                target, destination = mask_preview
-                if target in ("skin", "hairline"):
-                    area = destination[cy0:cy1, cx0:cx1]
-                    shown_mask = tone_mask if target == "skin" else flyaways.mask
-                    if corrections.protect:
-                        shown_mask = np.rint(shown_mask * (1.0 - protect_float)).astype(np.uint8)
-                    np.maximum(area, shown_mask, out=area)
-            flyaway_candidates += flyaways.candidates
-            crop = flyaways.image
-            special_limit = 0.45 if preset.child_safe else 1.0
-            if strengths.eyeglass_glare_removal > 0:
-                crop = remove_eyeglass_glare(
+            # One previous repair per non-overlapping face in the fit preview.
+            # Never retain native-size crops or share results across body edits,
+            # mask inspection, research runs or other photos.
+            repair_slot = ("skin_repair", face_index)
+            repair_sig = None
+            cached_repair: _CachedSkinRepair | None = None
+            if (
+                cache_key is not None
+                and perception_cache is not None
+                and roi_bounds is None
+                and not body_requested
+                and body_result_override is None
+                and not clothing_dewrinkle_requested
+            ):
+                repair_sig = (guards_key, _skin_repair_key(strengths, preset, role_override))
+                previous = perception_cache.get(repair_slot)
+                if previous is not None and previous.signature == repair_sig:
+                    cached_repair = previous
+
+            if cached_repair is not None:
+                skin_source = cached_repair.skin_source
+                crop = cached_repair.repaired.copy()
+                face_blemishes = cached_repair.blemishes
+                face_flyaways = cached_repair.flyaways
+            else:
+                flyaways = remove_flyaways(
                     crop,
                     local_landmarks,
-                    tone_mask,
-                    strength=strengths.eyeglass_glare_removal * special_limit,
+                    enabled=details.flyaway_removal.enabled,
+                    strength=details.flyaway_removal.strength,
+                    edit_mask=partial(
+                        correct_mask, strokes=corrections.hairline,
+                        size=source_size, origin=(cx0, cy0),
+                    ) if corrections.hairline else None,
                     face_parsing=crop_parsing,
-                    eyeglass_frame_mask=guards.eyeglass_frame_mask,
-                    eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
-                    sticker_mask=guards.sticker_mask,
                     inpainter=self.inpainter,
                 )
-            skin_source = crop
-            blemishes = remove_blemishes(
-                crop,
-                working_mask,
-                strength=strengths.blemish_removal,
-                child_safe=preset.child_safe,
-                freckle_reduction=strengths.freckle_reduction * special_limit,
-                mole_removal=0.0 if preset.child_safe else strengths.mole_removal,
-                inpainter=self.inpainter,
-                makeup_protect_map=makeup_guard.makeup_mask,
-            )
-            candidate_count += blemishes.candidate_count
-            crop = blemishes.image
-            guide = self.beautygrpo_guide
-            eligible = (
-                guide is not None
-                and face_index in research_adult_faces
-                and strengths.blemish_removal > 0.0
-                and not preset.child_safe
-                and not has_overlap_with_other_face
-                and role_override not in ("child", "senior")
-                and (face_demo is None or face_demo.age_group == "adult")
-            )
-            # The normal retouch preset may skip demographics or override age
-            # with a gender role. A known child or senior still vetoes research.
-            research_demo = face_demo
-            if (
-                eligible
-                and self.attribute_classifier is not None
-                and (face_demo is None or role_override in ("female", "male"))
-            ):
-                research_demo = self.attribute_classifier.classify(source, face)
-            if (
-                eligible
-                and guide is not None
-                and (
-                    research_demo is None
-                    or (
-                        research_demo.age_group == "adult"
-                        and (research_demo.estimated_years is None or research_demo.estimated_years >= 18.0)
-                    )
-                )
-            ):
-                protection = np.maximum(guards.anatomy_protect_mask, makeup_guard.eyeshadow_mask)
-                np.maximum(protection, makeup_guard.nose_highlight_mask, out=protection)
-                np.maximum(protection, protect_float, out=protection)
-                if guards.makeup_protect_mask is not None:
-                    np.maximum(protection, guards.makeup_protect_mask, out=protection)
-                if blemishes.protected_mole_mask is not None:
-                    protection[blemishes.protected_mole_mask > 0] = 1.0
-                if blemishes.protected_pigment_mask is not None:
-                    protection[blemishes.protected_pigment_mask > 0] = 1.0
-                if repair_residual_blemishes is _DEFAULT_REPAIR_RESIDUAL_BLEMISHES:
-                    gen_strength = max(
-                        strengths.blemish_removal,
-                        strengths.skin_smoothing * 0.85,
-                        strengths.under_eye_cleanup * 0.75,
-                        strengths.nasolabial_fold * 0.75,
-                    )
-                    improved = fuse_generative_portrait_guide(
-                        source[cy0:cy1, cx0:cx1],
+                if mask_preview is not None and in_roi:
+                    target, destination = mask_preview
+                    if target in ("skin", "hairline"):
+                        area = destination[cy0:cy1, cx0:cx1]
+                        shown_mask = tone_mask if target == "skin" else flyaways.mask
+                        if corrections.protect:
+                            shown_mask = np.rint(shown_mask * (1.0 - protect_float)).astype(np.uint8)
+                        np.maximum(area, shown_mask, out=area)
+                crop = flyaways.image
+                special_limit = 0.45 if preset.child_safe else 1.0
+                if strengths.eyeglass_glare_removal > 0:
+                    crop = remove_eyeglass_glare(
                         crop,
-                        working_mask,
-                        protection,
-                        face_height=face.face_height,
-                        strength=gen_strength,
-                        preserve_texture=strengths.preserve_texture,
-                        generate=guide,
-                        blush=makeup_guard.blush_mask,
+                        local_landmarks,
+                        tone_mask,
+                        strength=strengths.eyeglass_glare_removal * special_limit,
+                        face_parsing=crop_parsing,
+                        eyeglass_frame_mask=guards.eyeglass_frame_mask,
+                        eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+                        sticker_mask=guards.sticker_mask,
+                        inpainter=self.inpainter,
                     )
-                else:
-                    improved = repair_residual_blemishes(
-                        source[cy0:cy1, cx0:cx1],
-                        crop,
-                        working_mask,
-                        protection,
-                        face_height=face.face_height,
-                        strength=strengths.blemish_removal,
-                        generate=guide,
-                        blush=makeup_guard.blush_mask,
-                    )
-                if improved is not None:
-                    crop = improved
-                    beautygrpo_faces += 1
-            if strengths.shine_removal > 0:
-                crop = remove_facial_shine(
+                skin_source = crop
+                blemishes = remove_blemishes(
                     crop,
                     working_mask,
-                    local_landmarks,
-                    strength=strengths.shine_removal * special_limit,
-                    nose_highlight_mask=makeup_guard.nose_highlight_mask,
+                    strength=strengths.blemish_removal,
+                    child_safe=preset.child_safe,
+                    freckle_reduction=strengths.freckle_reduction * special_limit,
+                    mole_removal=0.0 if preset.child_safe else strengths.mole_removal,
+                    inpainter=self.inpainter,
+                    makeup_protect_map=makeup_guard.makeup_mask,
                 )
-            eff_eye_wrinkle = max(strengths.fine_wrinkle_removal, strengths.eye_bag_removal * 0.85)
-            if max(strengths.eye_bag_removal, strengths.fine_wrinkle_removal) > 0:
-                crop = reduce_eye_bags(
+                crop = blemishes.image
+                guide = self.beautygrpo_guide
+                eligible = (
+                    guide is not None
+                    and face_index in research_adult_faces
+                    and strengths.blemish_removal > 0.0
+                    and not preset.child_safe
+                    and not has_overlap_with_other_face
+                    and role_override not in ("child", "senior")
+                    and (face_demo is None or face_demo.age_group == "adult")
+                )
+                # The normal retouch preset may skip demographics or override age
+                # with a gender role. A known child or senior still vetoes research.
+                research_demo = face_demo
+                if (
+                    eligible
+                    and self.attribute_classifier is not None
+                    and (face_demo is None or role_override in ("female", "male"))
+                ):
+                    research_demo = self.attribute_classifier.classify(source, face)
+                if (
+                    eligible
+                    and guide is not None
+                    and (
+                        research_demo is None
+                        or (
+                            research_demo.age_group == "adult"
+                            and (research_demo.estimated_years is None or research_demo.estimated_years >= 18.0)
+                        )
+                    )
+                ):
+                    protection = np.maximum(guards.anatomy_protect_mask, makeup_guard.eyeshadow_mask)
+                    np.maximum(protection, makeup_guard.nose_highlight_mask, out=protection)
+                    np.maximum(protection, protect_float, out=protection)
+                    if guards.makeup_protect_mask is not None:
+                        np.maximum(protection, guards.makeup_protect_mask, out=protection)
+                    if blemishes.protected_mole_mask is not None:
+                        protection[blemishes.protected_mole_mask > 0] = 1.0
+                    if blemishes.protected_pigment_mask is not None:
+                        protection[blemishes.protected_pigment_mask > 0] = 1.0
+                    if repair_residual_blemishes is _DEFAULT_REPAIR_RESIDUAL_BLEMISHES:
+                        gen_strength = max(
+                            strengths.blemish_removal,
+                            strengths.skin_smoothing * 0.85,
+                            strengths.under_eye_cleanup * 0.75,
+                            strengths.nasolabial_fold * 0.75,
+                        )
+                        improved = fuse_generative_portrait_guide(
+                            source[cy0:cy1, cx0:cx1],
+                            crop,
+                            working_mask,
+                            protection,
+                            face_height=face.face_height,
+                            strength=gen_strength,
+                            preserve_texture=strengths.preserve_texture,
+                            generate=guide,
+                            blush=makeup_guard.blush_mask,
+                        )
+                    else:
+                        improved = repair_residual_blemishes(
+                            source[cy0:cy1, cx0:cx1],
+                            crop,
+                            working_mask,
+                            protection,
+                            face_height=face.face_height,
+                            strength=strengths.blemish_removal,
+                            generate=guide,
+                            blush=makeup_guard.blush_mask,
+                        )
+                    if improved is not None:
+                        crop = improved
+                        beautygrpo_faces += 1
+                if strengths.shine_removal > 0:
+                    crop = remove_facial_shine(
+                        crop,
+                        working_mask,
+                        local_landmarks,
+                        strength=strengths.shine_removal * special_limit,
+                        nose_highlight_mask=makeup_guard.nose_highlight_mask,
+                    )
+                eff_eye_wrinkle = max(strengths.fine_wrinkle_removal, strengths.eye_bag_removal * 0.85)
+                if max(strengths.eye_bag_removal, strengths.fine_wrinkle_removal) > 0:
+                    crop = reduce_eye_bags(
+                        crop,
+                        local_landmarks,
+                        working_mask,
+                        strength=strengths.eye_bag_removal * special_limit,
+                        fine_wrinkle_strength=eff_eye_wrinkle * special_limit,
+                        eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+                        anatomy_protect_map=guards.anatomy_protect_mask,
+                        dimple_protect_map=guards.dimple_protect_mask,
+                        makeup_protect_map=makeup_guard.makeup_mask,
+                    )
+                eff_smile = max(strengths.smile_line_sculpt, strengths.nasolabial_fold * 0.85)
+                if max(strengths.nasolabial_fold, strengths.smile_line_sculpt) > 0:
+                    crop = soften_nasolabial_folds(
+                        crop,
+                        local_landmarks,
+                        working_mask,
+                        strength=strengths.nasolabial_fold * special_limit,
+                        smile_line_strength=eff_smile * special_limit,
+                        anatomy_protect_map=guards.anatomy_protect_mask,
+                        dimple_protect_map=guards.dimple_protect_mask,
+                        makeup_protect_map=makeup_guard.makeup_mask,
+                    )
+                crop = smooth_skin(
                     crop,
-                    local_landmarks,
                     working_mask,
-                    strength=strengths.eye_bag_removal * special_limit,
-                    fine_wrinkle_strength=eff_eye_wrinkle * special_limit,
+                    strength=strengths.skin_smoothing,
+                    preserve_texture=strengths.preserve_texture,
+                    face_width=face_width,
+                    wrinkle_strength=strengths.fine_wrinkle_removal * special_limit,
                     eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
                     anatomy_protect_map=guards.anatomy_protect_mask,
                     dimple_protect_map=guards.dimple_protect_mask,
                     makeup_protect_map=makeup_guard.makeup_mask,
                 )
-            eff_smile = max(strengths.smile_line_sculpt, strengths.nasolabial_fold * 0.85)
-            if max(strengths.nasolabial_fold, strengths.smile_line_sculpt) > 0:
-                crop = soften_nasolabial_folds(
-                    crop,
-                    local_landmarks,
-                    working_mask,
-                    strength=strengths.nasolabial_fold * special_limit,
-                    smile_line_strength=eff_smile * special_limit,
-                    anatomy_protect_map=guards.anatomy_protect_mask,
-                    dimple_protect_map=guards.dimple_protect_mask,
-                    makeup_protect_map=makeup_guard.makeup_mask,
-                )
-            crop = smooth_skin(
-                crop,
-                working_mask,
-                strength=strengths.skin_smoothing,
-                preserve_texture=strengths.preserve_texture,
-                face_width=face_width,
-                wrinkle_strength=strengths.fine_wrinkle_removal * special_limit,
-                eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
-                anatomy_protect_map=guards.anatomy_protect_mask,
-                dimple_protect_map=guards.dimple_protect_mask,
-                makeup_protect_map=makeup_guard.makeup_mask,
-            )
+                face_blemishes = blemishes.candidate_count
+                face_flyaways = flyaways.candidates
+                if repair_sig is not None and perception_cache is not None:
+                    perception_cache[repair_slot] = _CachedSkinRepair(
+                        repair_sig, skin_source.copy(), crop.copy(), face_blemishes, face_flyaways,
+                    )
+            candidate_count += face_blemishes
+            flyaway_candidates += face_flyaways
             eff_whiten = min(0.25, strengths.skin_whitening) if preset.child_safe else strengths.skin_whitening
             eff_unify = min(0.35, strengths.skin_tone_unify) if preset.child_safe else strengths.skin_tone_unify
             apply_vibrance = (not preset.child_safe) and (
@@ -1133,8 +1183,8 @@ class LocalRetouchEngine:
             if cache_key is not None and face_crop_cache is not None:
                 face_crop_cache[cache_key] = CachedFaceCrop(
                     image=crop.copy(), working_mask=guards.working_skin_mask,
-                    parsing=parsed_by_face.get(face_index), blemishes=blemishes.candidate_count,
-                    flyaways=flyaways.candidates, teeth=teeth.candidates, catchlights=catchlights.candidates,
+                    parsing=parsed_by_face.get(face_index), blemishes=face_blemishes,
+                    flyaways=face_flyaways, teeth=teeth.candidates, catchlights=catchlights.candidates,
                 )
             output[cy0:cy1, cx0:cx1] = crop
 
