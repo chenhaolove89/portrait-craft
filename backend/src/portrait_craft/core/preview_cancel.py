@@ -47,9 +47,13 @@ async def run_native_preview[T](
         stop.set()
         watcher.cancel()
         drain = asyncio.gather(worker, watcher, return_exceptions=True)
-        try:
-            await asyncio.shield(drain)
-        except asyncio.CancelledError:
-            # The HTTP handler can itself be cancelled during disconnect cleanup.
-            await drain
-            raise
+        # More than one cancellation can reach the handler during cleanup.
+        # Each one cancels its shield, so keep the drain protected until done.
+        interrupted: asyncio.CancelledError | None = None
+        while not drain.done():
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError as exc:
+                interrupted = exc
+        if interrupted is not None:
+            raise interrupted

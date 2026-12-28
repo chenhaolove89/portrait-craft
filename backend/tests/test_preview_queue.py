@@ -147,8 +147,8 @@ async def test_disconnect_watcher_only_runs_while_waiting_and_stops_on_admission
     assert scheduler.stats()["active_count"] == 0
 
 
-@pytest.mark.parametrize("cancel_handler", [False, True])
-async def test_native_disconnect_drains_worker_before_releasing_slot(cancel_handler: bool) -> None:
+@pytest.mark.parametrize("cancel_count", [0, 1, 3])
+async def test_native_disconnect_drains_worker_before_releasing_slot(cancel_count: int) -> None:
     scheduler = GpuPriorityScheduler()
     started = asyncio.Event()
     disconnected = asyncio.Event()
@@ -176,8 +176,9 @@ async def test_native_disconnect_drains_worker_before_releasing_slot(cancel_hand
         await asyncio.wait_for(started.wait(), 5)
         disconnected.set()
         await asyncio.wait_for(stopping.wait(), 5)
-        if cancel_handler:
+        for _ in range(cancel_count):
             task.cancel()
+            await asyncio.sleep(0)
         # The flag is private to that request, even on a reused pool thread.
         await asyncio.to_thread(check_preview_cancelled)
         assert not task.done()
@@ -185,7 +186,7 @@ async def test_native_disconnect_drains_worker_before_releasing_slot(cancel_hand
     finally:
         release.set()
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
-    with pytest.raises(asyncio.CancelledError if cancel_handler else PreviewDisconnected):
+    with pytest.raises(asyncio.CancelledError if cancel_count else PreviewDisconnected):
         await task
     assert finished.is_set()
     assert scheduler.stats()["active_count"] == 0
