@@ -64,9 +64,9 @@ class OptionalOnnxMattingSegmenter:
             try:
                 import onnxruntime as ort  # type: ignore[import-not-found]
 
-                providers = ort.get_available_providers()
-                selected = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in providers]
-                self._session = ort.InferenceSession(str(model_path), providers=selected or None)
+                from portrait_craft.ai_runtime.coreml import image_session
+
+                self._session = image_session(ort, model_path)
                 self._available = True
             except Exception:
                 self._session = None

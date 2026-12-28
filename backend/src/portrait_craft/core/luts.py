@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 import threading
 import uuid
 from collections import OrderedDict
@@ -280,6 +281,18 @@ def apply_lut_float(
     source = np.clip(rgb.astype(np.float32), 0, 1)
     if strength == 0:
         return source
+    if sys.platform == "darwin" and source.shape[0] * source.shape[1] >= 256 * 256:
+        from portrait_craft.core.metal_lut import try_metal_lut
+
+        accelerated = try_metal_lut(source, lut, strength)
+        if accelerated is not None:
+            return accelerated
+    return _apply_lut_cpu(source, lut, strength)
+
+
+def _apply_lut_cpu(
+    source: NDArray[np.float32], lut: CubeLUT, strength: float,
+) -> NDArray[np.float32]:
     output = np.empty_like(source)
     low = np.asarray(lut.domain_min, dtype=np.float32)
     scale = (lut.size - 1) / (np.asarray(lut.domain_max, dtype=np.float32) - low)

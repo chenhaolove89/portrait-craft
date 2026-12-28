@@ -429,16 +429,15 @@ def _default_ort_probe() -> tuple[bool, str | None, list[str]]:
 def _default_gpu_probe(
     ram_total_mb: int, available_providers: list[str],
 ) -> GPUDeviceInfo:
-    nv = _probe_nvidia_smi()
-    if nv is not None:
-        if "CUDAExecutionProvider" in available_providers:
-            nv.backend = "cuda"
-        elif "DmlExecutionProvider" in available_providers:
-            nv.backend = "directml"
-        return nv
-
     if platform.system().lower() == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
+        from portrait_craft.core.metal_lut import device_info
+
+        recommended, allocated, bf16 = device_info() or (0, 0, False)
+        # The GPU and decoded photo buffers share RAM. Keep the existing 65% cap even
+        # if Metal reports a larger working set. This is a budget, not dedicated VRAM.
         unified_vram = max(2048, int(ram_total_mb * 0.65))
+        if recommended > 0:
+            unified_vram = min(unified_vram, recommended)
         has_coreml = "CoreMLExecutionProvider" in available_providers
         chip_brand = _probe_apple_silicon_chip()
         gpu_name = f"{chip_brand} Unified GPU" if chip_brand else "Apple Silicon Unified GPU"
@@ -446,12 +445,20 @@ def _default_gpu_probe(
             name=gpu_name,
             vendor="apple",
             vram_total_mb=unified_vram,
-            vram_free_mb=int(unified_vram * 0.75),
-            discrete=ram_total_mb >= 16384,
+            vram_free_mb=max(0, unified_vram - allocated) if recommended else int(unified_vram * 0.75),
+            discrete=False,
             fp16_supported=True,
-            bf16_supported=True,
+            bf16_supported=bf16,
             backend="coreml" if has_coreml else "cpu",
         )
+
+    nv = _probe_nvidia_smi()
+    if nv is not None:
+        if "CUDAExecutionProvider" in available_providers:
+            nv.backend = "cuda"
+        elif "DmlExecutionProvider" in available_providers:
+            nv.backend = "directml"
+        return nv
 
     win_gpu = _probe_windows_adapter()
     if win_gpu is not None:
@@ -808,6 +815,10 @@ class HardwareProfiler:
             cloud_ultra_class = None
         effective: HardwareTier = recommended if tier_override == "auto" else tier_override
         profiles = build_tier_profiles(gpu)
+        if gpu.vendor == "apple" and gpu.vram_total_mb:
+            for tier in LOCAL_TIER_ORDER:
+                profile = profiles[tier]
+                profile.vram_budget_mb = min(profile.vram_budget_mb, gpu.vram_total_mb)
         ultra_class = (
             cloud_ultra_class
             if cloud_ultra_class is not None

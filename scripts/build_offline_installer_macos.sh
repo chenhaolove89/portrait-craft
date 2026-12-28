@@ -110,6 +110,9 @@ verify_or_download \
 
 echo "==> Building standalone Python sidecar binary via PyInstaller..."
 mkdir -p "${TAURI_BINARIES_DIR}"
+if [[ "${TARGET_TRIPLE}" == "aarch64-apple-darwin" ]]; then
+  bash "${REPO_ROOT}/native/apple-metal/build.sh"
+fi
 
 TELEMETRY_DEFAULTS_PATH="${BACKEND_DIR}/src/portrait_craft/core/telemetry_defaults.json"
 PREPARE_TELEMETRY_SCRIPT="${REPO_ROOT}/scripts/prepare_telemetry_defaults.py"

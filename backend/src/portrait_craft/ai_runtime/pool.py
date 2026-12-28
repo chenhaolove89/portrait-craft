@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import gc
-import os
-import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -16,6 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from portrait_craft.ai_runtime.coreml import COREML, CPU, coreml_provider
 from portrait_craft.ai_runtime.hardware import TIER_ORDER, CapabilitySlot, HardwareTier
 from portrait_craft.ai_runtime.manifest import ModelSpec
 
@@ -54,7 +53,7 @@ def is_oom_error(exc: BaseException) -> bool:
         "0x887a0005",
         "cannot allocate memory",
         "failed to allocate buffer",
-        "mpsgraph",
+        "mtlcommandbuffererroroutofmemory",
     )
     return any(tok in msg for tok in keywords)
 
@@ -182,33 +181,22 @@ def _open_onnx_session(
                     },
                 )
             )
-        elif prov == "CoreMLExecutionProvider":
-            # Use Apple Neural Engine + Metal GPU via modern MLProgram format with disk cache
-            # so repeated sessions avoid cold CoreML graph recompilation on Apple Silicon.
-            cache_base = Path(
-                os.environ.get("PORTRAIT_CRAFT_DATA_DIR")
-                or Path(tempfile.gettempdir()) / "portrait-craft"
-            )
-            coreml_cache = cache_base / "coreml_cache"
-            with contextlib.suppress(OSError):
-                coreml_cache.mkdir(parents=True, exist_ok=True)
-            configured_providers.append(
-                (
-                    "CoreMLExecutionProvider",
-                    {
-                        "ModelFormat": "MLProgram",
-                        "MLComputeUnits": "ALL",
-                        "ModelCacheDirectory": str(coreml_cache),
-                    },
-                )
-            )
+        elif prov == COREML:
+            configured_providers.append(coreml_provider(model_path))
         else:
             configured_providers.append(prov)
     try:
         return ort.InferenceSession(
             str(model_path), sess_options=opts, providers=configured_providers or None
         )
-    except Exception:
+    except Exception as exc:
+        if COREML in selected:
+            if is_oom_error(exc):
+                raise
+            # Keep MLProgram and compute-unit selection on the FP16 graph-fusion retry.
+            # Let the pool handle any final CPU retry, recording the actual failure.
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+            return ort.InferenceSession(str(model_path), sess_options=opts, providers=configured_providers)
         try:
             return ort.InferenceSession(
                 str(model_path), sess_options=opts, providers=selected or None
@@ -442,12 +430,15 @@ class ModelPool:
         key: str,
         model_path: Path,
         *,
-        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"),
+        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", COREML, CPU),
     ) -> Any:
         """Load or reuse a lightweight companion ONNX session (e.g. SAM 2.1 decoder or gender head)."""
         with self._lock:
             cached = self._aux_sessions.get(key)
-            if cached is not None and cached[0] == model_path:
+            if (
+                cached is not None and cached[0] == model_path
+                and (not providers or session_active_provider(cached[1], providers) in providers)
+            ):
                 return cached[1]
             if cached is not None:
                 _, old_sess = self._aux_sessions.pop(key)
@@ -532,7 +523,7 @@ class ModelPool:
         spec: ModelSpec,
         model_path: Path,
         *,
-        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"),
+        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", COREML, CPU),
         force_provider: str | None = None,
     ) -> LoadedSession:
         """Load or reuse an inference session while enforcing serial/LRU & VRAM budget."""

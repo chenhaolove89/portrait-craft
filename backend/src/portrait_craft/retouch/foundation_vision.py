@@ -589,9 +589,9 @@ def _pad_multiple(arr: NDArray[np.float32], mult: int = 8) -> tuple[NDArray[np.f
 
 
 class BuiltinMicroModelSuite:
-    """Thread-safe lazy ONNX Runtime executor for Portrait Craft's 5 built-in micro-models."""
+    """Thread-safe lazy ONNX Runtime executor for the built-in micro-models."""
 
-    # Only DirectML has a 5D tensor reshape driver bug on `(B, N, N, N, 3)`; CUDA & CoreML run on GPU!
+    # DirectML has a 5D tensor reshape driver bug on `(B, N, N, N, 3)`.
     _DML_EXCLUDED_MODELS: frozenset[str] = frozenset(
         {"pc_neural_color_lut_v1.onnx", "pc_fivek_adaptive_3dlut_v1.onnx"}
     )
@@ -697,12 +697,19 @@ class BuiltinMicroModelSuite:
             if not path.is_file():
                 return None
             try:
+                from portrait_craft.ai_runtime.coreml import (
+                    COREML,
+                    maybe_specialize_crops,
+                    micro_coreml,
+                )
                 from portrait_craft.ai_runtime.cuda_loader import preload_nvidia_cuda_runtime
 
                 preload_nvidia_cuda_runtime()
                 import onnxruntime as ort
 
                 avail = list(ort.get_available_providers())
+                opts = ort.SessionOptions()
+                source: str | bytes = str(path)
                 if self._prefer_cpu or filename in self._cpu_fallback_models:
                     provs: list[Any] = ["CPUExecutionProvider"]
                     uses_dml = False
@@ -730,9 +737,11 @@ class BuiltinMicroModelSuite:
                                     },
                                 )
                             )
+                        elif p == COREML:
+                            source, provider = micro_coreml(opts, path)
+                            provs.append(provider)
                         else:
                             provs.append(p)
-                opts = ort.SessionOptions()
                 opts.log_severity_level = 3
                 cpu_only = provs == ["CPUExecutionProvider"]
                 opts.enable_mem_pattern = not (cpu_only or uses_dml)
@@ -742,11 +751,13 @@ class BuiltinMicroModelSuite:
                     if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
                         opts.execution_mode = exec_mode.ORT_SEQUENTIAL
                 try:
-                    sess = ort.InferenceSession(str(path), sess_options=opts, providers=provs)
+                    sess = ort.InferenceSession(source, sess_options=opts, providers=provs)
                 except Exception:
                     sess = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
                     uses_dml = False
                 actual_provs = list(sess.get_providers())
+                if actual_provs[:1] == [COREML]:
+                    sess = maybe_specialize_crops(ort, path, sess)
                 self._session_uses_dml[filename] = bool(actual_provs and actual_provs[0] == "DmlExecutionProvider")
                 self._sessions[filename] = sess
                 return sess
@@ -755,7 +766,7 @@ class BuiltinMicroModelSuite:
                 return None
 
     def _force_cpu_session(self, filename: str) -> Any | None:
-        """Replace a GPU micro-model session with CPUExecutionProvider after a non-finite output."""
+        """Replace a GPU session after an execution failure or non-finite output."""
         model_lock = self._lock_for(filename)
         with model_lock:
             self._cpu_fallback_models.add(filename)
@@ -799,13 +810,18 @@ class BuiltinMicroModelSuite:
     def _run_session(self, filename: str, sess: Any, feeds: dict[str, Any]) -> list[Any]:
         # CUDAExecutionProvider & CPUExecutionProvider C++ sessions are thread-safe for concurrent Run().
         # DirectML ORT_SEQUENTIAL requires per-session serialization.
-        if self._session_uses_dml.get(filename, False):
-            with self._lock_for(filename):
+        try:
+            if self._session_uses_dml.get(filename, False):
+                with self._lock_for(filename):
+                    outs = list(sess.run(None, feeds))
+            else:
                 outs = list(sess.run(None, feeds))
-        else:
-            outs = list(sess.run(None, feeds))
-        if self._outputs_are_finite(outs):
-            return outs
+            if self._outputs_are_finite(outs):
+                return outs
+        except Exception:
+            # A Core ML graph can load successfully but reject a particular crop at run time.
+            if not hasattr(sess, "get_providers") or sess.get_providers()[:1] != ["CoreMLExecutionProvider"]:
+                raise
         provs = list(sess.get_providers()) if hasattr(sess, "get_providers") else []
         if provs and provs[0] != "CPUExecutionProvider":
             cpu_sess = self._force_cpu_session(filename)
