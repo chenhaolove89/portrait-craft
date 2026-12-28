@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.core.edit_settings import BrushStroke
 from portrait_craft.core.precision import FloatRGB
 from portrait_craft.retouch.brush import render_protect_mask
@@ -15,6 +18,7 @@ from portrait_craft.retouch.pose import BodyAnalyzer, associate_bodies_to_faces
 from portrait_craft.retouch.tonal_math import smoothstep
 
 FloatMask = NDArray[np.float32]
+NeutralGrayCache = OrderedDict[tuple[str, str, str | None], FloatMask]
 
 
 def _bounded_size(shape: tuple[int, ...], max_edge: int) -> tuple[int, int]:
@@ -100,6 +104,7 @@ def neutral_gray_layer(
     skin: Mask,
     *,
     normals: NDArray[np.float32] | None = None,
+    layer_cache: NeutralGrayCache | None = None,
 ) -> FloatMask:
     """Estimate a native-scale 3D-bone-aware neutral-gray Soft-Light layer via Megvii NAFNet (`pc_nafnet_face_sculpt_v1`)."""
     size = _bounded_size(rgb.shape, 1024)
@@ -115,12 +120,38 @@ def neutral_gray_layer(
             if normals is not None and normals.shape[:2] == rgb.shape[:2]
             else None
         )
+    if layer_cache is None:
+        return _estimate_gray_layer(reduced, weights, norm_small)
+
+    # Native ROIs can show different parts of the same face. Reuse the layer
+    # only for identical inputs, before blending at native scale and strength.
+    key = (
+        compute_array_sha256(reduced),
+        compute_array_sha256(weights),
+        compute_array_sha256(norm_small) if norm_small is not None else None,
+    )
+    if key in layer_cache:
+        layer_cache.move_to_end(key)
+        return layer_cache[key]
+    layer = _estimate_gray_layer(reduced, weights, norm_small)
+    layer_cache[key] = layer
+    # Four float32 layers at most 1024 x 1024 each, per native image.
+    while len(layer_cache) > 4:
+        layer_cache.popitem(last=False)
+    return layer
+
+
+def _estimate_gray_layer(
+    reduced: FloatRGB,
+    weights: FloatMask,
+    norm_small: NDArray[np.float32] | None,
+) -> FloatMask:
     luma_raw = cv2.cvtColor(reduced, cv2.COLOR_RGB2GRAY)
     sample_weights = smoothstep(weights, 0.35, 0.85)
     if float(sample_weights.max()) < 0.05:
         sample_weights = weights
     luma = _without_directional_light(luma_raw, sample_weights)
-    side = min(size)
+    side = min(reduced.shape[:2])
     neighborhood = _skin_mean(luma, sample_weights, max(1.0, side * 0.013))
     broader_mid = _skin_mean(luma, sample_weights, max(2.2, side * 0.068))
     broader_macro = _skin_mean(luma, sample_weights, max(4.0, side * 0.145))
@@ -157,11 +188,12 @@ def apply_neutral_gray(
     strength: float,
     *,
     normals: NDArray[np.float32] | None = None,
+    layer_cache: NeutralGrayCache | None = None,
 ) -> FloatRGB:
     """Apply soft light to native-resolution luma, keeping source chroma and fine detail."""
     if strength <= 0 or min(skin.shape) < 16 or not np.any(skin > 127):
         return rgb
-    layer = neutral_gray_layer(rgb, skin, normals=normals)
+    layer = neutral_gray_layer(rgb, skin, normals=normals, layer_cache=layer_cache)
     layer = cv2.resize(layer, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
     luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     # W3C Compositing and Blending, soft-light mode. Use its luma change as a

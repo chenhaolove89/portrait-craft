@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from unittest.mock import patch
+
 import cv2
 import numpy as np
 from PIL import Image
@@ -14,11 +17,44 @@ from portrait_craft.core.models import (
     RetouchStrengths,
 )
 from portrait_craft.core.precision import WorkingImage
+from portrait_craft.retouch import skin_layers
 from portrait_craft.retouch.clothing import SemanticMatte, refine_semantic_matte
 from portrait_craft.retouch.engine import CachedFaceCrop
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
 from portrait_craft.retouch.pose import BodyPose, StaticBodyAnalyzer
 from portrait_craft.retouch.skin_layers import apply_neutral_gray
+
+
+def test_native_gray_cache_reuses_only_identical_layer_inputs_and_reblends_strength() -> None:
+    rng = np.random.default_rng(777)
+    rgb = rng.random((48, 61, 3), dtype=np.float32)
+    skin = np.full(rgb.shape[:2], 255, np.uint8)
+    normals = rng.random(rgb.shape, dtype=np.float32)
+    cache = OrderedDict()
+    weak = apply_neutral_gray(rgb, skin, 0.2, normals=normals)
+    strong = apply_neutral_gray(rgb, skin, 0.8, normals=normals)
+    assert not np.array_equal(weak, strong)
+    with patch.object(skin_layers, "_without_directional_light", wraps=skin_layers._without_directional_light) as fit:
+        def render() -> np.ndarray:
+            return apply_neutral_gray(rgb, skin, 0.8, normals=normals, layer_cache=cache)
+
+        first = apply_neutral_gray(rgb, skin, 0.2, normals=normals, layer_cache=cache)
+        np.testing.assert_array_equal(first, weak)
+        np.testing.assert_array_equal(render(), strong)
+        assert fit.call_count == 1
+        rgb[5, 15] *= 0.5
+        render()
+        skin[:10] = 0
+        render()
+        normals[11, 12] *= 0.1
+        render()
+        normals = None
+        final = render()
+        assert fit.call_count == 5
+        assert len(cache) == 4
+        np.testing.assert_array_equal(render(), final)
+        assert fit.call_count == 5
+    np.testing.assert_array_equal(final, apply_neutral_gray(rgb, skin, 0.8))
 
 
 def test_neutral_gray_reduces_midtone_patch_without_smoothing_texture() -> None:

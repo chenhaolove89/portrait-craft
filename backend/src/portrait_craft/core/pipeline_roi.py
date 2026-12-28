@@ -575,6 +575,7 @@ async def render_fullres_roi_preview(
                         faces=entry.analyzed_faces,
                         roi_bounds=box,
                         source_view=entry.view,
+                        gray_layer_cache=entry.gray_layer_cache,
                         background_luma_override=entry.background_luma,
                         face_crop_cache=entry.face_crop_cache,
                         bodies=entry.bodies,

@@ -65,6 +65,7 @@ from portrait_craft.retouch.pose import (
     body_tone_reference_faces,
 )
 from portrait_craft.retouch.skin_layers import (
+    NeutralGrayCache,
     apply_neutral_gray,
     estimate_face_mesh_normals,
     match_body_skin_tones,
@@ -429,6 +430,7 @@ class LocalComputeProvider(ComputeProvider):
         base_full_image: WorkingImage | None = None,
         view_full_image: Image.Image | None = None,
         cleaned_full_image: Image.Image | None = None,
+        gray_layer_cache: NeutralGrayCache | None = None,
         bodies: list[BodyPose] | None = None,
         body_skin_override: np.ndarray | None = None,
         parsing_source: RGBImage | None = None,
@@ -572,7 +574,9 @@ class LocalComputeProvider(ComputeProvider):
             )
             if capture_gray_canvas is not None and in_roi:
                 gray_crops.append(((left, top, right, bottom), working_mask, eff_strength, crop_normals))
-            adjusted = apply_neutral_gray(crop, working_mask, eff_strength, normals=crop_normals)
+            adjusted = apply_neutral_gray(
+                crop, working_mask, eff_strength, normals=crop_normals, layer_cache=gray_layer_cache,
+            )
             if adjusted is not crop:
                 if roi_bounds is not None and face_index in tone_ref_faces:
                     if tone_source is source:
@@ -632,6 +636,7 @@ class LocalComputeProvider(ComputeProvider):
         capture_gray_canvas: list[RGBImage] | None = None,
         roi_bounds: tuple[int, int, int, int] | None = None,
         source_view: Image.Image | None = None,
+        gray_layer_cache: NeutralGrayCache | None = None,
         background_luma_override: float | None = None,
         face_crop_cache: dict[tuple[object, ...], CachedFaceCrop] | None = None,
         bodies: list[BodyPose] | None = None,
@@ -711,6 +716,7 @@ class LocalComputeProvider(ComputeProvider):
                 base_full_image=image if active_roi is not None else None,
                 view_full_image=view if active_roi is not None else None,
                 cleaned_full_image=result.image if active_roi is not None else None,
+                gray_layer_cache=gray_layer_cache if active_roi is not None else None,
                 bodies=bodies,
                 body_skin_override=body_skin_override,
                 parsing_source=source,
