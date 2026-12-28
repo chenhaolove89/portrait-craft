@@ -19,6 +19,26 @@ from typing import Any, TypeVar
 T = TypeVar("T")
 
 
+class QueueCancelled(Exception):
+    """The caller no longer needs a slot that it was waiting for."""
+
+
+async def _wait_for_slot(
+    slot: asyncio.Future[None],
+    cancel_when: Callable[[], Awaitable[None]],
+) -> None:
+    watcher = asyncio.ensure_future(cancel_when())
+    try:
+        done, _ = await asyncio.wait((slot, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if watcher in done:
+            watcher.result()
+            raise QueueCancelled
+        await slot
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+
 class PriorityLevel(IntEnum):
     """Lower numeric value executes sooner."""
 
@@ -81,8 +101,9 @@ class GpuPriorityScheduler:
         priority: PriorityLevel = PriorityLevel.SINGLE_RENDER,
         *,
         label: str = "",
+        cancel_when: Callable[[], Awaitable[None]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Acquire a GPU execution slot ordered by `priority` (P0 jumps ahead of P1/P2)."""
+        """Acquire a priority slot. Only watch for cancellation while queued, never during compute."""
         prio_val = int(priority)
         enqueued_at = time.monotonic()
         if self._active < self._max_concurrent and not self._waiters:
@@ -106,7 +127,10 @@ class GpuPriorityScheduler:
             )
             heapq.heappush(self._waiters, (prio_val, seq, waiter))
             try:
-                await fut
+                if cancel_when is None:
+                    await fut
+                else:
+                    await _wait_for_slot(fut, cancel_when)
             except BaseException:
                 if not fut.done():
                     fut.cancel()
