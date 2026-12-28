@@ -21,6 +21,7 @@ class BlemishResult:
     candidate_mask: Mask
     candidate_count: int
     protected_mole_mask: Mask | None = None
+    protected_pigment_mask: Mask | None = None
 
 
 def _odd_kernel(value: int, *, minimum: int = 3, maximum: int = 15) -> int:
@@ -225,6 +226,7 @@ def remove_blemishes(
     acne_accepted: list[tuple[float, int]] = []
     mole_accepted: list[tuple[float, int]] = []
     protected_mole_mask = np.zeros(image.shape[:2], dtype=np.uint8)
+    pigment_mask = np.zeros_like(protected_mole_mask)
 
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
@@ -263,7 +265,19 @@ def remove_blemishes(
             continue
         if area < min_repair_area:
             continue
-        # Mild, non-red pigment belongs to the explicit freckle control.
+        # Warm brown spots can have as much luminance contrast as acne. Use
+        # local chroma, so a yellow-dominant spot stays under freckle control
+        # even without a lesion model. Do not veto red-dominant marks.
+        box = np.s_[by : by + bh, bx : bx + bw]
+        yellow = lab[box][..., 2] - local_lab[box][..., 2]
+        mean_yellow = float(np.mean(yellow[sub_comp]))
+        pigment = mean_yellow >= max(2.5, mean_red + 1.5)
+        if lesion_seg is not None and not pigment and mean_red < threshold * 0.45:
+            pigment_score = float(np.mean(lesion_seg.freckle_pigment[box][sub_comp]))
+            pigment = pigment_score >= 0.42 and pigment_score > float(np.mean(lesion_seg.acne_redness[box][sub_comp]))
+        if pigment:
+            pigment_mask[box][sub_comp] = 255
+            continue
         if s_acne > 0.0 and (mean_red >= threshold * 0.45 or contrast >= threshold * 2.0):
             acne_accepted.append((contrast + max(0.0, mean_red * 1.4), label))
 
@@ -292,6 +306,7 @@ def remove_blemishes(
 
     candidate_mask = cv2.max(acne_mask, mole_remove_mask)
     keep_moles = cv2.subtract(protected_mole_mask, mole_remove_mask)
+    preserve = cv2.max(keep_moles, pigment_mask)
     total_count = len(selected_acne) + len(selected_moles)
     work = image.copy()
 
@@ -300,7 +315,7 @@ def remove_blemishes(
         inpaint_radius = max(2.0, min(9.0, float(round(face_height * 0.0045))))
         inpaint_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         inpaint_mask = cv2.dilate(candidate_mask, inpaint_kernel)
-        inpaint_mask[skin_mask == 0] = 0
+        inpaint_mask[(skin_mask == 0) | (preserve > 0)] = 0
         if inpainter is not None:
             inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
             if callable(inpaint_tiles_fn):
@@ -326,18 +341,18 @@ def remove_blemishes(
             0.25 + s_mole * 0.75 if s_mole > 0.0 else 0.0
         )
         blend = np.maximum(acne_blend, mole_blend) * (skin_mask.astype(np.float32) / 255.0)
-        if np.any(keep_moles):
-            mole_guard = cv2.GaussianBlur(
-                cv2.dilate(keep_moles, inpaint_kernel), (0, 0), 0.85,
+        if np.any(preserve):
+            guard = cv2.GaussianBlur(
+                cv2.dilate(preserve, inpaint_kernel), (0, 0), 0.85,
             ).astype(np.float32) / 255.0
-            blend *= 1.0 - mole_guard
-            blend[keep_moles > 0] = 0.0
+            blend *= 1.0 - guard
+            blend[preserve > 0] = 0.0
         out_f = work.astype(np.float32) * (1.0 - blend[:, :, None]) + cleaned.astype(np.float32) * blend[:, :, None]
         work = np.rint(np.clip(out_f, 0, 255)).astype(np.uint8)
 
     if s_acne > 0.0:
         candidate_mask, redness_count = _reduce_skin_redness(
-            work, skin_mask, candidate_mask, protected_mole_mask,
+            work, skin_mask, candidate_mask, cv2.max(protected_mole_mask, pigment_mask),
             face_height=face_height, strength=s_acne, child_safe=child_safe,
             makeup_protect_map=makeup_protect_map,
             nn_acne_prob=lesion_seg.acne_redness if lesion_seg is not None else None,
@@ -425,6 +440,7 @@ def remove_blemishes(
         candidate_mask=candidate_mask,
         candidate_count=total_count,
         protected_mole_mask=protected_mole_mask,
+        protected_pigment_mask=pigment_mask,
     )
 
 

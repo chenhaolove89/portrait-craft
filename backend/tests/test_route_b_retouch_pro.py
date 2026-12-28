@@ -186,6 +186,10 @@ def test_three_way_blemish_freckle_and_mole_classification() -> None:
     assert float(acne_lab[acne_pt[1], acne_pt[0], 1]) < float(orig_lab[acne_pt[1], acne_pt[0], 1]) - 4.0
     # True mole center luminance stays strictly protected
     assert abs(float(acne_lab[mole_pt[1], mole_pt[0], 0]) - float(orig_lab[mole_pt[1], mole_pt[0], 0])) < 3.0
+    for fx, fy in freckle_pts:
+        disk = (xx - fx) ** 2 + (yy - fy) ** 2 <= 4
+        np.testing.assert_array_equal(res_acne.image[disk], img[disk])
+        assert not np.any(res_acne.candidate_mask[disk])
 
     # Mode 2: Explicit mole_removal ON (adult) -> true mole is repaired cleanly
     res_mole = remove_blemishes(img, skin_mask, strength=0.0, child_safe=False, freckle_reduction=0.0, mole_removal=0.92)

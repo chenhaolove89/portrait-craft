@@ -967,6 +967,8 @@ class LocalRetouchEngine:
                     np.maximum(protection, guards.makeup_protect_mask, out=protection)
                 if blemishes.protected_mole_mask is not None:
                     protection[blemishes.protected_mole_mask > 0] = 1.0
+                if blemishes.protected_pigment_mask is not None:
+                    protection[blemishes.protected_pigment_mask > 0] = 1.0
                 if repair_residual_blemishes is _DEFAULT_REPAIR_RESIDUAL_BLEMISHES:
                     gen_strength = max(
                         strengths.blemish_removal,
