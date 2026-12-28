@@ -646,33 +646,16 @@ function resolveSingleLocalLayerGpuDelta(
   return { ok: true, delta: targetDelta };
 }
 
-/**
- * High-frequency non-geometric skin retouch parameters eligible for 60fps GPU live preview.
- * Geometric liquify/face-reshape/body-reshape, makeup shade switches, and boolean toggles
- * remain strictly outside this allowlist so they always render on the 16-bit backend.
- */
+// The packed skin channel covers the whole face. It cannot identify acne,
+// individual facial features, neck wrinkles, or skin below the chin.
 const GPU_RETOUCH_SMOOTH_WEIGHTS: Readonly<Record<string, number>> = {
   skin_smoothing: 1.0,
   neutral_gray: 1.0,
-  blemish_removal: 0.5,
-  freckle_reduction: 0.35,
-  shine_removal: 0.35,
-  eye_bag_removal: 0.4,
-  nasolabial_fold: 0.4,
-  fine_wrinkle_removal: 0.42,
-  smile_line_sculpt: 0.32,
-  double_chin_removal: 0.28,
-  neck_wrinkle_removal: 0.32,
-  under_eye_cleanup: 0.38,
-  body_skin_smoothing: 0.55,
-  body_skin_evenness: 0.35,
   preserve_texture: -0.45,
 };
 
 const GPU_RETOUCH_WHITEN_WEIGHTS: Readonly<Record<string, number>> = {
   skin_whitening: 1.0,
-  skin_tone_unify: 0.38,
-  body_skin_tone: 0.5,
 };
 
 const GPU_RETOUCH_TONE_KEYS = new Set([
@@ -687,6 +670,20 @@ function isGpuLiveRetouchKey(key: string): boolean {
     key in GPU_RETOUCH_WHITEN_WEIGHTS ||
     GPU_RETOUCH_TONE_KEYS.has(key)
   );
+}
+
+export function needsBackendRetouchPreview(current: WorkbenchRecipe, rendered: WorkbenchRecipe | null): boolean {
+  if (!rendered) return false;
+  if (current.face_edits !== rendered.face_edits &&
+    JSON.stringify(current.face_edits) !== JSON.stringify(rendered.face_edits)) return true;
+  const next = current.strength_overrides;
+  const prev = rendered.strength_overrides;
+  if (next === prev) return false;
+  const keys = new Set([...Object.keys(next), ...Object.keys(prev)] as (keyof typeof next)[]);
+  for (const key of keys) {
+    if (next[key] !== prev[key] && !isGpuLiveRetouchKey(key)) return true;
+  }
+  return false;
 }
 
 function clampRange(value: number, min: number, max: number): number {

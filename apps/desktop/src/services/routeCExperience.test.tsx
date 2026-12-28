@@ -10,7 +10,7 @@ import { WebglDarkroomCanvas } from "../components/WebglDarkroomCanvas";
 import { autoFrameIdPhoto, exportIdPhotoSheet, fetchIdPhotoSpecs } from "./client";
 import { FALLBACK_PRESETS } from "./fallbackPresets";
 import { fromPreset } from "./recipes";
-import { computeDarkroomGpuDelta, createWebglDarkroomRenderer } from "./webglDarkroom";
+import { computeDarkroomGpuDelta, createWebglDarkroomRenderer, needsBackendRetouchPreview } from "./webglDarkroom";
 
 const originalFetch = globalThis.fetch;
 
@@ -96,6 +96,20 @@ describe("Route C — WebGL2 60fps darkroom preview & ID photo print suite", () 
     expect(deltaDown!.lutRgba256[128 * 4]).toBeLessThan(128);
   });
 
+  it.each([
+    "blemish_removal", "freckle_reduction", "mole_removal", "eye_bag_removal",
+    "nasolabial_fold", "neck_wrinkle_removal", "body_skin_tone", "clothing_lint_removal",
+  ])("uses the fit renderer instead of a global skin approximation for %s", (key) => {
+    const base = makeBaseRecipe();
+    const rendered = { ...base, strength_overrides: { ...base.strength_overrides, [key]: 0 } };
+    const next = { ...base, strength_overrides: { ...base.strength_overrides, [key]: 0.2 } };
+    expect(needsBackendRetouchPreview(next, rendered)).toBe(true);
+    expect(needsBackendRetouchPreview(rendered, next)).toBe(true);
+    for (const hasSemanticMask of [true, false]) {
+      expect(computeDarkroomGpuDelta(next, rendered, { hasBeforeImage: true, hasSemanticMask })).toBeNull();
+    }
+  });
+
   it("enables 60fps GPU live retouch blending for skin smoothing/neutral gray/whitening while blocking geometry reshape", () => {
     const base = makeBaseRecipe();
     const rendered = {
@@ -118,6 +132,7 @@ describe("Route C — WebGL2 60fps darkroom preview & ID photo print suite", () 
         skin_whitening: 0.45,
       },
     };
+    expect(needsBackendRetouchPreview(stronger, rendered)).toBe(false);
     const upDelta = computeDarkroomGpuDelta(stronger, rendered, {
       hasBeforeImage: true,
       hasSemanticMask: true,

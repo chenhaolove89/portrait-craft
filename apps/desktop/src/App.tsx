@@ -45,6 +45,7 @@ import { isModelAvailableInEditor, summarizeModelDownloads } from "./services/ai
 import type { AIDownloadSummary } from "./services/aiModelStatus";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
+import { needsBackendRetouchPreview } from "./services/webglDarkroom";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
 import { batchFlagPhotos, withPhotoCleanup, recipeForNewPhoto, resolveWorkflowCounts, selectEditPoolImages } from "./services/workflowPipeline";
 import type { AgentEditProposal } from "./services/agentEdits";
@@ -1134,6 +1135,9 @@ export function App({
   const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending || localMaskPending || clothingPending);
   const stagedPreview = agentPreview?.baseRecipe === recipe ? agentPreview : null;
   const previewReady = previewCurrent && !previewBusy && !stagedPreview;
+  const backendRetouchPending = useMemo(() => needsBackendRetouchPreview(
+    recipe, renderedRecipeState?.path === previewSource ? renderedRecipeState.recipe : null,
+  ), [recipe, renderedRecipeState, previewSource]);
 
   const fitPreviewRef = useRef(fitPreview);
   fitPreviewRef.current = fitPreview;
@@ -1280,9 +1284,9 @@ export function App({
       agentBusy || previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
     const timer = window.setTimeout(() => {
       if (!agentPreviewInFlightRef.current && requestedPreview.current !== requestKey) void handlePreview();
-    }, cropMode ? 110 : brushPending ? 70 : 160);
+    }, cropMode ? 110 : brushPending ? 70 : backendRetouchPending ? 90 : 160);
     return () => window.clearTimeout(timer);
-  }, [agentPreviewInFlight, brushPending, cropMode, editPoolEmptyGate, handlePreview, health, healthError, livePreview, mode,
+  }, [agentPreviewInFlight, backendRetouchPending, brushPending, cropMode, editPoolEmptyGate, handlePreview, health, healthError, livePreview, mode,
     previewCurrent, previewSource, rendered, requestKey, stagedPreview]);
 
   prefetchSchedulerRef.current = useNeighborPrefetch({
