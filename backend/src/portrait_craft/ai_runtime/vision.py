@@ -1199,14 +1199,6 @@ class HeavyAIVisionSuite:
                 return f"{variant}_scunet_texture_v1"
             return f"{variant}_sidd_v5" if model_id == "nafnet-sidd-width64" else variant
 
-        primary_id = candidates[0][0].id
-        cached = self.manager.map_cache.get(sha, "restore", primary_id, local_variant(primary_id))
-        if cached is not None and "restored_rgb" in cached and np.all(np.isfinite(cached["restored_rgb"])):
-            # Retain the effective size after a unified-memory cap or OOM retry.
-            cached_size = cached.get("tile_size")
-            tile = int(cached_size.item()) if cached_size is not None else self.manager.snapshot.active_profile.tile_size
-            return cached["restored_rgb"], primary_id, tile
-
         snap = self.manager.snapshot
         requested_edge = snap.active_profile.tile_size
         if snap.gpu.vendor == "apple":
@@ -1289,21 +1281,32 @@ class HeavyAIVisionSuite:
                 align_multiple=align,
             )
 
-        res = self.manager.pool.run_with_oom_guard(
-            candidates,
-            _run_tiled,
-            providers=self._providers(),
-            initial_tile_size=requested_edge,
-        )
-        if res is None:
-            return None
-        restored_f32 = res.value
-        self.manager.map_cache.put(
-            sha, "restore", res.model_id,
-            {"restored_rgb": restored_f32, "tile_size": np.array([res.tile_size], dtype=np.int32)},
-            local_variant(res.model_id),
-        )
-        return restored_f32, res.model_id, res.tile_size
+        # Keep the preferred model first on every request. Only look up a lower
+        # tier after the previous model exhausted its own device and tile retries.
+        # A saved fallback must not masquerade as a successful higher-tier result.
+        for spec, path in candidates:
+            key = local_variant(spec.id)
+            cached = self.manager.map_cache.get(sha, "restore", spec.id, key)
+            if cached is not None and "restored_rgb" in cached and np.all(np.isfinite(cached["restored_rgb"])):
+                cached_size = cached.get("tile_size")
+                tile = int(cached_size.item()) if cached_size is not None else requested_edge
+                return cached["restored_rgb"], spec.id, tile
+
+            res = self.manager.pool.run_with_oom_guard(
+                [(spec, path)],
+                _run_tiled,
+                providers=self._providers(),
+                initial_tile_size=requested_edge,
+            )
+            if res is None:
+                continue
+            self.manager.map_cache.put(
+                sha, "restore", res.model_id,
+                {"restored_rgb": res.value, "tile_size": np.array([res.tile_size], dtype=np.int32)},
+                key,
+            )
+            return res.value, res.model_id, res.tile_size
+        return None
 
     def restore_face_crop(
         self,

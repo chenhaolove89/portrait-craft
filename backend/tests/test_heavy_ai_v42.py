@@ -627,6 +627,41 @@ def test_sidd_rejects_corrupt_output_before_clipping_or_caching(tmp_path: Path) 
     assert 0 < float(valid[0].std()) < float(image.std())
 
 
+def test_tiled_restore_reuses_fallback_but_retries_primary_first(tmp_path: Path) -> None:
+    primary, alternate = "nafnet-sidd-width64", "scunet-psnr-denoise"
+    manager, _ = _install_fake_models(tmp_path, [primary, alternate])
+    manager.set_runtime_config(tier_override="ultra")
+    pixels = np.full((320, 400, 3), 0.5, np.float32)
+    calls = []
+    broken = True
+
+    class Intermittent(_FakeV42Session):
+        def run(self, outputs, feeds):
+            model = self.model_path.parent.name
+            calls.append(model)
+            if model == primary and broken:
+                raise ValueError("primary unavailable")
+            return super().run(outputs, feeds)
+
+    manager.pool._session_factory = Intermittent
+    suite = HeavyAIVisionSuite(manager)
+    first = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert first is not None and first[1] == alternate and alternate in calls
+    calls.clear()
+    second = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert second is not None and second[1:] == first[1:]
+    np.testing.assert_array_equal(second[0], first[0])
+    assert calls and set(calls) == {primary}
+    assert "primary unavailable" in manager.pool.status().last_fallback_reason
+    broken = False
+    calls.clear()
+    recovered = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert recovered is not None and recovered[1] == primary and calls == [primary]
+    calls.clear()
+    assert suite.restore_image_tiled(pixels, local_onnx_only=True)[1] == primary
+    assert not calls
+
+
 def test_tiled_restore_oom_circuit_breaker_shrinks_tile_and_recovers(tmp_path: Path) -> None:
     mgr, _ = _install_fake_models(tmp_path, ["scunet-psnr-denoise"])
     created_sessions: list[_FakeV42Session] = []

@@ -72,7 +72,7 @@ def main() -> int:
             if any("height" in shape for shape in normal["inputs"].values()):
                 row["fixed"] = optimized(path, args.edge)
             report["builtin_basic_optimization"][path.name] = row
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - ORT providers raise different native errors. Finish the audit and fail.
             report["errors"][path.name] = str(exc)
     if args.installed:
         root = args.installed.resolve(strict=True)
@@ -82,10 +82,8 @@ def main() -> int:
             key = path.relative_to(root).as_posix()
             try:
                 # Do not load external weights or instantiate multi-GB inference sessions.
-                graph = onnx.load(path, load_external_data=False)
-                report["installed_raw_graphs"][key] = estimate(graph)
-                del graph
-            except Exception as exc:
+                report["installed_raw_graphs"][key] = estimate(onnx.load(path, load_external_data=False))
+            except Exception as exc:  # noqa: BLE001 - record each parse or partition failure and exit nonzero.
                 report["errors"][key] = str(exc)
             gc.collect()
     args.output.parent.mkdir(parents=True, exist_ok=True)

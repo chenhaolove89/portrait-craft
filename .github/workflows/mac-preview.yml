@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   preview:
-    runs-on: macos-latest
+    # Test the packaged runtime on an earlier macOS than the source model lab.
+    runs-on: macos-15
     timeout-minutes: 280
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
