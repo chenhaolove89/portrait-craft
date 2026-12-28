@@ -653,6 +653,7 @@ class ProjectStore:
                 compute_mode = latest_ver.compute_mode
                 for img in latest_ver.images:
                     photos[img.source_path] = ProjectWorkspacePhoto(
+                        photo_id=uuid5(NAMESPACE_URL, f"{record.project_id}/{img.source_path}").hex,
                         source_path=img.source_path,
                         filename=img.filename,
                         origin="local_folder",
@@ -671,6 +672,7 @@ class ProjectStore:
                 pass
         return ProjectWorkspaceState(
             project_id=record.project_id,
+            revision=record.versions[-1].version if record.versions else 0,
             input_dir=record.input_dir,
             source_dirs=list(record.source_dirs),
             output_dir=output_dir,

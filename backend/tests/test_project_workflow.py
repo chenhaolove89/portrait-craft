@@ -228,6 +228,36 @@ def test_empty_project_create_multi_folder_import_isolation_and_safe_delete(tmp_
         assert client.get(f"/projects/{pid_a}", headers=headers).status_code == 404
 
 
+def test_snapshot_only_project_has_stable_identity_before_first_edit(tmp_path: Path) -> None:
+    client, workspace, exports, headers = _setup(tmp_path)
+    photo = workspace / "original.jpg"
+    photo.write_bytes(_make_jpeg_bytes((125, 100, 90)))
+    with client:
+        request = {
+            "project_name": "快照项目", "input_dir": str(workspace), "output_dir": str(exports),
+            "selected_path": str(photo), "images": [{"source_path": str(photo), "recipe": {}}],
+        }
+        saved = client.post("/projects/snapshots", headers=headers, json=request)
+        assert saved.status_code == 201, saved.text
+        pid = saved.json()["project"]["project_id"]
+        url = f"/projects/{pid}/workspace"
+        initial = client.get(url, headers=headers).json()
+        identity = initial["photos"][str(photo)]["photo_id"]
+        assert identity
+        assert client.post(
+            "/projects/snapshots", headers=headers, json={**request, "project_id": pid},
+        ).status_code == 201
+        latest = client.get(url, headers=headers).json()
+        assert latest["revision"] > initial["revision"]
+        assert latest["photos"][str(photo)]["photo_id"] == identity
+        assert client.put(url, headers=headers, json={
+            **initial, "base_revision": initial["revision"],
+        }).status_code == 409
+        edited = client.put(url, headers=headers, json={**latest, "base_revision": latest["revision"]})
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["photos"][str(photo)]["photo_id"] == identity
+
+
 def test_broken_workspace_is_preserved_instead_of_reopening_an_empty_editor(tmp_path: Path) -> None:
     client, _, _, headers = _setup(tmp_path)
     with client:

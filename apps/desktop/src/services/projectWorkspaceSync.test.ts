@@ -67,6 +67,42 @@ describe("concurrent project saves", () => {
     expect(Object.keys(result.photos)).toEqual(["a", "b", "c"]);
   });
 
+  it("keeps concurrent additions visible without expanding a remote selection to its whole library", () => {
+    const c = photo("c", 0.1);
+    const latest = {
+      ...workspace(2, a, b, photo("hidden", 0.8)), imported_paths: ["a", "b"],
+      source_dirs: ["inbox", "phone"],
+    };
+    const local = { ...workspace(1, a, c), source_dirs: ["inbox", "card"], selected_path: "c" };
+    const result = rebaseWorkspace(base, local, latest);
+    expect(result.imported_paths).toEqual(["a", "b", "c"]);
+    expect(result.source_dirs).toEqual(["inbox", "phone", "card"]);
+    expect(result.import_scope).toBe("mixed");
+    expect(result.photos.hidden).toEqual(latest.photos.hidden);
+    expect(result.selected_path).toBe("c");
+    expect(result.active_recipe).toEqual(c.recipe);
+    const next = rebaseWorkspace(local, local, { ...latest, ...result });
+    expect(next.imported_paths).toEqual(result.imported_paths);
+  });
+
+  it("does not apply stale edits to another photo occupying the same path", () => {
+    const replacement = { ...photo("a", 0.9), photo_id: "replacement" };
+    const local = workspace(1, { ...a, culling: { rating: 5 }, recipe: { exposure: 1 } });
+    const result = rebaseWorkspace(base, local, workspace(2, replacement));
+    expect(result.photos.a).toEqual(replacement);
+    expect(result.imported_paths).toEqual(["a"]);
+  });
+
+  it("does not resurrect abandoned redo entries on a later autosave", () => {
+    const entry = { id: "original", recipe: a.recipe };
+    const redo = { id: "discarded", recipe: { exposure: 0.55 } };
+    const next = { id: "new", recipe: { exposure: 0.35 } };
+    const before = { ...a, history: { entries: [entry, redo], index: 0 } };
+    const edit = { ...a, recipe: next.recipe, history: { entries: [entry, next], index: 1 } };
+    const result = rebaseWorkspace(workspace(1, before), workspace(1, edit), workspace(2, before, b));
+    expect(result.photos.a.history).toEqual(edit.history);
+  });
+
   it("bounds conflict retries and lets the writer retain unsaved edits on failure", async () => {
     const put = vi.mocked(saveProjectWorkspace).mockRejectedValue(conflict);
     vi.mocked(fetchProjectWorkspace).mockResolvedValue(workspace(2, a, b));

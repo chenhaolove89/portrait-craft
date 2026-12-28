@@ -31,6 +31,9 @@ function mergeEdits(base: Photo | undefined, local: Photo, remote: Photo): Photo
 
   const entries = historyEntries(local);
   const ids = new Set(entries.map((entry) => entry.id));
+  // Undo + edit discards a redo branch, and old entries can expire from the
+  // editor's bounded history. Only import entries added by another writer.
+  if (base) for (const entry of historyEntries(base)) ids.add(entry.id);
   const extra = historyEntries(remote).filter((entry) => !ids.has(entry.id));
   // A phone can publish a recipe without any undo history. Keep it reachable
   // even when both editors changed this photo before the first autosave.
@@ -70,9 +73,13 @@ export function rebaseWorkspace(base: Draft, local: Draft, latest: Workspace): D
   const removed = new Set<string>();
   for (const [path, draft] of Object.entries(local.photos)) {
     const before = base.photos[path];
-    const remote = byId.get(before?.photo_id ?? draft.photo_id ?? "")
-      ?? byPhone.get(before?.mobile_photo_id ?? draft.mobile_photo_id ?? "") ?? photos[path];
+    const id = before?.photo_id ?? draft.photo_id;
+    const atPath = latest.photos[path];
+    const remote = byId.get(id ?? "")
+      ?? byPhone.get(before?.mobile_photo_id ?? draft.mobile_photo_id ?? "")
+      ?? (!id || !atPath?.photo_id ? atPath : undefined);
     if (!remote) {
+      if (atPath) continue; // A different photo now occupies the old path.
       if (before) removed.add(path);
       else photos[path] = draft;
       continue;
@@ -85,13 +92,27 @@ export function rebaseWorkspace(base: Draft, local: Draft, latest: Workspace): D
     && same(local.imported_paths, base.imported_paths);
   const selected = local.selected_path === base.selected_path || removed.has(local.selected_path)
     ? latest.selected_path : mapPath(local.selected_path);
-  const imported = sameScope ? latest.imported_paths : local.imported_paths;
+  let imported = sameScope ? latest.imported_paths : local.imported_paths;
+  let dirs = sameScope ? latest.source_dirs : local.source_dirs;
+  let scope = sameScope ? latest.import_scope : local.import_scope;
+  if (!sameScope && local.imported_paths) {
+    const previous = new Set(base.imported_paths ?? Object.keys(base.photos));
+    const current = new Set(local.imported_paths);
+    const additions = local.imported_paths.filter((path) => !previous.has(path));
+    // A local append must not hide an upload that arrived at the same time.
+    // A restored subset or a different folder is a deliberate scope change.
+    if (additions.length && [...previous].every((path) => current.has(path))) {
+      imported = [...(latest.imported_paths ?? Object.keys(latest.photos)), ...additions];
+      dirs = [...new Set([...latest.source_dirs, ...local.source_dirs])];
+      if (dirs.length > 1) scope = "mixed";
+    }
+  }
   return {
     ...local, photos,
     input_dir: sameScope ? latest.input_dir : local.input_dir,
-    import_scope: sameScope ? latest.import_scope : local.import_scope,
+    import_scope: scope,
     imported_paths: imported ? [...new Set(imported.filter((p) => !removed.has(p)).map(mapPath))] : null,
-    source_dirs: sameScope ? latest.source_dirs : local.source_dirs,
+    source_dirs: dirs,
     output_dir: local.output_dir === base.output_dir ? latest.output_dir : local.output_dir,
     compute_mode: local.compute_mode === base.compute_mode ? latest.compute_mode : local.compute_mode,
     selected_path: selected,
