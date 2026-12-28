@@ -1,8 +1,11 @@
-# -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for building the standalone Portrait Craft Tauri sidecar backend."""
 
+# ruff: noqa: F821 -- PyInstaller injects SPECPATH, Analysis, PYZ and EXE.
 import os
+import platform
+import sys
 from pathlib import Path
+
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dynamic_libs
 
 SPEC_DIR = Path(SPECPATH).resolve()
@@ -38,6 +41,9 @@ COMMERCIAL_EXCLUDED_DATA_FILES = frozenset(
 
 datas = []
 binaries = []
+if sys.platform == "darwin" and platform.machine() == "arm64":
+    metal_lib = SPEC_DIR / "build" / "apple-metal" / "libPortraitCraftMetal.dylib"
+    binaries.append((str(metal_lib), "portrait_craft/core"))
 hiddenimports = [
     "uvicorn",
     "uvicorn.logging",

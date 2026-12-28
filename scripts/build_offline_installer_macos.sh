@@ -200,6 +200,9 @@ verify_or_download \
 
 echo "==> Building standalone Python sidecar binary via PyInstaller..."
 mkdir -p "${TAURI_BINARIES_DIR}"
+if [[ "${TARGET_TRIPLE}" == "aarch64-apple-darwin" ]]; then
+  bash "${REPO_ROOT}/native/apple-metal/build.sh"
+fi
 
 cleanup_edition_lock() {
   if [[ "${EDITION}" == "commercial" ]]; then

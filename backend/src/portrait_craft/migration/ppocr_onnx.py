@@ -127,14 +127,12 @@ class NativePpOcrV4Engine:
         preload_nvidia_cuda_runtime()
         import onnxruntime as ort
 
-        avail = ort.get_available_providers()
-        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in avail] or [
-            "CPUExecutionProvider"
-        ]
+        from portrait_craft.ai_runtime.coreml import image_session
+
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
-        det_s = ort.InferenceSession(str(det_path), sess_options=opts, providers=providers)
-        rec_s = ort.InferenceSession(str(rec_path), sess_options=opts, providers=providers)
+        det_s = image_session(ort, det_path, opts=opts)
+        rec_s = image_session(ort, rec_path, opts=opts)
 
         raw_chars = rec_s.get_modelmeta().custom_metadata_map.get("character", "")
         char_lines = raw_chars.splitlines()

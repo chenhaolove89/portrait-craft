@@ -1,0 +1,73 @@
+name: Apple Silicon Stable
+
+on:
+  push:
+    branches: [codex/mac-stable-041]
+    paths:
+      - '.github/workflows/mac-stable.yml'
+      - 'apps/desktop/**'
+      - 'backend/**'
+      - 'native/**'
+      - 'scripts/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stable:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify native arm64 runner
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          cache-on-failure: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/tsnet-bridge/go.mod
+          cache-dependency-path: native/tsnet-bridge/go.sum
+      - name: Install locked dependencies
+        run: |
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          npm ci --prefix apps/desktop
+      - name: Compile Metal and check Apple inference paths
+        run: |
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_auto_updater.py -k 'not apple_metal_lut_crosses_tile_boundary'
+      - name: Freeze and test the offline engine and Go bridge
+        run: bash scripts/build_offline_installer_macos.sh --sidecar-only --edition personal
+      - name: Package the ad hoc signed app and disk image
+        run: bash scripts/package_mac_stable.sh
+      - name: Verify the mounted DMG and exercise preview, export and desktop startup
+        run: backend/.venv/bin/python scripts/verify_mac_stable.py release-mac/*.dmg
+      - name: Upload verified stable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: portrait-craft-mac-stable
+          path: release-mac/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

@@ -1092,4 +1092,4 @@ def test_apple_silicon_probe_and_coreml_session_options(
     assert prov_name == "CoreMLExecutionProvider"
     assert prov_opts["ModelFormat"] == "MLProgram"
     assert prov_opts["MLComputeUnits"] == "ALL"
-    assert str(tmp_path / "coreml_cache") == prov_opts["ModelCacheDirectory"]
+    assert Path(prov_opts["ModelCacheDirectory"]).parent == tmp_path / "coreml_cache"

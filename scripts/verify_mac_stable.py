@@ -1,0 +1,156 @@
+"""Exercise the app copied from the read-only disk image on an isolated CI host."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import platform
+import plistlib
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+from PIL import Image
+
+
+def run(*args):
+    subprocess.run(args, check=True, timeout=180)
+
+
+def request(port, route, payload=None):
+    body = json.dumps(payload).encode() if payload is not None else None
+    req = Request(f"http://127.0.0.1:{port}{route}", data=body, headers={"Content-Type": "application/json"})
+    with urlopen(req, timeout=90) as response:
+        return json.load(response)
+
+
+@contextmanager
+def launched(args, port, log):
+    with log.open("wb") as output:
+        proc = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            for _ in range(180):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"{args[0]} exited {proc.returncode}")
+                try:
+                    info = request(port, "/health?fast=true")
+                except URLError:
+                    pass
+                else:
+                    if info["status"] == "ok" and info["mcp"]["server_name"] == "portrait-craft":
+                        yield info
+                        break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("Timed out waiting for app readiness")
+        except Exception:
+            print(log.read_text(errors="replace")[-3000:])
+            raise
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=10)
+
+
+def exercise_engine(port, work):
+    source = work / "测试 images"
+    source.mkdir()
+    image = source / "色彩测试.jpg"
+    Image.new("RGB", (480, 320), (97, 117, 150)).save(image)
+    original = image.read_bytes()
+    recipe = {"preset": "vivid_portrait", "adjustments": {"color": {"exposure": 0.6}}, "export_max_edge": 240}
+    preview = request(port, "/edit/preview", {"input_path": str(image), **recipe})
+    assert preview["source_size"] == [480, 320]
+    colors = []
+    for field in ("before", "after"):
+        with Image.open(io.BytesIO(base64.b64decode(preview[field].split(",", 1)[1]))) as frame:
+            colors.append(frame.convert("RGB").getpixel((frame.width // 2, frame.height // 2)))
+    before, after = colors
+    # The vivid preset increases saturation. Individual channels may decrease despite +EV.
+    assert max(abs(a - b) for a, b in zip(after, before, strict=True)) > 10, colors
+    out = work / "导出"
+    job = request(port, "/jobs", {"input_dir": str(source), "output_dir": str(out), **recipe})
+    for _ in range(180):
+        status = request(port, "/jobs/" + job["job_id"])
+        if status["status"] in {"failed", "partial_failed", "cancelled", "completed"}:
+            break
+        time.sleep(0.5)
+    assert status["status"] == "completed", str(status)[:1500]
+    exported = Path(status["results"][0]["output_export_path"]).resolve()
+    assert exported.is_relative_to(out.resolve()) and image.read_bytes() == original
+    with Image.open(exported) as result:
+        assert result.size == (240, 160), result.size
+        exported_color = result.convert("RGB").getpixel((120, 80))
+        assert max(abs(a - b) for a, b in zip(after, exported_color, strict=True)) <= 5, (after, exported_color)
+    print("Preview, batch export, non-ASCII paths and source preservation passed")
+
+
+def verify(path, work):
+    mount = work / "mounted"
+    app = work / "Portrait Craft Personal.app"
+    run("hdiutil", "attach", path, "-readonly", "-nobrowse", "-mountpoint", mount)
+    try:
+        run("ditto", mount / app.name, app)
+    finally:
+        run("hdiutil", "detach", mount)
+    plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    assert plist["LSMinimumSystemVersion"].startswith("14.")
+    assert plist["CFBundleIdentifier"] == "dev.portraitcraft.studio"
+    version = plist["CFBundleShortVersionString"]
+    assert path.name == f"Portrait-Craft-Personal-{version}-arm64.dmg"
+    binaries = app / "Contents/MacOS"
+    engine = binaries / "portrait-craft-backend"
+    bridge = binaries / "portrait-craft-tsnet"
+    desktop = binaries / plist["CFBundleExecutable"]
+    run("codesign", "--verify", "--deep", "--strict", "--verbose=2", app)
+    for binary in (desktop, engine, bridge):
+        run("lipo", binary, "-verify_arch", "arm64")
+        run("codesign", "--verify", "--strict", binary)
+    os.environ["PORTRAIT_CRAFT_MAC_SMOKE"] = "1"
+    report = work / "report.json"
+    run(engine, "--self-test", "--self-test-out", report, "--data-dir", work / "selftest")
+    info = json.loads(report.read_text())
+    assert info["version"] == version and info["frozen"] and "CoreMLExecutionProvider" in info["dependencies"]["ort_providers"]
+    assert info["skin_session"] and "metal_device" in info
+    benchmark = work / "benchmark.json"
+    run(engine, "--apple-benchmark", "--cpu-only", "--edge", "128", "--runs", "1", "--output", benchmark)
+    reference = json.loads(benchmark.read_text())
+    assert len(reference["models"]) >= 13 and not reference["issues"] and reference["lut"]["cpu"]
+    print("Bundled diagnostics passed on all model references and LUT")
+    bridge_info = json.loads(subprocess.check_output([bridge, "--self-test"], timeout=30))
+    assert bridge_info["ok"] and bridge_info["version"] == version, bridge_info
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with launched([engine, "--port", str(port), "--data-dir", work / "engine"], port, work / "engine.log"):
+        exercise_engine(port, work)
+    log = work / "desktop.log"
+    with launched([desktop], 8765, log) as health:
+        assert health["version"] == info["version"]
+        for _ in range(90):
+            if "webview requested backend status" in log.read_text(errors="replace"):
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("No WebKit IPC from the packaged frontend")
+    print("Desktop launch, WebKit IPC and bundled backend health passed")
+
+
+if __name__ == "__main__":
+    if sys.platform != "darwin" or platform.machine() != "arm64" or not __debug__:
+        raise SystemExit("Run with regular arm64 Python on a clean macOS test host")
+    with tempfile.TemporaryDirectory(prefix="pc-dmg-") as tmp:
+        verify(Path(sys.argv[1]).resolve(strict=True), Path(tmp))

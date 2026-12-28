@@ -235,16 +235,19 @@ class UpdateChecker:
         self.ttl_seconds = max(0.0, float(ttl_seconds))
         self.timeout_seconds = max(1.0, float(timeout_seconds))
         self._transport = transport
-        self._cached_results: dict[bool, tuple[UpdateCheckResult, float]] = {}
+        self._cached_results: dict[tuple[bool, str], tuple[UpdateCheckResult, float]] = {}
 
     def _select_release_payload(
         self,
         raw_payload: Any,
         *,
         allow_prerelease: bool,
+        platform_sys: str = "",
     ) -> dict[str, Any] | None:
         if isinstance(raw_payload, dict):
-            return raw_payload
+            if platform_sys != "darwin":
+                return raw_payload
+            raw_payload = [raw_payload]
         if not isinstance(raw_payload, list):
             return None
         best_key: tuple[int, int, int, int, tuple[tuple[int, int, str], ...]] | None = None
@@ -253,6 +256,15 @@ class UpdateChecker:
             if not isinstance(item, dict) or bool(item.get("draft", False)):
                 continue
             raw_tag = str(item.get("tag_name") or "").strip()
+            if platform_sys == "darwin":
+                assets = item.get("assets")
+                if not isinstance(assets, list) or not _select_recommended_asset(
+                    assets, platform_sys=platform_sys, edition=self.edition,
+                )[1]:
+                    continue
+                if raw_tag.startswith("mac-preview-"):
+                    raw_tag = raw_tag.removeprefix("mac-preview-")
+                    item = {**item, "tag_name": raw_tag, "prerelease": True}
             key = _version_sort_key(raw_tag)
             if key is None:
                 continue
@@ -277,7 +289,9 @@ class UpdateChecker:
             else bool(include_prerelease)
         )
         now_mono = time.monotonic()
-        cached_entry = self._cached_results.get(allow_prerelease)
+        platform_sys = (platform_sys or sys.platform).lower()
+        cache_key = (allow_prerelease, platform_sys)
+        cached_entry = self._cached_results.get(cache_key)
         if (
             not force
             and cached_entry is not None
@@ -292,7 +306,7 @@ class UpdateChecker:
         }
         request_url = (
             self.api_url
-            if (self._explicit_api_url or not allow_prerelease)
+            if (self._explicit_api_url or (not allow_prerelease and platform_sys != "darwin"))
             else self.releases_api_url
         )
         try:
@@ -324,7 +338,7 @@ class UpdateChecker:
                 checked_at=checked_at,
                 error=None,
             )
-            self._cached_results[allow_prerelease] = (result, now_mono)
+            self._cached_results[cache_key] = (result, now_mono)
             return result.model_copy()
 
         if response.status_code >= 400:
@@ -367,7 +381,9 @@ class UpdateChecker:
                 error="更新服务响应结构无效",
             )
 
-        payload = self._select_release_payload(raw_payload, allow_prerelease=allow_prerelease)
+        payload = self._select_release_payload(
+            raw_payload, allow_prerelease=allow_prerelease, platform_sys=platform_sys,
+        )
         if payload is None:
             result = UpdateCheckResult(
                 current_version=self.current_version,
@@ -378,7 +394,7 @@ class UpdateChecker:
                 checked_at=checked_at,
                 error=None,
             )
-            self._cached_results[allow_prerelease] = (result, now_mono)
+            self._cached_results[cache_key] = (result, now_mono)
             return result.model_copy()
 
         raw_tag = str(payload.get("tag_name") or "").strip()
@@ -416,5 +432,5 @@ class UpdateChecker:
             checked_at=checked_at,
             error=None,
         )
-        self._cached_results[allow_prerelease] = (result, now_mono)
+        self._cached_results[cache_key] = (result, now_mono)
         return result.model_copy()

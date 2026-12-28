@@ -1,0 +1,284 @@
+"""Hardware-independent coverage plus an explicit, non-emulated Apple GPU test."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+
+from portrait_craft.ai_runtime import apple_benchmark as bench
+from portrait_craft.ai_runtime import coreml, hardware
+from portrait_craft.ai_runtime.coreml import COREML, CPU
+from portrait_craft.ai_runtime.pool import ModelPool, default_onnx_session_factory, is_oom_error
+from portrait_craft.core import metal_lut
+from portrait_craft.core.luts import CubeLUT, _apply_lut_cpu
+from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite
+
+
+def test_apple_shared_memory_does_not_exceed_metal_recommendation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(hardware.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(hardware, "_probe_apple_silicon_chip", lambda: "Apple M2")
+    monkeypatch.setattr(hardware, "_probe_nvidia_smi", lambda: pytest.fail("unexpected NVIDIA probe"))
+    monkeypatch.setattr(metal_lut, "device_info", lambda: (5120, 128, False))
+    profile = hardware.HardwareProfiler(
+        ram_probe=lambda: (16384, 10240), ort_probe=lambda: (True, "1.32.0", [COREML, CPU]),
+    ).profile()
+    assert profile.gpu.vram_total_mb == 5120 and profile.gpu.vram_free_mb == 4992
+    assert not profile.gpu.discrete and not profile.gpu.bf16_supported
+    assert profile.active_profile.vram_budget_mb <= 5120
+    assert profile.selected_provider == COREML
+
+
+def test_all_bundled_graphs_accept_their_apple_input_shapes(tmp_path: Path) -> None:
+    """Run the batch override and byte-loading path with real ORT, without claiming GPU coverage."""
+    import onnxruntime as ort
+
+    manifest = json.loads((bench.MODELS / "builtin_micro_models.json").read_text(encoding="utf-8"))
+    assert manifest
+    dirs = set()
+    for spec in manifest.values():
+        path = bench.MODELS / spec["filename"]
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        source, provider = coreml.micro_coreml(opts, path, cache_root=tmp_path)
+        assert isinstance(source, bytes)
+        dirs.add(provider[1]["ModelCacheDirectory"])
+        session = ort.InferenceSession(source, sess_options=opts, providers=[CPU])
+        inputs = session.get_inputs()
+        feeds = bench._feeds(inputs, 64)
+        if path.name == "pc_intent_router_v1.onnx":
+            assert feeds["ngram_vec"].shape == (4, 1024)
+        else:
+            assert inputs[0].shape[0] == 1
+        if "width" in inputs[0].shape:
+            feeds[inputs[0].name] = feeds[inputs[0].name][:, :, :48, :]
+        outputs = session.run(None, feeds)
+        assert outputs and all(np.isfinite(value).all() for value in outputs), path.name
+    assert len(dirs) == len(manifest)
+
+
+class _Options:
+    def __init__(self) -> None:
+        self.dimensions: dict[str, int] = {}
+
+    def add_free_dimension_override_by_name(self, key: str, value: int) -> None:
+        self.dimensions[key] = value
+
+
+class _Ort:
+    SessionOptions = _Options
+
+    def __init__(self, failure: str = "") -> None:
+        self.failure = failure
+        self.created: list[tuple[Any, Any]] = []
+        self.calls: list[str] = []
+
+    @staticmethod
+    def get_available_providers() -> list[str]:
+        return [COREML, CPU]
+
+    def InferenceSession(self, path: str, *, providers: list[Any], sess_options: Any = None) -> Any:
+        self.created.append((providers, sess_options))
+        first = providers[0][0] if isinstance(providers[0], tuple) else providers[0]
+        if first == COREML and self.failure == "load":
+            raise RuntimeError("MLProgram conversion failed")
+
+        def run(_outputs: Any, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+            self.calls.append(first)
+            if first == COREML and self.failure == "run":
+                raise RuntimeError("Core ML rejected this shape")
+            if first == COREML and self.failure == "nan":
+                return [np.array([np.nan])]
+            return [feeds["input"].copy()]
+
+        return SimpleNamespace(run=run, get_providers=lambda: [first])
+
+
+def test_cache_distinguishes_replaced_weights_and_external_data(tmp_path: Path) -> None:
+    path = tmp_path / "model.onnx"
+    path.write_bytes(b"first")
+
+    def cache() -> Path:
+        return Path(coreml.coreml_provider(path, cache_root=tmp_path)[1]["ModelCacheDirectory"])
+
+    first = cache()
+    assert first.is_dir() and cache() == first
+    path.write_bytes(b"replacement")
+    second = cache()
+    assert second != first
+    Path(f"{path}.data").write_bytes(b"external")
+    assert cache() not in (first, second)
+    assert "ModelCacheDirectory" not in coreml.coreml_provider(path, cache_root=path)[1]
+
+
+def test_exact_crop_preserves_other_sizes_and_separates_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PORTRAIT_CRAFT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("PORTRAIT_CRAFT_COREML_EXACT_CROPS", "1")
+    path = tmp_path / "pc_nafnet_face_sculpt_v1.onnx"
+    path.write_bytes(b"test")
+    ort = _Ort()
+    dynamic = SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(shape=[1, 7, "height", "width"])],
+        run=lambda _, feeds: [feeds["input"] + 1],
+    )
+    wrapped = coreml.maybe_specialize_crops(ort, path, dynamic)
+    for h, w, value in [(128, 256, 1), (256, 256, 0), (384, 384, 1), (256, 256, 0)]:
+        crop = np.zeros((1, 7, h, w), np.float32)
+        out = wrapped.run(None, {"input": crop})
+        assert out[0].shape == crop.shape and np.all(out[0] == value)
+    assert len(ort.created) == 1
+    providers, opts = ort.created[0]
+    assert opts.dimensions == {"batch": 1, "height": 256, "width": 256}
+    dynamic_dir = Path(coreml.coreml_provider(path)[1]["ModelCacheDirectory"])
+    assert Path(providers[0][1]["ModelCacheDirectory"]) == dynamic_dir / "256x256"
+    ort.failure = "run"
+    assert np.all(wrapped.run(None, {"input": crop})[0] == 1)
+
+
+def test_coreml_fusion_retry_does_not_change_compute_units(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ort = _Ort()
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setenv("PORTRAIT_CRAFT_COREML_UNITS", "CPUAndGPU")
+    monkeypatch.setattr(ort, "GraphOptimizationLevel", SimpleNamespace(ORT_ENABLE_BASIC=1), raising=False)
+    original = ort.InferenceSession
+    attempts = []
+
+    def fail_first(path: str, *, providers: Any, sess_options: Any) -> Any:
+        attempts.append(providers)
+        if len(attempts) == 1:
+            raise RuntimeError("SimplifiedLayerNormFusion")
+        assert sess_options.graph_optimization_level == 1
+        return original(path, providers=providers, sess_options=sess_options)
+
+    monkeypatch.setattr(ort, "InferenceSession", fail_first)
+    model = tmp_path / "vitpose.onnx"
+    session = default_onnx_session_factory(model, [COREML, CPU])
+    assert session.get_providers() == [COREML]
+    assert attempts[0] == attempts[1] and attempts[1][0][1]["MLComputeUnits"] == "CPUAndGPU"
+
+
+def test_external_image_input_dtypes_and_shape_limits() -> None:
+    inputs = [
+        SimpleNamespace(name="image", type="tensor(float16)", shape=["n", 3, 256, 192]),
+        SimpleNamespace(name="mask", type="tensor(uint8)", shape=[1, 1, "h", "w"]),
+    ]
+    feeds = bench._image_feeds(inputs, 128)
+    assert feeds["image"].shape == (1, 3, 256, 192) and feeds["image"].dtype == np.float16
+    assert feeds["mask"].shape == (1, 1, 128, 128) and set(np.unique(feeds["mask"])) == {0, 255}
+    with pytest.raises(ValueError):
+        bench._image_feeds([SimpleNamespace(name="x", type="tensor(float)", shape=[1, 2, 3])], 128)
+    dynamic = SimpleNamespace(name="rgb", type="tensor(float)", shape=["n", "num_channels", "h", "w"])
+    assert bench._image_feeds([dynamic], 128, Path("vitpose_base_simple_fp16.onnx"))["rgb"].shape == (
+        1, 3, 256, 192,
+    )
+    assert bench._errors([np.array([0], np.uint8)], [np.array([255], np.uint8)])["max_abs"] == 255
+
+
+@pytest.mark.parametrize("failure", ["load", "run", "nan"])
+def test_optional_model_fails_over_once_per_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    monkeypatch.setattr(coreml, "is_apple_silicon", lambda: True)
+    ort = _Ort(failure)
+    fallback = coreml.image_session(ort, tmp_path / "matting.onnx")
+    for size in (32, 64):
+        data = np.ones((1, 3, size, size), np.float32)
+        np.testing.assert_array_equal(fallback.run(None, {"input": data})[0], data)
+    assert fallback.get_providers() == [CPU]
+    assert len(ort.created) == 2
+    assert ort.calls == ([CPU, CPU] if failure == "load" else [COREML, CPU, CPU])
+    ort.failure = ""
+    assert coreml.image_session(ort, tmp_path / "other.onnx").get_providers() == [COREML]
+
+
+def test_micro_model_coreml_batch_retry_and_explicit_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ort = _Ort("run")
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setenv("PORTRAIT_CRAFT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("PORTRAIT_CRAFT_COREML_UNITS", "CPUAndGPU")
+    name = "pc_skin_unet_v2.onnx"
+    (tmp_path / name).write_bytes(b"model")
+    suite = BuiltinMicroModelSuite(models_dir=tmp_path)
+    sess = suite._get_session(name)
+    providers, opts = ort.created[0]
+    assert providers[0][0] == COREML and providers[1] == CPU
+    assert providers[0][1]["MLComputeUnits"] == "CPUAndGPU"
+    assert providers[0][1]["ModelFormat"] == "MLProgram"
+    assert opts.dimensions == {"batch": 1}
+    batch = np.ones((1, 4, 24, 40), np.float32)
+    actual = suite._run_session(name, sess, {"input": batch})
+    np.testing.assert_array_equal(actual[0], batch)
+    assert suite.active_providers()[name] == CPU
+    assert ort.calls == [COREML, CPU]
+    cpu_suite = BuiltinMicroModelSuite(models_dir=tmp_path, prefer_cpu=True)
+    assert cpu_suite._get_session(name).get_providers() == [CPU]
+    assert ort.created[-1][1].dimensions == {}
+
+
+def test_auxiliary_honours_a_cpu_retry_after_apple_session(tmp_path: Path) -> None:
+    ort = _Ort()
+    pool = ModelPool(session_factory=lambda p, providers: ort.InferenceSession(str(p), providers=providers))
+    path = tmp_path / "decoder.onnx"
+    first = pool.acquire_auxiliary("sam:decoder", path, providers=[COREML, CPU])
+    second = pool.acquire_auxiliary("sam:decoder", path, providers=[CPU])
+    assert first.get_providers() == [COREML] and second.get_providers() == [CPU]
+    assert is_oom_error(RuntimeError("MTLCommandBufferErrorOutOfMemory"))
+    assert not is_oom_error(RuntimeError("MPSGraph unsupported shape"))
+
+
+def test_benchmark_distinguishes_provider_dispatch_from_device_preferences() -> None:
+    events = [
+        {"cat": "Node", "args": {"provider": CPU}},
+        {"cat": "Node", "args": {"provider": COREML}},
+        {"cat": "Session", "args": {"provider": COREML}},
+        {"cat": "Node", "args": {}},
+    ]
+    assert bench._execution_counts(events) == {CPU: 1, COREML: 1}
+    assert bench._plan_devices("CoreMLExecutionProvider registered") == {}
+    log = "\n".join(
+        f"Operation: conv, Device Usage: <ML{device}ComputeDevice: 0x0>, Estimated Cost: 0.5"
+        for device in ("GPU", "NeuralEngine", "GPU", "CPU")
+    )
+    assert bench._plan_devices(log) == {"gpu": 2, "ane": 1, "cpu": 1}
+    assert not bench._errors([np.ones(1)], [np.zeros(1)])["within_review_tolerance"]
+    with pytest.raises(ValueError):
+        bench._errors([np.array([np.inf])], [np.ones(1)])
+
+
+def test_lut_check_rejects_silent_corruption_and_discards_failed_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def wrong(source: int, table: int, output: int, params: int, n: int, length: int, ms: Any) -> int:
+        ctypes.memset(output, 0, 12 * length)
+        return 0
+
+    with pytest.raises(RuntimeError, match="parity"):
+        metal_lut._verify_kernel(wrong)
+    monkeypatch.setattr(metal_lut, "_kernel", lambda *_args: 5)
+    monkeypatch.setattr(metal_lut, "_failure", None)
+    monkeypatch.delenv("PORTRAIT_CRAFT_METAL_LUT", raising=False)
+    sample = np.ones((7, 9, 3), np.float32)
+    lut = CubeLUT(2, np.zeros((8, 3), np.float32))
+    assert metal_lut.try_metal_lut(sample, lut, 0.5) is None
+    assert metal_lut._failure and "status 5" in metal_lut._failure
+    assert sample.min() == 1
+    np.testing.assert_array_equal(_apply_lut_cpu(sample, lut, 0.5), sample * 0.5)
+
+
+@pytest.mark.skipif(not coreml.is_apple_silicon(), reason="requires a real Apple Silicon GPU")
+def test_apple_metal_lut_crosses_tile_boundary() -> None:
+    result = bench._measure_lut(1, cpu_only=False)
+    assert result["metal"]["max_abs"] <= 2e-6

@@ -93,6 +93,7 @@ class OptionalOnnxArcFaceEmbedder:
 
     def __init__(self, model_path: str | Path | None = None, *, providers: Sequence[str] | None = None) -> None:
         self.model_path = Path(model_path) if model_path is not None else None
+        self._auto_provider = providers is None
         self._providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
         self._session: Any | None = None
         self._input_name: str | None = None
@@ -126,6 +127,8 @@ class OptionalOnnxArcFaceEmbedder:
         try:
             import onnxruntime as ort
 
+            from portrait_craft.ai_runtime.coreml import image_session, is_apple_silicon
+
             opts = ort.SessionOptions()
             opts.log_severity_level = 3
             if "DmlExecutionProvider" in self._providers:
@@ -133,11 +136,12 @@ class OptionalOnnxArcFaceEmbedder:
                 exec_mode = getattr(ort, "ExecutionMode", None)
                 if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
                     opts.execution_mode = exec_mode.ORT_SEQUENTIAL
-            sess = ort.InferenceSession(
-                str(self.model_path),
-                sess_options=opts,
-                providers=self._providers,
-            )
+            if self._auto_provider and is_apple_silicon():
+                sess = image_session(ort, self.model_path, opts=opts)
+            else:
+                sess = ort.InferenceSession(
+                    str(self.model_path), sess_options=opts, providers=self._providers,
+                )
             inp = sess.get_inputs()[0]
             self._input_name = inp.name
             type_str = str(getattr(inp, "type", "tensor(float)")).lower()
