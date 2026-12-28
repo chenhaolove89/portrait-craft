@@ -690,6 +690,11 @@ export function useTetherAndDeliveryJobs({
   const handleRetryJob = async (jobId: string) => {
     try {
       const retried = await retryJob(jobId);
+      if (retried.job_id === jobId && retried.status === "completed") {
+        upsertJob(retried);
+        setEditorFeedback("已校验交付文件并恢复清单。");
+        return;
+      }
       trackSubmittedJob(retried, true);
       setEditorFeedback(`已将失败/未完成的 ${retried.total_images} 张照片重新加入导出队列。`);
     } catch (err) {

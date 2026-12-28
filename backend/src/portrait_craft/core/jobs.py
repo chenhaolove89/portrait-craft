@@ -24,6 +24,7 @@ from portrait_craft.core.delivery import (
     file_fingerprint,
     manifest_progress,
     record_manifest_item,
+    recover_delivery_manifest,
     result_files,
     verify_manifest,
     write_manifest,
@@ -853,7 +854,7 @@ class JobManager:
         return job.model_copy(deep=True)
 
     async def retry_failed_job(self, job_id: str) -> BatchJobStatus:
-        """Create a new job retrying only the non-succeeded items from a finished/interrupted job."""
+        """Retry incomplete images in a new job, or finish a pending manifest in place."""
         job = self._jobs.get(job_id)
         if job is None:
             raise JobNotFoundError(f"Unknown job_id: {job_id}")
@@ -864,10 +865,22 @@ class JobManager:
             for idx, item in enumerate(job.results)
             if item.status != "succeeded"
         ]
+        req_entry = self._requests.get(job_id)
         if not failed_entries:
+            if (
+                job.kind == "selection" and job.status in {"failed", "partial_failed"}
+                and job.delivery_manifest_path and req_entry
+            ):
+                await recover_delivery_manifest(
+                    job, DeliveryRequest.model_validate_json(req_entry[1]), self.path_guard,
+                )
+                job.status = "completed"
+                job.error = None
+                job.updated_at = datetime.now(UTC)
+                self._notify(job)
+                return job.model_copy(deep=True)
             raise ValueError("This job has no failed or incomplete images to retry.")
         retry_stems = [job.results[idx].planned_output_stem for idx, _ in failed_entries]
-        req_entry = self._requests.get(job_id)
         if req_entry is None:
             raise ValueError("Original request parameters are unavailable for retry.")
         req_kind, req_data = req_entry

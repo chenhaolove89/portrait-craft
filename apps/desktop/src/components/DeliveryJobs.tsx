@@ -90,7 +90,10 @@ function JobResults({ job, onEdit, onOpenInPhotoCraft, onCancelJob, onRetryJob }
   const previewPath = selectedView?.[2];
   const target = result?.output_psd_path || result?.output_export_path;
   const canCancel = Boolean(onCancelJob) && (job.status === "queued" || job.status === "running");
-  const canRetry = Boolean(onRetryJob) && (
+  const pendingManifest = job.kind === "selection" && Boolean(job.delivery_manifest_path)
+    && job.total_images > 0 && job.succeeded_images === job.total_images
+    && (job.status === "failed" || job.status === "partial_failed");
+  const canRetry = Boolean(onRetryJob) && (pendingManifest || job.succeeded_images < job.total_images) && (
     job.status === "partial_failed" || job.status === "failed" || job.status === "cancelled"
   );
 
@@ -114,9 +117,9 @@ function JobResults({ job, onEdit, onOpenInPhotoCraft, onCancelJob, onRetryJob }
               type="button"
               className="btn btn-accent btn-xs"
               onClick={() => onRetryJob?.(job.job_id)}
-              title="重新提交该任务中的失败与未完成照片"
+              title={pendingManifest ? "校验已导出文件并恢复交付清单" : "重新提交该任务中的失败与未完成照片"}
             >
-              <RotateCw size={11} aria-hidden="true" /> 重试失败项
+              <RotateCw size={11} aria-hidden="true" /> {pendingManifest ? "恢复清单" : "重试失败项"}
             </button>
           )}
           <span className={`status-pill status-${job.status}`}>{JOB_LABELS[job.status]}</span>

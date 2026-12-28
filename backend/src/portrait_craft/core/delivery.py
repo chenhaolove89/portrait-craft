@@ -10,14 +10,17 @@ import logging
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO, Literal
 
 from portrait_craft.core.models import (
+    BatchJobStatus,
     DeliveryFile,
     DeliveryItem,
     DeliveryManifest,
     DeliveryManifestItem,
+    DeliveryRequest,
     DeliveryVerification,
     ImageTaskResult,
     PresetConfig,
@@ -124,6 +127,10 @@ def manifest_progress(
     with progress.open("xb") as stream:
         yield stream
     # On an interruption or a failed final write, keep the journal for verification.
+    _discard_progress(progress)
+
+
+def _discard_progress(progress: Path) -> None:
     try:
         progress.unlink(missing_ok=True)
     except OSError:
@@ -163,6 +170,41 @@ def _read_manifest(target: Path, path_guard: PathGuard) -> DeliveryManifest:
             except (KeyError, TypeError, ValueError):
                 continue
     return manifest
+
+
+async def recover_delivery_manifest(
+    job: BatchJobStatus, request: DeliveryRequest, path_guard: PathGuard,
+) -> None:
+    """Retry only publication when all exports finished before an interruption."""
+    assert job.delivery_manifest_path is not None
+    target = path_guard.validate_write_path(job.delivery_manifest_path)
+    manifest = await asyncio.to_thread(_read_manifest, target, path_guard)
+    if (
+        manifest.job_id != job.job_id or manifest.status not in {"running", "completed"}
+        or not job.results or len(manifest.items) != len(job.results)
+        or len(manifest.items) != len(request.items) or len(job.results) != job.total_images
+    ):
+        raise ValueError("交付清单与原任务不符，请重新导出。")
+    sources = [Path(result.source_path) for result in job.results]
+    source_keys = path_guard.resolve_source_keys(sources)
+    for item, result, original in zip(manifest.items, job.results, request.items, strict=True):
+        if (
+            item.status != "succeeded" or not item.source_sha256 or item.source_size_bytes is None
+            or item.source_path != result.source_path or not result.output_export_path
+            or item.recipe != original.recipe or item.rating != original.rating or item.flag != original.flag
+        ):
+            raise ValueError("交付进度记录不完整，请重新导出。")
+        # Recompute every file digest using saved job paths, even if verification ran earlier.
+        actual = await result_files(
+            result, target.parent, sources, path_guard, source_keys=source_keys,
+        )
+        if actual != item.outputs:
+            raise ValueError(f"{Path(item.source_path).name} 的交付文件已变化，请重新导出。")
+    if manifest.status == "running":
+        manifest.status = "completed"
+        manifest.updated_at = datetime.now(UTC)
+        await write_manifest(target, manifest, sources, path_guard)
+        _discard_progress(_progress_path(target))
 
 
 async def verify_manifest(path: Path, path_guard: PathGuard) -> DeliveryVerification:

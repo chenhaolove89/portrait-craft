@@ -364,7 +364,8 @@ async def test_manifest_is_published_twice_and_incomplete_journal_never_certifie
         _photo(source, 150 + i)
     output = tmp_path / "delivery"
     container = create_container(read_roots=[tmp_path], write_roots=[output])
-    manager = JobManager(container.pipeline, container.path_guard, max_concurrency=4)
+    db = tmp_path / "jobs.sqlite3" if fail_final else None
+    manager = JobManager(container.pipeline, container.path_guard, state_db_path=db, max_concurrency=4)
     writes = []
     publish = jobs.write_manifest
 
@@ -394,8 +395,32 @@ async def test_manifest_is_published_twice_and_incomplete_journal_never_certifie
     verification = await manager.verify_delivery(job.job_id)
     assert verification.checked_files == len(sources)
     assert verification.valid is not fail_final
-    (output / "exports" / "photo0.jpg").write_bytes(b"changed")
+    exported = output / "exports" / "photo0.jpg"
+    exported.write_bytes(b"changed")
     assert any("SHA-256 mismatch" in issue for issue in (await manager.verify_delivery(job.job_id)).issues)
+    if fail_final:
+        restarted = JobManager(container.pipeline, container.path_guard, state_db_path=db)
+        with pytest.raises(ValueError, match="交付文件已变化"):
+            await restarted.retry_failed_job(job.job_id)
+        assert restarted.get_job(job.job_id).status == "failed"
+        assert journal.is_file()
+        exported.write_bytes(sources[0].read_bytes())
+        saved = journal.read_bytes()
+        journal.write_bytes(saved.splitlines(keepends=True)[0])
+        with pytest.raises(ValueError, match="进度记录不完整"):
+            await restarted.retry_failed_job(job.job_id)
+        journal.write_bytes(saved)
+        mtimes = {p: p.stat().st_mtime_ns for p in (output / "exports").iterdir()}
+        recovered = await restarted.retry_failed_job(job.job_id)
+        assert recovered.job_id == job.job_id
+        assert recovered.status == "completed" and recovered.error is None
+        assert not journal.exists()
+        assert mtimes == {p: p.stat().st_mtime_ns for p in (output / "exports").iterdir()}
+        final = JobManager(container.pipeline, container.path_guard, state_db_path=db)
+        assert final.get_job(job.job_id).status == "completed"
+        assert (await final.verify_delivery(job.job_id)).valid
+        with pytest.raises(ValueError, match="no failed"):
+            await final.retry_failed_job(job.job_id)
 
 
 async def test_precomputed_delivery_sources_still_protect_every_original(
