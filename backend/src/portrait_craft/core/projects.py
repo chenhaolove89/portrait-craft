@@ -241,6 +241,39 @@ def _reconcile_workspace_photos(
         ws.active_recipe = current.active_recipe
 
 
+def _keep_delayed_mobile_edit(
+    photo: ProjectWorkspacePhoto, recipe: dict[str, Any], stack: dict[str, Any] | None, edited_at: datetime,
+) -> bool:
+    """Retain an older phone edit immediately before the active desktop edit, preserving redo."""
+    history = photo.history or {}
+    raw_entries = history.get("entries")
+    entries = list(raw_entries) if isinstance(raw_entries, list) else []
+    if (photo.recipe == recipe and photo.preset_stack == stack) or any(
+        isinstance(item, dict) and item.get("recipe") == recipe and item.get("preset_stack") == stack
+        for item in entries
+    ):
+        return False
+
+    index = history.get("index", len(entries) - 1)
+    active = entries[index] if isinstance(index, int) and 0 <= index < len(entries) else None
+    desktop_time = (photo.updated_at or edited_at).isoformat()
+    if (
+        not isinstance(active, dict) or active.get("recipe") != photo.recipe
+        or active.get("preset_stack") != photo.preset_stack
+    ):
+        index = len(entries)
+        entries.append({
+            "id": f"desktop_{uuid4().hex}", "label": "桌面配方", "created_at": desktop_time,
+            "recipe": photo.recipe, "preset_stack": photo.preset_stack, "virtual_copy_id": "master",
+        })
+    entries.insert(index, {
+        "id": f"mobile_{uuid4().hex}", "label": "手机同步配方", "created_at": edited_at.isoformat(),
+        "recipe": recipe, "preset_stack": stack, "virtual_copy_id": "master",
+    })
+    photo.history = {**history, "entries": entries, "index": index + 1, "updated_at": desktop_time}
+    return True
+
+
 def _compute_stats(photos: dict[str, ProjectWorkspacePhoto]) -> ProjectStats:
     kept = 0
     rejected = 0
@@ -1266,6 +1299,11 @@ class ProjectStore:
                 # Desktop photographer already refined this photo after the phone's timestamp.
                 preserved_desktop = True
                 photo_entry = existing_photo
+                if not _keep_delayed_mobile_edit(photo_entry, desktop_recipe, preset_stack, request.updated_at):
+                    return MobileProjectIngestResult(
+                        project=self._summary(record), staged_path=photo_entry.source_path,
+                        imported=False, preserved_desktop_edits=True,
+                    )
             else:
                 updated_history: dict[str, Any] | None = None
                 if existing_photo and isinstance(existing_photo.history, dict):
@@ -1313,17 +1351,17 @@ class ProjectStore:
                 if ws.selected_path == staged_str:
                     ws.active_recipe = desktop_recipe
 
-            ws.source_dirs = _dedup_paths([*ws.source_dirs, staged_dir])
-            if not ws.input_dir:
-                ws.input_dir = staged_dir
-                ws.import_scope = "files"
-            elif ws.import_scope == "folder" and _norm_key(ws.input_dir) != _norm_key(staged_dir):
-                ws.import_scope = "mixed"
-            if not ws.selected_path:
-                ws.selected_path = staged_str
-                ws.active_recipe = photo_entry.recipe
-            if ws.imported_paths is not None and existing_photo is None:
-                ws.imported_paths.append(staged_str)
+                ws.source_dirs = _dedup_paths([*ws.source_dirs, staged_dir])
+                if not ws.input_dir:
+                    ws.input_dir = staged_dir
+                    ws.import_scope = "files"
+                elif ws.import_scope == "folder" and _norm_key(ws.input_dir) != _norm_key(staged_dir):
+                    ws.import_scope = "mixed"
+                if not ws.selected_path:
+                    ws.selected_path = staged_str
+                    ws.active_recipe = photo_entry.recipe
+                if ws.imported_paths is not None and existing_photo is None:
+                    ws.imported_paths.append(staged_str)
             ws.updated_at = now
             self._save_workspace_unlocked(ws)
 
