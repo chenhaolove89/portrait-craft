@@ -970,7 +970,9 @@ async def test_project_store_blocks_out_of_bounds_cover_read_and_relink_dotdot_t
     assert str(secret_img) not in ws_after.photos
 
 
-async def test_telemetry_connection_origin_isolation_imds_blocking_and_180_rotation_alignment(tmp_path: Path) -> None:
+async def test_telemetry_connection_origin_isolation_imds_blocking_and_180_rotation_alignment(
+    tmp_path: Path, telemetry_example_dns: None,
+) -> None:
     """P0+P1: test_connection must not leak cfg.api_key cross-origin; blocks IMDS/IPv6; aligns 180-deg rotated ROI pairs."""
     import httpx
     import pytest

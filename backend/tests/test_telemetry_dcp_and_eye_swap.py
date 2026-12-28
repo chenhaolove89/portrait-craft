@@ -105,7 +105,9 @@ def test_dual_illuminant_dcp_matrices_2ev_highlight_recovery_and_expanded_lenses
     assert "F2L" not in rf2870_f28.profile_name
 
 
-async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(tmp_path: Path) -> None:
+async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(
+    tmp_path: Path, telemetry_example_dns: None,
+) -> None:
     oracle_mod = _load_oracle_receiver_module()
     oracle_storage = tmp_path / "oracle_server_disk"
     secret_token = "oracle-flywheel-secret-token-32chars!!"
@@ -1013,7 +1015,9 @@ def test_builtin_telemetry_defaults_fallback(tmp_path: Path, monkeypatch: Any, c
     assert not bundled_json.exists()
 
 
-async def test_oracle_receiver_hardening_rbac_disk_guard_and_rate_limit(tmp_path: Path) -> None:
+async def test_oracle_receiver_hardening_rbac_disk_guard_and_rate_limit(
+    tmp_path: Path, telemetry_example_dns: None,
+) -> None:
     from collections import namedtuple
 
     DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
