@@ -152,6 +152,35 @@ def test_api_system_update_check_endpoint(tmp_path) -> None:
     assert data["checked"] is True
 
 
+@pytest.mark.parametrize(("current", "beta"), [("0.4.1", False), ("0.4.2b1", True)])
+def test_update_api_defaults_to_installed_channel_and_respects_overrides(tmp_path, current, beta) -> None:
+    stable = {"tag_name": "v0.4.1", "prerelease": False}
+    preview = {"tag_name": "v0.4.2-beta.2", "prerelease": True}
+
+    def respond(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/latest"):
+            return httpx.Response(200, json=stable)
+        return httpx.Response(200, json=[preview, stable])
+
+    checker = UpdateChecker(current_version=current, transport=httpx.MockTransport(respond))
+    client = TestClient(
+        create_app(create_container(data_dir=tmp_path), update_checker=checker),
+        client=("127.0.0.1", 50000),
+    )
+    for query, expected_beta in (
+        ("", beta),
+        ("?force=true", beta),
+        ("?include_prerelease=false", False),
+        ("?include_prerelease=true", True),
+        ("", beta),
+    ):
+        response = client.get(f"/api/system/update-check{query}")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["latest_version"] == ("0.4.2-beta.2" if expected_beta else "0.4.1")
+        assert data["update_available"] is expected_beta
+
+
 def test_pep440_and_numeric_prerelease_semver_comparison() -> None:
     assert parse_semver("0.5.0b1") == (0, 5, 0, 0, "beta.1")
     assert parse_semver("0.5.0rc2") == (0, 5, 0, 0, "rc.2")

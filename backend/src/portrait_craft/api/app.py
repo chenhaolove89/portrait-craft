@@ -1377,7 +1377,9 @@ def create_app(
     @api.get("/api/system/update-check", response_model=UpdateCheckResult)
     async def system_update_check(
         force: bool = Query(default=False),
-        include_prerelease: bool = Query(default=False),
+        # Omitted by the desktop client. Let UpdateChecker follow the installed
+        # version's channel while still honoring an explicit stable-only check.
+        include_prerelease: bool | None = Query(default=None),
     ) -> UpdateCheckResult:
         return await checker.check(force=force, include_prerelease=include_prerelease)
 
