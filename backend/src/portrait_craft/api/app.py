@@ -117,6 +117,7 @@ from portrait_craft.core.preset_v2 import (
     resolve_preset_v2_to_config,
 )
 from portrait_craft.core.presets import resolve_preset
+from portrait_craft.core.preview_cancel import PreviewDisconnected, run_native_preview
 from portrait_craft.core.project_models import (
     ProjectCreateRequest,
     ProjectImportRequest,
@@ -2215,7 +2216,7 @@ def create_app(
             async with deps.gpu_scheduler.acquire(
                 PriorityLevel.INTERACTIVE_PREVIEW, label="edit_preview", cancel_when=wait_for_disconnect,
             ):
-                preview = await deps.pipeline.render_preview_details(
+                render = deps.pipeline.render_preview_details(
                     resolved_input,
                     preset,
                     portrait_mask=request.portrait_mask,
@@ -2227,8 +2228,14 @@ def create_app(
                     include_semantic_mask=include_semantic_mask,
                     include_clothing_mask=include_clothing_mask,
                 )
+                if request.full_resolution_roi:
+                    preview = await run_native_preview(render, wait_for_disconnect)
+                else:
+                    preview = await render
         except QueueCancelled as exc:
             raise HTTPException(status_code=499, detail="Preview request disconnected while queued.") from exc
+        except PreviewDisconnected as exc:
+            raise HTTPException(status_code=499, detail="Native preview disconnected.") from exc
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:

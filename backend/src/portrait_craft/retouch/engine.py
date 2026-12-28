@@ -23,6 +23,7 @@ from portrait_craft.core.models import (
     RetouchStrengths,
     SessionToneTarget,
 )
+from portrait_craft.core.preview_cancel import check_preview_cancelled
 
 try:
     from portrait_craft.retouch.beautygrpo import (
@@ -717,6 +718,7 @@ class LocalRetouchEngine:
             group_target_l = compute_group_skin_tone_target(pre_metrics)
         resolved: list[tuple[RetouchStrengths, float, float]] = []
         for face_index, face in enumerate(faces):
+            check_preview_cancelled()
             local_overrides = overrides.get(face_index)
             strengths = preset.strengths
             explicit_keys: set[str] = set()
@@ -865,6 +867,7 @@ class LocalRetouchEngine:
                 )
                 if perception_cache is not None and not has_overlap_with_other_face:
                     perception_cache[guards_key] = guards
+            check_preview_cancelled()
             working_mask_by_face[face_index] = guards.working_skin_mask.copy()
             raw_tone_mask = (
                 guards.tone_skin_mask.copy()
@@ -964,6 +967,7 @@ class LocalRetouchEngine:
                         inpainter=self.inpainter,
                     )
                 skin_source = crop
+                check_preview_cancelled()
                 blemishes = remove_blemishes(
                     crop,
                     working_mask,
@@ -1046,6 +1050,7 @@ class LocalRetouchEngine:
                     if improved is not None:
                         crop = improved
                         beautygrpo_faces += 1
+                check_preview_cancelled()
                 if strengths.shine_removal > 0:
                     crop = remove_facial_shine(
                         crop,
@@ -1056,6 +1061,7 @@ class LocalRetouchEngine:
                     )
                 eff_eye_wrinkle = max(strengths.fine_wrinkle_removal, strengths.eye_bag_removal * 0.85)
                 if max(strengths.eye_bag_removal, strengths.fine_wrinkle_removal) > 0:
+                    check_preview_cancelled()
                     crop = reduce_eye_bags(
                         crop,
                         local_landmarks,
@@ -1069,6 +1075,7 @@ class LocalRetouchEngine:
                     )
                 eff_smile = max(strengths.smile_line_sculpt, strengths.nasolabial_fold * 0.85)
                 if max(strengths.nasolabial_fold, strengths.smile_line_sculpt) > 0:
+                    check_preview_cancelled()
                     crop = soften_nasolabial_folds(
                         crop,
                         local_landmarks,
@@ -1079,6 +1086,7 @@ class LocalRetouchEngine:
                         dimple_protect_map=guards.dimple_protect_mask,
                         makeup_protect_map=makeup_guard.makeup_mask,
                     )
+                check_preview_cancelled()
                 crop = smooth_skin(
                     crop,
                     working_mask,
@@ -1097,6 +1105,7 @@ class LocalRetouchEngine:
                     perception_cache[repair_slot] = _CachedSkinRepair(
                         repair_sig, skin_source.copy(), crop.copy(), face_blemishes, face_flyaways,
                     )
+            check_preview_cancelled()
             candidate_count += face_blemishes
             flyaway_candidates += face_flyaways
             eff_whiten = min(0.25, strengths.skin_whitening) if preset.child_safe else strengths.skin_whitening
@@ -1115,6 +1124,7 @@ class LocalRetouchEngine:
                     apply_makeup_vibrance=apply_vibrance,
                     group_target_l=group_target_l,
                 )
+            check_preview_cancelled()
             if vivid:
                 crop = apply_vivid_face_light(crop, local_landmarks, tone_mask, strengths)
             else:
@@ -1191,6 +1201,7 @@ class LocalRetouchEngine:
                 )
             output[cy0:cy1, cx0:cx1] = crop
 
+        check_preview_cancelled()
         # Extended neck/submental & hair crown region pass (reuses wide FaceParsing maps, zero extra AI cost).
         for face_index, face in enumerate(faces):
             strengths, _, _ = resolved[face_index]

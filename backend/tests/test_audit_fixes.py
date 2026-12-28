@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+import pytest
 from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_RIGHT_EYE,
@@ -25,6 +26,7 @@ from portrait_craft.core.edit_settings import ColorAdjustments, EditSettings
 from portrait_craft.core.models import FaceDetectionSummary, PresetConfig, RetouchStrengths
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.presets import get_preset
+from portrait_craft.core.preview_cancel import PreviewDisconnected
 from portrait_craft.retouch import engine as engine_mod
 from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace
 from portrait_craft.retouch.lighting import (
@@ -379,6 +381,45 @@ def test_skin_repair_is_reused_only_upstream_of_tone_and_matches_cold_frames() -
             assert flyaways.call_count == smoothing.call_count == 1
             compare_with_cold(changed)
         assert sum(k[0] == "skin_repair" for k in perception) == 1
+
+
+async def test_cancelled_face_keeps_completed_guards_but_never_caches_a_partial_crop(tmp_path: Path) -> None:
+    img, mask, landmarks = _synthetic_face_image_and_landmarks(128)
+    face = AnalyzedFace(landmarks, mask, (32, 21, 96, 107))
+    src = tmp_path / "native.png"
+    Image.fromarray(img).save(src)
+    pipe = create_container(read_roots=[tmp_path], write_roots=[tmp_path], data_dir=tmp_path).pipeline
+    preset = get_preset("natural_portrait").model_copy(deep=True)
+    preset.strengths.auto_subject_adaptation = False
+
+    async def render():
+        return await pipe.render_preview_details(str(src), preset, full_resolution_roi=True)
+
+    with (
+        patch.object(pipe.local_compute.engine, "analyze", return_value=[face]),
+        patch.object(pipe.local_compute.engine, "analyze_bodies", return_value=[]),
+        patch.object(engine_mod, "build_accessory_guards", wraps=engine_mod.build_accessory_guards) as guards,
+    ):
+        def after_guards() -> None:
+            if guards.called:
+                raise PreviewDisconnected
+
+        with (
+            patch.object(engine_mod, "check_preview_cancelled", side_effect=after_guards),
+            patch.object(engine_mod, "remove_blemishes") as blemishes,
+            pytest.raises(PreviewDisconnected),
+        ):
+            await render()
+        blemishes.assert_not_called()
+        entry = next(iter(pipe._fullres_cache.values()))
+        assert not entry.retouch_roi_cache and not entry.retouch_roi_geom_cache and not entry.face_crop_cache
+        resumed = await render()
+        assert guards.call_count == 1
+        assert entry.retouch_roi_cache
+        pipe.clear_preview_cache()
+        fresh = await render()
+        assert guards.call_count == 2
+        np.testing.assert_array_equal(np.asarray(resumed.after), np.asarray(fresh.after))
 
 
 async def test_roi_clothing_adjustment_without_model_does_not_crash(tmp_path: Path) -> None:
