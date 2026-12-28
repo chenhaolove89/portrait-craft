@@ -39,7 +39,7 @@ jobs:
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
       - name: Measure builtin-mlx
-        if: !cancelled()
+        if: ${{ !cancelled() }}
         run: backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --mlx --runs 3 --edge 256 --output backend/build/apple-lab/reports/builtin-mlx.json
       - name: Save builtin-mlx measurements
         if: always()
@@ -50,7 +50,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Measure pro
-        if: !cancelled()
+        if: ${{ !cancelled() }}
         run: backend/.venv/bin/python scripts/apple_model_probe.py --group pro --download --ep mlx --runs 1 --timeout 480
       - name: Save pro measurements
         if: always()
@@ -61,7 +61,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Measure ultra
-        if: !cancelled()
+        if: ${{ !cancelled() }}
         run: backend/.venv/bin/python scripts/apple_model_probe.py --group ultra --download --ep mlx --runs 1 --timeout 480
       - name: Save ultra measurements
         if: always()
@@ -72,7 +72,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Measure builtin-coreml
-        if: !cancelled()
+        if: ${{ !cancelled() }}
         run: backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --runs 3 --edge 256 --output backend/build/apple-lab/reports/builtin-coreml.json
       - name: Save builtin-coreml measurements
         if: always()
