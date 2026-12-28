@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -15,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse, urlunparse
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, Field
@@ -399,6 +401,8 @@ class ModelManager:
             ALLOWED_DOWNLOAD_HOSTS | {h.lower() for h in (allow_custom_url_hosts or set())}
         )
         self._download_lock = threading.Lock()
+        self._bundle_lock = threading.Lock()
+        self._bundle_status: dict[str, tuple[str, bool]] = {}
         self._downloads: dict[str, DownloadProgress] = {}
         self._download_tasks: dict[str, asyncio.Task[Any]] = {}
         self._download_semaphores: dict[int, asyncio.Semaphore] = {}
@@ -572,6 +576,8 @@ class ModelManager:
 
     def resolve_auxiliary_by_role(self, spec: ModelSpec, role: str) -> Path | None:
         """Return installed auxiliary weight path matching `role`, if present on disk."""
+        if not self._bundle_ready(spec):
+            return None
         for aux in spec.auxiliary_files:
             if aux.role == role:
                 path = self.resolve_auxiliary_path(spec, aux)
@@ -580,18 +586,90 @@ class ModelManager:
         return None
 
     def is_installed(self, model_id: str) -> bool:
-        spec = self.catalog.get(model_id)
-        if spec is None:
-            return False
-        path = self.resolve_model_path(spec)
-        return path.is_file() and path.stat().st_size > 0
+        return self.installed_path(model_id) is not None
+
+    def _weights(self, spec: ModelSpec) -> list[tuple[Path, ModelSpec | AuxiliaryWeightFile]]:
+        return [
+            (self.resolve_model_path(spec), spec),
+            *((self.resolve_auxiliary_path(spec, aux), aux) for aux in spec.auxiliary_files),
+        ]
+
+    def _resume_bytes(self, spec: ModelSpec) -> int:
+        """Include earlier components when resuming or cancelling a decoder download."""
+        completed = 0
+        weights = self._weights(spec)
+        for index, (path, item) in enumerate(weights):
+            partial = _read_part_progress(path.with_suffix(path.suffix + ".part"))
+            if partial or index == len(weights) - 1:
+                return completed + partial
+            try:
+                if path.stat().st_size != item.size_bytes:
+                    return completed
+            except OSError:
+                return completed
+            completed += item.size_bytes
+        return completed
+
+    @staticmethod
+    def _weight_stamp(path: Path, expected_sha: str) -> tuple[str, str, int, int, int, int]:
+        stat = path.stat()
+        return path.name, expected_sha, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+
+    def _bundle_ready(
+        self, spec: ModelSpec, *, verified: list[tuple[str, str, int, int, int, int]] | None = None,
+    ) -> bool:
+        """An encoder and all its sidecars become usable as one verified set.
+
+        Receipts are keyed by the manifest hashes and the identity of every
+        file. Hand-copied bundles are verified once. Polling only stats files.
+        """
+        if not spec.auxiliary_files:
+            return True
+        weights = self._weights(spec)
+        receipt = weights[0][0].parent / ".installed.json"
+        with self._bundle_lock:
+            try:
+                stamps = [self._weight_stamp(path, item.sha256) for path, item in weights]
+                if any(stamp[2] != item.size_bytes for stamp, (_, item) in zip(stamps, weights, strict=True)):
+                    return False
+                fingerprint = json.dumps(stamps, separators=(",", ":"))
+                cached = self._bundle_status.get(spec.id)
+                if verified is not None:
+                    if stamps != verified:
+                        return False
+                    valid = True
+                elif cached and cached[0] == fingerprint:
+                    return cached[1]
+                elif receipt.is_file() and receipt.read_bytes() == fingerprint.encode():
+                    self._bundle_status[spec.id] = (fingerprint, True)
+                    return True
+                else:
+                    valid = all(_sha256_file(path) == item.sha256 for path, item in weights)
+                    if stamps != [self._weight_stamp(path, item.sha256) for path, item in weights]:
+                        return False
+                self._bundle_status[spec.id] = (fingerprint, valid)
+            except OSError:
+                return False
+            if valid:
+                tmp = receipt.with_suffix(f".{uuid4().hex}.tmp")
+                try:
+                    tmp.write_bytes(fingerprint.encode())
+                    os.replace(tmp, receipt)
+                except OSError:
+                    # Read-only manual installations can still use the in-memory result.
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
+            return valid
 
     def installed_path(self, model_id: str) -> Path | None:
         spec = self.catalog.get(model_id)
         if spec is None:
             return None
         path = self.resolve_model_path(spec)
-        return path if path.is_file() and path.stat().st_size > 0 else None
+        try:
+            return path if path.is_file() and path.stat().st_size > 0 and self._bundle_ready(spec) else None
+        except OSError:
+            return None
 
     def recommended_models_for_tier(
         self,
@@ -907,7 +985,7 @@ class ModelManager:
             )
         result: dict[str, Any] = {
             "model_id": model_id,
-            "installed": True,
+            "installed": primary_verified and aux_all_ok,
             "verified": primary_verified and aux_all_ok,
             "expected_sha256": spec.sha256,
             "actual_sha256": actual,
@@ -915,6 +993,11 @@ class ModelManager:
         }
         if aux_results:
             result["auxiliary_files"] = aux_results
+            if not result["verified"]:
+                with self._bundle_lock:
+                    self._bundle_status.pop(spec.id, None)
+                    with contextlib.suppress(OSError):
+                        (path.parent / ".installed.json").unlink(missing_ok=True)
         return result
 
     def delete_model(self, model_id: str) -> dict[str, Any]:
@@ -943,6 +1026,10 @@ class ModelManager:
             aux_meta.unlink(missing_ok=True)
             aux_meta.with_suffix(aux_meta.suffix + ".tmp").unlink(missing_ok=True)
         model_dir = target.parent
+        if spec.auxiliary_files:
+            with self._bundle_lock:
+                self._bundle_status.pop(spec.id, None)
+                (model_dir / ".installed.json").unlink(missing_ok=True)
         if model_dir.is_dir() and not any(model_dir.iterdir()):
             model_dir.rmdir()
         with self._download_lock:
@@ -1471,8 +1558,7 @@ class ModelManager:
         if force:
             self.pool.unload(model_id)
 
-        part_path = target.with_suffix(target.suffix + ".part")
-        resume_from = 0 if force else _read_part_progress(part_path)
+        resume_from = 0 if force else self._resume_bytes(spec)
         progress = DownloadProgress(
             model_id=model_id,
             status="downloading",
@@ -1506,9 +1592,10 @@ class ModelManager:
                     total_bytes_all=total_expected,
                 )
                 cumulative_bytes = primary_size
+                checked = [self._weight_stamp(target, primary_sha)]
                 for aux in spec.auxiliary_files:
                     aux_target = self.resolve_auxiliary_path(spec, aux)
-                    _, aux_size = await self._download_single_file(
+                    aux_sha, aux_size = await self._download_single_file(
                         client,
                         model_id=model_id,
                         raw_url=aux.url,
@@ -1520,6 +1607,9 @@ class ModelManager:
                         total_bytes_all=total_expected,
                     )
                     cumulative_bytes += aux_size
+                    checked.append(self._weight_stamp(aux_target, aux_sha))
+                if not self._bundle_ready(spec, verified=checked):
+                    raise ValueError(f"模型 {model_id} 的文件不完整或已变化，请重试。")
 
             done = DownloadProgress(
                 model_id=model_id,
@@ -1535,7 +1625,7 @@ class ModelManager:
                 self._downloads[model_id] = done
             return done
         except asyncio.CancelledError:
-            partial_bytes = _read_part_progress(part_path)
+            partial_bytes = self._resume_bytes(spec)
             cancelled = DownloadProgress(
                 model_id=model_id,
                 status="cancelled",
@@ -1550,7 +1640,7 @@ class ModelManager:
                 self._downloads[model_id] = cancelled
             raise
         except Exception as exc:
-            partial_bytes = _read_part_progress(part_path)
+            partial_bytes = self._resume_bytes(spec)
             failed = DownloadProgress(
                 model_id=model_id,
                 status="failed",
@@ -1588,9 +1678,7 @@ class ModelManager:
                 f"Model {model_id!r} runs only on remote Cloud GPU workers (cloud_slot) and cannot be downloaded locally."
             )
         total_expected = spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
-        target = self.resolve_model_path(spec)
-        part_path = target.with_suffix(target.suffix + ".part")
-        resumed_bytes = 0 if force else _read_part_progress(part_path)
+        resumed_bytes = 0 if force else self._resume_bytes(spec)
         with self._download_lock:
             existing_task = self._download_tasks.get(model_id)
             if existing_task is not None and not existing_task.done():
@@ -1641,10 +1729,7 @@ class ModelManager:
         )
         partial_bytes = existing.downloaded_bytes if existing is not None else 0
         if spec is not None:
-            part_path = self.resolve_model_path(spec).with_suffix(
-                self.resolve_model_path(spec).suffix + ".part"
-            )
-            partial_bytes = max(partial_bytes, _read_part_progress(part_path))
+            partial_bytes = max(partial_bytes, self._resume_bytes(spec))
         cancelled = DownloadProgress(
             model_id=model_id,
             status="cancelled",
@@ -1757,12 +1842,13 @@ class ModelManager:
             ) and not allow_cloud_runtime:
                 continue
             if self.is_installed(model_id):
+                total_bytes = spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
                 queued.append(
                     DownloadProgress(
                         model_id=model_id,
                         status="completed",
-                        downloaded_bytes=spec.size_bytes,
-                        total_bytes=spec.size_bytes,
+                        downloaded_bytes=total_bytes,
+                        total_bytes=total_bytes,
                         progress=1.0,
                         verified_sha256=spec.sha256,
                     )
@@ -1802,13 +1888,16 @@ class ModelManager:
             dl_copy = {k: v.model_dump(mode="json") for k, v in self._downloads.items()}
         for spec in self.catalog.models:
             path = self.resolve_model_path(spec)
-            installed = path.is_file() and path.stat().st_size > 0
-            disk_bytes = path.stat().st_size if installed else 0
-            for aux in spec.auxiliary_files:
-                aux_path = self.resolve_auxiliary_path(spec, aux)
-                if aux_path.is_file():
-                    disk_bytes += aux_path.stat().st_size
+            installed = self.is_installed(spec.id)
+            disk_bytes = 0
+            for weight, _ in self._weights(spec):
+                try:
+                    disk_bytes += weight.stat().st_size
+                except OSError:
+                    continue
             dl = dl_copy.get(spec.id)
+            if not installed and dl and dl["status"] == "completed":
+                dl = None
             out.append(
                 {
                     **spec.model_dump(mode="json"),

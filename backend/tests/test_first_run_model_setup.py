@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 from portrait_craft.ai_runtime.hardware import GPUDeviceInfo, HardwareProfiler
 from portrait_craft.ai_runtime.manager import ModelManager
+from portrait_craft.ai_runtime.manifest import ModelCatalog
 from portrait_craft.api.app import create_app
 from portrait_craft.runtime import create_container
 
@@ -61,6 +64,77 @@ def test_install_recommended_pack_excludes_heavy_sdcpp_gguf_by_default(tmp_path:
 
     assert "qwen-image-edit-2511-q4km" in queued_ids
     assert "gemma-4-26b-a4b-q4km" not in queued_ids
+
+
+async def test_interrupted_sam_pack_resumes_only_decoder_and_rechecks_changed_files(tmp_path: Path) -> None:
+    template = _make_ultra_manager(tmp_path)
+    sam = template.catalog.get("sam2-1-hiera-tiny")
+    assert sam is not None
+    encoder = b"test encoder"
+    decoder = b"test decoder"
+    aux = sam.auxiliary_files[0].model_copy(update={
+        "size_bytes": len(decoder), "sha256": hashlib.sha256(decoder).hexdigest(),
+    })
+    sam = sam.model_copy(update={
+        "size_bytes": len(encoder), "sha256": hashlib.sha256(encoder).hexdigest(), "auxiliary_files": [aux],
+    })
+    requests: list[str] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        assert request.url.path.endswith("/decoder.onnx")
+        assert request.headers["range"] == "bytes=4-"
+        return httpx.Response(206, content=decoder[4:])
+
+    def open_manager() -> ModelManager:
+        return ModelManager(
+            models_dir=tmp_path / "models", profiler=template.profiler,
+            strict_commercial_edition=True, catalog=ModelCatalog(version=2, models=[sam]),
+            http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+        )
+
+    manager = open_manager()
+    main = manager.resolve_model_path(sam)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    main.write_bytes(encoder)
+    extra = manager.resolve_auxiliary_path(sam, aux)
+    for incomplete in (None, b"", b"short", b"X" * len(decoder)):
+        if incomplete is not None:
+            extra.write_bytes(incomplete)
+        check = manager.verify_model(sam.id)
+        assert not check["verified"] and not check["installed"]
+        assert not manager.is_installed(sam.id)
+        assert manager.installed_path(sam.id) is None
+        status = manager.list_models_status()[0]
+        assert not status["installed"] and not status["active_for_slot"]
+        assert status["disk_bytes"] == len(encoder) + len(incomplete or b"")
+
+    extra.with_suffix(extra.suffix + ".part").write_bytes(decoder[:4])
+    queued = manager.install_recommended_pack(tier="ultra")
+    assert [item.status for item in queued] == ["queued"]
+    assert queued[0].downloaded_bytes == len(encoder) + 4
+    await manager._download_tasks[sam.id]
+    assert len(requests) == 1
+    assert main.read_bytes() == encoder and extra.read_bytes() == decoder
+    assert manager.verify_model(sam.id)["verified"]
+    assert manager.list_models_status()[0]["active_for_slot"]
+    restarted = open_manager()
+    with patch("portrait_craft.ai_runtime.manager._sha256_file", side_effect=AssertionError("redundant hash")):
+        assert restarted.installed_path(sam.id) == main
+        assert restarted.resolve_auxiliary_by_role(sam, aux.role) == extra
+        assert restarted.list_models_status()[0]["installed"]
+        done = restarted.install_recommended_pack(tier="ultra")[0]
+        assert done.status == "completed" and done.total_bytes == len(encoder) + len(decoder)
+    extra.unlink()
+    status = manager.list_models_status()[0]
+    assert not status["installed"] and not status["active_for_slot"]
+    assert not status["download"] or status["download"]["status"] != "completed"
+    assert not restarted.is_installed(sam.id)
+    # An offline manual install also becomes eligible after verification.
+    extra.write_bytes(decoder)
+    assert restarted.is_installed(sam.id)
+    extra.write_bytes(b"changed file")
+    assert not restarted.is_installed(sam.id)
 
 
 def test_acceleration_status_exposes_disk_space_info(tmp_path: Path) -> None:
