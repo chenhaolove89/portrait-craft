@@ -102,7 +102,7 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         directory.mkdir()
         args.extend([f"--{tier}", str(directory)])
         report = _report()
-        report.update(tier=tier, ram_mb=ram)
+        report.update(tier=tier, ram_mb=ram, sample_edge=768)
         catalog = review._expected(tier)
         for item in report["results"]:
             slot = item["slot"]
@@ -115,15 +115,35 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         for item in report["photo_24mp"]:
             item["graph"] = next(iter(catalog[item["slot"]][1]))
             item["total_ms"] = 1000
+            edges = {"depth": 728, "matte": 1024 if tier == "pro" else 2048, "restore": 384 if tier == "pro" else 512}
+            item["input_shapes"] = [[1, 3, edges[item["slot"]], edges[item["slot"]]]]
+            if item["slot"] == "restore":
+                item["calls"] = 204 if tier == "pro" else 117
         builtin = {
             "packaged": True, "build": report["build"], "issues": [], "runs": 3,
             "lut": {"metal": {"max_abs": 0}}, "unified_memory_mb": ram, "chip": report["chip"],
             "models": {n: {MLX: {"within_review_tolerance": True, "ort_kernel_calls": {MLX: 1}}} for n in builtin_names},
         }
+        for filename in mlx_provider._METAL_MICRO_MODELS:
+            builtin["models"][Path(filename).stem][f"{MLX}_fixed"] = {
+                "input_shapes": {"input": [1, 4, 512, 512]}, "median_ms": 12.0,
+                "within_review_tolerance": True, "ort_kernel_calls": {MLX: 1},
+            }
         (directory / "models.json").write_text(json.dumps(report))
         (directory / "builtin.json").write_text(json.dumps(builtin))
     assert review.main(args) == 0
     assert review.main(["--revision", "c" * 40, *args[2:]]) == 1
+    fixed = builtin["models"]["pc_skin_unet_v2"][f"{MLX}_fixed"]
+    fixed["input_shapes"]["input"] = [1, 4, 256, 256]
+    assert "builtin_or_lut_issue" in review.assess("ultra", report, builtin, args[1])["limitations"]
+    fixed["input_shapes"]["input"] = [1, 4, 512, 512]
+    for photo in report["photo_24mp"]:
+        photo["input_shapes"], original = [[1, 3, 256, 256]], photo["input_shapes"]
+        assert "unexpected_photo_resolution" in review.assess("ultra", report, builtin, args[1])["limitations"]
+        photo["input_shapes"] = original
+    report["photo_24mp"][-1]["calls"] = 116
+    assert "unexpected_photo_resolution" in review.assess("ultra", report, builtin, args[1])["limitations"]
+    report["photo_24mp"][-1]["calls"] = 117
     report["results"][-1]["model"] = "birefnet-portrait-fp16"
     assert "unexpected_model_matte" in review.assess("ultra", report, builtin, args[1])["limitations"]
     report["build"]["engine_sha256"] = "c" * 64
@@ -276,6 +296,35 @@ def test_check_rejects_an_output_next_to_weights_and_preserves_settings(tmp_path
     assert json.loads(out.read_text())["errors"]
     assert list(models.iterdir()) == [saved]
     assert saved.read_text() == '{"tier_override": "lite"}'
+
+
+@pytest.mark.parametrize("tier", ["pro", "ultra"])
+def test_large_photo_lab_uses_the_complete_pack_without_explicit_slot_filters(
+    tier: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import apple_vision_smoke as smoke
+
+    downloaded = []
+    measured = []
+
+    async def prepare(requested, slots):
+        downloaded.append((requested, slots))
+
+    monkeypatch.setattr(smoke, "prepare", prepare)
+    monkeypatch.setattr(smoke, "check", lambda args: measured.extend(args) or 0)
+    monkeypatch.setattr(sys, "argv", [
+        "apple_vision_smoke.py", "--download", "--tier", tier, "--portrait",
+        "--compare-cpu", "--denoise-control", "--large-photo", "--cycles", "2",
+    ])
+    assert smoke.main() == 0
+    assert downloaded == [(tier, list(apple_check.SLOTS))]
+    assert "--slot" not in measured and "--portrait" in measured and "--large-photo" in measured
+    assert "--compare-cpu" in measured and "--denoise-control" in measured
+    monkeypatch.setattr(sys, "argv", ["apple_vision_smoke.py", "--slot", "matte", "--tier", tier])
+    measured.clear()
+    assert smoke.main() == 0
+    assert measured[-2:] == ["--slot", "matte"]
 
 
 def test_samples_vary_without_user_images() -> None:

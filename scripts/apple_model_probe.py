@@ -45,7 +45,7 @@ def specs(group: str) -> list[ModelSpec]:
     selected = []
     for spec in catalog.models:
         tiers = set(spec.recommended_tiers)
-        if spec.runtime != "onnx" or not tiers.intersection({"pro", "ultra"}):
+        if spec.runtime != "onnx" or not tiers.intersection({"pro", "pro_max", "ultra"}):
             continue
         bucket = (
             "shared"
@@ -53,6 +53,8 @@ def specs(group: str) -> list[ModelSpec]:
             else "pro"
             if "pro" in tiers
             else "ultra"
+            if "ultra" in tiers
+            else "pro_max"
         )
         if group == bucket or group == "all":
             selected.append(spec)
@@ -370,7 +372,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--group", choices=["shared", "pro", "ultra", "all"], default="all"
+        "--group", choices=["shared", "pro", "pro_max", "ultra", "all"], default="all"
     )
     parser.add_argument("--model", action="append")
     parser.add_argument("--models-dir", type=Path, default=LAB / "models")

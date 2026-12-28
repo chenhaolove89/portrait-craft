@@ -38,6 +38,18 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
+      - name: Measure the 24 GB tier's SigLIP Large graph
+        run: |
+          backend/.venv/bin/python scripts/apple_model_probe.py --download --portrait --timeout 420 \
+            --ep mlx_fp32_fixed --model siglip2-large-vision-fp16 --report-name large-culling --runs 3
+      - name: Save SigLIP measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-large-culling-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/large-culling.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Measure pro-complete
         timeout-minutes: 96
         if: ${{ !cancelled() }}

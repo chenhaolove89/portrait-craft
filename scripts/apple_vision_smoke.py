@@ -88,7 +88,8 @@ def main() -> int:
         params.append("--compare-cpu")
     if args.require_mlx:
         params.append("--require-mlx")
-    for slot in slots:
+    # Preserve the distinction between the full pack and a requested subset.
+    for slot in args.slot or ():
         params.extend(["--slot", slot])
     return check(params)
 
