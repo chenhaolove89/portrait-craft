@@ -879,6 +879,9 @@ def predict_face_demographics(
                     if cand_gender.size > 0 and np.all(np.isfinite(cand_gender)):
                         gender_out = cand_gender
                 except Exception:
+                    if loaded.provider == "MLXExecutionProvider":
+                        # Retry the complete two-model prediction on CPU.
+                        raise
                     gender_out = None
             return _decode_fairface_demographics(
                 raw_out,

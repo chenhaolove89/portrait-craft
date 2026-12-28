@@ -116,11 +116,17 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
     if sys.platform == "darwin" and os.getenv("PORTRAIT_CRAFT_PREVIEW_SMOKE") == "1":
         import numpy as np
 
-        from portrait_craft.core.metal_lut import _native_library, device_info
+        from portrait_craft.core.metal_lut import _native_library, device_info, memory_info
         from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite
 
         _native_library()  # The dylib must load even on a VM without a Metal device.
         apple_checks["metal_device"] = device_info() is not None
+        apple_checks["memory_mb"] = memory_info()
+        import onnx
+        import onnxruntime_ep_mlx
+
+        apple_checks["onnx"] = onnx.__version__
+        apple_checks["mlx_plugin"] = Path(onnxruntime_ep_mlx.library_path()).is_file()
         if apple_checks["metal_device"]:
             from portrait_craft.ai_runtime.apple_benchmark import _measure_lut
 
@@ -157,6 +163,10 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     t0 = time.perf_counter()
     cli_args = list(sys.argv[1:] if argv is None else argv)
+    if sys.platform == "darwin" and cli_args[:1] == ["--apple-model-check"]:
+        from portrait_craft.ai_runtime.apple_check import main as check
+
+        return check(cli_args[1:])
     if sys.platform == "darwin" and cli_args[:1] == ["--apple-benchmark"]:
         from portrait_craft.ai_runtime.apple_benchmark import main as benchmark
 

@@ -40,6 +40,13 @@ hiddenimports = [
     "onnxruntime.capi.onnxruntime_pybind11_state",
 ]
 
+if sys.platform == "darwin" and platform.machine() == "arm64":
+    # Keep libmlx, the plugin and its Metal library adjacent inside the onefile app.
+    # The loader resolves the plugin next to the Python module, not via the host PATH.
+    hiddenimports.extend(["onnxruntime_ep_mlx", "onnx", "onnx.numpy_helper"])
+    binaries.extend(collect_dynamic_libs("onnxruntime_ep_mlx"))
+    datas.extend(collect_data_files("onnxruntime_ep_mlx", includes=["*.metallib", "NOTICE"]))
+
 for pkg in ("mediapipe", "rawpy", "imagecodecs", "pillow_heif", "cv2", "onnxruntime", "portrait_craft"):
     try:
         pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg)

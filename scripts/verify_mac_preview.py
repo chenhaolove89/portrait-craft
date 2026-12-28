@@ -122,7 +122,18 @@ def verify(path, work):
     run(engine, "--self-test", "--self-test-out", report, "--data-dir", work / "selftest")
     info = json.loads(report.read_text())
     assert info["frozen"] and "CoreMLExecutionProvider" in info["dependencies"]["ort_providers"]
-    assert info["skin_session"] and "metal_device" in info
+    assert info["metal_device"] and info["memory_mb"] and info["mlx_plugin"]
+    assert info["skin_session"]["pc_skin_unet_v2.onnx"] == "MLXExecutionProvider"
+    if models := os.environ.get("PC_TEST_MODELS"):
+        output = Path(os.environ.get("PC_TEST_REPORT", work / "packaged.json"))
+        run(engine, "--apple-model-check", "--models-dir", models, "--tier", "pro",
+            "--slot", "interactive_seg", "--slot", "scene_parsing", "--cycles", "2",
+            "--require-mlx", "--output", output)
+        measured = json.loads(output.read_text())
+        assert not measured["errors"] and len(measured["results"]) == 4
+        assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
+        assert sum(len(item["calls"]) for item in measured["results"]) == 6
+        print("Packaged SAM encoder, decoder and scene parsing passed two MLX cycles")
     benchmark = work / "benchmark.json"
     run(engine, "--apple-benchmark", "--cpu-only", "--edge", "128", "--runs", "1", "--output", benchmark)
     reference = json.loads(benchmark.read_text())

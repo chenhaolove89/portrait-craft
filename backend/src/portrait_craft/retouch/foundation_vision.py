@@ -707,10 +707,24 @@ class BuiltinMicroModelSuite:
                 preload_nvidia_cuda_runtime()
                 import onnxruntime as ort
 
+                from portrait_craft.ai_runtime.mlx_provider import MLX, AppleSession, micro_provider
+
                 avail = list(ort.get_available_providers())
+                cpu_requested = self._prefer_cpu or filename in self._cpu_fallback_models
+                route = None if cpu_requested else micro_provider(path)
+                if route == MLX:
+                    try:
+                        accelerated = AppleSession(path)
+                    except Exception:
+                        self._cpu_fallback_models.add(filename)
+                        cpu_requested = True
+                    else:
+                        self._sessions[filename] = accelerated
+                        self._session_uses_dml[filename] = False
+                        return accelerated
                 opts = ort.SessionOptions()
                 source: str | bytes = str(path)
-                if self._prefer_cpu or filename in self._cpu_fallback_models:
+                if cpu_requested or route == "CPUExecutionProvider":
                     provs: list[Any] = ["CPUExecutionProvider"]
                     uses_dml = False
                 else:
@@ -819,8 +833,10 @@ class BuiltinMicroModelSuite:
             if self._outputs_are_finite(outs):
                 return outs
         except Exception:
-            # A Core ML graph can load successfully but reject a particular crop at run time.
-            if not hasattr(sess, "get_providers") or sess.get_providers()[:1] != ["CoreMLExecutionProvider"]:
+            # Some Apple graphs only reject particular input shapes at run time.
+            if not hasattr(sess, "get_providers") or sess.get_providers()[:1] not in (
+                ["CoreMLExecutionProvider"], ["MLXExecutionProvider"],
+            ):
                 raise
         provs = list(sess.get_providers()) if hasattr(sess, "get_providers") else []
         if provs and provs[0] != "CPUExecutionProvider":

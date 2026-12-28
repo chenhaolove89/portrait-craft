@@ -158,6 +158,103 @@ class _Ort:
         return SimpleNamespace(run=run, get_providers=lambda: [first])
 
 
+def test_apple_routes_are_specific_and_respect_forced_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    from portrait_craft.ai_runtime.mlx_provider import MLX, apple_providers
+
+    monkeypatch.delenv("PORTRAIT_CRAFT_APPLE_BACKEND", raising=False)
+    assert apple_providers("sam2-1-hiera-tiny", (COREML, CPU)) == (MLX, CPU)
+    assert apple_providers("sam2-1-hiera-tiny", (CPU,)) == (CPU,)
+    assert apple_providers("yunet-face-detector", (COREML, CPU)) == (CPU,)
+    assert apple_providers("unknown", (COREML, CPU)) == (COREML, CPU)
+    monkeypatch.setenv("PORTRAIT_CRAFT_APPLE_BACKEND", "cpu")
+    assert apple_providers("sam2-1-hiera-tiny", (COREML, CPU)) == (CPU,)
+    monkeypatch.setenv("PORTRAIT_CRAFT_APPLE_BACKEND", "coreml")
+    assert apple_providers("sam2-1-hiera-tiny", (COREML, CPU)) == (COREML, CPU)
+
+
+def test_apple_mlx_is_thread_affine_and_serialized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from portrait_craft.ai_runtime import mlx_provider as backend
+    from portrait_craft.ai_runtime.pool import NonFiniteOutputError
+
+    class Detector:
+        def __init__(self, *args, **kwargs):
+            self.owner = threading.get_ident()
+
+        def disable_fallback(self):
+            pass
+
+        def get_providers(self):
+            return [backend.MLX, CPU]
+
+        def get_inputs(self):
+            return ["image"]
+
+        def get_outputs(self):
+            return ["scores"]
+
+        def run(self, outputs, feeds):
+            assert threading.get_ident() == self.owner
+            return [feeds["image"]]
+
+    monkeypatch.setattr(backend, "configure_mlx", lambda opts: None)
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(
+        InferenceSession=Detector, SessionOptions=SimpleNamespace,
+    ))
+    session = backend.AppleSession(tmp_path / "model.onnx")
+    try:
+        assert session.get_inputs() == ["image"] and session.get_outputs() == ["scores"]
+        with ThreadPoolExecutor(max_workers=5) as clients:
+            futures = [clients.submit(session.run, None, {"image": np.array([i])}) for i in range(20)]
+            assert [int(fut.result()[0][0]) for fut in futures] == list(range(20))
+        with pytest.raises(NonFiniteOutputError):
+            session.run(None, {"image": np.array([np.nan])})
+    finally:
+        session.close()
+    session.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        session.run(None, {})
+
+
+@pytest.mark.parametrize("failure", ["load", "run", "nan"])
+def test_mlx_retries_once_on_cpu_and_remembers_for_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from portrait_craft.ai_runtime.mlx_provider import MLX
+    from portrait_craft.ai_runtime.pool import NonFiniteOutputError
+
+    monkeypatch.delenv("PORTRAIT_CRAFT_APPLE_BACKEND", raising=False)
+    attempts = []
+
+    def factory(path, providers):
+        attempts.append(providers[0])
+        if providers[0] == MLX and failure == "load":
+            raise RuntimeError("No Metal device")
+        return SimpleNamespace(get_providers=lambda: providers)
+
+    def runner(loaded, tile):
+        if loaded.provider == MLX:
+            if failure == "nan":
+                raise NonFiniteOutputError("Invalid MLX output")
+            raise RuntimeError("Unsupported shape")
+        return tile
+
+    manager = _mac_manager(tmp_path, 16384)
+    pool = ModelPool(unified_memory=True, serial_mode=True, session_factory=factory)
+    model = manager.catalog.get("lama-inpaint-large")
+    assert model
+    for _ in range(2):
+        result = pool.run_with_oom_guard(
+            [(model, tmp_path / model.filename)], runner, providers=(COREML, CPU),
+        )
+        assert result and result.provider == CPU and result.model_id == model.id
+        pool.unload(model.id)
+    assert attempts == [MLX, CPU, CPU]
+    assert pool.status().last_fallback_reason is not None
+
+
 def test_cache_distinguishes_replaced_weights_and_external_data(tmp_path: Path) -> None:
     path = tmp_path / "model.onnx"
     path.write_bytes(b"first")

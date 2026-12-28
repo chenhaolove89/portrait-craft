@@ -2,7 +2,7 @@ name: Apple Silicon Preview
 
 on:
   push:
-    branches: [codex/apple-silicon-gpu]
+    branches: [codex/apple-silicon-gpu, codex/mac-mlx-preview]
     paths:
       - '.github/workflows/mac-preview.yml'
       - 'apps/desktop/**'
@@ -61,8 +61,22 @@ jobs:
         run: bash scripts/build_offline_installer_macos.sh --sidecar-only
       - name: Package the ad hoc signed app and disk image
         run: bash scripts/package_mac_preview.sh
-      - name: Verify the mounted DMG and exercise preview, export and desktop startup
+      - name: Prepare verified SAM and scene segmentation models outside the app
+        run: |
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --slot interactive_seg --slot scene_parsing
+      - name: Verify the mounted DMG and exercise MLX, preview, export and desktop startup
+        env:
+          PC_TEST_MODELS: ${{ github.workspace }}/backend/build/apple-lab/models
+          PC_TEST_REPORT: ${{ github.workspace }}/backend/build/apple-lab/packaged.json
         run: backend/.venv/bin/python scripts/verify_mac_preview.py release-mac/*.dmg
+      - name: Store the measured packaged model runs without model data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-packaged-models-${{ github.run_attempt }}
+          path: backend/build/apple-lab/packaged.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Upload verified testing package
         uses: actions/upload-artifact@v4
         with:

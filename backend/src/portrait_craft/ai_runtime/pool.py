@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from portrait_craft.ai_runtime.coreml import COREML, CPU, coreml_provider
 from portrait_craft.ai_runtime.hardware import TIER_ORDER, CapabilitySlot, HardwareTier
 from portrait_craft.ai_runtime.manifest import ModelSpec
+from portrait_craft.ai_runtime.mlx_provider import MLX, AppleSession, apple_providers
 
 
 class ModelOomError(RuntimeError):
@@ -97,6 +98,8 @@ SessionFactory = Callable[[Path, Sequence[str]], Any]
 
 def default_onnx_session_factory(model_path: Path, providers: Sequence[str]) -> Any:
     """Create an ONNX Runtime InferenceSession with graceful CPU fallback."""
+    if providers and providers[0] == MLX:
+        return AppleSession(model_path)
     session = _open_onnx_session(model_path, providers)
     if model_path.name == "scunet_psnr.onnx" and session.get_providers()[0] == "DmlExecutionProvider":
         input_meta = session.get_inputs()[0]
@@ -281,6 +284,7 @@ class ModelPool:
         self._model_locks: dict[str, threading.Lock] = {}
         self._lama_dml_fallbacks: set[tuple[Path, str]] = set()
         self._nonfinite_gpu_fallbacks: set[tuple[Path, str, str]] = set()
+        self._mlx_fallbacks: set[tuple[Path, str]] = set()
 
     def _pin_session(self, loaded: LoadedSession) -> None:
         with self._lock:
@@ -451,7 +455,7 @@ class ModelPool:
                 if callable(close_fn):
                     with contextlib.suppress(Exception):
                         close_fn()
-            sess = self._session_factory(model_path, list(providers))
+            sess = self._session_factory(model_path, list(dict.fromkeys(providers)))
             self._aux_sessions[key] = (model_path, sess)
             return sess
 
@@ -533,6 +537,8 @@ class ModelPool:
     ) -> LoadedSession:
         """Load or reuse an inference session while enforcing serial/LRU & VRAM budget."""
         requested = [force_provider] if force_provider else list(providers)
+        if self.unified_memory and force_provider is None:
+            requested = list(apple_providers(spec.id, requested))
         now = self._clock()
         with self._exclusive_lock, self._lock:
             self.evict_idle()
@@ -623,8 +629,10 @@ class ModelPool:
         for idx, (spec, model_path) in enumerate(candidates):
             model_lock = self._lock_for(spec.id)
             weight_key = (model_path, spec.sha256)
-            provider_chain = providers
+            provider_chain = apple_providers(spec.id, providers) if self.unified_memory else providers
             with self._lock:
+                if weight_key in self._mlx_fallbacks:
+                    provider_chain = tuple(p for p in provider_chain if p != MLX)
                 if weight_key in self._lama_dml_fallbacks:
                     provider_chain = tuple(p for p in provider_chain if p != "DmlExecutionProvider")
                 provider_chain = tuple(
@@ -638,6 +646,7 @@ class ModelPool:
                 provider_attempts.append(("CPUExecutionProvider",))
 
             lama_dml_failure = False
+            mlx_failure = False
             nonfinite_gpu_providers: set[str] = set()
             for attempt_providers in provider_attempts:
                 force_cpu = list(attempt_providers) == ["CPUExecutionProvider"]
@@ -689,6 +698,9 @@ class ModelPool:
                                     value = runner(loaded, tile)
                             finally:
                                 self._unpin_session(loaded)
+                        if mlx_failure and loaded.provider == CPU:
+                            with self._lock:
+                                self._mlx_fallbacks.add(weight_key)
                         if lama_dml_failure and loaded.provider == "CPUExecutionProvider":
                             with self._lock:
                                 self._lama_dml_fallbacks.add(weight_key)
@@ -704,6 +716,9 @@ class ModelPool:
                             downgraded_from=primary_id if idx > 0 or force_cpu else None,
                         )
                     except Exception as exc:
+                        if MLX in attempt_providers:
+                            mlx_failure = True
+                            self.unload(spec.id)
                         if is_oom_error(exc):
                             with self._lock:
                                 self._oom_events += 1
