@@ -15,10 +15,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from portrait_craft.ai_runtime.coreml import CPU, is_apple_silicon
+from portrait_craft.ai_runtime.coreml import COREML, CPU, is_apple_silicon
 from portrait_craft.ai_runtime.hardware import GPUDeviceInfo, HardwareProfiler
 from portrait_craft.ai_runtime.manager import ModelManager, RuntimeConfig, default_models_root
-from portrait_craft.ai_runtime.mlx_provider import MLX
+from portrait_craft.ai_runtime.mlx_provider import MLX, AppleSession, apple_providers
 from portrait_craft.ai_runtime.pool import default_onnx_session_factory
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 from portrait_craft.core.metal_lut import memory_info, task_gpu_counter
@@ -45,7 +45,11 @@ SLOTS = (
 
 class ObservedSession:
     def __init__(self, path: Path, providers, events: list[dict]) -> None:
-        self.inner = default_onnx_session_factory(path, providers)
+        self.inner = (
+            AppleSession(path, profile=True)
+            if providers and providers[0] == MLX
+            else default_onnx_session_factory(path, providers)
+        )
         self.name = path.name
         self.events = events
 
@@ -62,6 +66,7 @@ class ObservedSession:
             {
                 "graph": self.name,
                 "provider": self.inner.get_providers()[0],
+                "first_kernel_calls": getattr(self.inner, "kernel_calls", None),
                 "elapsed_ms": round(elapsed, 2),
                 "gpu_delta": after - before
                 if after is not None and before is not None
@@ -144,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--require-mlx", action="store_true")
     args = parser.parse_args(argv)
+    if args.require_mlx and args.cpu_only:
+        parser.error("Choose either CPU-only or MLX diagnostics")
     if not args.models_dir.expanduser().is_dir():
         parser.error("Install the requested AI models in Model Center first")
     if not args.output.name.endswith(".json"):
@@ -172,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Choose a report location outside your models directory")
 
     class DiagnosticManager(ModelManager):
+        _write_receipts = False
+
         def _load_config(self) -> RuntimeConfig:
             # Preserve the installed license policy, never change saved tier/slot choices.
             return RuntimeConfig(
@@ -201,11 +210,12 @@ def main(argv: list[str] | None = None) -> int:
                 report["errors"].append(f"{slot}: missing or unverified {expected}")
                 continue
             graphs = {f.filename for f in [spec, *spec.auxiliary_files]}
+            route = CPU if args.cpu_only else apple_providers(spec.id, (COREML, CPU))[0]
             for i in range(args.cycles):
                 image = synthetic(i)
                 original = hashlib.sha256(image).digest()
                 events.clear()
-                record = {"slot": slot, "model": expected, "cycle": i + 1}
+                record = {"slot": slot, "model": expected, "cycle": i + 1, "expected": route}
                 start = time.perf_counter()
                 try:
                     value = exercise(suite, image, slot)
@@ -213,8 +223,10 @@ def main(argv: list[str] | None = None) -> int:
                         raise ValueError("Input modified")
                     if graphs != {e["graph"] for e in events}:
                         raise ValueError("Missing graph execution or alternate model used")
-                    if args.require_mlx and any(e["provider"] != MLX for e in events):
-                        raise ValueError("MLX required for all requested graphs")
+                    if (args.require_mlx or route == MLX) and any(
+                        e["provider"] != MLX or not (e["first_kernel_calls"] or {}).get(MLX) for e in events
+                    ):
+                        raise ValueError("MLX kernel execution missing or CPU fallback occurred")
                     if manager.pool.status().oom_events:
                         raise ValueError("Memory exhaustion occurred during this run")
                     record.update(shape=list(value.shape), mean=float(value.mean()))

@@ -124,7 +124,7 @@ def measure(
     options.profile_file_prefix = str(work / mode)
     providers: list[Any] = [CPU]
     if mode.startswith("mlx"):
-        if mode == "mlx_fp32":
+        if mode.startswith("mlx_fp32"):
             from portrait_craft.ai_runtime.apple_precision import promote_fp16
 
             start = time.perf_counter()
@@ -206,10 +206,19 @@ def measure(
         report["peak_rss_mb"] = round(
             resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
         )
-    if mode == "mlx_fp32":
+    if mode.startswith("mlx_fp32"):
         report["promote_ms"] = promote_ms
     del session
-    report["ort_kernel_calls"] = _execution_counts(json.loads(profile.read_text()))
+    trace = json.loads(profile.read_text())
+    report["ort_kernel_calls"] = _execution_counts(trace)
+    if mode.startswith("mlx"):
+        from collections import Counter
+
+        report["cpu_ops"] = dict(Counter(
+            event["args"]["op_name"] for event in trace
+            if event.get("cat") == "Node" and event.get("args", {}).get("provider") == CPU
+            and "op_name" in event["args"]
+        ).most_common(16))
     if mode == "cpu":
         for i, value in enumerate(result):
             np.save(work / f"ref{i}.npy", value, allow_pickle=False)
@@ -265,6 +274,7 @@ def worker(path: Path, spec: ModelSpec, work: Path, mode: str, args: Any) -> dic
         env.update(
             MTL_CAPTURE_ENABLED="1",
             METAL_CAPTURE_ENABLED="1",
+            RUST_LOG="onnxruntime_ep_mlx=info",
             ONNXRUNTIME_EP_MLX_GPU_CAPTURE=str(trace_path),
         )
     with (work / "worker.log").open("wb") as log:
@@ -305,6 +315,8 @@ def worker(path: Path, spec: ModelSpec, work: Path, mode: str, args: Any) -> dic
                 p.stat().st_size for p in trace_path.rglob("*") if p.is_file()
             ),
         }
+        if not row["metal_capture"]["completed"] or not row["metal_capture"]["bytes"]:
+            row["error"] = "No confirmed Metal capture"
     row["plan_preferred_devices"] = _plan_devices(lines)
     return row
 
@@ -323,7 +335,7 @@ def main() -> int:
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument(
         "--ep",
-        choices=["mlx", "mlx_fp32", "mlx_fixed", "CPUAndGPU_fixed"],
+        choices=["mlx", "mlx_fp32", "mlx_fp32_fixed", "mlx_fixed", "CPUAndGPU_fixed"],
         default="mlx",
     )
     parser.add_argument(
@@ -341,6 +353,10 @@ def main() -> int:
     parser.add_argument("--work", type=Path)
     args = parser.parse_args()
     selection = [s for s in specs(args.group) if not args.model or s.id in args.model]
+    if args.model and set(args.model) != {spec.id for spec in selection}:
+        parser.error("Unknown model or model outside selected group")
+    if args.capture and (len(selection) != 1 or args.cpu_only or not args.ep.startswith("mlx")):
+        parser.error("Capture requires one MLX model")
     if not selection or not 1 <= args.runs <= 100:
         parser.error("Select existing model IDs and 1-100 runs")
     if args.graph:

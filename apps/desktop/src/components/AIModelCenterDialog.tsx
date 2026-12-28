@@ -257,7 +257,7 @@ const TIER_BADGE_LABELS: Record<HardwareTier, string> = {
 const BACKEND_LABELS: Record<string, string> = {
   cuda: "NVIDIA CUDA",
   directml: "DirectML GPU",
-  coreml: "Apple CoreML",
+  coreml: "Apple Silicon",
   cpu: "CPU 推理",
 };
 

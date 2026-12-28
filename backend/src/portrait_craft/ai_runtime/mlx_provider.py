@@ -27,12 +27,17 @@ _METAL_MODELS = frozenset({
     "lama-inpaint-large",
     "upernet-convnext-tiny-ade20k",
     "insightface-antelopev2-glintr100",
+    "siglip2-base-vision-fp16",
+    "fairface-age-vit-fp16",
+    "vitpose-base-fp16",
 })
-_PROMOTE = frozenset()
+_PROMOTE = frozenset({
+    "fairface_age_vit_fp16.onnx", "fairface_gender_vit_fp16.onnx", "vitpose_base_simple_fp16.onnx",
+})
 _CPU_MODELS = frozenset({
     "yunet-face-detector", "schp-atr-18-int8", "scunet-psnr-denoise",
-    "metric3d-v2-vits-normal-fp16", "codeformer-fp16", "siglip2-base-vision-fp16",
-    "fairface-age-vit-fp16", "vitpose-base-fp16", "segformer-b5-face-parsing-fp16",
+    "metric3d-v2-vits-normal-fp16", "codeformer-fp16",
+    "segformer-b5-face-parsing-fp16",
 })
 
 
@@ -90,7 +95,10 @@ def configure_mlx(opts: Any) -> None:
 class AppleSession:
     """Load, run and release each MLX session on one thread, including after a UI thread change."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, profile: bool = False) -> None:
+        # Only the explicit diagnostic enables profiling and stores aggregate counts.
+        self._profile = profile
+        self.kernel_calls: dict[str, int] = {}
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pc-metal")
         self._lock = threading.Lock()
         self._closed = False
@@ -108,10 +116,16 @@ class AppleSession:
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
         configure_mlx(opts)
+        if self._profile or path.name in _PROMOTE:
+            self._work = tempfile.TemporaryDirectory(prefix="pc-metal-")
+        if self._profile:
+            assert self._work is not None
+            opts.enable_profiling = True
+            opts.profile_file_prefix = str(Path(self._work.name) / "calls")
         if path.name in _PROMOTE:
             from portrait_craft.ai_runtime.apple_precision import promote_fp16
 
-            self._work = tempfile.TemporaryDirectory(prefix="pc-metal-")
+            assert self._work is not None
             target = Path(self._work.name) / "working.onnx"
             promote_fp16(path, target)
             path = target
@@ -144,6 +158,15 @@ class AppleSession:
         from portrait_craft.ai_runtime.pool import NonFiniteOutputError
 
         values = self._session.run(outputs, feeds)
+        if self._profile and not self.kernel_calls:
+            import json
+
+            from portrait_craft.ai_runtime.apple_benchmark import _execution_counts
+
+            profile = Path(self._session.end_profiling())
+            self.kernel_calls = _execution_counts(json.loads(profile.read_text(encoding="utf8")))
+            if not self.kernel_calls.get(MLX):
+                raise RuntimeError("MLX was registered but no MLX kernel was executed")
         if not values or not all(np.isfinite(value).all() for value in values):
             raise NonFiniteOutputError("Invalid MLX inference output")
         return values

@@ -623,6 +623,9 @@ class ModelManager:
         stat = path.stat()
         return path.name, expected_sha, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
 
+    # Diagnostics must not add or invalidate receipts in an existing model library.
+    _write_receipts = True
+
     def _bundle_ready(
         self, spec: ModelSpec, *, verified: list[tuple[str, str, int, int, int, int]] | None = None,
     ) -> bool:
@@ -658,7 +661,7 @@ class ModelManager:
                 self._bundle_status[spec.id] = (fingerprint, valid)
             except OSError:
                 return False
-            if valid:
+            if valid and self._write_receipts:
                 tmp = receipt.with_suffix(f".{uuid4().hex}.tmp")
                 try:
                     tmp.write_bytes(fingerprint.encode())
@@ -1001,7 +1004,7 @@ class ModelManager:
         }
         if aux_results:
             result["auxiliary_files"] = aux_results
-            if not result["verified"]:
+            if not result["verified"] and self._write_receipts:
                 with self._bundle_lock:
                     self._bundle_status.pop(spec.id, None)
                     with contextlib.suppress(OSError):

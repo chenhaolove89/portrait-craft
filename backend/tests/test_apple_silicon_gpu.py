@@ -165,6 +165,7 @@ def test_apple_routes_are_specific_and_respect_forced_cpu(monkeypatch: pytest.Mo
     assert apple_providers("sam2-1-hiera-tiny", (COREML, CPU)) == (MLX, CPU)
     assert apple_providers("sam2-1-hiera-tiny", (CPU,)) == (CPU,)
     assert apple_providers("yunet-face-detector", (COREML, CPU)) == (CPU,)
+    assert apple_providers("siglip2-base-vision-fp16", (COREML, CPU)) == (MLX, CPU)
     assert apple_providers("unknown", (COREML, CPU)) == (COREML, CPU)
     monkeypatch.setenv("PORTRAIT_CRAFT_APPLE_BACKEND", "cpu")
     assert apple_providers("sam2-1-hiera-tiny", (COREML, CPU)) == (CPU,)

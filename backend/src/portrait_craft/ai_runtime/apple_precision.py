@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 
@@ -22,17 +23,32 @@ def promote_fp16(source: Path, target: Path, *, depth_edge: int | None = None) -
         _specialize_depth(graph, depth_edge)
     converted = 0
 
-    def promote(tensor: TensorProto) -> None:
+    def promote(tensor: TensorProto, stream: BinaryIO | None = None) -> None:
         nonlocal converted
         if tensor.external_data or tensor.data_location == TensorProto.EXTERNAL:
             raise ValueError("External weights are unsupported")
         if tensor.data_type == TensorProto.FLOAT16:
             values = numpy_helper.to_array(tensor).astype(np.float32)
-            tensor.CopyFrom(numpy_helper.from_array(values, tensor.name))
+            if stream is not None and values.nbytes >= 65536 and tensor.HasField("raw_data"):
+                # Stream each converted weight into a private sidecar. Serializing a full
+                # FP32 copy in protobuf can cost several GB of temporary unified memory.
+                # Page alignment also permits memory mapping on 16 KiB Apple pages.
+                offset = (stream.tell() + 16383) & ~16383
+                stream.seek(offset)
+                stream.write(memoryview(values).cast("B"))
+                onnx.external_data_helper.set_external_data(
+                    tensor, location=weights.name, offset=offset, length=values.nbytes,
+                )
+                tensor.ClearField("raw_data")
+                tensor.data_type = TensorProto.FLOAT
+            else:
+                tensor.CopyFrom(numpy_helper.from_array(values, tensor.name))
             converted += 1
 
-    for tensor in graph.initializer:
-        promote(tensor)
+    weights = target.with_suffix(".weights")
+    with weights.open("xb") as stream:
+        for tensor in graph.initializer:
+            promote(tensor, stream)
     for node in graph.node:
         for attr in node.attribute:
             if attr.type in {AttributeProto.GRAPH, AttributeProto.GRAPHS}:
