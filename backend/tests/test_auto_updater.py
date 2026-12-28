@@ -132,7 +132,9 @@ def test_api_system_update_check_endpoint(tmp_path) -> None:
                     "published_at": "2026-12-09T10:00:00Z",
                     "prerelease": False,
                     "body": "Bug fixes and speedups",
-                    "assets": [],
+                    "assets": [
+                        {"name": "app-arm64.dmg", "browser_download_url": "https://example.com/app-arm64.dmg"},
+                    ],
                 },
             ),
         ),
@@ -150,6 +152,27 @@ def test_api_system_update_check_endpoint(tmp_path) -> None:
     assert data["latest_version"] == "0.1.5"
     assert data["update_available"] is True
     assert data["checked"] is True
+
+
+@pytest.mark.asyncio
+async def test_apple_preview_only_offers_releases_with_mac_downloads() -> None:
+    def release(tag: str, name: str) -> dict:
+        return {
+            "tag_name": tag, "prerelease": True,
+            "assets": [{"name": name, "browser_download_url": f"https://example.com/{name}"}],
+        }
+
+    data = [release("v0.5.0-beta.5", "win-setup.exe"), release("mac-preview-0.4.2-beta.3", "app-arm64.dmg")]
+    checker = UpdateChecker(
+        current_version="0.4.2b2", transport=httpx.MockTransport(lambda _: httpx.Response(200, json=data)),
+    )
+    mac = await checker.check(platform_sys="darwin")
+    assert mac.update_available and mac.latest_version == "0.4.2-beta.3"
+    assert mac.recommended_asset_name == "app-arm64.dmg"
+    win = await checker.check(platform_sys="win32")
+    assert win.recommended_asset_name == "win-setup.exe"
+    data.pop()
+    assert not (await checker.check(force=True, platform_sys="darwin")).update_available
 
 
 def test_pep440_and_numeric_prerelease_semver_comparison() -> None:

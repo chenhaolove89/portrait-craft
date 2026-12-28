@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Internal Apple Silicon preview only. No Developer ID or notarization credentials.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root/apps/desktop"
+test "$(uname -s)-$(uname -m)" = Darwin-arm64
+version="$(node -p "require('./package.json').version")"
+npx --no-install tauri build --bundles app --config src-tauri/tauri.sidecar.conf.json \
+  --config src-tauri/tauri.mac-preview.conf.json
+app="src-tauri/target/release/bundle/macos/Portrait Craft Preview.app"
+test -d "$app"
+for binary in portrait-craft-backend portrait-craft-tsnet; do
+  test -x "$app/Contents/MacOS/$binary"
+  codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$binary"
+done
+codesign --force --sign - --timestamp=none "$app"
+codesign --verify --strict --deep --verbose=2 "$app"
+out="$root/release-mac"
+mkdir -p "$out"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/pc-preview.XXXXXX")"
+ditto "$app" "$stage/Portrait Craft Preview.app"
+ln -s /Applications "$stage/Applications"
+name="Portrait-Craft-Preview-${version}-arm64.dmg"
+hdiutil create -quiet -format UDZO -fs HFS+ -volname "Portrait Craft Preview" \
+    -srcfolder "$stage" "$out/$name"
+cd "$out"
+hdiutil verify "$name"
+shasum -a 256 "$name" | tee SHA256SUMS.txt

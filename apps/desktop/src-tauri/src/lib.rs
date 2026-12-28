@@ -964,6 +964,11 @@ fn get_backend_url(state: tauri::State<'_, ManagedBackend>) -> Option<String> {
 
 #[tauri::command]
 fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Value {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("PORTRAIT_CRAFT_PREVIEW_SMOKE").is_some() {
+        static FIRST_IPC: std::sync::Once = std::sync::Once::new();
+        FIRST_IPC.call_once(|| eprintln!("Portrait Craft: webview requested backend status"));
+    }
     let starting = state.is_starting();
     let port = state.active_port();
     let token = state.get_session_token();
