@@ -1,0 +1,56 @@
+name: Apple Silicon model validation
+
+on:
+  push:
+    branches: [codex/mac-model-lab]
+    paths:
+      - '.github/workflows/mac-model-lab.yml'
+      - 'scripts/apple_model_probe.py'
+      - 'scripts/apple_vision_smoke.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: macos-latest
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [builtin]
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      UV_PYTHON: "3.12"
+      PYTHONUNBUFFERED: "1"
+      PC_GROUP: ${{ matrix.group }}
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Prepare Apple Silicon
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          mkdir -p backend/build/apple-lab/reports
+      - name: Measure actual model execution
+        run: |
+          backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --edge 256 --runs 3 --output backend/build/apple-lab/reports/builtin.json
+      - name: Save measurements without weights or image data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-${{ matrix.group }}-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/*.json
+          if-no-files-found: warn
+          retention-days: 14
