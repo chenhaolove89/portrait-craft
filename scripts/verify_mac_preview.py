@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import platform
@@ -71,7 +73,14 @@ def exercise_engine(port, work):
     original = image.read_bytes()
     recipe = {"preset": "vivid_portrait", "adjustments": {"color": {"exposure": 0.6}}, "export_max_edge": 240}
     preview = request(port, "/edit/preview", {"input_path": str(image), **recipe})
-    assert preview["source_size"] == [480, 320] and preview["before"] != preview["after"]
+    assert preview["source_size"] == [480, 320]
+    colors = []
+    for field in ("before", "after"):
+        with Image.open(io.BytesIO(base64.b64decode(preview[field].split(",", 1)[1]))) as frame:
+            colors.append(frame.convert("RGB").getpixel((frame.width // 2, frame.height // 2)))
+    before, after = colors
+    # The vivid preset increases saturation. Individual channels may decrease despite +EV.
+    assert max(abs(a - b) for a, b in zip(after, before, strict=True)) > 10, colors
     out = work / "导出"
     job = request(port, "/jobs", {"input_dir": str(source), "output_dir": str(out), **recipe})
     for _ in range(180):
@@ -83,7 +92,9 @@ def exercise_engine(port, work):
     exported = Path(status["results"][0]["output_export_path"]).resolve()
     assert exported.is_relative_to(out.resolve()) and image.read_bytes() == original
     with Image.open(exported) as result:
-        assert result.size == (240, 160) and result.convert("RGB").getpixel((80, 80))[0] > 97
+        assert result.size == (240, 160), result.size
+        exported_color = result.convert("RGB").getpixel((120, 80))
+        assert max(abs(a - b) for a, b in zip(after, exported_color, strict=True)) <= 5, (after, exported_color)
     print("Preview, batch export, non-ASCII paths and source preservation passed")
 
 
@@ -112,6 +123,11 @@ def verify(path, work):
     info = json.loads(report.read_text())
     assert info["frozen"] and "CoreMLExecutionProvider" in info["dependencies"]["ort_providers"]
     assert info["skin_session"] and "metal_device" in info
+    benchmark = work / "benchmark.json"
+    run(engine, "--apple-benchmark", "--cpu-only", "--edge", "128", "--runs", "1", "--output", benchmark)
+    reference = json.loads(benchmark.read_text())
+    assert len(reference["models"]) >= 13 and not reference["issues"] and reference["lut"]["cpu"]
+    print("Bundled diagnostics passed on all model references and LUT")
     run(bridge, "--self-test")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))

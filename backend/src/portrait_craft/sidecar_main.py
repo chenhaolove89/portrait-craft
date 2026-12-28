@@ -156,7 +156,12 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     t0 = time.perf_counter()
-    args = build_parser().parse_args(list(argv) if argv is not None else None)
+    cli_args = list(sys.argv[1:] if argv is None else argv)
+    if sys.platform == "darwin" and cli_args[:1] == ["--apple-benchmark"]:
+        from portrait_craft.ai_runtime.apple_benchmark import main as benchmark
+
+        return benchmark(cli_args[1:])
+    args = build_parser().parse_args(cli_args)
     data_dir = resolve_default_data_dir(args.data_dir)
     _ensure_safe_stdio(data_dir)
 

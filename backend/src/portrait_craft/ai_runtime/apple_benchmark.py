@@ -239,7 +239,7 @@ def _measure_lut(repeats: int, cpu_only: bool) -> dict[str, Any]:
     return result
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     import onnxruntime as ort
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -248,7 +248,7 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--onnx", action="append", type=Path, help="Limit to specified local ONNX graph(s)")
     parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not 1 <= args.runs <= 100:
         parser.error("--runs must be between 1 and 100")
     if not args.cpu_only and (not is_apple_silicon() or COREML not in ort.get_available_providers()):

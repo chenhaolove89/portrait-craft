@@ -2,7 +2,17 @@
 
 目标环境为 M 系列 Mac、macOS 14 及以上、原生 arm64 Python 3.12。当前先验证修图计算，Intel Mac、安装包公证和 Windows 专用的 BeautyGRPO 模型包不在这轮范围内。
 
-## 在 Mac 上运行
+## 用已安装的测试版测速
+
+把 Portrait Craft Preview 拖入“应用程序”，先打开一次并退出。随后在终端执行以下命令，无须安装 Python 或 Xcode。
+
+```bash
+"/Applications/Portrait Craft Preview.app/Contents/MacOS/portrait-craft-backend" --apple-benchmark --runs 3 --output "$HOME/Portrait-Craft-GPU.json"
+```
+
+默认只跑合成输入和内置模型，不读取照片。报告保存在个人主目录。工具不会自动上传报告。若有项目需要排查，程序可能以非零状态退出，仍请查看 JSON 的 `issues` 和 `review`。公开分享前请检查报告中的本机路径。
+
+## 在源码目录运行
 
 准备好 Xcode Command Line Tools 和 uv，在仓库根目录执行以下命令。首次运行会安装 Python 依赖，基准工具只使用本地权重和合成输入。
 
