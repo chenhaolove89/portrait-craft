@@ -127,13 +127,13 @@ def verify(path, work):
     if models := os.environ.get("PC_TEST_MODELS"):
         output = Path(os.environ.get("PC_TEST_REPORT", work / "packaged.json"))
         run(engine, "--apple-model-check", "--models-dir", models, "--tier", "pro",
-            "--slot", "interactive_seg", "--slot", "scene_parsing", "--cycles", "2",
+            "--slot", "interactive_seg", "--slot", "scene_parsing", "--slot", "demographics", "--cycles", "2",
             "--require-mlx", "--output", output)
         measured = json.loads(output.read_text())
-        assert not measured["errors"] and len(measured["results"]) == 4
+        assert not measured["errors"] and len(measured["results"]) == 6
         assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
-        assert sum(len(item["calls"]) for item in measured["results"]) == 6
-        print("Packaged SAM encoder, decoder and scene parsing passed two MLX cycles")
+        assert sum(len(item["calls"]) for item in measured["results"]) == 10
+        print("Packaged SAM, scene parsing and demographics passed two MLX cycles")
     benchmark = work / "benchmark.json"
     run(engine, "--apple-benchmark", "--cpu-only", "--edge", "128", "--runs", "1", "--output", benchmark)
     reference = json.loads(benchmark.read_text())

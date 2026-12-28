@@ -61,9 +61,9 @@ jobs:
         run: bash scripts/build_offline_installer_macos.sh --sidecar-only
       - name: Package the ad hoc signed app and disk image
         run: bash scripts/package_mac_preview.sh
-      - name: Prepare verified SAM and scene segmentation models outside the app
+      - name: Prepare verified SAM, scene segmentation and demographics models outside the app
         run: |
-          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --slot interactive_seg --slot scene_parsing
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --slot interactive_seg --slot scene_parsing --slot demographics
       - name: Verify the mounted DMG and exercise MLX, preview, export and desktop startup
         env:
           PC_TEST_MODELS: ${{ github.workspace }}/backend/build/apple-lab/models

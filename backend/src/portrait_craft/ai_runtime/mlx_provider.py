@@ -30,15 +30,25 @@ _METAL_MODELS = frozenset({
     "siglip2-base-vision-fp16",
     "fairface-age-vit-fp16",
     "vitpose-base-fp16",
+    "segformer-b5-face-parsing-fp16",
+    "codeformer-fp16",
+    "codeformer-fp32",
 })
 _PROMOTE = frozenset({
+    "segformer_b5_face_parsing_fp16.onnx", "codeformer_fp16.onnx",
     "fairface_age_vit_fp16.onnx", "fairface_gender_vit_fp16.onnx", "vitpose_base_simple_fp16.onnx",
 })
 _CPU_MODELS = frozenset({
     "yunet-face-detector", "schp-atr-18-int8", "scunet-psnr-denoise",
-    "metric3d-v2-vits-normal-fp16", "codeformer-fp16",
-    "segformer-b5-face-parsing-fp16",
+    "metric3d-v2-vits-normal-fp16",
 })
+# The editor always supplies a single 512 px crop. Resolving these symbolic
+# dimensions before partitioning avoids hundreds of CPU/MLX transfers per face.
+_FIXED_INPUTS = {
+    "segformer_b5_face_parsing_fp16.onnx": {"batch_size": 1, "num_channels": 3, "height": 512, "width": 512},
+    "codeformer_fp16.onnx": {"batch": 1},
+    "codeformer_fp32.onnx": {"batch": 1},
+}
 
 
 _METAL_MICRO_MODELS = frozenset({
@@ -116,6 +126,8 @@ class AppleSession:
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
         configure_mlx(opts)
+        for name, value in _FIXED_INPUTS.get(path.name, {}).items():
+            opts.add_free_dimension_override_by_name(name, value)
         if self._profile or path.name in _PROMOTE:
             self._work = tempfile.TemporaryDirectory(prefix="pc-metal-")
         if self._profile:
