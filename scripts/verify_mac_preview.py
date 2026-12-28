@@ -128,9 +128,10 @@ def verify(path, work):
         output = Path(os.environ.get("PC_TEST_REPORT", work / "packaged.json"))
         run(engine, "--apple-model-check", "--models-dir", models, "--tier", "pro",
             "--slot", "interactive_seg", "--slot", "scene_parsing", "--slot", "demographics", "--cycles", "2",
-            "--require-mlx", "--output", output)
+            "--portrait", "--require-mlx", "--output", output)
         measured = json.loads(output.read_text())
-        assert not measured["errors"] and len(measured["results"]) == 6
+        assert measured["complete"] and not measured["errors"] and len(measured["results"]) == 6
+        assert len(measured["summary"]["mlx_graphs"]) == 5
         assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
         assert sum(len(item["calls"]) for item in measured["results"]) == 10
         print("Packaged SAM, scene parsing and demographics passed two MLX cycles")

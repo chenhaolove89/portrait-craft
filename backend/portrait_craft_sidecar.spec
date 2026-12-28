@@ -18,6 +18,8 @@ binaries = []
 if sys.platform == "darwin" and platform.machine() == "arm64":
     metal_lib = SPEC_DIR / "build" / "apple-metal" / "libPortraitCraftMetal.dylib"
     binaries.append((str(metal_lib), "portrait_craft/core"))
+    portrait_sample = SPEC_DIR.parent / "apps/mobile/public/assets/sample-portrait.jpg"
+    datas.append((str(portrait_sample), "portrait_craft/ai_runtime"))
 hiddenimports = [
     "uvicorn",
     "uvicorn.logging",

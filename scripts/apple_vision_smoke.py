@@ -44,6 +44,9 @@ def main() -> int:
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument("--require-mlx", action="store_true")
+    parser.add_argument("--portrait", action="store_true")
+    parser.add_argument("--compare-cpu", action="store_true")
+    parser.add_argument("--edge", type=int, default=768)
     parser.add_argument("--cycles", type=int, default=2)
     args = parser.parse_args()
     slots = args.slot or list(SLOTS)
@@ -65,6 +68,10 @@ def main() -> int:
     ]
     if args.cpu_only:
         params.append("--cpu-only")
+    if args.portrait:
+        params.extend(["--portrait", "--edge", str(args.edge)])
+    if args.compare_cpu:
+        params.append("--compare-cpu")
     if args.require_mlx:
         params.append("--require-mlx")
     for slot in slots:

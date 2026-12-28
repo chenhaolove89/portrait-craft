@@ -8,6 +8,29 @@ from typing import BinaryIO
 import numpy as np
 
 
+def preserve_cpu_rounding(source: Path, target: Path) -> None:
+    """Materialize the ORT reference precision boundaries before partitioning.
+
+    CodeFormer's nearest codebook entry can change if every intermediate is
+    unconditionally promoted. Preserve the original FP16 rounding points and
+    let MLX compute the CPU graph's float32 operations on Metal.
+    """
+    import onnxruntime as ort
+
+    if source.resolve() == target.resolve() or target.exists():
+        raise ValueError("A new working file is required")
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    opts.enable_cpu_mem_arena = False
+    opts.enable_mem_pattern = False
+    opts.optimized_model_filepath = str(target)
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    reference = ort.InferenceSession(str(source), sess_options=opts, providers=["CPUExecutionProvider"])
+    del reference
+    if not target.is_file() or not target.stat().st_size:
+        raise RuntimeError("Missing optimized reference graph")
+
+
 def optimize_matte(source: Path, target: Path) -> None:
     sizes = {"birefnet_portrait_fp16.onnx": 1024, "birefnet_hr_matting.onnx": 2048}
     _prepare_graph(source, target, matte_edge=sizes[source.name])

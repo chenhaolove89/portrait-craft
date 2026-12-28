@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import tempfile
 import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -31,23 +34,41 @@ _METAL_MODELS = frozenset({
     "fairface-age-vit-fp16",
     "vitpose-base-fp16",
     "segformer-b5-face-parsing-fp16",
-    "codeformer-fp16",
     "codeformer-fp32",
+    "scunet-psnr-denoise",
 })
 _PROMOTE = frozenset({
-    "segformer_b5_face_parsing_fp16.onnx", "codeformer_fp16.onnx",
+    "segformer_b5_face_parsing_fp16.onnx", "metric3d_v2_vits_fp16.onnx",
+    "metric3d_v2_vitl_fp16.onnx", "siglip2_so400m_384_vision_fp16.onnx",
     "fairface_age_vit_fp16.onnx", "fairface_gender_vit_fp16.onnx", "vitpose_base_simple_fp16.onnx",
 })
+_PRESERVE_CASTS = frozenset({"codeformer_fp16.onnx"})
+_COMPACT_MATTE = frozenset({"birefnet_portrait_fp16.onnx", "birefnet_hr_matting.onnx"})
+_DEPTH = frozenset({"da3_mono_large_q4f16.onnx", "da3_mono_large_fp16.onnx"})
+_DENOISE_DIMS = {
+    "scunet_psnr.onnx": ("unk__0", "unk__1", "unk__2", "unk__3"),
+    # The upstream export labels axes 2 and 3 as width, height, in that order.
+    "nafnet_sidd_width64.onnx": ("batch", 3, "width", "height"),
+}
+_REWRITE = _PROMOTE | _PRESERVE_CASTS | _COMPACT_MATTE | _DEPTH
+_TRIAL_MODELS = frozenset({
+    "codeformer-fp16", "metric3d-v2-vits-normal-fp16", "metric3d-v2-vitl-normal-fp16",
+    "siglip2-so400m-vision-fp16", "birefnet-portrait-fp16", "birefnet-hr-matting",
+    "depth-anything-v3-mono-large-q4f16", "depth-anything-v3-mono-large-fp16",
+    "nafnet-sidd-width64",
+})
 _CPU_MODELS = frozenset({
-    "yunet-face-detector", "schp-atr-18-int8", "scunet-psnr-denoise",
-    "metric3d-v2-vits-normal-fp16",
+    "yunet-face-detector", "schp-atr-18-int8",
 })
 # The editor always supplies a single 512 px crop. Resolving these symbolic
 # dimensions before partitioning avoids hundreds of CPU/MLX transfers per face.
 _FIXED_INPUTS = {
     "segformer_b5_face_parsing_fp16.onnx": {"batch_size": 1, "num_channels": 3, "height": 512, "width": 512},
+    "siglip2_so400m_384_vision_fp16.onnx": {"batch_size": 1, "num_channels": 3, "height": 384, "width": 384},
     "codeformer_fp16.onnx": {"batch": 1},
     "codeformer_fp32.onnx": {"batch": 1},
+    "metric3d_v2_vits_fp16.onnx": {"batch_size": 1, "height": 518, "width": 518},
+    "metric3d_v2_vitl_fp16.onnx": {"batch_size": 1, "height": 518, "width": 518},
 }
 
 
@@ -79,11 +100,45 @@ def apple_providers(model_id: str, providers: Sequence[str]) -> Sequence[str]:
         return (CPU,)
     if mode == "coreml":
         return providers
+    if model_id in _TRIAL_MODELS:
+        return (MLX, CPU) if mode == "mlx" else (CPU,)
     if model_id in _METAL_MODELS:
         return (MLX, CPU)
     if model_id in _CPU_MODELS:
         return (CPU,)
     return providers
+
+
+@lru_cache(maxsize=1)
+def _catalog_weights() -> dict[str, tuple[int, str]]:
+    from portrait_craft.ai_runtime.manifest import (
+        load_builtin_manifest,
+        load_extended_onnx_manifest,
+    )
+
+    catalog = load_builtin_manifest().merged(load_extended_onnx_manifest())
+    return {
+        item.filename: (item.size_bytes, item.sha256)
+        for model in catalog.models if model.runtime == "onnx"
+        for item in (model, *model.auxiliary_files)
+    }
+
+
+@lru_cache(maxsize=48)
+def _known_weight(path: Path, stamp: tuple[int, int, int, int]) -> bool:
+    expected = _catalog_weights().get(path.name)
+    if expected is None or stamp[0] != expected[0]:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == expected[1]
+
+
+def _verify_weight(path: Path) -> None:
+    """A renamed or locally replaced model is not eligible for catalog graph edits."""
+    stat = path.stat()
+    stamp = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+    if not _known_weight(path, stamp):
+        raise ValueError("Apple graph preparation requires original model center weights")
 
 
 def configure_mlx(opts: Any) -> None:
@@ -114,32 +169,58 @@ class AppleSession:
         self._closed = False
         self._session: Any = None
         self._work: tempfile.TemporaryDirectory[str] | None = None
+        self._path = path
+        self._bound_shape: tuple[int, ...] = ()
+        self._dynamic = path.name in _DENOISE_DIMS or path.name in _DEPTH
+        if self._dynamic:
+            # Keep the editor's original metadata across calls. The aligned last tile may
+            # be smaller than 256 px, and DA3 selects a smaller branch during OOM retry.
+            is_depth = path.name in _DEPTH
+            dtype = "tensor(float16)" if is_depth else "tensor(float)"
+            shape = [1, 3, "height", "width"] if is_depth else list(_DENOISE_DIMS[path.name])
+            self._inputs = [SimpleNamespace(name="input", shape=shape, type=dtype)]
+            self._outputs = [SimpleNamespace(
+                name="depth" if is_depth else "output", type=dtype,
+                shape=[1, 1 if is_depth else 3, *shape[-2:]],
+            )]
+            return
         try:
             self._executor.submit(self._load, path).result()
         except Exception:
             self.close()
             raise
 
-    def _load(self, path: Path) -> None:
+    def _load(self, path: Path, shape: tuple[int, ...] = ()) -> None:
         import onnxruntime as ort
 
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
+        if path.name in _REWRITE or path.name in _FIXED_INPUTS or self._dynamic:
+            _verify_weight(path)
         configure_mlx(opts)
         for name, value in _FIXED_INPUTS.get(path.name, {}).items():
             opts.add_free_dimension_override_by_name(name, value)
-        if self._profile or path.name in _PROMOTE:
+        if path.name in _DENOISE_DIMS:
+            for dim, value in zip(_DENOISE_DIMS[path.name], shape, strict=True):
+                if isinstance(dim, str):
+                    opts.add_free_dimension_override_by_name(dim, value)
+        if self._profile or path.name in _REWRITE:
             self._work = tempfile.TemporaryDirectory(prefix="pc-metal-")
         if self._profile:
             assert self._work is not None
             opts.enable_profiling = True
             opts.profile_file_prefix = str(Path(self._work.name) / "calls")
-        if path.name in _PROMOTE:
-            from portrait_craft.ai_runtime.apple_precision import promote_fp16
+        if path.name in _REWRITE:
+            from portrait_craft.ai_runtime import apple_precision
 
             assert self._work is not None
             target = Path(self._work.name) / "working.onnx"
-            promote_fp16(path, target)
+            if path.name in _PRESERVE_CASTS:
+                apple_precision.preserve_cpu_rounding(path, target)
+            elif path.name in _COMPACT_MATTE:
+                apple_precision.optimize_matte(path, target)
+            else:
+                apple_precision.promote_fp16(path, target, depth_edge=shape[-1] if path.name in _DEPTH else None)
             path = target
         try:
             session = ort.InferenceSession(str(path), sess_options=opts, providers=[MLX, CPU])
@@ -153,8 +234,12 @@ class AppleSession:
         session.disable_fallback()
         if session.get_providers()[:1] != [MLX]:
             raise RuntimeError("MLX registration failed; retry with an explicit CPU session")
-        self._inputs = session.get_inputs()
-        self._outputs = session.get_outputs()
+        if not self._dynamic:
+            self._inputs = session.get_inputs()
+            self._outputs = session.get_outputs()
+        elif tuple(session.get_inputs()[0].shape) != shape:
+            raise RuntimeError("Apple session did not bind the requested shape")
+        self._bound_shape = shape
         self._session = session
 
     def get_inputs(self) -> list:
@@ -169,6 +254,16 @@ class AppleSession:
     def _run(self, outputs: list[str] | None, feeds: dict) -> list[Any]:
         from portrait_craft.ai_runtime.pool import NonFiniteOutputError
 
+        if self._dynamic:
+            shape = tuple(feeds["input"].shape)
+            if len(shape) != 4 or shape[:2] != (1, 3) or min(shape[2:]) < 1:
+                raise ValueError("Expected a single RGB tile")
+            if self._path.name in _DEPTH and shape[2] != shape[3]:
+                raise ValueError("DA3 expects square input")
+            if self._session is None or shape != self._bound_shape:
+                self._release()
+                self.kernel_calls = {}
+                self._load(self._path, shape)
         values = self._session.run(outputs, feeds)
         if self._profile and not self.kernel_calls:
             import json
