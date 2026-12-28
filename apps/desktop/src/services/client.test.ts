@@ -156,6 +156,57 @@ describe("preset thumbnails and session identities API client", () => {
     vi.unstubAllGlobals();
   });
 
+  it("ignores request-local identities that collide with IDs from a previous chunk", async () => {
+    const source = "source.jpg";
+    const targets = Array.from({ length: MAX_SESSION_IDENTITY_PATHS + 1 }, (_, i) => i + ".jpg");
+    const photo = (path: string, person_id: string) => ({
+      path, faces: [{ face_index: 0, person_id, person_label: person_id }],
+    });
+    const reply = (photos: unknown[]) => ({ ok: true, json: async () => ({ photos, clusters: [] }) });
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(reply([photo(source, "a")]))
+      .mockResolvedValueOnce(reply([photo(source, "b"), photo("499.jpg", "a"), photo("500.jpg", "b")]))
+      .mockResolvedValueOnce(reply([photo("other.jpg", "a")])));
+    try {
+      const result = await inspectSessionIdentitiesForSync(source, targets);
+      expect(result["499.jpg"]).toEqual([]);
+      expect(result["500.jpg"][0].person_id).toEqual("a");
+      const missing = await inspectSessionIdentitiesForSync(source, ["other.jpg"]);
+      expect(missing[source]).toEqual([]);
+      expect(missing["other.jpg"]).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("skips ambiguous faces and changed detections before normalizing identities across chunks", async () => {
+    const source = "source.jpg";
+    const targets = Array.from({ length: MAX_SESSION_IDENTITY_PATHS }, (_, i) => i + ".jpg");
+    const face = (face_index: number, person_id: string, x: number) => ({
+      face_index, person_id, person_label: person_id, box: { x, y: 0.2, width: 0.15, height: 0.2 },
+    });
+    const a = face(0, "a", 0.2);
+    const b = face(1, "b", 0.6);
+    const reply = (sourceFaces: typeof a[], path: string, faces: typeof a[]) => ({
+      ok: true, json: async () => ({ photos: [{ path: source, faces: sourceFaces }, { path, faces }] }),
+    });
+    for (const changed of [
+      [a, { ...b, person_id: "a" }], [a, { ...b, face_index: 0 }], [a],
+      [{ ...a, box: b.box }, { ...b, box: a.box }],
+    ]) {
+      vi.stubGlobal("fetch", vi.fn()
+        .mockResolvedValueOnce(reply([a, b], "0.jpg", [a, face(0, "other", 0.8)]))
+        .mockResolvedValueOnce(reply(changed, "499.jpg", [a, b])));
+      try {
+        const result = await inspectSessionIdentitiesForSync(source, targets);
+        expect(result["0.jpg"]).toEqual([]);
+        expect(result["499.jpg"]).toEqual([]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
   it("analyzes culling with async progress, applies strategy, and builds eye-crop URLs", async () => {
     const progressUpdates: number[] = [];
     const fetchMock = vi.fn()

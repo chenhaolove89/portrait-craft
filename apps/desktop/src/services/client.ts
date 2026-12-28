@@ -103,6 +103,7 @@ import type {
   BurstEyeSwapResponse,
 } from "../types/api";
 import type { SourceFingerprint } from "../types/collaboration";
+import { sameSourceFace, uniqueFaces } from "./sessionFaces";
 import {
   getBuildLockedCloudUrl,
   getLockedBackendMode,
@@ -659,7 +660,7 @@ export async function inspectSessionIdentitiesForSync(
   const uniqueTargets = Array.from(new Set(targets)).filter((p) => p !== sourcePath);
   const chunkLimit = MAX_SESSION_IDENTITY_PATHS - 1;
   const byPath: Record<string, SessionFaceIdentity[]> = {};
-  let canonicalByFaceIndex: Map<number, { person_id: string; person_label: string }> | null = null;
+  let canonicalByFaceIndex: Map<number, SessionFaceIdentity> | undefined;
 
   const chunks = uniqueTargets.length === 0
     ? [[]]
@@ -674,27 +675,33 @@ export async function inspectSessionIdentitiesForSync(
     for (const item of res.photos) {
       chunkPhotoMap.set(item.input_path ?? item.path, item.faces);
     }
-    const sourceFaces = chunkPhotoMap.get(sourcePath) ?? res.photos[0]?.faces ?? [];
-    if (canonicalByFaceIndex === null) {
-      canonicalByFaceIndex = new Map(
-        sourceFaces.map((f) => [f.face_index, { person_id: f.person_id, person_label: f.person_label }]),
-      );
+    const sourceFaces = uniqueFaces(chunkPhotoMap.get(sourcePath) ?? []);
+    if (!canonicalByFaceIndex) {
+      canonicalByFaceIndex = new Map(sourceFaces.map((face) => [face.face_index, face]));
       byPath[sourcePath] = sourceFaces;
     }
 
-    const remapIds = new Map<string, { person_id: string; person_label: string }>();
-    for (const f of sourceFaces) {
-      const canonical = canonicalByFaceIndex.get(f.face_index);
-      if (canonical) {
-        remapIds.set(f.person_id, canonical);
+    // If detections changed when re-reading the source, its left-to-right indices may have shifted.
+    const canonical = canonicalByFaceIndex;
+    const remapIds = new Map<string, Pick<SessionFaceIdentity, "person_id" | "person_label">>();
+    const sameDetections = canonical.size === sourceFaces.length &&
+      sourceFaces.every((face) => sameSourceFace(face, canonical.get(face.face_index)));
+    if (sameDetections) {
+      for (const face of sourceFaces) {
+        const original = canonical.get(face.face_index);
+        if (original) {
+          remapIds.set(face.person_id, { person_id: original.person_id, person_label: original.person_label });
+        }
       }
     }
 
     for (const targetPath of chunk) {
-      const targetFaces = chunkPhotoMap.get(targetPath) ?? [];
-      byPath[targetPath] = targetFaces.map((face) => {
+      const targetFaces = uniqueFaces(chunkPhotoMap.get(targetPath) ?? []);
+      // A cluster ID is local to this request. IDs absent from its source photo
+      // can collide with a different source person from an earlier chunk.
+      byPath[targetPath] = targetFaces.flatMap((face) => {
         const mapped = remapIds.get(face.person_id);
-        return mapped ? { ...face, person_id: mapped.person_id, person_label: mapped.person_label } : face;
+        return mapped ? [{ ...face, ...mapped }] : [];
       });
     }
   }

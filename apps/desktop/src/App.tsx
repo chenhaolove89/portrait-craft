@@ -53,7 +53,7 @@ import { computeSlotBaselineRecipe, createEmptyPresetStack, reconcileManualEdit,
 import { usePresetV2Stack, usePresetV2Thumbnails } from "./services/usePresetV2Stack";
 import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
-import { syncRecipeFields } from "./services/recipeSync";
+import { selectFaceEditsForSync, syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
 import { normalizeFraming } from "./services/framing";
 import { presetVirtualLights } from "./services/parameterRegistry";
@@ -1587,7 +1587,8 @@ export function App({
     }
     const reqInspectionVersion = inspectionVersion.current;
     const sourceCommittedRecipe = committedRecipe;
-    const wantIdentity = Boolean(options?.matchFaceByIdentity && sourceCommittedRecipe.face_edits.length > 0);
+    const wantIdentity = Boolean(options?.matchFaceByIdentity &&
+      selectFaceEditsForSync(sourceCommittedRecipe.face_edits, fields).length);
     let identityByPath: Record<string, SessionFaceIdentity[]> | undefined;
     if (wantIdentity) {
       syncAbortRef.current?.abort();

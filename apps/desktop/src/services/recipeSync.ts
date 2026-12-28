@@ -9,6 +9,7 @@ import {
   SKIN_WHITENING_GROUP_KEYS,
   WRINKLE_DETAIL_GROUP_KEYS,
 } from "./parameterRegistry";
+import { uniqueFaces } from "./sessionFaces";
 import type {
   ColorAdjustments,
   FaceEdit,
@@ -45,11 +46,11 @@ export function remapFaceEditsByIdentity(
 ): FaceEdit[] {
   if (!sourceFaceEdits.length) return [];
   const sourceByIndex = new Map<number, string>();
-  for (const face of sourceFaces) {
+  for (const face of uniqueFaces(sourceFaces)) {
     sourceByIndex.set(face.face_index, face.person_id);
   }
   const targetByPerson = new Map<string, number>();
-  for (const face of targetFaces) {
+  for (const face of uniqueFaces(targetFaces)) {
     targetByPerson.set(face.person_id, face.face_index);
   }
   const mapped = new Map<number, FaceEdit>();
@@ -175,6 +176,28 @@ export const SYNC_CATEGORIES = [
 ] as const;
 
 export type SyncField = typeof SYNC_FIELDS[number][0];
+
+const FACE_SYNC_KEYS: Partial<Record<SyncField, readonly string[]>> = {
+  skin: SKIN_KEYS,
+  skinAndWhitening: SKIN_WHITENING_GROUP_KEYS,
+  wrinklesAndDetails: WRINKLE_DETAIL_GROUP_KEYS,
+  reshape: RESHAPE_GROUP_KEYS,
+  portraitDetails: ["teeth_whitening"],
+};
+
+/** With no categories selected, the identity checkbox explicitly requests per-person edits alone. */
+export function selectFaceEditsForSync(edits: readonly FaceEdit[], fields: readonly SyncField[]): FaceEdit[] {
+  const all = fields.length === 0 || fields.includes("portrait");
+  const keys = new Set(fields.flatMap((field) => FACE_SYNC_KEYS[field] ?? []));
+  if (!all && !keys.size) return [];
+  const selected: FaceEdit[] = [];
+  for (const { face_index, overrides } of edits) {
+    const entries = Object.entries(overrides).filter(([key, value]) =>
+      value != null && (all || keys.has(key)));
+    if (entries.length) selected.push({ face_index, overrides: Object.fromEntries(entries) });
+  }
+  return selected;
+}
 
 export interface RecipeSyncBatch {
   sourcePath: string;
@@ -427,7 +450,7 @@ export function syncRecipeFields(
   ) {
     const remapped = remapFaceEditsByIdentity(
       options.sourceFaceIdentities,
-      source.face_edits,
+      selectFaceEditsForSync(source.face_edits, fields),
       options.targetFaceIdentities,
     );
     if (remapped.length > 0) {
@@ -436,7 +459,11 @@ export function syncRecipeFields(
         merged.set(existing.face_index, existing);
       }
       for (const item of remapped) {
-        merged.set(item.face_index, item);
+        const previous = merged.get(item.face_index);
+        merged.set(item.face_index, {
+          face_index: item.face_index,
+          overrides: { ...previous?.overrides, ...item.overrides },
+        });
       }
       rawFaceEdits = [...merged.values()].sort((left, right) => left.face_index - right.face_index);
     }
