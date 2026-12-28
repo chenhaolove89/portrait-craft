@@ -310,6 +310,18 @@ def verify_runtime_directory(runtime_root: Path, cli_path: Path) -> None:
             raise ValueError(f"sd-cli 运行库哈希校验失败：{filename}")
 
 
+_SEEDVR_METAL_GRAPH = "seedvr2-3b-image-upscale.dgl"
+_SEEDVR_METAL_SHA256 = "c176cfce7c3bbd954f16d33df1a160459c21e9efc2a6b243d2898f656781ae8d"
+
+
+def _metal_seedvr_graph(cli: Path) -> Path | None:
+    """Use the matching DGL program distributed with this version of the CLI."""
+    path = cli.parent / _SEEDVR_METAL_GRAPH
+    if not path.is_file() or path.is_symlink() or _sha256_file(path) != _SEEDVR_METAL_SHA256:
+        return None
+    return path
+
+
 def inspect_recipe_readiness(
     runtime_root: Path | None,
     weights_root: Path | None,
@@ -321,6 +333,8 @@ def inspect_recipe_readiness(
     recipe = spec.sdcpp_recipe
     cli_path = resolve_sdcpp_binary(runtime_root) if runtime_root is not None else None
     runtime_ready = cli_path is not None
+    if cli_path is not None and is_apple_silicon() and recipe.architecture == "seedvr2":
+        runtime_ready = _metal_seedvr_graph(cli_path) is not None
 
     missing: list[str] = []
     resolved_weights: Path | None = None
@@ -524,7 +538,23 @@ class SdCppRunner:
         )
 
         cmd: list[str] = [str(self.cli)]
-        if recipe.input_mode == "vid_upscale":
+        metal_seedvr = is_apple_silicon() and recipe.architecture == "seedvr2" and recipe.input_mode == "vid_upscale"
+        if metal_seedvr:
+            # sd.cpp removed -M vid_upscale. Override typed variables in the pinned
+            # program without interpolating paths into source code or invoking a shell.
+            graph = _metal_seedvr_graph(self.cli)
+            if graph is None:
+                raise ValueError("缺少匹配的 SeedVR2 Metal 运行库或超分脚本校验失败。")
+            if len(ref_images) != 1:
+                raise ValueError("SeedVR2 需要一张输入照片。")
+            paths = {w.role: self._resolve_weight(w) for w in recipe.weights}
+            cmd.extend(["-M", "dgl", "--script", str(graph)])
+            for key, value in (
+                ("dit_path", paths["diffusion_model"]), ("vae_path", paths["vae"]),
+                ("input_path", ref_images[0]), ("output_path", output_path), ("seed", int(seed)), ("factor", 2),
+            ):
+                cmd.extend(["--dgl-arg", f"{key}={value}"])
+        elif recipe.input_mode == "vid_upscale":
             cmd.extend(["-M", "vid_upscale"])
 
         role_flags: dict[str, str] = {
@@ -537,7 +567,7 @@ class SdCppRunner:
             "upscaler": "--upscale-model",
         }
 
-        for weight in recipe.weights:
+        for weight in (() if metal_seedvr else recipe.weights):
             resolved = self._resolve_weight(weight)
             if resolved is None:
                 continue
@@ -560,6 +590,8 @@ class SdCppRunner:
         if plan.vae_tiling:
             cmd.append("--vae-tiling")
         cmd.extend(["--attn-type", plan.attention_arg])
+        if metal_seedvr:
+            return cmd, plan
 
         # LoRA directory if specified
         if recipe.lora_dir:
@@ -817,6 +849,11 @@ class SdCppRunner:
                     return None
 
             with Image.open(output_path) as raw_out:
+                if "-M" in command and command[command.index("-M") + 1] == "dgl" and (
+                    raw_out.size != (target_w * 2, target_h * 2)
+                ):
+                    self.last_error = "SeedVR2 未输出预期的两倍分辨率图像。"
+                    return None
                 if recipe.input_mode != "vid_upscale" and raw_out.size != (target_w, target_h):
                     self.last_error = (
                         f"sd-cli 输出尺寸异常（实际 {raw_out.size}，预期 {(target_w, target_h)}）。"

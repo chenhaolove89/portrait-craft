@@ -45,6 +45,45 @@ def test_apple_tools_only_select_compatible_executables(tmp_path: Path, monkeypa
     assert not apple_cli.compatible_apple_cli(metal / "sd-cli")
 
 
+def test_seedvr_metal_uses_the_pinned_program_and_original_windows_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    from portrait_craft.ai_runtime.personal_catalog import load_personal_catalog
+
+    monkeypatch.setattr(sdcpp_runner, "is_apple_silicon", lambda: True)
+    metal = tmp_path / "runtime/metal"
+    metal.mkdir(parents=True)
+    cli = metal / "sd-cli"
+    cli.write_bytes(_mach())
+    monkeypatch.setattr(sdcpp_runner, "resolve_sdcpp_binary", lambda *_: cli)
+    spec = load_personal_catalog().get("seedvr2-3b-q4")
+    assert spec and spec.sdcpp_recipe
+    for weight in spec.sdcpp_recipe.weights:
+        path = tmp_path / weight.relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"weight")
+    graph = metal / sdcpp_runner._SEEDVR_METAL_GRAPH
+    graph.write_bytes(b"unrecognized graph")
+    assert not sdcpp_runner.inspect_recipe_readiness(tmp_path, tmp_path, spec).ready
+    runner = sdcpp_runner.SdCppRunner(tmp_path)
+    options = {"ref_images": [tmp_path / "照片 one=x.png"], "output_path": tmp_path / "重建.png"}
+    with pytest.raises(ValueError, match="SeedVR2"):
+        runner.build_command(spec, **options)
+    monkeypatch.setattr(sdcpp_runner, "_SEEDVR_METAL_SHA256", hashlib.sha256(b"graph").hexdigest())
+    graph.write_bytes(b"graph")
+    assert sdcpp_runner.inspect_recipe_readiness(tmp_path, tmp_path, spec).ready
+    cmd, plan = runner.build_command(spec, **options)
+    assert plan.backend == "metal" and cmd[1:5] == ["-M", "dgl", "--script", str(graph)]
+    assert f"input_path={options['ref_images'][0]}" in cmd and "factor=2" in cmd
+    assert "--params-backend" in cmd and "--max-ram" in cmd and "--vae-tiling" in cmd
+    assert "--diffusion-model" not in cmd and "vid_upscale" not in cmd
+    monkeypatch.setattr(sdcpp_runner, "is_apple_silicon", lambda: False)
+    old, _ = runner.build_command(spec, **options)
+    assert old[1:3] == ["-M", "vid_upscale"] and "--diffusion-model" in old and "--dgl-arg" not in old
+
+
 @pytest.mark.parametrize(("tier", "mb"), [("pro", 10649), ("ultra", 21299), ("ultra", 8192)])
 def test_metal_budget_leaves_room_for_editor(tier: str, mb: int) -> None:
     plan = sdcpp_runner.build_hardware_plan(
