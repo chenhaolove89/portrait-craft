@@ -39,7 +39,7 @@ from portrait_craft.retouch.face import (
     LandmarkSkinMaskBuilder,
 )
 from portrait_craft.retouch.inpaint import texture_preserving_inpaint
-from portrait_craft.retouch.lighting import apply_local_lighting
+from portrait_craft.retouch.lighting import _polyline_field, apply_local_lighting
 from portrait_craft.retouch.portrait_specials import (
     LEFT_LOWER_LID,
     LEFT_NASOLABIAL,
@@ -187,6 +187,27 @@ def test_nasolabial_fold_softening_lifts_creases_without_touching_lips() -> None
     assert float(edited[189, 177].mean()) > float(image[189, 177].mean()) + 5.0
     np.testing.assert_array_equal(edited[198, 150], image[198, 150])
     np.testing.assert_array_equal(edited[face.skin_mask == 0], image[face.skin_mask == 0])
+
+
+def test_dodge_burn_stroke_rows_match_full_blur_at_boundaries() -> None:
+    shape = (251, 317)
+    for points in (
+        [(110, 122), (114, 143), (112, 155)],
+        [(-12, 1), (70, 5), (86, 22)],
+        [(281, 234), (293, 256)],
+        [(40, -50), (56, -38)],
+    ):
+        for sigma in (0.8, 5.9, 14.4, 26.5):
+            pts = np.asarray(points, dtype=np.float32)
+            canvas = np.zeros(shape, dtype=np.float32)
+            cv2.polylines(
+                canvas, [np.rint(pts).astype(np.int32)], False, 1.0,
+                max(1, round(sigma * 0.6)), lineType=cv2.LINE_AA,
+            )
+            expected = cv2.GaussianBlur(canvas, (0, 0), sigma)
+            if expected.max() > 1e-5:
+                expected /= expected.max()
+            np.testing.assert_array_equal(_polyline_field(shape, pts, sigma), expected)
 
 
 def test_under_eye_lighting_follows_head_roll_angle() -> None:

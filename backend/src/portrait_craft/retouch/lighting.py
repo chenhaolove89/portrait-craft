@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 from mediapipe.python.solutions.face_mesh_connections import (
@@ -57,11 +59,21 @@ def _polyline_field(shape: tuple[int, int], pts: np.ndarray, sigma: float) -> np
     rounded = np.rint(pts).astype(np.int32).reshape((-1, 1, 2))
     thickness = max(1, int(round(sigma * 0.6)))
     cv2.polylines(canvas, [rounded], False, 1.0, thickness, lineType=cv2.LINE_AA)
-    blurred = cv2.GaussianBlur(canvas, (0, 0), max(0.8, sigma))
+    # Limit the large facial contour blur to rows the stroke can reach.
+    # Float32 OpenCV kernels extend four sigmas on either side. Keep whole
+    # scanlines for identical SIMD rounding, including at the image edges.
+    radius = max(0.8, sigma)
+    pad = math.ceil(4 * radius) + thickness + 2
+    top = max(0, int(rounded[:, 0, 1].min()) - pad)
+    bottom = min(shape[0], int(rounded[:, 0, 1].max()) + pad + 1)
+    if top >= bottom:
+        return canvas
+    blurred = canvas[top:bottom]
+    cv2.GaussianBlur(blurred, (0, 0), radius, dst=blurred)
     peak = float(blurred.max())
     if peak > 1e-5:
         blurred /= peak
-    return blurred
+    return canvas
 
 
 def _has_real_facemesh_topology(landmarks: Landmarks) -> bool:
@@ -128,7 +140,8 @@ def apply_facial_dodge_burn_3d(
     oval_w = float(np.ptp(oval_pts @ right_unit))
     face_w = max(eye_span * 1.4, oval_w)
 
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    xx = np.arange(w, dtype=np.float32)[None, :]
 
     # Dodge (+): nose bridge ridge, nose tip, forehead T-zone, bilateral cheekbones, chin center.
     nose_pts = landmarks[list(_NOSE_BRIDGE_IDX)]
@@ -169,11 +182,13 @@ def apply_facial_dodge_burn_3d(
 
     # Burn (-): bilateral nose-bridge shadow corridors & outer jawline contour.
     nose_offset = right_unit * (eye_span * 0.105)
-    burn_left = _polyline_field(shape, nose_pts - nose_offset, max(1.4, face_w * 0.036)) * 0.85
-    burn_right = _polyline_field(shape, nose_pts + nose_offset, max(1.4, face_w * 0.036)) * 0.85
-    jaw_left = _polyline_field(shape, landmarks[list(_JAW_LEFT_IDX)], max(2.2, face_w * 0.085)) * 0.78
-    jaw_right = _polyline_field(shape, landmarks[list(_JAW_RIGHT_IDX)], max(2.2, face_w * 0.085)) * 0.78
-    burn = np.maximum.reduce([burn_left, burn_right, jaw_left, jaw_right])
+    nose_sigma = max(1.4, face_w * 0.036)
+    jaw_sigma = max(2.2, face_w * 0.085)
+    burn = _polyline_field(shape, nose_pts - nose_offset, nose_sigma) * 0.85
+    np.maximum(burn, _polyline_field(shape, nose_pts + nose_offset, nose_sigma) * 0.85, out=burn)
+    for indices in (_JAW_LEFT_IDX, _JAW_RIGHT_IDX):
+        jaw = _polyline_field(shape, landmarks[list(indices)], jaw_sigma)
+        np.maximum(burn, jaw * 0.78, out=burn)
     # Suppress contour shadows directly over highlight ridges.
     burn = burn * np.clip(1.0 - dodge * 1.15, 0.0, 1.0)
 
@@ -221,7 +236,8 @@ def _under_eye_mask(shape: tuple[int, int], landmarks: Landmarks) -> Mask:
         down_unit = np.array([0.0, 1.0], dtype=np.float32)
         angle_deg = 0.0
 
-    yy, xx = np.mgrid[0 : shape[0], 0 : shape[1]].astype(np.float32)
+    yy = np.arange(shape[0], dtype=np.float32)[:, None]
+    xx = np.arange(shape[1], dtype=np.float32)[None, :]
     for points in (left_pts, right_pts):
         center_eye = np.mean(points, axis=0)
         rel = points - center_eye
@@ -265,8 +281,9 @@ def apply_local_lighting(
         return image.copy()
     if under_eye_strength <= 0 and face_light_strength <= 0 and dodge_burn_strength <= 0:
         return image.copy()
-    normalized = image.astype(np.float32) / 255.0
-    output = normalized.copy()
+    output = image.astype(np.float32) / 255.0
+    skin = skin_mask > 160
+    luma = _luma_float(output) if face_light_strength > 0 and np.any(skin) else None
 
     if under_eye_strength > 0:
         under_eye = cv2.min(_under_eye_mask(image.shape[:2], landmarks), skin_mask)
@@ -275,9 +292,7 @@ def apply_local_lighting(
         lifted = np.power(np.clip(output, 0.0, 1.0), gamma)
         output += (lifted - output) * alpha[:, :, None]
 
-    skin = skin_mask > 160
-    if face_light_strength > 0 and np.any(skin):
-        luma = _luma(image)
+    if luma is not None:
         face_luma = float(np.median(luma[skin]))
         contrast_trigger = np.clip((background_luma - face_luma - 0.04) / 0.22, 0.0, 1.0)
         dark_trigger = np.clip((0.46 - face_luma) / 0.28, 0.0, 1.0)
