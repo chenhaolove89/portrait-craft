@@ -40,9 +40,11 @@ import {
 } from "../services/projects";
 import { projectPathKey } from "../services/projectSnapshots";
 import {
+  buildProjectWorkspaceUpdatePayload,
   projectWorkspaceToAppInitialState,
   syncProjectMetadataFromSavedWorkspace,
 } from "../services/projectWorkspaceAdapter";
+import { persistWorkspace, type WorkspaceCheckpoint } from "../services/projectWorkspaceSync";
 import { draftWriter, openWorkbench } from "../services/desktopWorkspace";
 import { useDeepLinkInstall } from "../services/useDeepLinkInstall";
 import { recipeForNewPhoto } from "../services/workflowPipeline";
@@ -61,7 +63,6 @@ import type {
   ProjectStatus,
   ProjectSummary,
   ProjectUpdateRequest,
-  ProjectWorkspaceState,
   ProjectWorkspaceUpdateRequest,
 } from "../types/project";
 import { AIModelCenterDialog } from "./AIModelCenterDialog";
@@ -82,7 +83,7 @@ export interface DesktopProjectShellProps {
 interface ActiveSession {
   sessionId: number;
   project: ProjectSummary;
-  workspaceState: ProjectWorkspaceState;
+  checkpoint: WorkspaceCheckpoint;
   initialAppWorkspace: PersistedWorkspace;
   initialCulling: CullingState;
   offlinePaths: string[];
@@ -212,7 +213,10 @@ export function DesktopProjectShell({
   const [writer] = useState(() => new WorkspaceWriter<{
     projectId: string; payload: ProjectWorkspaceUpdateRequest; seq: number;
   }>(async ({ projectId, payload, seq }) => {
-    const saved = await saveProjectWorkspace(projectId, payload);
+    const current = activeSessionRef.current;
+    if (current?.project.project_id !== projectId) throw new Error("当前项目已切换。");
+    const checkpoint = await persistWorkspace(current.checkpoint, payload);
+    const saved = checkpoint.server;
     const curRef = activeSessionRef.current;
     if (curRef?.project.project_id === projectId) {
       activeSessionRef.current = {
@@ -221,7 +225,7 @@ export function DesktopProjectShell({
           saveSeqRef.current === seq
             ? syncProjectMetadataFromSavedWorkspace(curRef.project, saved)
             : curRef.project,
-        workspaceState: saved,
+        checkpoint,
         offlinePaths: saved.offline_paths,
       };
     }
@@ -233,7 +237,7 @@ export function DesktopProjectShell({
               saveSeqRef.current === seq
                 ? syncProjectMetadataFromSavedWorkspace(cur.project, saved)
                 : cur.project,
-            workspaceState: saved,
+            checkpoint,
             offlinePaths: saved.offline_paths,
           }
         : cur,
@@ -449,6 +453,14 @@ export function DesktopProjectShell({
         ]);
         if (openProjectSeqRef.current !== seq) return;
         const hydrated = projectWorkspaceToAppInitialState(updatedProj, ws);
+        const initial = hydrated.workspace;
+        const editor = buildProjectWorkspaceUpdatePayload({
+          inputDir: initial.input_dir, outputDir: initial.output_dir, sourceDirs: updatedProj.source_dirs,
+          computeMode: initial.compute_mode, previewPath: initial.preview_path,
+          importScope: initial.import_scope ?? "folder", importedPaths: initial.imported_paths ?? [],
+          histories: initial.histories, images: [], activeRecipe: initial.active_recipe,
+          culling: hydrated.culling, lastSync: initial.last_sync, existingPhotos: ws.photos,
+        });
         const nextPrefs = saveProjectHubPreferences({ lastProjectId: updatedProj.project_id });
         setPrefs(nextPrefs);
         projectsSeqRef.current += 1;
@@ -460,7 +472,7 @@ export function DesktopProjectShell({
         setActiveSession({
           sessionId: ++sessionCounter.current,
           project: updatedProj,
-          workspaceState: ws,
+          checkpoint: { server: ws, editor, merged: false },
           initialAppWorkspace: hydrated.workspace,
           initialCulling: hydrated.culling,
           offlinePaths: hydrated.offlinePaths,
@@ -1281,7 +1293,8 @@ export function DesktopProjectShell({
           activeProject={activeSession.project}
           initialProjectCulling={activeSession.initialCulling}
           projectOfflinePaths={activeSession.offlinePaths}
-          existingProjectPhotos={activeSession.workspaceState.photos}
+          existingProjectPhotos={activeSession.checkpoint.merged
+            ? activeSession.checkpoint.editor.photos : activeSession.checkpoint.server.photos}
           initialAssistantOpen={activeSession.initialAssistantOpen}
           onPersistProjectWorkspace={handleScheduleWorkspaceSave}
           onBackToProjectHub={() => void handleBackToHub()}
@@ -1291,7 +1304,13 @@ export function DesktopProjectShell({
           }
           onProjectUpdated={handleProjectUpdated}
         />
-        {saveAlert}
+        {saveAlert || (activeSession.checkpoint.merged && (
+          <div className="hub-save-alert" role="status">
+            <span>已合并其他设备的修改</span>
+            <button type="button" className="btn btn-glass btn-xs"
+              onClick={() => void openProjectByRecord(activeSession.project)}>刷新图库</button>
+          </div>
+        ))}
         <ProjectSettingsDialog
           open={Boolean(settingsProject)}
           project={settingsProject}

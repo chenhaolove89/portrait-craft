@@ -190,6 +190,7 @@ class ProjectWorkspacePhoto(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    photo_id: str | None = Field(default=None, max_length=64)
     source_path: str = Field(min_length=1, max_length=4096)
     filename: str = Field(default="", max_length=255)
     origin: ProjectPhotoOrigin = "local_folder"
@@ -208,6 +209,7 @@ class ProjectWorkspaceState(BaseModel):
     """Full isolated workspace payload loaded when entering a project on desktop."""
 
     schema_version: Literal[1] = 1
+    revision: int = Field(default=0, ge=0)
     project_id: str = Field(pattern=PROJECT_ID_PATTERN)
     input_dir: str = Field(default="", max_length=4096)
     source_dirs: list[str] = Field(default_factory=list)
@@ -228,6 +230,8 @@ class ProjectWorkspaceUpdateRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    base_revision: int | None = Field(default=None, ge=0)
+    removed_photo_ids: set[str] = Field(default_factory=set)
     input_dir: str = Field(default="", max_length=4096)
     source_dirs: list[str] = Field(default_factory=list)
     output_dir: str = Field(default="", max_length=4096)

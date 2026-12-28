@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from PIL import Image
 
@@ -179,6 +179,66 @@ def _dedup_paths(items: list[str]) -> list[str]:
             seen.add(key)
             out.append(trimmed)
     return out
+
+
+def _remap_workspace_path(ws: ProjectWorkspaceState, old: str, new: str) -> None:
+    ws.photos.pop(old, None)
+    if ws.selected_path == old:
+        ws.selected_path = new
+    if ws.imported_paths is not None:
+        ws.imported_paths = list(dict.fromkeys(new if p == old else p for p in ws.imported_paths))
+
+
+def _reconcile_workspace_photos(
+    current: ProjectWorkspaceState, ws: ProjectWorkspaceState, request: ProjectWorkspaceUpdateRequest,
+) -> None:
+    """Keep library membership distinct from an explicit snapshot's delivery list."""
+    legacy = request.base_revision is None
+    known = {p.photo_id: path for path, p in ws.photos.items() if p.photo_id}
+    phone = {p.mobile_photo_id: path for path, p in ws.photos.items() if p.mobile_photo_id}
+    visible = set(current.imported_paths or current.photos)
+    added: list[str] = []
+    for path, existing in current.photos.items():
+        if existing.photo_id and existing.photo_id in request.removed_photo_ids:
+            ws.photos.pop(path, None)
+            if ws.imported_paths is not None:
+                ws.imported_paths = [p for p in ws.imported_paths if p != path]
+            if ws.selected_path == path:
+                ws.selected_path = ""
+                ws.active_recipe = None
+            continue
+        previous = known.get(existing.photo_id) or phone.get(existing.mobile_photo_id)
+        if previous and previous != path and previous in ws.photos:
+            draft = ws.photos[previous]
+            _remap_workspace_path(ws, previous, path)
+            ws.photos[path] = draft.model_copy(update={"source_path": path, "filename": existing.filename})
+        incoming = ws.photos.get(path)
+        if incoming is None:
+            # Legacy clients replace local folder contents, but cannot know about an
+            # upload that landed while their autosave was waiting. New clients delete by ID.
+            if legacy and existing.origin != "mobile_upload":
+                continue
+            ws.photos[path] = existing
+            if path in visible:
+                added.append(path)
+        elif legacy and existing.mobile_synced_at and incoming.mobile_synced_at != existing.mobile_synced_at:
+            ws.photos[path] = existing.model_copy(update={"culling": {**existing.culling, **incoming.culling}})
+            if ws.selected_path == path:
+                ws.active_recipe = existing.recipe
+        else:
+            incoming.photo_id = existing.photo_id
+    if not added:
+        return
+    if ws.imported_paths is not None:
+        ws.imported_paths = list(dict.fromkeys([*ws.imported_paths, *added]))
+    ws.source_dirs = _dedup_paths([*ws.source_dirs, *current.source_dirs])
+    if not ws.input_dir:
+        ws.input_dir = current.input_dir
+    if ws.import_scope == "folder" and current.import_scope != "folder":
+        ws.import_scope = current.import_scope
+    if not ws.selected_path and current.selected_path in added:
+        ws.selected_path = current.selected_path
+        ws.active_recipe = current.active_recipe
 
 
 def _compute_stats(photos: dict[str, ProjectWorkspacePhoto]) -> ProjectStats:
@@ -371,6 +431,10 @@ def _generate_cover_thumbnail(source_path: Path, cover_path: Path, *, max_edge: 
 
 class ProjectNotFoundError(KeyError):
     """The project or version is not present in the local project library."""
+
+
+class WorkspaceConflictError(Exception):
+    """A desktop draft was based on an older revision of this workspace."""
 
 
 class ProjectLutMissingError(ValueError):
@@ -569,6 +633,10 @@ class ProjectStore:
                 ws = ProjectWorkspaceState.model_validate_json(ws_path.read_text(encoding="utf-8"))
                 if ws.project_id != record.project_id:
                     raise ValueError("Workspace belongs to another project.")
+                # A legacy workspace must return the same identity even before its first save.
+                for path, photo in ws.photos.items():
+                    if not photo.photo_id:
+                        photo.photo_id = uuid5(NAMESPACE_URL, f"{ws.project_id}/{path}").hex
                 return ws
             except (OSError, ValueError) as exc:
                 raise ValueError("无法读取当前项目工作区，已保留原存档。请检查 workspace.json。") from exc
@@ -616,6 +684,10 @@ class ProjectStore:
 
     def _save_workspace_unlocked(self, ws: ProjectWorkspaceState) -> None:
         ws_path = self._workspace_path(ws.project_id)
+        ws.revision += 1
+        for photo in ws.photos.values():
+            if not photo.photo_id:
+                photo.photo_id = uuid4().hex
         _write_json(ws_path, ws.model_dump(mode="json"))
 
     def _compute_offline_paths(self, photos: dict[str, ProjectWorkspacePhoto]) -> list[str]:
@@ -795,6 +867,9 @@ class ProjectStore:
     ) -> ProjectWorkspaceState:
         async with self._lock:
             record = self._record(project_id).model_copy(deep=True)
+            current = self._load_workspace_unlocked(record)
+            if payload.base_revision is not None and payload.base_revision != current.revision:
+                raise WorkspaceConflictError("项目已更新，请合并最新记录后重试。")
             now = self.clock()
 
             source_dirs = _dedup_paths(
@@ -802,6 +877,7 @@ class ProjectStore:
             )
             ws = ProjectWorkspaceState(
                 project_id=project_id,
+                revision=current.revision,
                 input_dir=payload.input_dir.strip(),
                 source_dirs=source_dirs,
                 output_dir=payload.output_dir.strip(),
@@ -814,13 +890,14 @@ class ProjectStore:
                 last_sync=payload.last_sync,
                 updated_at=now,
             )
+            _reconcile_workspace_photos(current, ws, payload)
             self._save_workspace_unlocked(ws)
 
             record.input_dir = ws.input_dir or record.input_dir
             if ws.import_scope == "folder" and ws.input_dir:
                 record.source_dirs = [ws.input_dir]
-            elif source_dirs:
-                record.source_dirs = _dedup_paths([*record.source_dirs, *source_dirs])
+            elif ws.source_dirs:
+                record.source_dirs = _dedup_paths([*record.source_dirs, *ws.source_dirs])
             record.output_dir = ws.output_dir
             record.stats = _compute_stats(ws.photos)
             if record.status == "draft" and record.stats.total_images > 0:
@@ -1212,10 +1289,11 @@ class ProjectStore:
                     else:
                         updated_history = existing_photo.history
                 photo_entry = ProjectWorkspacePhoto(
+                    photo_id=existing_photo.photo_id if existing_photo else None,
                     source_path=staged_str,
                     filename=(request.filename or staged.name).strip() or staged.name,
                     origin="mobile_upload",
-                    mobile_photo_id=request.mobile_photo_id,
+                    mobile_photo_id=request.mobile_photo_id or (existing_photo.mobile_photo_id if existing_photo else None),
                     source_sha256=request.source_sha256,
                     recipe=desktop_recipe,
                     preset_stack=preset_stack,
@@ -1226,6 +1304,9 @@ class ProjectStore:
                     mobile_synced_at=now,
                     updated_at=now,
                 )
+                if existing_photo and existing_photo.source_path != staged_str:
+                    # A retry can stage the same phone photo under a fresh filename.
+                    _remap_workspace_path(ws, existing_photo.source_path, staged_str)
                 ws.photos[staged_str] = photo_entry
                 if ws.selected_path == staged_str:
                     ws.active_recipe = desktop_recipe
@@ -1233,6 +1314,9 @@ class ProjectStore:
             ws.source_dirs = _dedup_paths([*ws.source_dirs, staged_dir])
             if not ws.input_dir:
                 ws.input_dir = staged_dir
+                ws.import_scope = "files"
+            elif ws.import_scope == "folder" and _norm_key(ws.input_dir) != _norm_key(staged_dir):
+                ws.import_scope = "mixed"
             if not ws.selected_path:
                 ws.selected_path = staged_str
                 ws.active_recipe = photo_entry.recipe
@@ -1255,7 +1339,7 @@ class ProjectStore:
             self._persist_record(record)
             return MobileProjectIngestResult(
                 project=self._summary(record),
-                staged_path=staged_str,
+                staged_path=photo_entry.source_path,
                 imported=existing_photo is None,
                 preserved_desktop_edits=preserved_desktop,
             )

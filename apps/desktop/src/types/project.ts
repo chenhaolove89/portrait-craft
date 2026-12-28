@@ -136,6 +136,7 @@ export interface ProjectUpdateRequest {
 }
 
 export interface ProjectWorkspacePhoto {
+  photo_id?: string | null;
   edited?: boolean | null;
   source_path: string;
   filename: string;
@@ -152,6 +153,7 @@ export interface ProjectWorkspacePhoto {
 
 export interface ProjectWorkspaceState {
   schema_version: 1;
+  revision?: number;
   project_id: string;
   input_dir: string;
   source_dirs: string[];
@@ -168,6 +170,8 @@ export interface ProjectWorkspaceState {
 }
 
 export interface ProjectWorkspaceUpdateRequest {
+  base_revision?: number;
+  removed_photo_ids?: string[];
   input_dir: string;
   source_dirs: string[];
   output_dir: string;

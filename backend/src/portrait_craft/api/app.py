@@ -132,7 +132,7 @@ from portrait_craft.core.project_models import (
     ProjectWorkspaceState,
     ProjectWorkspaceUpdateRequest,
 )
-from portrait_craft.core.projects import ProjectNotFoundError
+from portrait_craft.core.projects import ProjectNotFoundError, WorkspaceConflictError
 from portrait_craft.core.review_models import (
     CLIENT_ID_PATTERN,
     ReviewAdminGallery,
@@ -707,6 +707,8 @@ def create_app(
     def project_errors():
         try:
             yield
+        except WorkspaceConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ProjectNotFoundError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PathSecurityError as exc:
