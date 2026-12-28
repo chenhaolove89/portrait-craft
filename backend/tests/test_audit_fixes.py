@@ -119,6 +119,33 @@ def test_color_grade_precision_skin_matte_protects_clothes_and_hair() -> None:
     assert float(np.abs(graded[16:32, 16:32, :] - frame[16:32, 16:32, :]).max()) > 0.04
 
 
+def test_skin_grade_matches_export_on_clothing_and_faint_mask_edges() -> None:
+    provider = LocalComputeProvider()
+    frame = WorkingImage(np.random.default_rng(71).random((64, 96, 3), dtype=np.float32))
+    subject = np.full((64, 96), 0.85, dtype=np.float32)
+    skin = np.zeros_like(subject)
+    skin[5:22, 15:60] = 0.9
+    skin[22:26, 15:60] = 0.0004
+    preset = get_preset("natural_family").model_copy(deep=True)
+    preset.strengths.highlight_recovery = 0.73
+    preset.strengths.warmth_shift = 0.61
+
+    for shadow_lift in (0.0, 0.6):
+        preset.strengths.shadow_lift = shadow_lift
+        full = provider.color_grade_precision(frame, preset, subject_matte=subject, skin_matte=skin)
+        for y in (22, 32):
+            box = np.s_[y:60, 12:90]
+            crop = provider.color_grade_precision(
+                WorkingImage(frame.rgb[box].copy()), preset,
+                subject_matte=subject[box], skin_matte=skin[box],
+            )
+            np.testing.assert_array_equal(crop.rgb, full.rgb[box])
+
+    # With no face anywhere, the original subject-wide grade is still wanted.
+    no_faces = provider.color_grade_precision(frame, preset, subject_matte=subject)
+    assert not np.array_equal(no_faces.rgb[32:], full.rgb[32:])
+
+
 async def test_clothing_adjustment_without_model_does_not_raise_404(tmp_path: Path) -> None:
     src = tmp_path / "portrait.png"
     img, _, _ = _synthetic_face_image_and_landmarks(256)

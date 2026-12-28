@@ -966,11 +966,10 @@ class LocalComputeProvider(ComputeProvider):
         ):
             return WorkingImage(image.rgb.copy())
 
-        use_skin_scope = (
-            skin_matte is not None
-            and skin_matte.shape == image.rgb.shape[:2]
-            and float(skin_matte.max()) > 1e-3
-        )
+        # build_grade_skin_matte decides whether the full frame has usable skin.
+        # A crop of that matte can contain only clothing or a faint feathered edge.
+        # Rechecking its maximum here would apply a subject-wide grade on zoom.
+        use_skin_scope = skin_matte is not None and skin_matte.shape == image.rgb.shape[:2]
         src = image.rgb
         arr = src.copy()
 
