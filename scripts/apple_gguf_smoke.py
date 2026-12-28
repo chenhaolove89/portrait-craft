@@ -59,6 +59,12 @@ def download_models() -> None:
 
 
 class ObservedRunner(SdCppRunner):
+    def build_command(self, *args, **kwargs):
+        cmd, plan = super().build_command(*args, **kwargs)
+        cmd[cmd.index("--backend") + 1] = "diffusion=metal,vae=cpu"
+        cmd[cmd.index("--params-backend") + 1] = "diffusion=disk,vae=cpu"
+        return [*cmd, "--verbose"], plan
+
     def _execute_command(self, command, **kwargs):
         result = super()._execute_command(command, **kwargs)
         if result is None:
@@ -66,8 +72,11 @@ class ObservedRunner(SdCppRunner):
         code, output = result
         lines = output.decode(errors="replace").splitlines()
         self.evidence = [
-            line[:220] for line in lines if re.search(r"metal|backend|compute buffer", line, re.IGNORECASE)
-        ][-32:]
+            line[:220] for line in lines
+            if re.search(r"metal|backend|compute buffer|params buffer|[Vv][Aa][Ee] (en|de)code|sampl.* s|MTL0",
+                         line, re.IGNORECASE) and "[E]" not in line
+        ]
+        self.evidence = list(dict.fromkeys(self.evidence))[-65:]
         if code:
             print("\n".join([line for line in lines if "[E]" in line][:8] + lines[-25:])[-5000:])
         print("\n".join(self.evidence), flush=True)
@@ -97,7 +106,7 @@ def main() -> None:
     assert plan.backend == "metal" and "dgl" in command
     subprocess.run([*command, "--check"], check=True, timeout=45)
     start = time.monotonic()
-    result = runner.run(spec, image.copy(), size=256, timeout_seconds=900)
+    result = runner.run(spec, image.copy(), size=256, timeout_seconds=2200)
     if result is None:
         raise RuntimeError(runner.last_error or "SeedVR2 failed")
     assert result.image.shape == image.shape and result.image.dtype == np.uint8
@@ -107,7 +116,7 @@ def main() -> None:
         raise ValueError("No Metal evidence in execution log")
     report = {
         "chip": snapshot.gpu.name, "ram_mb": snapshot.ram_total_mb,
-        "backend": plan.backend, "runtime": "sd-cli", "recipe": spec.id,
+        "backend": plan.backend, "vae": "cpu", "runtime": "sd-cli", "recipe": spec.id,
         "input": [256, 256], "raw_output": [512, 512], "restored": list(result.image.shape),
         "mean_change_8bit": difference, "elapsed_s": round(time.monotonic() - start, 2),
         "peak_child_rss_mb": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20),

@@ -8,10 +8,11 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   native:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 75
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -19,27 +20,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - name: Fetch the previously built arm64 CLI without weights
+        uses: actions/download-artifact@v4
         with:
-          repository: leejet/stable-diffusion.cpp
-          ref: 1f843098c1f25f432846aa7e4fc11011b53ff51c
-          path: backend/build/apple-lab/sd-src
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: leejet/ggml
-          ref: 5db9ef67837ac4595b7d1470ef8070bf6c69b0f3
-          path: backend/build/apple-lab/sd-src/ggml
-          persist-credentials: false
-      - name: Build the pinned CLI and verify its Metal device
-        run: bash scripts/build_sdcpp_metal.sh
-      - name: Save the standalone runtime without model weights
-        uses: actions/upload-artifact@v4
-        with:
-          name: sd-metal-arm64-${{ github.run_attempt }}
-          path: backend/build/apple-lab/portrait-sd-metal-arm64.tar.gz
-          retention-days: 14
-          if-no-files-found: error
+          name: sd-metal-arm64-4
+          path: backend/build/apple-lab
+          run-id: 52366298998
+          github-token: ${{ github.token }}
+      - name: Verify the frozen runtime
+        working-directory: backend/build/apple-lab
+        run: |
+          echo '0b6dde7301154c81757975636c10dafeb6c89762ed4b1d68fc9dda92450ebcdd  portrait-sd-metal-arm64.tar.gz' | shasum -a 256 -c -
+          mkdir -p gguf
+          tar -xzf portrait-sd-metal-arm64.tar.gz -C gguf
+          codesign --verify --strict gguf/runtime/metal/sd-cli
+          lipo gguf/runtime/metal/sd-cli -verify_arch arm64
+          gguf/runtime/metal/sd-cli --list-devices
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
