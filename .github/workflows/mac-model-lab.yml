@@ -14,12 +14,15 @@ permissions:
 
 jobs:
   measure:
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 115
     strategy:
       fail-fast: false
       matrix:
-        group: [shared, pro, ultra]
+        include:
+          - {group: pro, os: macos-15}
+          - {group: shared, os: macos-latest}
+          - {group: ultra, os: macos-26}
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       UV_PYTHON: "3.12"
@@ -43,13 +46,21 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
+      - name: Exercise Metal through MLX on a real detector
+        continue-on-error: true
+        run: |
+          backend/.venv/bin/python scripts/apple_model_probe.py --model yunet-face-detector --download --ep mlx --runs 2
+      - name: Save initial device measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: detector-${{ matrix.group }}-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/all.json
+          if-no-files-found: warn
+          retention-days: 7
       - name: Measure actual model execution
         run: |
-          if [[ "$PC_GROUP" = builtin ]]; then
-            backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --edge 256 --runs 3 --output backend/build/apple-lab/reports/builtin.json
-          else
-            backend/.venv/bin/python scripts/apple_model_probe.py --group "$PC_GROUP" --download
-          fi
+          backend/.venv/bin/python scripts/apple_model_probe.py --group "$PC_GROUP" --download --ep mlx --runs 1 --timeout 390
       - name: Save measurements without weights or image data
         if: always()
         uses: actions/upload-artifact@v4

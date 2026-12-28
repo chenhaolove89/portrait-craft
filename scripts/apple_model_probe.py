@@ -33,7 +33,7 @@ from portrait_craft.ai_runtime.manifest import (
     load_builtin_manifest,
     load_extended_onnx_manifest,
 )
-from portrait_craft.core.metal_lut import device_info, task_gpu_counter
+from portrait_craft.core.metal_lut import device_info, memory_info, task_gpu_counter
 
 LAB = Path(__file__).resolve().parents[1] / "backend/build/apple-lab"
 
@@ -60,6 +60,8 @@ def specs(group: str) -> list[ModelSpec]:
 def make_feeds(spec: ModelSpec, inputs: list[Any]) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(738)
     size = 256 if spec.slot == "restore" else spec.input_size
+    if spec.slot == "depth":
+        size = 518
     height, width = spec.preprocess.get("input_hw", (size, size))
     feeds = {}
     for item in inputs:
@@ -115,7 +117,13 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
     options.enable_profiling = True
     options.profile_file_prefix = str(work / mode)
     providers: list[Any] = [CPU]
-    if mode != "cpu":
+    if mode == "mlx":
+        import onnxruntime_ep_mlx
+
+        onnxruntime_ep_mlx.register_execution_provider_library()
+        options.add_session_config_entry("ep.mlx.cache_limit_bytes", str(128 << 20))
+        providers.insert(0, "MLXExecutionProvider")
+    elif mode != "cpu":
         units = mode.split("_")[0]
         providers.insert(
             0, coreml_provider(path, units=units, profile=True, cache_root=work / mode)
@@ -175,6 +183,7 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
         "runs_ms": timings,
         "task_gpu_delta": None if before is None or after is None else after - before,
         "metal_allocated_mb": stats[1] if stats else None,
+        "memory_mb": memory_info(),
     }
     if sys.platform == "darwin":
         import resource
@@ -188,10 +197,14 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
         for i, value in enumerate(result):
             np.save(work / f"ref{i}.npy", value, allow_pickle=False)
         reference = result
-    else:
+    elif (work / "ref0.npy").exists():
         reference = [
-            np.load(work / f"ref{i}.npy", mmap_mode="r") for i in range(len(result))
+            np.load(p, mmap_mode="r")
+            for p in sorted(work.glob("ref*.npy"), key=lambda p: int(p.stem[3:]))
         ]
+    else:
+        report["within_review_tolerance"] = None
+        return report
     report.update(_errors(result, reference))
     return report
 
@@ -245,6 +258,7 @@ def main() -> int:
     parser.add_argument("--models-dir", type=Path, default=LAB / "models")
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--ep", choices=["mlx", "CPUAndGPU_fixed"], default="mlx")
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--graph", type=Path)
@@ -314,7 +328,7 @@ def main() -> int:
                         raise ValueError(f"Checksum mismatch: {path.name}")
                 rows = report["models"][path.stem] = {}
                 with tempfile.TemporaryDirectory(dir=LAB) as tmp:
-                    modes = ["cpu"] if args.cpu_only else ["cpu", "CPUAndGPU_fixed"]
+                    modes = ["cpu"] if args.cpu_only else ["cpu", args.ep]
                     for mode in modes:
                         row = rows[mode] = worker(
                             path.resolve(), spec, Path(tmp), mode, args
@@ -324,10 +338,16 @@ def main() -> int:
                                 f"{path.stem} {mode}: {row['error']}"
                             )
                         elif mode != "cpu":
-                            row["speedup"] = rows["cpu"]["median_ms"] / row["median_ms"]
-                            if not row["ort_kernel_calls"].get(COREML):
+                            if "median_ms" in rows["cpu"]:
+                                row["speedup"] = (
+                                    rows["cpu"]["median_ms"] / row["median_ms"]
+                                )
+                            provider = (
+                                "MLXExecutionProvider" if mode == "mlx" else COREML
+                            )
+                            if not row["ort_kernel_calls"].get(provider):
                                 report["errors"].append(
-                                    f"{path.stem} {mode}: no Core ML kernels"
+                                    f"{path.stem} {mode}: no {provider} kernels"
                                 )
                             if not row["within_review_tolerance"]:
                                 report["errors"].append(
@@ -335,7 +355,11 @@ def main() -> int:
                                 )
                         print(path.stem, mode, row, flush=True)
                         save()
-                        if mode == "cpu" and "error" in row:
+                        if (
+                            mode == "cpu"
+                            and "error" in row
+                            and args.ep.endswith("_fixed")
+                        ):
                             break
         except Exception as exc:  # noqa: BLE001 - report each broken model independently
             error = f"{spec.id}: {type(exc).__name__} {sanitized(str(exc))}"
