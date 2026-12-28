@@ -398,6 +398,13 @@ fn sidecar_candidate_filenames(triple: &str, is_windows: bool) -> Vec<String> {
 }
 
 fn discover_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
+    if cfg!(feature = "microsoft-store") {
+        // The unpackaged client cleans up its own executable by name. Give
+        // the Store sidecar a distinct name and load only the packaged copy.
+        let exe = std::env::current_exe().ok()?;
+        let sidecar = exe.parent()?.join("portrait-craft-store-backend.exe");
+        return sidecar.is_file().then_some(sidecar);
+    }
     if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_BACKEND_BIN") {
         let candidate = PathBuf::from(explicit);
         if candidate.is_file() {
@@ -437,7 +444,11 @@ fn discover_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
     None
 }
 
-const LOCAL_BACKEND_PORT: u16 = 8765;
+const LOCAL_BACKEND_PORT: u16 = if cfg!(feature = "microsoft-store") {
+    8766
+} else {
+    8765
+};
 
 fn is_port_reachable(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -642,6 +653,9 @@ fn stop_existing_local_backend_processes() {
 }
 
 fn discover_backend_dir() -> Option<PathBuf> {
+    if cfg!(feature = "microsoft-store") {
+        return None;
+    }
     if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_BACKEND_DIR") {
         let candidate = PathBuf::from(explicit);
         if candidate.join("pyproject.toml").is_file() {
@@ -830,8 +844,17 @@ fn update_managed_backend_binding(
     });
 }
 
+// Development overrides for an unpackaged build must not redirect the
+// Store client or its pairing services to another installation.
+fn developer_override(name: &str) -> Option<String> {
+    if cfg!(feature = "microsoft-store") {
+        return None;
+    }
+    std::env::var(name).ok()
+}
+
 fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
-    if let Ok(url) = std::env::var("PORTRAIT_CRAFT_API_URL") {
+    if let Some(url) = developer_override("PORTRAIT_CRAFT_API_URL") {
         let trimmed = url.trim();
         if !trimmed.is_empty()
             && !trimmed.contains("127.0.0.1:8765")
@@ -841,7 +864,7 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
             return;
         }
     }
-    if std::env::var("PORTRAIT_CRAFT_NO_AUTOSTART").ok().as_deref() == Some("1") {
+    if developer_override("PORTRAIT_CRAFT_NO_AUTOSTART").as_deref() == Some("1") {
         return;
     }
 
@@ -850,13 +873,17 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     let has_local_engine = sidecar_bin.is_some() || backend_dir.is_some();
     state.set_sidecar_found(has_local_engine);
     if !has_local_engine {
-        if is_local_backend_reachable() {
+        if !cfg!(feature = "microsoft-store") && is_local_backend_reachable() {
             state.set_launch_mode("external");
         } else {
-            state.set_last_error(Some(
-                "未找到本地引擎程序 portrait-craft-backend.exe（可能被安全软件隔离或安装包不完整）。"
-                    .to_string(),
-            ));
+            let binary = if cfg!(feature = "microsoft-store") {
+                "portrait-craft-store-backend.exe"
+            } else {
+                "portrait-craft-backend.exe"
+            };
+            state.set_last_error(Some(format!(
+                "未找到本地引擎程序 {binary}（可能被安全软件隔离或安装包不完整）。"
+            )));
         }
         return;
     }
@@ -880,10 +907,11 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     std::thread::spawn(move || {
         let managed = app_handle.state::<ManagedBackend>();
 
-        // Always stop any stale local Portrait Craft backend first, then negotiate a verified
-        // bindable loopback port (avoiding occupied ports & Windows Hyper-V excluded port ranges)
-        // and generate a fresh 256-bit ephemeral session token handshake.
-        stop_existing_local_backend_processes();
+        // A packaged installation can coexist with the standalone client.
+        // It must never terminate a backend owned by another installation.
+        if !cfg!(feature = "microsoft-store") {
+            stop_existing_local_backend_processes();
+        }
 
         if managed.is_exiting() {
             managed.set_starting(false);
@@ -937,7 +965,7 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
                 managed.set_last_error(Some(err_msg));
                 update_managed_backend_binding(&app_handle, &managed, LOCAL_BACKEND_PORT, None);
                 managed.set_auto_started(false);
-                managed.set_launch_mode(if is_local_backend_reachable() {
+                managed.set_launch_mode(if !cfg!(feature = "microsoft-store") && is_local_backend_reachable() {
                     "external"
                 } else {
                     "none"
@@ -952,7 +980,7 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
 fn get_backend_url(state: tauri::State<'_, ManagedBackend>) -> Option<String> {
     let launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
     if launch_mode == "external" || launch_mode == "none" {
-        if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_API_URL") {
+        if let Some(explicit) = developer_override("PORTRAIT_CRAFT_API_URL") {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -1002,14 +1030,13 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
     }
     let auto_started = state.auto_started.lock().map(|v| *v).unwrap_or(false);
     let mut launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
-    let explicit_url = std::env::var("PORTRAIT_CRAFT_API_URL")
-        .ok()
+    let explicit_url = developer_override("PORTRAIT_CRAFT_API_URL")
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
     let reachable = if explicit_url.is_some() && launch_mode == "external" {
         !starting
     } else {
-        !starting && is_port_reachable(port)
+        !starting && (!cfg!(feature = "microsoft-store") || running_child) && is_port_reachable(port)
     };
     if !starting && child_exited && !reachable {
         if let Ok(mut mode) = state.launch_mode.lock() {
@@ -1501,6 +1528,17 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn store_uses_its_own_default_endpoint_and_ignores_developer_overrides() {
+        if cfg!(feature = "microsoft-store") {
+            assert_eq!(super::ManagedBackend::new().active_port(), 8766);
+            assert_eq!(super::developer_override("PATH"), None);
+        } else {
+            assert_eq!(super::ManagedBackend::new().active_port(), 8765);
+            assert_eq!(super::developer_override("PATH"), std::env::var("PATH").ok());
+        }
+    }
+
     use super::{
         current_target_triple, looks_like_portrait_craft_health,
         parse_windows_netstat_listening_pids, sidecar_candidate_filenames,

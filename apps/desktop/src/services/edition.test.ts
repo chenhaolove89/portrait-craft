@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   __setNativeSessionBindingForTests,
   configureBackendConnection,
@@ -24,9 +24,18 @@ import {
 
 describe("unified open-source personal edition policy", () => {
   afterEach(() => {
+    vi.unstubAllEnvs();
     __resetEditionPolicyForTests();
     configureBackendConnection(null);
     __setNativeSessionBindingForTests(undefined, undefined);
+  });
+
+  it("uses the Store sidecar even when the build environment specifies a dev server", () => {
+    vi.stubEnv("MODE", "microsoft-store");
+    vi.stubEnv("VITE_API_BASE_URL", "https://example.invalid");
+    expect(getApiBaseUrl()).toBe("http://127.0.0.1:8766");
+    __setNativeSessionBindingForTests("http://127.0.0.1:19235", undefined);
+    expect(getApiBaseUrl()).toBe("http://127.0.0.1:19235");
   });
 
   it("fixes build and runtime flags to unified personal open-source local mode", () => {

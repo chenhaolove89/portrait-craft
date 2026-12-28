@@ -1,5 +1,9 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
+export function updatesManagedByStore(): boolean {
+  return import.meta.env.MODE === "microsoft-store";
+}
+
 const AUTO_UPDATE_KEY = "portrait-craft.auto-update-check";
 const DISMISSED_VERSION_KEY = "portrait-craft.dismissed-update-version";
 const LAST_CHECK_TS_KEY = "portrait-craft.last-auto-update-ts";
@@ -56,6 +60,7 @@ export function dismissUpdateVersion(version: string | null): void {
 }
 
 export function shouldRunStartupUpdateCheck(now = Date.now()): boolean {
+  if (updatesManagedByStore()) return false;
   const { autoCheckEnabled } = loadUpdatePreferences();
   if (!autoCheckEnabled) return false;
   const storage = getStorage();

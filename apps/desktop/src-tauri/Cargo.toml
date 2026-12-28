@@ -6,6 +6,9 @@ authors = ["Portrait Craft Contributors"]
 license = "Apache-2.0"
 edition = "2021"
 
+[features]
+microsoft-store = []
+
 [lib]
 name = "portrait_craft_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

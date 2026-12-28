@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Download, ExternalLink, RefreshCw } from "lucide-react";
-import { formatAssetSize, openExternalReleaseUrl } from "../services/updater";
+import { formatAssetSize, openExternalReleaseUrl, updatesManagedByStore } from "../services/updater";
 import type { UpdateCheckResult } from "../types/api";
 
 export interface UpdateCheckSectionProps {
@@ -39,6 +39,8 @@ export function UpdateCheckSection({
   useEffect(() => {
     setOpenUrlError(null);
   }, [updateResult?.checked_at, updateResult?.latest_version]);
+
+  if (updatesManagedByStore()) return null;
 
   async function handleOpenUrl(url: string, label: string) {
     setOpenUrlError(null);
