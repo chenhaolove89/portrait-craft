@@ -22,8 +22,8 @@ from urllib.request import Request, urlopen
 from PIL import Image
 
 
-def run(*args):
-    subprocess.run(args, check=True, timeout=180)
+def run(*args, timeout=180):
+    subprocess.run(args, check=True, timeout=timeout)
 
 
 def request(port, route, payload=None):
@@ -103,6 +103,9 @@ def verify(path, work):
     app = work / "Portrait Craft Preview.app"
     run("hdiutil", "attach", path, "-readonly", "-nobrowse", "-mountpoint", mount)
     try:
+        diagnostic = mount / "Check AI Models.command"
+        assert os.access(diagnostic, os.X_OK) and diagnostic.read_bytes() == Path("scripts/check_mac_models.command").read_bytes()
+        run("bash", "-n", diagnostic)
         run("ditto", mount / app.name, app)
     finally:
         run("hdiutil", "detach", mount)
@@ -127,14 +130,15 @@ def verify(path, work):
     if models := os.environ.get("PC_TEST_MODELS"):
         output = Path(os.environ.get("PC_TEST_REPORT", work / "packaged.json"))
         run(engine, "--apple-model-check", "--models-dir", models, "--tier", "pro",
-            "--slot", "interactive_seg", "--slot", "scene_parsing", "--slot", "demographics", "--cycles", "2",
-            "--portrait", "--require-mlx", "--output", output)
+            "--slot", "interactive_seg", "--slot", "scene_parsing", "--slot", "demographics",
+            "--slot", "depth", "--slot", "restore", "--cycles", "2", "--edge", "512",
+            "--portrait", "--require-mlx", "--output", output, timeout=650)
         measured = json.loads(output.read_text())
-        assert measured["complete"] and not measured["errors"] and len(measured["results"]) == 6
-        assert len(measured["summary"]["mlx_graphs"]) == 5
+        assert measured["complete"] and not measured["errors"] and len(measured["results"]) == 10
+        assert len(measured["summary"]["mlx_graphs"]) == 7
         assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
-        assert sum(len(item["calls"]) for item in measured["results"]) == 10
-        print("Packaged SAM, scene parsing and demographics passed two MLX cycles")
+        assert all(c["first_kernel_calls"]["MLXExecutionProvider"] for item in measured["results"] for c in item["calls"])
+        print("Packaged SAM, scene, demographics, DA3 and SCUNet passed two MLX cycles")
     benchmark = work / "benchmark.json"
     run(engine, "--apple-benchmark", "--cpu-only", "--edge", "128", "--runs", "1", "--output", benchmark)
     reference = json.loads(benchmark.read_text())

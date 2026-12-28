@@ -36,6 +36,7 @@ _METAL_MODELS = frozenset({
     "segformer-b5-face-parsing-fp16",
     "codeformer-fp32",
     "scunet-psnr-denoise",
+    "depth-anything-v3-mono-large-q4f16",
 })
 _PROMOTE = frozenset({
     "segformer_b5_face_parsing_fp16.onnx", "metric3d_v2_vits_fp16.onnx",
@@ -50,11 +51,11 @@ _DENOISE_DIMS = {
     # The upstream export labels axes 2 and 3 as width, height, in that order.
     "nafnet_sidd_width64.onnx": ("batch", 3, "width", "height"),
 }
-_REWRITE = _PROMOTE | _PRESERVE_CASTS | _COMPACT_MATTE | _DEPTH
+_REWRITE = _PROMOTE | _PRESERVE_CASTS | _COMPACT_MATTE | {"da3_mono_large_fp16.onnx"}
 _TRIAL_MODELS = frozenset({
     "codeformer-fp16", "metric3d-v2-vits-normal-fp16", "metric3d-v2-vitl-normal-fp16",
     "siglip2-so400m-vision-fp16", "birefnet-portrait-fp16", "birefnet-hr-matting",
-    "depth-anything-v3-mono-large-q4f16", "depth-anything-v3-mono-large-fp16",
+    "depth-anything-v3-mono-large-fp16",
     "nafnet-sidd-width64",
 })
 _CPU_MODELS = frozenset({
@@ -200,6 +201,11 @@ class AppleSession:
         configure_mlx(opts)
         for name, value in _FIXED_INPUTS.get(path.name, {}).items():
             opts.add_free_dimension_override_by_name(name, value)
+        if path.name in _DEPTH and path.name not in _REWRITE:
+            # Resolving the original DA3 selector lets ORT eliminate inactive branches
+            # and keeps Q4 weights packed.
+            opts.add_free_dimension_override_by_name("height", shape[2])
+            opts.add_free_dimension_override_by_name("width", shape[3])
         if path.name in _DENOISE_DIMS:
             for dim, value in zip(_DENOISE_DIMS[path.name], shape, strict=True):
                 if isinstance(dim, str):
@@ -258,8 +264,8 @@ class AppleSession:
             shape = tuple(feeds["input"].shape)
             if len(shape) != 4 or shape[:2] != (1, 3) or min(shape[2:]) < 1:
                 raise ValueError("Expected a single RGB tile")
-            if self._path.name in _DEPTH and shape[2] != shape[3]:
-                raise ValueError("DA3 expects square input")
+            if self._path.name in _DEPTH and (shape[2] != shape[3] or shape[2] not in (252, 364, 518, 728, 1036)):
+                raise ValueError("Unsupported DA3 input size")
             if self._session is None or shape != self._bound_shape:
                 self._release()
                 self.kernel_calls = {}

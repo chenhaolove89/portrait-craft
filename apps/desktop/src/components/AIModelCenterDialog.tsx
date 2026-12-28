@@ -254,6 +254,12 @@ const TIER_BADGE_LABELS: Record<HardwareTier, string> = {
   cloud_flagship: "T6 云端 80-96G+",
 };
 
+const APPLE_SESSION_LABELS: Record<string, string> = {
+  MLXExecutionProvider: "MLX · Metal",
+  CoreMLExecutionProvider: "Core ML",
+  CPUExecutionProvider: "CPU",
+};
+
 const BACKEND_LABELS: Record<string, string> = {
   cuda: "NVIDIA CUDA",
   directml: "DirectML GPU",
@@ -791,7 +797,7 @@ export function AIModelCenterDialog({
         const picked = EXECUTION_MODE_OPTIONS.find((item) => item.value === mode);
         emitNotice("success", `显存调度已切换为：${picked?.label ?? mode}`);
       },
-      "切换显存调度模式失败",
+      apple ? "切换内存调度模式失败" : "切换显存调度模式失败",
     );
   };
 
@@ -872,7 +878,7 @@ export function AIModelCenterDialog({
           res.unloaded > 0 ? `已释放 ${res.unloaded} 个驻留显存会话` : "当前无驻留显存会话",
         );
       },
-      "释放显存失败",
+      apple ? "释放内存失败" : "释放显存失败",
     );
   };
 
@@ -1197,9 +1203,9 @@ export function AIModelCenterDialog({
                   className="btn btn-glass btn-xs"
                   disabled={busyAction !== null || pool.loaded_count === 0}
                   onClick={() => void handleUnloadAll()}
-                  title="卸载当前驻留在显存中的推理会话以释放显存"
+                  title="卸载已加载的模型"
                 >
-                  释放显存 ({pool.loaded_count})
+                  {apple ? "释放内存" : "释放显存"} ({pool.loaded_count})
                 </button>
               </div>
             </div>
@@ -1226,7 +1232,7 @@ export function AIModelCenterDialog({
             </div>
             {pool.last_fallback_reason && (
               <p className="ai-fallback-note">
-                OOM 自愈熔断记录 ({pool.oom_events} 次)：{pool.last_fallback_reason}
+                {apple ? "上次回退" : `OOM 自愈熔断记录 (${pool.oom_events} 次)`}：{pool.last_fallback_reason}
               </p>
             )}
           </section>
@@ -1506,7 +1512,7 @@ export function AIModelCenterDialog({
                 </div>
 
                 <p className="ai-section-caption">
-                  标为「已生效」或「显存驻留」的模型会在修图、抠图、景深、去噪和导出时按需自动调用；未下载的能力会自动使用内置算法兜底。
+                  已安装的模型按需加载，缺少模型时使用内置算法。
                 </p>
 
                 <div className="ai-capability-list">
@@ -1532,6 +1538,9 @@ export function AIModelCenterDialog({
                         ? targetSpec
                         : downloadableSlotModels.find((m) => m.recommended_for_current_tier && !m.installed) ??
                           downloadableSlotModels.find((m) => !m.installed)) ?? null;
+                    const provider = apple
+                      ? pool?.loaded_models.find((item) => item.model_id === state.active_model_id)?.provider
+                      : undefined;
                     const activeModelSpec = state.active_model_id
                       ? modelsById.get(state.active_model_id)
                       : undefined;
@@ -1565,7 +1574,9 @@ export function AIModelCenterDialog({
                             <div className="ai-capability-title-row">
                               <strong>{meta.title}</strong>
                               {state.loaded_in_vram ? (
-                                <span className="ai-slot-dot ready">显存驻留 · 已生效</span>
+                                <span className="ai-slot-dot ready">
+                                  {apple ? (APPLE_SESSION_LABELS[provider ?? ""] ?? "已加载") : "显存驻留 · 已生效"}
+                                </span>
                               ) : state.installed ? (
                                 <span className="ai-slot-dot ready">已生效</span>
                               ) : activeDlModel ? (
@@ -2032,7 +2043,7 @@ export function AIModelCenterDialog({
                 </div>
               </div>
               <p className="ai-section-caption">
-                质量优先按当前显存档位推荐最高精度权重；效率优先会选择更轻快的标准档模型以缩短处理时间。
+                质量优先使用当前档位的高精度模型，效率优先使用轻量模型。
               </p>
             </section>
 
@@ -2068,7 +2079,7 @@ export function AIModelCenterDialog({
               <div className="ai-section-head">
                 <span className="ai-section-title">硬件档位</span>
                 <span className="ai-section-caption">
-                  建议保持「自动推荐」；权重未安装或显存不足时自动回退
+                  缺少权重或{apple ? "统一内存" : "显存"}不足时自动回退
                 </span>
               </div>
               <div className="ai-tier-pills ai-pills-4" role="group" aria-label="AI 引擎性能档位">
@@ -2094,14 +2105,14 @@ export function AIModelCenterDialog({
               </div>
             </section>
 
-            <section className="ai-tier-section ai-exec-section" aria-label="显存调度模式">
+            <section className="ai-tier-section ai-exec-section" aria-label={apple ? "内存调度模式" : "显存调度模式"}>
               <div className="ai-section-head">
-                <span className="ai-section-title">显存调度模式</span>
+                <span className="ai-section-title">{apple ? "内存调度模式" : "显存调度模式"}</span>
                 <span className="ai-section-caption">
                   {appleSerial ? "当前统一内存仅启用严格串行" : "严格串行按阶段逐个加载并卸载重模型"}
                 </span>
               </div>
-              <div className="ai-tier-pills ai-pills-3" role="group" aria-label="显存串行或常驻调度切换">
+              <div className="ai-tier-pills ai-pills-3" role="group" aria-label="串行或常驻调度切换">
                 {EXECUTION_MODE_OPTIONS.map((opt) => {
                   const selected = executionMode === opt.value;
                   return (

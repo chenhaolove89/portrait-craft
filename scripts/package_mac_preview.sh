@@ -20,6 +20,10 @@ mkdir -p "$out"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/pc-preview.XXXXXX")"
 ditto "$app" "$stage/Portrait Craft Preview.app"
 ln -s /Applications "$stage/Applications"
+install -m 755 "$root/scripts/check_mac_models.command" "$stage/Check AI Models.command"
+if [[ "${GITHUB_REF_NAME:-}" = "codex/mac-mlx-preview" ]]; then
+  version="$version-metal-$(git rev-parse --short=8 HEAD)"
+fi
 name="Portrait-Craft-Preview-${version}-arm64.dmg"
 hdiutil create -quiet -format UDZO -fs HFS+ -volname "Portrait Craft Preview" \
     -srcfolder "$stage" "$out/$name"

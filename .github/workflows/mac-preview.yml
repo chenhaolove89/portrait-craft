@@ -56,14 +56,14 @@ jobs:
       - name: Compile Metal and check Apple inference paths
         run: |
           bash native/apple-metal/build.sh
-          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_auto_updater.py -k 'not apple_metal_lut_crosses_tile_boundary'
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_apple_cli.py backend/tests/test_apple_check.py backend/tests/test_auto_updater.py
       - name: Freeze and test the offline engine and Go bridge
         run: bash scripts/build_offline_installer_macos.sh --sidecar-only
       - name: Package the ad hoc signed app and disk image
         run: bash scripts/package_mac_preview.sh
-      - name: Prepare verified SAM, scene segmentation and demographics models outside the app
+      - name: Prepare verified AI models outside the application
         run: |
-          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --slot interactive_seg --slot scene_parsing --slot demographics
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --slot interactive_seg --slot scene_parsing --slot demographics --slot depth --slot restore
       - name: Verify the mounted DMG and exercise MLX, preview, export and desktop startup
         env:
           PC_TEST_MODELS: ${{ github.workspace }}/backend/build/apple-lab/models

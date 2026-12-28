@@ -245,10 +245,15 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
       tier: "pro", tier_code: "T2", label: "T2 · 专业档", summary: "建议 16 GB 统一内存",
     });
     accel.runtime_config.execution_mode = "resident";
+    accel.pool.loaded_models[0]!.provider = "MLXExecutionProvider";
     const html = renderToStaticMarkup(
       <AIModelCenterDialog open onClose={() => undefined} acceleration={accel} />,
     );
     expect(html).toContain("统一内存 16.0 GB");
+    expect(html).toContain("释放内存");
+    expect(html).toContain("MLX · Metal");
+    expect(html).toContain("内存调度模式");
+    expect(html).not.toContain("显存驻留");
     expect(html).toContain("建议 16 GB 统一内存");
     expect(html).toMatch(/aria-pressed="false" disabled=""[^>]*><span[^>]*>RESIDENT/);
     expect(html).not.toContain("RTX 2080/4060");
