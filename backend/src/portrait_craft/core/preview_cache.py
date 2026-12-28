@@ -39,7 +39,11 @@ from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.freq_sep import estimate_freq_sep_roi_halo
 from portrait_craft.retouch.geometry import face_geometry_strength
 from portrait_craft.retouch.identity import cluster_session_identities, extract_photo_identities
-from portrait_craft.retouch.liquify import estimate_liquify_roi_halo
+from portrait_craft.retouch.liquify import (
+    DisplacementPatch,
+    apply_displacement_single_remap,
+    estimate_liquify_roi_halo,
+)
 from portrait_craft.retouch.local_masks import estimate_local_masks_roi_halo
 from portrait_craft.retouch.pose import BodyPose
 from portrait_craft.retouch.pro_color import defringe_is_active
@@ -105,6 +109,8 @@ class _PreviewCacheEntry:
     stage1_layers: list[LayerPlan] | None = None
     stage1_geom_outputs: dict[str, Any] | None = None
     stage1_pre_restored: bool = False
+    stage1_restored_u8: RGBImage | None = None
+    semantic_geometry: tuple[tuple[Any, ...], list[AnalyzedFace], DisplacementPatch | None] | None = None
     semantic_pack: tuple[tuple[Any, ...], Image.Image] | None = None
     analyzed_bodies: list[BodyPose] = field(default_factory=list)
     background_luma: float | None = None
@@ -505,6 +511,7 @@ def build_packed_semantic_mask_b64(
     try:
         with entry.lock:
             cached = entry.semantic_pack
+            geometry = entry.semantic_geometry
             cached_subj = (
                 entry.subject_matte
                 if entry.subject_matte is not None and entry.subject_geometry_key == geometry_key
@@ -518,12 +525,23 @@ def build_packed_semantic_mask_b64(
         if cached is not None and cached[0] == geometry_key:
             packed_image = cached[1]
         else:
+            if geometry is not None and geometry[0] != geometry_key:
+                # A delayed request for a superseded preview must not be
+                # satisfied with the newer preview's geometry.
+                return None
+            faces = geometry[1] if geometry is not None else entry.analyzed_faces
+            patch = geometry[2] if geometry is not None else None
             vw, vh = entry.view.size
             scale = min(1.0, float(max_edge) / float(max(1, vw, vh)))
             sw = max(8, int(round(vw * scale)))
             sh = max(8, int(round(vh * scale)))
+            source = np.asarray(entry.view, dtype=np.uint8)
+            if patch is not None and (cached_subj is None or cached_cloth is None):
+                source = apply_displacement_single_remap(
+                    source, patch.dx, patch.dy, patch.affected, bounds=patch.bounds,
+                )
             small_u8 = cv2.resize(
-                np.asarray(entry.view, dtype=np.uint8),
+                source,
                 (sw, sh),
                 interpolation=cv2.INTER_AREA,
             )
@@ -551,8 +569,8 @@ def build_packed_semantic_mask_b64(
                 cloth = np.zeros((sh, sw), dtype=np.float32)
 
             # B channel: Merged face skin mask
-            if entry.analyzed_faces:
-                merged_skin = np.maximum.reduce([face.skin_mask for face in entry.analyzed_faces])
+            if faces:
+                merged_skin = np.maximum.reduce([face.skin_mask for face in faces])
                 skin = (
                     cv2.resize(merged_skin, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
                     / 255.0

@@ -250,6 +250,19 @@ def build_manual_liquify_displacement(
     return DisplacementPatch(bounds=work_box, dx=dx, dy=dy, affected=affected)
 
 
+def _sample_coordinates(grid: FloatField, delta: FloatField) -> FloatField:
+    """Quantize to OpenCV's interpolation table *before* adding the crop origin.
+
+    Otherwise adding the same float32 offset to e.g. row 255 and row 282 can
+    round it to different interpolation phases in a crop and the full frame.
+    """
+    phases = delta * cv2.INTER_TAB_SIZE
+    np.rint(phases, out=phases)
+    phases /= cv2.INTER_TAB_SIZE
+    phases += grid
+    return phases
+
+
 def apply_displacement_single_remap(
     image: NDArray[np.uint8] | NDArray[np.float32],
     dx: FloatField,
@@ -274,8 +287,8 @@ def apply_displacement_single_remap(
         )
         warped = cv2.remap(
             image,
-            grid_x + dx,
-            grid_y + dy,
+            _sample_coordinates(grid_x, dx),
+            _sample_coordinates(grid_y, dy),
             interpolation=cv2.INTER_CUBIC,
             borderMode=cv2.BORDER_REFLECT_101,
         )
@@ -296,8 +309,8 @@ def apply_displacement_single_remap(
     )
     warped = cv2.remap(
         image[ry0:ry1, rx0:rx1],
-        grid_x + dx,
-        grid_y + dy,
+        _sample_coordinates(grid_x, dx),
+        _sample_coordinates(grid_y, dy),
         interpolation=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_REFLECT_101,
     )
@@ -340,8 +353,8 @@ def warp_mask_by_displacement(
     )
     warped = cv2.remap(
         mask[ry0:ry1, rx0:rx1],
-        grid_x + dx,
-        grid_y + dy,
+        _sample_coordinates(grid_x, dx),
+        _sample_coordinates(grid_y, dy),
         interpolation=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_REPLICATE,
     )

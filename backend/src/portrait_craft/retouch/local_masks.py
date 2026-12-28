@@ -13,6 +13,7 @@ Supports:
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -40,6 +41,15 @@ from portrait_craft.retouch.tonal_math import (
 )
 
 _NEUTRAL_LOCAL = LocalToneAdjustments()
+
+
+@dataclass(slots=True)
+class LocalMaskPreview:
+    """One requested overlay, captured before its own adjustment and all later layers."""
+
+    layer_id: str
+    mask: NDArray[np.float32] | None = None
+
 
 # Shared 9-tap Gaussian weights (k = -4..+4, sigma_tap = 2.0) — bit-matched with WebGL2 darkroom shader.
 GAUSS9_OFFSETS: tuple[int, ...] = (-4, -3, -2, -1, 0, 1, 2, 3, 4)
@@ -641,6 +651,7 @@ def apply_local_adjustments(
     origin: tuple[int, int] = (0, 0),
     subject_matte: NDArray[np.float32] | None = None,
     semantic_ctx: SemanticMaskContext | None = None,
+    preview: LocalMaskPreview | None = None,
     atmospheric_light: tuple[float, float, float] | None = None,
 ) -> RGBImage:
     """Composite local tonal and scale-normalized texture effects in layer order without touching unmasked pixels."""
@@ -648,7 +659,9 @@ def apply_local_adjustments(
     canvas_size = (rgb.shape[1], rgb.shape[0])
     source_size = full_size or canvas_size
     for layer in layers:
-        if not layer_has_active_mask(layer):
+        active = layer_has_active_mask(layer)
+        requested = preview is not None and layer.id == preview.layer_id
+        if not active and not requested:
             continue
         mask = rasterize_local_mask(
             layer,
@@ -659,7 +672,9 @@ def apply_local_adjustments(
             source_rgb=result,
             semantic_ctx=semantic_ctx,
         )
-        if not np.any(mask > 1e-5):
+        if requested and preview is not None:
+            preview.mask = mask
+        if not active or not np.any(mask > 1e-5):
             continue
         adjusted = _apply_local_tone_and_texture(
             result,

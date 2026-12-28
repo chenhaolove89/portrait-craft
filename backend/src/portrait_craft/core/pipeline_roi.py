@@ -676,7 +676,10 @@ async def render_fullres_roi_preview(
                         ),
                         vision_suite=pipeline.local_compute.vision_suite,
                         faces=roi_faces,
-                        full_source_u8=_segmentation_source_full(),
+                        # Original-space face parsing and restoration use the same
+                        # pre-geometry source as full export, even for a cropped ROI.
+                        full_source_u8=entry.source_u8,
+                        source_faces=entry.analyzed_faces,
                         displacement=geom_meta.get("displacement_patch"),
                         source_sha256=entry.source_sha256 if not geometry_active else None,
                         lut=lut,

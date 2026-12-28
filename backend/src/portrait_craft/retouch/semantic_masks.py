@@ -27,6 +27,7 @@ from numpy.typing import NDArray
 
 from portrait_craft.retouch.clothing import SemanticMatte
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.liquify import DisplacementPatch, warp_mask_by_displacement
 from portrait_craft.retouch.tonal_math import rgb_to_lab, smoothstep
 
 if TYPE_CHECKING:
@@ -357,6 +358,7 @@ class SemanticMaskContext:
     depth_map_full: FloatMask | None = None
     depth_map_fn: Callable[[RGBImage], FloatMask | None] | None = None
     faces: Sequence[AnalyzedFace] | None = None
+    face_displacement: DisplacementPatch | None = None
     vision_suite: HeavyAIVisionSuite | None = None
     parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] | None = None
     source_sha256: str | None = None
@@ -540,7 +542,7 @@ class SemanticMaskContext:
             out = np.maximum(out, np.clip(hair_cm, 0.0, 1.0))
         parsed_hair = self._paste_face_parsing_channel(lambda p: p.hair)
         if parsed_hair is not None:
-            out = np.maximum(out, parsed_hair)
+            out = np.maximum(out, self._warp_face_channel(parsed_hair))
         if float(out.max()) <= 0.02 and self.faces and self.subject_matte_full is not None:
             # Graceful anatomical fallback: dark upper-crown band inside subject matte above eyebrows
             subj = self.subject_matte_full
@@ -568,7 +570,7 @@ class SemanticMaskContext:
             out = np.maximum(out, np.clip(bs, 0.0, 1.0))
         parsed_neck = self._paste_face_parsing_channel(lambda p: p.neck)
         if parsed_neck is not None:
-            out = np.maximum(out, parsed_neck)
+            out = np.maximum(out, self._warp_face_channel(parsed_neck))
         face_skin = self.get_full("face_skin")
         if float(out.max()) <= 0.02 and self.full_source_u8 is not None and self.subject_matte_full is not None:
             # Skin-color similarity fallback inside subject matte outside face skin
@@ -598,7 +600,7 @@ class SemanticMaskContext:
             out = np.maximum(out, np.clip(cl, 0.0, 1.0))
         parsed_cloth = self._paste_face_parsing_channel(lambda p: p.clothing)
         if parsed_cloth is not None:
-            out = np.maximum(out, parsed_cloth)
+            out = np.maximum(out, self._warp_face_channel(parsed_cloth))
         if float(out.max()) <= 0.02 and self.subject_matte_full is not None and self.faces:
             # Lower-torso fallback below lowest chin inside subject matte
             subj = self.subject_matte_full
@@ -632,6 +634,11 @@ class SemanticMaskContext:
             self._ensure_depth_full(),
         )
 
+    def _warp_face_channel(self, mask: FloatMask) -> FloatMask:
+        if self.face_displacement is None:
+            return mask
+        return warp_mask_by_displacement(mask, self.face_displacement)
+
     def get_full(self, kind: str) -> FloatMask:
         cached = self._full_cache.get(kind)
         if cached is not None:
@@ -664,6 +671,11 @@ class SemanticMaskContext:
                 mask = np.ones((self.full_size[1], self.full_size[0]), dtype=np.float32)
         else:
             mask = np.zeros((self.full_size[1], self.full_size[0]), dtype=np.float32)
+        # Parsing and landmark fallbacks are in source coordinates. Transform
+        # once, before slicing any ROI. Segmentation callbacks already use the
+        # post-geometry canvas, including the no-face clothing fallback.
+        if kind in {"face_skin", "eyes", "lips", "eyebrows"} and (self.faces or self.parsed_by_face):
+            mask = self._warp_face_channel(mask)
         self._full_cache[kind] = mask
         return mask
 

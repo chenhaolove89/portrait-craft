@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from numpy.typing import NDArray
 from PIL import Image
 
 from portrait_craft.core.edit_settings import FreqSepSoloView
@@ -19,18 +18,11 @@ from portrait_craft.core.preview_cache import (
     build_session_identities_response,
 )
 from portrait_craft.core.proofs import _local_layers, _local_preview_mask, _semantic_layers
-from portrait_craft.retouch.clothing import SemanticMatte
-from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.freq_sep import (
     FrequencySeparationResult,
     apply_frequency_separation,
     freq_sep_has_strokes,
     resolve_split_radius_px,
-)
-from portrait_craft.retouch.local_masks import (
-    local_layers_need_semantic_context,
-    local_layers_need_subject_matte,
-    rasterize_local_mask,
 )
 from portrait_craft.retouch.manual_repair import apply_repairs
 from portrait_craft.retouch.semantic_masks import SemanticMaskContext
@@ -165,66 +157,6 @@ def apply_post_grade_manual_edits(
                 )
             )
     return edited, freq_sep_result, extra_layers
-
-
-def render_local_mask_preview_overlay(
-    preset: PresetConfig,
-    local_mask_layer_id: str | None,
-    *,
-    canvas_size: tuple[int, int],
-    frame: Frame,
-    edited_rgb: NDArray[np.float32],
-    view_arr: RGBImage,
-    subject_matte_fn: Callable[[RGBImage], NDArray[np.float32]],
-    semantic_matte_fn: Callable[[RGBImage], SemanticMatte | None] | None = None,
-    depth_map_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
-    faces: Sequence[AnalyzedFace] | None = None,
-    vision_suite: Any = None,
-    source_sha256: str | None = None,
-    subject_matte_override: NDArray[np.float32] | None = None,
-) -> Image.Image | None:
-    """Rasterize and frame a single local-adjustment mask overlay for canvas inspection."""
-    if not local_mask_layer_id:
-        return None
-    target_layer = next(
-        (item for item in preset.adjustments.local_adjustments if item.id == local_mask_layer_id),
-        None,
-    )
-    if target_layer is None:
-        return None
-    needs_subj = local_layers_need_subject_matte([target_layer], preview_layer_id=target_layer.id)
-    if needs_subj:
-        if (
-            subject_matte_override is not None
-            and subject_matte_override.shape == (canvas_size[1], canvas_size[0])
-        ):
-            layer_subj: NDArray[np.float32] | None = subject_matte_override
-        else:
-            layer_subj = subject_matte_fn(view_arr)
-    else:
-        layer_subj = None
-    semantic_ctx: SemanticMaskContext | None = None
-    if local_layers_need_semantic_context([target_layer], preview_layer_id=target_layer.id):
-        semantic_ctx = SemanticMaskContext(
-            full_size=canvas_size,
-            origin=(0, 0),
-            full_source_u8=view_arr,
-            subject_matte_full=layer_subj,
-            subject_matte_crop=layer_subj,
-            clothing_matte_fn=semantic_matte_fn,
-            depth_map_fn=depth_map_fn,
-            faces=faces,
-            vision_suite=vision_suite,
-            source_sha256=source_sha256,
-        )
-    raw_local_mask = rasterize_local_mask(
-        target_layer,
-        canvas_size,
-        subject_matte=layer_subj,
-        source_rgb=edited_rgb,
-        semantic_ctx=semantic_ctx,
-    )
-    return _local_preview_mask(raw_local_mask, frame)
 
 
 async def predict_interactive_mask_overlay(

@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
     from portrait_craft.retouch.clothing import SemanticMatte
     from portrait_craft.retouch.liquify import DisplacementPatch
+    from portrait_craft.retouch.local_masks import LocalMaskPreview
 
 _NEUTRAL_COLOR = ColorAdjustments()
 _NEUTRAL_DETAIL = DetailAdjustments()
@@ -791,6 +792,8 @@ def _apply_adjustment_array(
     faces: Sequence[AnalyzedFace] | None = None,
     full_source_u8: RGBImage | None = None,
     displacement: DisplacementPatch | None = None,
+    source_faces: Sequence[AnalyzedFace] | None = None,
+    local_preview: LocalMaskPreview | None = None,
     source_sha256: str | None = None,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
@@ -1010,13 +1013,14 @@ def _apply_adjustment_array(
         origin=origin,
         skin_protect_mask=skin_protect_mask,
     )
-    if local_layers_need_subject_matte(settings.local_adjustments) and matte is None:
+    preview_id = local_preview.layer_id if local_preview else None
+    if local_layers_need_subject_matte(settings.local_adjustments, preview_layer_id=preview_id) and matte is None:
         if analysis_view is None:
             analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
         matte = subject_matte(analysis_view)
 
     semantic_ctx: SemanticMaskContext | None = None
-    if local_layers_need_semantic_context(settings.local_adjustments):
+    if local_layers_need_semantic_context(settings.local_adjustments, preview_layer_id=preview_id):
         if analysis_view is None:
             analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
         canvas_wh = (detailed.shape[1], detailed.shape[0])
@@ -1042,7 +1046,8 @@ def _apply_adjustment_array(
             clothing_matte_fn=semantic_matte_fn,
             depth_map_full=depth_full,
             depth_map_fn=depth_map_full_fn or depth_map,
-            faces=faces,
+            faces=source_faces if source_faces is not None else faces,
+            face_displacement=displacement,
             vision_suite=vision_suite,
             parsed_by_face=parsed_by_face,
             source_sha256=source_sha256,
@@ -1055,6 +1060,7 @@ def _apply_adjustment_array(
         origin=origin,
         subject_matte=matte,
         semantic_ctx=semantic_ctx,
+        preview=local_preview,
         atmospheric_light=atmospheric_light,
     )
     if apply_post_crop_vignette and abs(settings.vignette_amount) > 1e-4:
@@ -1144,6 +1150,8 @@ def apply_adjustments_float(
     faces: Sequence[AnalyzedFace] | None = None,
     full_source_u8: RGBImage | None = None,
     displacement: DisplacementPatch | None = None,
+    source_faces: Sequence[AnalyzedFace] | None = None,
+    local_preview: LocalMaskPreview | None = None,
     source_sha256: str | None = None,
     lut: CubeLUT | None = None,
     reference_size: tuple[int, int] | None = None,
@@ -1171,6 +1179,8 @@ def apply_adjustments_float(
         faces=faces,
         full_source_u8=full_source_u8,
         displacement=displacement,
+        source_faces=source_faces,
+        local_preview=local_preview,
         source_sha256=source_sha256,
         reference_size=reference_size,
         origin=origin,

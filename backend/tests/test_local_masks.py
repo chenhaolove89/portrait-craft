@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -13,10 +15,19 @@ from portrait_craft.core.edit_settings import (
     Framing,
     LocalAdjustment,
     LocalToneAdjustments,
+    RangeMaskSettings,
 )
 from portrait_craft.core.framing import Frame
 from portrait_craft.retouch.adjustments import apply_adjustments, apply_adjustments_float
-from portrait_craft.retouch.local_masks import rasterize_local_mask
+from portrait_craft.retouch.engine import warp_analyzed_faces
+from portrait_craft.retouch.face import AnalyzedFace
+from portrait_craft.retouch.liquify import (
+    DisplacementPatch,
+    apply_displacement_single_remap,
+    warp_mask_by_displacement,
+)
+from portrait_craft.retouch.local_masks import LocalMaskPreview, rasterize_local_mask
+from portrait_craft.retouch.semantic_masks import SemanticMaskContext
 
 
 def _layer(strokes: list[BrushStroke], exposure: float = 1) -> LocalAdjustment:
@@ -29,6 +40,67 @@ def _layer(strokes: list[BrushStroke], exposure: float = 1) -> LocalAdjustment:
 
 def _never_segment(_: np.ndarray) -> np.ndarray:
     raise AssertionError("Local brush edits must not trigger subject segmentation")
+
+
+def test_inverse_remapping_uses_the_same_sampling_phase_at_any_roi_origin() -> None:
+    # An offset on the boundary between two OpenCV interpolation bins.
+    pixels = np.random.default_rng(9182).random((400, 48, 3), dtype=np.float32)
+    dx = np.zeros((340, 48), dtype=np.float32)
+    dy = np.full_like(dx, -3.6093597)
+    affected = np.ones_like(dx)
+    full = apply_displacement_single_remap(pixels, dx, dy, affected, bounds=(0, 27, 48, 367))
+    window = apply_displacement_single_remap(pixels[27:367], dx, dy, affected)
+    np.testing.assert_array_equal(full[37:357], window[10:-10])
+
+
+def test_face_semantics_warp_once_before_roi_slicing_and_preserve_metadata() -> None:
+    shape = (48, 64)
+    channel = np.zeros(shape, np.float32)
+    channel[14:19, 19:27] = 1
+    patch = DisplacementPatch(
+        bounds=(8, 6, 48, 36), dx=np.full((30, 40), -5, np.float32),
+        dy=np.full((30, 40), 3, np.float32), affected=np.ones((30, 40), np.float32),
+    )
+    source = AnalyzedFace(
+        landmarks=np.array([[20, 15], [60, 40]], np.float32),
+        skin_mask=(channel * 255).astype(np.uint8), bounds=(19, 14, 27, 19), blendshapes={"smile": 0.5},
+    )
+    face = warp_analyzed_faces([source], patch)[0]
+    assert face.bounds == (24, 11, 32, 16)
+    assert face.blendshapes == source.blendshapes
+    np.testing.assert_array_equal(face.landmarks, [[25, 12], [60, 40]])
+    np.testing.assert_array_equal(source.landmarks, [[20, 15], [60, 40]])
+    parsing = SimpleNamespace(skin=channel, lips=channel, eyes=channel, eyebrows=channel)
+    ctx = SemanticMaskContext(
+        full_size=(64, 48), origin=(15, 8), crop_size=(27, 16), faces=[source],
+        face_displacement=patch, parsed_by_face={0: ((0, 0, 64, 48), parsing)},
+    )
+    expected = warp_mask_by_displacement(channel, patch)
+    for kind in ("face_skin", "lips", "eyes", "eyebrows"):
+        np.testing.assert_array_equal(ctx.get_full(kind), expected)
+        np.testing.assert_array_equal(ctx.get_crop(kind), expected[8:24, 15:42])
+    fallback = SemanticMaskContext(full_size=(64, 48), faces=[source], face_displacement=patch)
+    np.testing.assert_array_equal(fallback.get_full("face_skin"), expected)
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_preview_uses_layer_input_for_luminance_even_when_hidden(visible: bool) -> None:
+    pixels = np.broadcast_to(np.linspace(0, 1, 128, dtype=np.float32)[None, :, None], (40, 128, 3)).copy()
+    subject = np.ones(pixels.shape[:2], np.float32)
+    first = LocalAdjustment(id="first", mask_type="subject", adjustments=LocalToneAdjustments(exposure=0.5))
+    target = LocalAdjustment(
+        id="target", visible=visible, mask_type="subject", adjustments=LocalToneAdjustments(exposure=1),
+        range_mask=RangeMaskSettings(mode="luminance", min_luma=20, max_luma=60, smoothness=5),
+    )
+    last = first.model_copy(update={"id": "last"})
+    before = apply_adjustments_float(pixels, EditSettings(local_adjustments=[first]), lambda _: subject)
+    expected = rasterize_local_mask(target, (128, 40), subject_matte=subject, source_rgb=before)
+    capture = LocalMaskPreview("target")
+    settings = EditSettings(local_adjustments=[first, target, last])
+    rendered = apply_adjustments_float(pixels, settings, lambda _: subject, local_preview=capture)
+    np.testing.assert_array_equal(capture.mask, expected)
+    np.testing.assert_array_equal(rendered, apply_adjustments_float(pixels, settings, lambda _: subject))
+    assert np.any(expected != rasterize_local_mask(target, (128, 40), subject_matte=subject, source_rgb=rendered))
 
 
 def test_local_brush_changes_only_painted_pixels() -> None:

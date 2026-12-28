@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -2142,19 +2142,43 @@ class LocalRetouchEngine:
         return Image.fromarray(warped, mode="RGB"), reshaped_bodies, body_op, face_op
 
 
+def _warp_landmarks(landmarks: NDArray[np.float32], patch: DisplacementPatch) -> NDArray[np.float32]:
+    """Solve destination + inverse_offset(destination) = source at each landmark."""
+    if not len(landmarks):
+        return landmarks.copy()
+    offset = np.asarray(patch.bounds[:2], dtype=np.float32)
+    source = landmarks[:, :2] - offset
+    target = source.copy()
+    for _ in range(8):
+        coords = np.ascontiguousarray(target[:, None, :], dtype=np.float32)
+        active = cv2.remap(patch.affected, coords, None, cv2.INTER_NEAREST)[:, 0] > 1e-4
+        next_target = source.copy()
+        for axis, field_map in enumerate((patch.dx, patch.dy)):
+            delta = cv2.remap(field_map, coords, None, cv2.INTER_LINEAR)[:, 0]
+            next_target[active, axis] -= delta[active]
+        if np.max(np.abs(next_target - target)) < 1 / 32:
+            target = next_target
+            break
+        target = next_target
+    result = landmarks.copy()
+    result[:, :2] += target - source
+    return result
+
+
 def warp_analyzed_faces(
     faces: list[AnalyzedFace],
     patch: DisplacementPatch,
 ) -> list[AnalyzedFace]:
-    """Warp each face's skin_mask and bounds with the exact inverse geometry displacement field."""
+    """Move all pixel-space face data while preserving measured pose and blendshapes."""
     warped_faces: list[AnalyzedFace] = []
     for face in faces:
         new_mask = warp_mask_by_displacement(face.skin_mask, patch)
         bx, by, bw, bh = cv2.boundingRect((new_mask > 24).astype(np.uint8))
         new_bounds = (bx, by, bx + bw, by + bh) if bw > 0 and bh > 0 else face.bounds
         warped_faces.append(
-            AnalyzedFace(
-                landmarks=face.landmarks.copy(),
+            replace(
+                face,
+                landmarks=_warp_landmarks(face.landmarks, patch),
                 skin_mask=new_mask,
                 bounds=new_bounds,
             )

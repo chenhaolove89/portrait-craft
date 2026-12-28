@@ -697,6 +697,7 @@ class LocalComputeProvider(ComputeProvider):
         layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
         if capture_geometry_outputs is not None:
             capture_geometry_outputs["parsed_by_face"] = result.parsed_by_face
+            capture_geometry_outputs["source_faces"] = resolved_faces
         if defer_geometry:
             displacement_capture: list[DisplacementPatch] = []
             if active_roi is not None:

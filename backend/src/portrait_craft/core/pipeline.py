@@ -79,7 +79,6 @@ from portrait_craft.core.pipeline_layers import (
     apply_post_grade_manual_edits,
     build_framed_face_regions,
     inspect_session_identities_for_paths,
-    render_local_mask_preview_overlay,
 )
 from portrait_craft.core.pipeline_roi import render_fullres_roi_preview
 from portrait_craft.core.precision import (
@@ -111,6 +110,7 @@ from portrait_craft.core.preview_cache import (
 from portrait_craft.core.proofs import (
     _clothing_coverage,
     _clothing_preview_mask,
+    _local_preview_mask,
     _portrait_preview_mask,
     build_before_after_proof,
     build_facial_detail_proof,
@@ -139,6 +139,7 @@ from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.identity import remap_session_tone_targets
 from portrait_craft.retouch.lighting import estimate_background_luma
 from portrait_craft.retouch.local_masks import (
+    LocalMaskPreview,
     local_layers_need_dehaze,
     local_layers_need_semantic_context,
 )
@@ -915,6 +916,7 @@ class RetouchPipeline:
             entry_airlight = entry.atmospheric_light
 
         preview_geom_outputs: dict[str, Any] = {}
+        local_preview = LocalMaskPreview(local_mask_layer_id) if local_mask_layer_id else None
         edited, _ = await self._render_precision(
             self.local_compute,
             before,
@@ -936,6 +938,7 @@ class RetouchPipeline:
             apply_post_crop_vignette=False,
             stage1_cache_entry=entry,
             capture_geom_outputs=preview_geom_outputs,
+            local_preview=local_preview,
         )
 
         if include_clothing_mask and not clothing_results:
@@ -1006,33 +1009,16 @@ class RetouchPipeline:
                     origin=(0, 0),
                 )
             )
-        if local_mask_layer_id and geometry_active:
-            warped_retouched = preview_geom_outputs.get("warped_retouched")
-            overlay_view_arr = (
-                np.asarray(warped_retouched.to_image(), dtype=np.uint8)
-                if warped_retouched is not None
-                else np.asarray(edited.to_image(), dtype=np.uint8)
-            )
-            overlay_faces = preview_geom_outputs.get("warped_faces") or entry.analyzed_faces
-        else:
-            overlay_view_arr = view_arr
-            overlay_faces = entry.analyzed_faces
-        local_mask_overlay = render_local_mask_preview_overlay(
-            preset,
-            local_mask_layer_id,
-            canvas_size=before.size,
-            frame=frame,
-            edited_rgb=edited.rgb,
-            view_arr=overlay_view_arr,
-            subject_matte_fn=cached_subject_matte,
-            semantic_matte_fn=cached_semantic_matte,
-            depth_map_fn=cached_depth_map,
-            faces=overlay_faces,
-            vision_suite=self.local_compute.vision_suite,
-            source_sha256=source_sha,
-            subject_matte_override=preview_geom_outputs.get("subject_matte"),
+        local_mask_overlay = (
+            _local_preview_mask(local_preview.mask, frame)
+            if local_preview is not None and local_preview.mask is not None else None
         )
 
+        with entry.lock:
+            entry.semantic_geometry = (
+                geometry_key, preview_geom_outputs.get("warped_faces", entry.analyzed_faces),
+                preview_geom_outputs.get("displacement_patch"),
+            )
         include_semantic_mask = include_semantic_mask or self._preview_cache_size == 0
         semantic_mask_key = (
             preview_semantic_mask_key(entry, preset, epoch)
@@ -1154,6 +1140,7 @@ class RetouchPipeline:
         apply_post_crop_vignette: bool = True,
         stage1_cache_entry: _PreviewCacheEntry | None = None,
         capture_geom_outputs: dict[str, Any] | None = None,
+        local_preview: LocalMaskPreview | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         clothing_matte = clothing_matte_fn or self._clothing_matte(preset, clothing_results)
         raw_subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
@@ -1205,6 +1192,7 @@ class RetouchPipeline:
                 s1_sig = build_stage1_retouch_signature(preset) if can_cache_stage1 else None
                 entry_guard = stage1_cache_entry.lock if stage1_cache_entry is not None else contextlib.nullcontext()
                 working_base = base
+                restored_u8 = None
                 with entry_guard:
                     cached_retouched = (
                         stage1_cache_entry.stage1_retouched
@@ -1218,6 +1206,7 @@ class RetouchPipeline:
                         layers_local = list(stage1_cache_entry.stage1_layers or ())
                         geom_outputs: dict[str, Any] = dict(stage1_cache_entry.stage1_geom_outputs or {})
                         pre_restored = stage1_cache_entry.stage1_pre_restored
+                        restored_u8 = stage1_cache_entry.stage1_restored_u8
                     else:
                         pre_restored = False
                         if restore_is_active(preset.adjustments.restore):
@@ -1271,6 +1260,9 @@ class RetouchPipeline:
                             stage1_cache_entry.stage1_layers = list(layers_local)
                             stage1_cache_entry.stage1_geom_outputs = dict(geom_outputs)
                             stage1_cache_entry.stage1_pre_restored = pre_restored
+                            if pre_restored:
+                                restored_u8 = np.asarray(working_base.to_image(), dtype=np.uint8)
+                            stage1_cache_entry.stage1_restored_u8 = restored_u8
                             stage1_cache_entry.stage1_sig = s1_sig
                 if "warped_subject_matte" in geom_outputs:
                     cached_matte_holder[:] = [geom_outputs["warped_subject_matte"]]
@@ -1341,7 +1333,9 @@ class RetouchPipeline:
                         surface_normals=surface_normals,
                         vision_suite=effective_provider.vision_suite,
                         faces=resolved_faces,
-                        full_source_u8=np.asarray(working_base.to_image(), dtype=np.uint8),
+                        source_faces=geom_outputs.get("source_faces", analyzed_faces),
+                        local_preview=local_preview,
+                        full_source_u8=restored_u8 if restored_u8 is not None else np.asarray(working_base.to_image(), dtype=np.uint8),
                         displacement=geom_outputs.get("displacement_patch"),
                         source_sha256=None if pre_restored else source_sha256,
                         lut=lut,
@@ -1353,6 +1347,7 @@ class RetouchPipeline:
                     )
                 )
                 if capture_geom_outputs is not None:
+                    capture_geom_outputs["displacement_patch"] = geom_outputs.get("displacement_patch")
                     if resolved_faces is not None:
                         capture_geom_outputs["warped_faces"] = resolved_faces
                     if cached_matte_holder:
