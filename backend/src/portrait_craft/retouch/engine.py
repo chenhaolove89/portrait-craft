@@ -453,7 +453,7 @@ class LocalRetouchEngine:
 
     def retouch(
         self,
-        image: Image.Image,
+        image: Image.Image | RGBImage,
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
         *,
@@ -471,8 +471,11 @@ class LocalRetouchEngine:
         research_adult_faces: frozenset[int] = frozenset(),
         perception_cache: dict[tuple[object, ...], Any] | None = None,
     ) -> EngineResult:
-        rgb_image = image.convert("RGB")
-        source = np.asarray(rgb_image, dtype=np.uint8)
+        # Precision rendering already has a read-only RGB view. Avoid another
+        # full image conversion when only a native-resolution crop is wanted.
+        source = np.asarray(image.convert("RGB"), dtype=np.uint8) if isinstance(image, Image.Image) else image
+        if source.ndim != 3 or source.shape[2] != 3 or source.dtype != np.uint8:
+            raise ValueError("Retouching requires an H x W x 3 uint8 RGB image.")
         if faces is None:
             faces = self.restore_faces(source, face_summary)
 

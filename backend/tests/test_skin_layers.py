@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+import pytest
 from PIL import Image
 
 from portrait_craft.compute.local_provider import LocalComputeProvider
@@ -256,6 +257,35 @@ def test_match_body_skin_tones_scales_native_poses_override_above_1024px() -> No
     assert float(native_pose.landmarks[0, 0]) == 700.0
 
 
+def test_native_gray_roi_reuses_read_only_rgb_without_full_frame_conversions() -> None:
+    provider = LocalComputeProvider(face_analyzer=_Faces([]), body_analyzer=StaticBodyAnalyzer())
+    working = WorkingImage(np.random.default_rng(23).random((92, 195, 3), dtype=np.float32))
+    view = working.to_image()
+    rgb = np.asarray(view)
+    assert not rgb.flags.writeable
+    preset = PresetConfig(
+        name="roi_gray", display_name="ROI", description="",
+        strengths=RetouchStrengths(neutral_gray=0.5, body_skin_tone=0),
+    )
+    summary = provider.inspect_image(view)
+    box = (40, 10, 95, 78)
+    original_bytes = Image.Image.tobytes
+
+    def crop_bytes(image: Image.Image, *args, **kwargs) -> bytes:
+        assert image.size != view.size
+        return original_bytes(image, *args, **kwargs)
+
+    with patch.object(Image.Image, "tobytes", crop_bytes):
+        roi, _ = provider.retouch_precision(
+            working, preset, summary, faces=[], bodies=[], source_view=view,
+            source_u8=rgb, roi_bounds=box,
+        )
+    np.testing.assert_array_equal(roi.rgb, working.rgb[10:78, 40:95])
+    np.testing.assert_array_equal(rgb, np.asarray(view))
+    with pytest.raises(ValueError, match="Cached RGB view"):
+        provider.retouch_precision(working, preset, summary, source_view=view, source_u8=rgb[:-1])
+
+
 def test_body_skin_tone_roi_offscreen_face_matches_full_retouch() -> None:
     full_h, full_w = 512, 320
     channels = np.broadcast_to(np.array([0.42, 0.50, 0.50], dtype=np.float32), (full_h, full_w, 3)).copy()
@@ -371,6 +401,7 @@ def test_body_skin_tone_roi_offscreen_face_matches_full_retouch() -> None:
         faces=[face],
         roi_bounds=body_only_roi,
         source_view=source_img,
+        source_u8=source_u8,
         face_crop_cache=face_crop_cache,
         bodies=[pose],
         body_skin_override=skin,

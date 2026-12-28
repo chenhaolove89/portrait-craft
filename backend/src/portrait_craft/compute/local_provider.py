@@ -636,6 +636,7 @@ class LocalComputeProvider(ComputeProvider):
         capture_gray_canvas: list[RGBImage] | None = None,
         roi_bounds: tuple[int, int, int, int] | None = None,
         source_view: Image.Image | None = None,
+        source_u8: RGBImage | None = None,
         gray_layer_cache: NeutralGrayCache | None = None,
         background_luma_override: float | None = None,
         face_crop_cache: dict[tuple[object, ...], CachedFaceCrop] | None = None,
@@ -650,7 +651,12 @@ class LocalComputeProvider(ComputeProvider):
         perception_cache: dict[tuple[object, ...], Any] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         view = source_view or image.to_image()
-        source = np.asarray(view, dtype=np.uint8)
+        if source_u8 is None:
+            source = np.asarray(view if view.mode == "RGB" else view.convert("RGB"), dtype=np.uint8)
+        else:
+            if source_u8.shape != image.rgb.shape or source_u8.dtype != np.uint8 or view.size != image.size:
+                raise ValueError("Cached RGB view must match the working image.")
+            source = source_u8
         resolved_faces = faces if faces is not None else self.engine.restore_faces(source, face_summary)
         resolved_subject_matte = (
             subject_matte
@@ -678,7 +684,7 @@ class LocalComputeProvider(ComputeProvider):
         # temporary blemishes never bleed into the low-frequency soft-light field, and
         # defer face/body geometry warps until after skin layers so masks stay aligned.
         result = self.engine.retouch(
-            view,
+            source,
             preset,
             face_summary,
             faces=resolved_faces,
@@ -705,7 +711,12 @@ class LocalComputeProvider(ComputeProvider):
             composited = image.apply_8bit_edit(view, result.image)
         skin_layers: list[LayerPlan] = []
         if use_skin_layers:
-            cleaned_source = np.asarray(result.image, dtype=np.uint8)
+            # A gray-only ROI reads cleaned pixels from the face crops below.
+            # Body tone requires the entire cleaned view, including offscreen faces.
+            need_cleaned_source = active_roi is None or preset.strengths.body_skin_tone or any(
+                edit.overrides.body_skin_tone for edit in preset.face_edits
+            )
+            cleaned_source = np.asarray(result.image, dtype=np.uint8) if need_cleaned_source else source
             composited, skin_layers = self._skin_layers(
                 composited,
                 cleaned_source,
