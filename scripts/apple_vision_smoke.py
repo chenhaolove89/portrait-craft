@@ -48,6 +48,7 @@ def main() -> int:
     parser.add_argument("--portrait", action="store_true")
     parser.add_argument("--compare-cpu", action="store_true")
     parser.add_argument("--edge", type=int, default=768)
+    parser.add_argument("--noise-sigma", type=int, default=0)
     parser.add_argument("--cycles", type=int, default=2)
     parser.add_argument("--report-name", help="Unique basename for each measurement in a shared lab")
     args = parser.parse_args()
@@ -70,6 +71,8 @@ def main() -> int:
         str(LAB / "reports" / f"{basename}.json"),
         "--cycles",
         str(args.cycles),
+        "--noise-sigma",
+        str(args.noise_sigma),
     ]
     if args.cpu_only:
         params.append("--cpu-only")

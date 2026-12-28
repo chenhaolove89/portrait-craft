@@ -36,9 +36,16 @@ _METAL_MODELS = frozenset({
     "fairface-age-vit-fp16",
     "vitpose-base-fp16",
     "segformer-b5-face-parsing-fp16",
+    "codeformer-fp16",
     "codeformer-fp32",
     "scunet-psnr-denoise",
     "depth-anything-v3-mono-large-q4f16",
+    "depth-anything-v3-mono-large-fp16",
+    "metric3d-v2-vits-normal-fp16",
+    "metric3d-v2-vitl-normal-fp16",
+    "siglip2-so400m-vision-fp16",
+    "nafnet-sidd-width64",
+    "birefnet-portrait-fp16",
 })
 _PROMOTE = frozenset({
     "segformer_b5_face_parsing_fp16.onnx", "metric3d_v2_vits_fp16.onnx",
@@ -54,12 +61,7 @@ _DENOISE_DIMS = {
     "nafnet_sidd_width64.onnx": ("batch", 3, "width", "height"),
 }
 _REWRITE = _PROMOTE | _PRESERVE_CASTS | _COMPACT_MATTE
-_TRIAL_MODELS = frozenset({
-    "codeformer-fp16", "metric3d-v2-vits-normal-fp16", "metric3d-v2-vitl-normal-fp16",
-    "siglip2-so400m-vision-fp16", "birefnet-portrait-fp16", "birefnet-hr-matting",
-    "depth-anything-v3-mono-large-fp16",
-    "nafnet-sidd-width64",
-})
+_TRIAL_MODELS = frozenset({"birefnet-hr-matting"})
 _CPU_MODELS = frozenset({
     "yunet-face-detector", "schp-atr-18-int8",
 })
@@ -197,6 +199,7 @@ class AppleSession:
         self._work: tempfile.TemporaryDirectory[str] | None = None
         self._path = path
         self._bound_shape: tuple[int, ...] = ()
+        self._specialize_crop = path.name in _METAL_MICRO_MODELS
         self._dynamic = path.name in _DENOISE_DIMS or path.name in _DEPTH
         if self._dynamic:
             # Keep the editor's original metadata across calls. The aligned last tile may
@@ -226,6 +229,9 @@ class AppleSession:
         configure_mlx(opts)
         for name, value in _FIXED_INPUTS.get(path.name, {}).items():
             opts.add_free_dimension_override_by_name(name, value)
+        if self._specialize_crop and shape:
+            for dim, value in (("batch", 1), ("height", shape[2]), ("width", shape[3])):
+                opts.add_free_dimension_override_by_name(dim, value)
         if path.name in _DEPTH:
             # Resolving the original DA3 selector lets ORT eliminate inactive branches
             # and keeps Q4 weights packed.
@@ -265,7 +271,7 @@ class AppleSession:
         session.disable_fallback()
         if session.get_providers()[:1] != [MLX]:
             raise RuntimeError("MLX registration failed; retry with an explicit CPU session")
-        if not self._dynamic:
+        if not self._dynamic and not shape:
             self._inputs = session.get_inputs()
             self._outputs = session.get_outputs()
         elif tuple(session.get_inputs()[0].shape) != shape:
@@ -285,6 +291,16 @@ class AppleSession:
     def _run(self, outputs: list[str] | None, feeds: dict) -> list[Any]:
         from portrait_craft.ai_runtime.pool import NonFiniteOutputError
 
+        if self._specialize_crop:
+            # 512 px is a frequent face crop. Specialization was faster here, but not
+            # on smaller crops. Preserve the input as supplied, including non-square
+            # shapes, and keep only one session on the original inference thread.
+            requested = tuple(feeds["input"].shape)
+            crop = requested if requested == (1, 4, 512, 512) else ()
+            if self._session is None or self._bound_shape != crop:
+                self._release()
+                self.kernel_calls = {}
+                self._load(self._path, crop)
         if self._dynamic:
             shape = tuple(feeds["input"].shape)
             if len(shape) != 4 or shape[:2] != (1, 3) or min(shape[2:]) < 1:

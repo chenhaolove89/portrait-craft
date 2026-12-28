@@ -126,6 +126,9 @@ def test_check_rejects_an_output_next_to_weights_and_preserves_settings(tmp_path
 def test_samples_vary_without_user_images() -> None:
     a = apple_check.sample_image(0, 768)
     b = apple_check.sample_image(1, 768)
+    noisy = apple_check.sample_image(0, 768, noise_sigma=24)
+    assert np.array_equal(noisy, apple_check.sample_image(0, 768, noise_sigma=24))
+    assert 18 < (noisy.astype(np.float32) - a).std() < 25
     assert max(a.shape) == 768 and a.shape == b.shape and a.shape[2] == 3
     assert a.dtype == np.uint8 and a.flags.c_contiguous and not np.array_equal(a, b)
 
@@ -168,6 +171,68 @@ def test_diagnostic_rejects_mlx_registration_without_dispatch(
     finally:
         session.close()
     assert not path.exists()
+
+
+def test_exact_512_crop_does_not_resize_small_or_portrait_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    history = []
+
+    class Options:
+        def __init__(self):
+            self.sizes = {}
+
+        def add_free_dimension_override_by_name(self, name, value):
+            self.sizes[name] = value
+
+    class Session:
+        def __init__(self, path, sess_options, providers):
+            self.shape = [sess_options.sizes.get(n, n) for n in ("batch", 4, "height", "width")]
+            history.append(self.shape)
+
+        def disable_fallback(self):
+            pass
+
+        def get_providers(self):
+            return [MLX, CPU]
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input", shape=self.shape)]
+
+        def get_outputs(self):
+            return ["alpha", "residual"]
+
+        def run(self, outputs, feeds):
+            if isinstance(self.shape[-1], int):
+                assert list(feeds["input"].shape) == self.shape
+            return [feeds["input"][:, :1], feeds["input"][:, 1:]]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=Session, SessionOptions=Options))
+    monkeypatch.setattr(mlx_provider, "configure_mlx", lambda opts: None)
+    session = mlx_provider.AppleSession(tmp_path / "pc_skin_unet_v2.onnx")
+    dynamic = ["batch", 4, "height", "width"]
+    try:
+        for h, w in [(128, 256), (512, 512), (512, 512), (512, 384), (256, 256)]:
+            result = session.run(None, {"input": np.ones((1, 4, h, w), np.float32)})
+            assert result[0].shape == (1, 1, h, w) and result[1].shape == (1, 3, h, w)
+            assert session.get_inputs()[0].shape == dynamic
+        assert history == [dynamic, [1, 4, 512, 512], dynamic]
+    finally:
+        session.close()
+
+
+def test_apple_routes_match_the_validated_model_packs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from portrait_craft.ai_runtime.coreml import COREML
+    from portrait_craft.ai_runtime.manager import ModelManager
+
+    monkeypatch.delenv("PORTRAIT_CRAFT_APPLE_BACKEND", raising=False)
+    manager = ModelManager(models_dir=tmp_path / "models", strict_commercial_edition=False)
+    for tier in ("pro", "ultra"):
+        targets = manager.recommended_models_for_tier(tier)
+        for slot in apple_check.SLOTS:
+            pending_hr = tier == "ultra" and slot == "matte"
+            expected = CPU if slot in apple_check.CPU_ALLOWED or pending_hr else MLX
+            assert mlx_provider.apple_providers(targets[slot], (COREML, CPU))[0] == expected
 
 
 def test_replaced_weight_is_not_rewritten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

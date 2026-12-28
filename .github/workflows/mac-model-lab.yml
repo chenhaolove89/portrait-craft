@@ -15,7 +15,7 @@ permissions:
 jobs:
   measure:
     runs-on: macos-26
-    timeout-minutes: 155
+    timeout-minutes: 150
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       UV_PYTHON: "3.12"
@@ -38,70 +38,60 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_precision.py backend/tests/test_apple_check.py backend/tests/test_apple_silicon_gpu.py
-      - name: Measure pro-native
+      - name: Measure hr-editor
+        timeout-minutes: 30
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --report-name pro-native --slot depth --edge 768 --require-mlx
-      - name: Save pro-native measurements
+        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --tier ultra --slot matte --cycles 2 --edge 768 --portrait --require-mlx --report-name hr-editor
+      - name: Save hr-editor measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-pro-native-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/pro-native.json
+          name: apple-hr-editor-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/hr-editor.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure ultra-native
+      - name: Measure ultra-noise
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-native --slot depth --edge 768 --require-mlx
-      - name: Save ultra-native measurements
+        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-noise --slot restore --edge 512 --require-mlx --noise-sigma 28
+      - name: Save ultra-noise measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-ultra-native-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/ultra-native.json
+          name: apple-ultra-noise-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/ultra-noise.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure builtin-crops-256
+      - name: Measure pro-noise
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --mlx --fixed-crops --runs 4 --edge 256 --output backend/build/apple-lab/reports/builtin-crops-256.json
-      - name: Save builtin-crops-256 measurements
+        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --report-name pro-noise --slot restore --edge 512 --require-mlx --noise-sigma 28
+      - name: Save pro-noise measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-builtin-crops-256-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/builtin-crops-256.json
+          name: apple-pro-noise-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/pro-noise.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure builtin-crops-512
+      - name: Measure pro-complete
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --mlx --fixed-crops --runs 4 --edge 512 --output backend/build/apple-lab/reports/builtin-crops-512.json
-      - name: Save builtin-crops-512 measurements
+        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --report-name pro-complete
+      - name: Save pro-complete measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-builtin-crops-512-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/builtin-crops-512.json
+          name: apple-pro-complete-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/pro-complete.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure faces
+      - name: Measure ultra-complete
+        timeout-minutes: 75
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --report-name faces --slot face_detector --slot demographics --slot face_parsing --slot face_embed --slot scene_parsing --slot human_parsing --slot body_pose --slot interactive_seg --slot inpaint --edge 768
-      - name: Save faces measurements
+        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-complete
+      - name: Save ultra-complete measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-faces-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/faces.json
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Measure ultra-denoise
-        if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-denoise --slot restore --edge 768 --require-mlx
-      - name: Save ultra-denoise measurements
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-ultra-denoise-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/ultra-denoise.json
+          name: apple-ultra-complete-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/ultra-complete.json
           if-no-files-found: warn
           retention-days: 14

@@ -192,7 +192,7 @@ def synthetic(index: int) -> np.ndarray:
     return np.clip(rgb + rng.normal(0, 8, rgb.shape), 0, 255).astype(np.uint8)
 
 
-def sample_image(index: int, edge: int) -> np.ndarray:
+def sample_image(index: int, edge: int, *, noise_sigma: int = 0) -> np.ndarray:
     """Read only the repository's sample. Change the exposure slightly to avoid map cache hits."""
     if getattr(sys, "frozen", False):
         source = Path(__file__).with_name("sample-portrait.jpg")
@@ -207,6 +207,12 @@ def sample_image(index: int, edge: int) -> np.ndarray:
     image = cv2.resize(rgb, target, interpolation=cv2.INTER_CUBIC if scale >= 1 else cv2.INTER_AREA)
     if index:
         image = cv2.convertScaleAbs(image, alpha=1.0 - index * 0.005)
+    if noise_sigma:
+        # Use repeatable sensor-like noise to exercise restoration. The reference
+        # and accelerated runs receive the same decoded pixels.
+        rng = np.random.default_rng(875 + index)
+        noise = rng.standard_normal(image.shape, dtype=np.float32)
+        image = np.clip(np.rint(image + noise * noise_sigma), 0, 255).astype(np.uint8)
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
@@ -327,15 +333,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--portrait", action="store_true", help="Use the built-in portrait sample")
     parser.add_argument("--edge", type=int, default=768, help="Long edge of the sample, 512 to 6000 px")
     parser.add_argument("--compare-cpu", action="store_true", help="Compare each accelerated tool's first result to CPU")
+    parser.add_argument("--noise-sigma", type=int, default=0, help="Add reproducible noise to the built-in sample")
     parser.add_argument("--device-check", action="store_true", help="Require the complete on-device diagnostic")
     args = parser.parse_args(argv)
     if args.device_check:
-        if args.slot or args.cpu_only or args.cycles < 2 or args.require_mlx:
+        if args.slot or args.cpu_only or args.cycles < 2 or args.require_mlx or args.noise_sigma:
             parser.error("Device check uses all slots and the automatic providers for at least two cycles")
         if os.environ.get("PORTRAIT_CRAFT_APPLE_BACKEND", "auto").lower() != "auto":
             parser.error("Device check requires the default Apple backend")
         args.portrait = True
         args.compare_cpu = True
+    if not 0 <= args.noise_sigma <= 64 or (args.noise_sigma and not args.portrait):
+        parser.error("Use --portrait and --noise-sigma from 0 to 64")
     if args.compare_cpu and args.cpu_only:
         parser.error("Comparison needs an accelerated run")
     if not 512 <= args.edge <= 6000:
@@ -366,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         "tier": args.tier,
         "fixture": "portrait" if args.portrait else "synthetic",
         "sample_edge": args.edge if args.portrait else None,
+        "noise_sigma": args.noise_sigma,
         "complete": False,
         "compare_cpu": args.compare_cpu,
         "cpu_only": args.cpu_only,
@@ -422,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
             graphs = {f.filename for f in [spec, *spec.auxiliary_files]}
             route = CPU if args.cpu_only else apple_providers(spec.id, (COREML, CPU))[0]
             for i in range(args.cycles):
-                image = sample_image(i, args.edge) if args.portrait else synthetic(i)
+                image = sample_image(i, args.edge, noise_sigma=args.noise_sigma) if args.portrait else synthetic(i)
                 original = hashlib.sha256(image).digest()
                 events.clear()
                 record = {"slot": slot, "model": expected, "cycle": i + 1, "expected": route}
