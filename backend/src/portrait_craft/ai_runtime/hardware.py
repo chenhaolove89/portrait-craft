@@ -257,6 +257,8 @@ def _default_ram_probe() -> tuple[int, int]:
                 return total, min(total, memory[0]) if memory is not None else max(1024, int(total * 0.65))
         except Exception:
             pass
+        # Never report a verified 16 GiB device if macOS failed to provide the actual size.
+        return 0, 0
     return 16384, 8192
 
 

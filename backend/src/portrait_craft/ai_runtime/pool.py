@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from portrait_craft.ai_runtime.coreml import COREML, CPU, coreml_provider
+from portrait_craft.ai_runtime.coreml import COREML, CPU, coreml_provider, is_apple_silicon
 from portrait_craft.ai_runtime.hardware import TIER_ORDER, CapabilitySlot, HardwareTier
 from portrait_craft.ai_runtime.manifest import ModelSpec
 from portrait_craft.ai_runtime.mlx_provider import MLX, AppleSession, apple_providers
@@ -193,6 +193,8 @@ def _open_onnx_session(
             str(model_path), sess_options=opts, providers=configured_providers or None
         )
     except Exception as exc:
+        if is_apple_silicon() and is_oom_error(exc):
+            raise
         if COREML in selected:
             if is_oom_error(exc):
                 raise
@@ -204,7 +206,9 @@ def _open_onnx_session(
             return ort.InferenceSession(
                 str(model_path), sess_options=opts, providers=selected or None
             )
-        except Exception:
+        except Exception as retry_exc:
+            if is_apple_silicon() and is_oom_error(retry_exc):
+                raise
             # Fallback for ONNX Runtime FP16 SimplifiedLayerNormFusion optimizer bug & Windows Unicode paths
             basic_opts = ort.SessionOptions()
             basic_opts.log_severity_level = 3
@@ -645,13 +649,32 @@ class ModelPool:
             ):
                 provider_attempts.append(("CPUExecutionProvider",))
 
+            candidate_tiles = dedup_tiles
+            if self.unified_memory:
+                if spec.preprocess.get("pipeline_style") == "da3_mono_disparity":
+                    # DA3 only accepts its five discrete branches. A generic retry at
+                    # 768 after 1024 would build the 728 graph twice and skip 518.
+                    sizes = sorted(spec.preprocess.get("supported_sizes", (252, 364, 518, 728, 1036)), reverse=True)
+                    candidate_tiles = [s for s in sizes if s <= min(spec.input_size, initial_tile_size)]
+                    if not candidate_tiles:
+                        candidate_tiles = [min(sizes)] if sizes else dedup_tiles
+                elif spec.slot in {
+                    "face_embed", "demographics", "face_parsing", "face_restore", "body_pose",
+                    "interactive_seg", "culling_iq", "scene_parsing", "human_parsing", "inpaint",
+                } or spec.id in {
+                    "birefnet-portrait-fp16", "birefnet-hr-matting",
+                    "metric3d-v2-vits-normal-fp16", "metric3d-v2-vitl-normal-fp16",
+                }:
+                    # The editor feeds a fixed spatial shape on these Apple routes.
+                    candidate_tiles = dedup_tiles[:1]
+
             lama_dml_failure = False
             mlx_failure = False
             nonfinite_gpu_providers: set[str] = set()
             for attempt_providers in provider_attempts:
                 force_cpu = list(attempt_providers) == ["CPUExecutionProvider"]
                 needs_dml_lock = "DmlExecutionProvider" in attempt_providers
-                for tile in dedup_tiles:
+                for tile in candidate_tiles:
                     loaded = None
                     try:
                         # CPU fallback and GPU sessions compete for the same RAM on Apple Silicon.
@@ -726,6 +749,10 @@ class ModelPool:
                                     f"OOM on {spec.id} (tile={tile}, providers={list(attempt_providers)}): {exc}"
                                 )
                                 self.unload_all()
+                            if self.unified_memory and isinstance(exc, ModelOomError):
+                                # acquire() has already retried graph allocation after eviction.
+                                # Changing an input tile cannot help a failure before the first run.
+                                break
                             continue
                         with self._lock:
                             self._last_fallback_reason = f"Inference error on {spec.id}: {exc}"

@@ -256,6 +256,70 @@ def test_mlx_retries_once_on_cpu_and_remembers_for_batch(
     assert pool.status().last_fallback_reason is not None
 
 
+def test_missing_apple_ram_probe_does_not_default_to_pro(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(hardware.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(hardware.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(metal_lut, "device_info", lambda: None)
+    snap = hardware.HardwareProfiler(ort_probe=lambda: (True, "1.32.0", [COREML, CPU])).profile()
+    assert snap.ram_total_mb == 0 and snap.recommended_tier == "lite"
+
+
+@pytest.mark.parametrize(
+    ("model_id", "initial", "expected"),
+    [
+        ("depth-anything-v3-mono-large-q4f16", 768, [728, 518, 364, 252]),
+        ("depth-anything-v3-mono-large-fp16", 1024, [728, 518, 364, 252]),
+        ("lama-inpaint-large", 768, [768]),
+        ("scunet-psnr-denoise", 512, [512, 384, 256]),
+    ],
+)
+def test_unified_memory_retries_only_distinct_apple_shapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_id: str, initial: int, expected: list[int],
+) -> None:
+    from portrait_craft.ai_runtime.mlx_provider import MLX
+
+    monkeypatch.setenv("PORTRAIT_CRAFT_APPLE_BACKEND", "mlx")
+    manager = _mac_manager(tmp_path, 32768)
+    spec = manager.catalog.get(model_id)
+    assert spec
+    calls = []
+
+    def runner(loaded, tile):
+        if loaded.provider == MLX:
+            calls.append(tile)
+            raise MemoryError("cannot allocate")
+        return tile
+
+    pool = ModelPool(unified_memory=True, session_factory=lambda _, eps: SimpleNamespace(get_providers=lambda: eps))
+    result = pool.run_with_oom_guard(
+        [(spec, tmp_path / spec.filename)], runner, providers=(COREML, CPU), initial_tile_size=initial,
+    )
+    assert result and result.provider == CPU and calls == expected
+    assert pool.status().oom_events == len(expected)
+
+
+def test_apple_setup_oom_skips_repeated_shape_agnostic_loads(tmp_path: Path) -> None:
+    from portrait_craft.ai_runtime.mlx_provider import MLX
+
+    attempted = []
+    model = _mac_manager(tmp_path, 16384).catalog.get("scunet-psnr-denoise")
+    assert model
+
+    def factory(path, providers):
+        attempted.append(providers[0])
+        if providers[0] == MLX:
+            raise MemoryError("cannot allocate buffer")
+        return SimpleNamespace(get_providers=lambda: providers)
+
+    pool = ModelPool(unified_memory=True, session_factory=factory)
+    result = pool.run_with_oom_guard(
+        [(model, tmp_path / model.filename)], lambda *_: 1, providers=(COREML, CPU), initial_tile_size=1024,
+    )
+    assert result and result.provider == CPU
+    assert attempted == [MLX, MLX, CPU]
+
+
 def test_cache_distinguishes_replaced_weights_and_external_data(tmp_path: Path) -> None:
     path = tmp_path / "model.onnx"
     path.write_bytes(b"first")

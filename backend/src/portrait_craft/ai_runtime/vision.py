@@ -1197,6 +1197,11 @@ class HeavyAIVisionSuite:
             return cached["restored_rgb"], primary_id, self.manager.snapshot.active_profile.tile_size
 
         snap = self.manager.snapshot
+        requested_edge = snap.active_profile.tile_size
+        if snap.gpu.vendor == "apple":
+            # Apply this before building the OOM retry list. Clamping inside the loop
+            # repeats the same allocation for each nominally larger tile size.
+            requested_edge = min(requested_edge, 256 if snap.ram_total_mb < 24576 else 512)
 
         def _run_tiled(loaded: LoadedSession, requested_tile: int) -> NDArray[np.float32]:
             spec = self.manager.catalog.get(loaded.model_id)
@@ -1215,8 +1220,6 @@ class HeavyAIVisionSuite:
             # The 8/16 GB Windows presets assume dedicated VRAM. Apple needs room for
             # the input photo, overlapping tiles and the full-resolution blend buffers.
             max_tile = 256 if small_dml_tiles else 1024
-            if snap.gpu.vendor == "apple":
-                max_tile = 256 if snap.ram_total_mb < 24576 else 512
             tile_sz, overlap = select_adaptive_tile_size(
                 avail_mb,
                 requested_tile,
@@ -1270,7 +1273,7 @@ class HeavyAIVisionSuite:
             candidates,
             _run_tiled,
             providers=self._providers(),
-            initial_tile_size=snap.active_profile.tile_size,
+            initial_tile_size=requested_edge,
         )
         if res is None:
             return None
