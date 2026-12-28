@@ -871,6 +871,10 @@ class ModelManager:
                 continue
             if enforce_commercial and not spec.is_commercial_safe:
                 continue
+            # These GGUFs cannot run the pinned Metal program, even when carried
+            # over from a Windows installation. Keep them visible for file management.
+            if snap.gpu.vendor == "apple" and spec.preprocess.get("pipeline_style") == "seedvr2_gguf":
+                continue
             path = self.installed_path(mid)
             if path is not None:
                 candidates.append((spec, path))

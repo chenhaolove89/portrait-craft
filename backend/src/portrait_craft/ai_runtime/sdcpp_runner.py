@@ -314,12 +314,26 @@ _SEEDVR_METAL_GRAPH = "seedvr2-3b-image-upscale.dgl"
 _SEEDVR_METAL_SHA256 = "c176cfce7c3bbd954f16d33df1a160459c21e9efc2a6b243d2898f656781ae8d"
 
 
-def _metal_seedvr_graph(cli: Path) -> Path | None:
-    """Use the matching DGL program distributed with this version of the CLI."""
+def _metal_seedvr_graph(cli: Path, recipe: SdCppRecipeSpec) -> Path | None:
+    """The catalog GGUFs lack the conditioning tensor required by this Metal program."""
+    if (
+        recipe.input_mode != "vid_upscale" or len(recipe.weights) != 2
+        or {w.role for w in recipe.weights} != {"diffusion_model", "vae"}
+        or any(w.optional or not w.sha256 or not w.relative_path.endswith(".safetensors") for w in recipe.weights)
+    ):
+        return None
     path = cli.parent / _SEEDVR_METAL_GRAPH
     if not path.is_file() or path.is_symlink() or _sha256_file(path) != _SEEDVR_METAL_SHA256:
         return None
     return path
+
+
+def supports_recipe(cli: Path | None, recipe: SdCppRecipeSpec) -> bool:
+    if cli is None:
+        return False
+    if is_apple_silicon() and recipe.architecture == "seedvr2":
+        return _metal_seedvr_graph(cli, recipe) is not None
+    return True
 
 
 def inspect_recipe_readiness(
@@ -332,9 +346,7 @@ def inspect_recipe_readiness(
         raise ValueError(f"Model {spec.id!r} is not an sdcpp_gguf recipe.")
     recipe = spec.sdcpp_recipe
     cli_path = resolve_sdcpp_binary(runtime_root) if runtime_root is not None else None
-    runtime_ready = cli_path is not None
-    if cli_path is not None and is_apple_silicon() and recipe.architecture == "seedvr2":
-        runtime_ready = _metal_seedvr_graph(cli_path) is not None
+    runtime_ready = supports_recipe(cli_path, recipe)
 
     missing: list[str] = []
     resolved_weights: Path | None = None
@@ -542,9 +554,9 @@ class SdCppRunner:
         if metal_seedvr:
             # sd.cpp removed -M vid_upscale. Override typed variables in the pinned
             # program without interpolating paths into source code or invoking a shell.
-            graph = _metal_seedvr_graph(self.cli)
+            graph = _metal_seedvr_graph(self.cli, recipe)
             if graph is None:
-                raise ValueError("缺少匹配的 SeedVR2 Metal 运行库或超分脚本校验失败。")
+                raise ValueError("SeedVR2 权重或运行库与当前 Metal 超分脚本不兼容。")
             if len(ref_images) != 1:
                 raise ValueError("SeedVR2 需要一张输入照片。")
             paths = {w.role: self._resolve_weight(w) for w in recipe.weights}

@@ -73,15 +73,43 @@ def test_seedvr_metal_uses_the_pinned_program_and_original_windows_flags(
         runner.build_command(spec, **options)
     monkeypatch.setattr(sdcpp_runner, "_SEEDVR_METAL_SHA256", hashlib.sha256(b"graph").hexdigest())
     graph.write_bytes(b"graph")
-    assert sdcpp_runner.inspect_recipe_readiness(tmp_path, tmp_path, spec).ready
-    cmd, plan = runner.build_command(spec, **options)
+    # The old Windows GGUF still cannot satisfy the program with a valid CLI and graph.
+    state = sdcpp_runner.inspect_recipe_readiness(tmp_path, tmp_path, spec)
+    assert state.weights_ready and not state.runtime_ready and not state.ready
+    with pytest.raises(ValueError, match="SeedVR2"):
+        runner.build_command(spec, **options)
+    lab = spec.model_copy(deep=True)
+    assert lab.sdcpp_recipe
+    for weight in lab.sdcpp_recipe.weights:
+        weight.relative_path = f"seedvr2/{weight.role}.safetensors"
+        weight.sha256 = hashlib.sha256(b"sample").hexdigest()
+        (tmp_path / weight.relative_path).write_bytes(b"sample")
+    cmd, plan = runner.build_command(lab, **options)
     assert plan.backend == "metal" and cmd[1:5] == ["-M", "dgl", "--script", str(graph)]
     assert f"input_path={options['ref_images'][0]}" in cmd and "factor=2" in cmd
     assert "--params-backend" in cmd and "--max-ram" in cmd and "--vae-tiling" in cmd
     assert "--diffusion-model" not in cmd and "vid_upscale" not in cmd
     monkeypatch.setattr(sdcpp_runner, "is_apple_silicon", lambda: False)
+    assert sdcpp_runner.inspect_recipe_readiness(tmp_path, tmp_path, spec).ready
     old, _ = runner.build_command(spec, **options)
     assert old[1:3] == ["-M", "vid_upscale"] and "--diffusion-model" in old and "--dgl-arg" not in old
+
+
+def test_apple_ignores_incompatible_installed_seedvr_gguf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from portrait_craft.ai_runtime.hardware import HardwareProfiler
+    from portrait_craft.ai_runtime.manager import ModelManager
+
+    profiler = HardwareProfiler(
+        ram_probe=lambda: (32768, 22000),
+        gpu_probe=lambda *_: GPUDeviceInfo(vendor="apple", backend="coreml", vram_total_mb=20000),
+        ort_probe=lambda: (True, "1.32.0", ["CoreMLExecutionProvider", "CPUExecutionProvider"]),
+    )
+    manager = ModelManager(models_dir=tmp_path / "models", cache_dir=tmp_path / "cache", profiler=profiler)
+    model = "seedvr2-3b-q4km"
+    monkeypatch.setattr(manager, "installed_path", lambda mid: tmp_path / mid if mid == model else None)
+    assert manager.is_installed(model)
+    assert not manager.resolve_slot_candidates("restore", runtime="sdcpp_gguf")
+    assert manager.active_slot_states()["restore"]["active_model_id"] is None
 
 
 @pytest.mark.parametrize(("tier", "mb"), [("pro", 10649), ("ultra", 21299), ("ultra", 8192)])

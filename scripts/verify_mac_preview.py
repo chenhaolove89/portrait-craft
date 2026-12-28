@@ -68,10 +68,10 @@ def run(*args, timeout=180):
         raise
 
 
-def request(port, route, payload=None):
+def request(port, route, payload=None, *, timeout=90):
     body = json.dumps(payload).encode() if payload is not None else None
     req = Request(f"http://127.0.0.1:{port}{route}", data=body, headers={"Content-Type": "application/json"})
-    with urlopen(req, timeout=90) as response:
+    with urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -177,11 +177,49 @@ def exercise_restore(port, work, *, tier, provider="MLXExecutionProvider"):
         assert delta.mean() < 3 and np.percentile(delta, 99) <= 10
 
 
+def exercise_portrait_preview(port, work, *, tier, provider="MLXExecutionProvider"):
+    """Exercise the editor with the entire pack installed, then move the exposure slider."""
+    import numpy as np
+    from portrait_craft.ai_runtime.apple_check import sample_image
+
+    model = "birefnet-portrait-fp16" if tier == "pro" else "birefnet-hr-matting"
+    request(port, "/system/acceleration", {"tier_override": tier, "execution_mode": "serial"})
+    source = work / f"{tier} 人像样片.png"
+    Image.fromarray(sample_image(0, 768)).save(source)
+    original = source.read_bytes()
+    frames = []
+    times = []
+    counts = []
+    for exposure in (0.0, 0.25):
+        started = time.monotonic()
+        preview = request(port, "/edit/preview?include_semantic_mask=false", {
+            "input_path": str(source), "preset": "vivid_portrait",
+            "adjustments": {"color": {"exposure": exposure}},
+        }, timeout=780)
+        times.append(round(time.monotonic() - started, 3))
+        assert preview["source_size"] == [576, 768] and preview["faces"] >= 1
+        with Image.open(io.BytesIO(base64.b64decode(preview["after"].split(",", 1)[1]))) as frame:
+            assert frame.size == (576, 768)
+            frames.append(np.asarray(frame.convert("RGB"), dtype=np.float32))
+        state = request(port, "/system/acceleration")
+        pool = state["pool"]
+        assert state["hardware"]["effective_tier"] == tier
+        assert not pool["oom_events"] and not pool["last_fallback_reason"], pool
+        used = [m for m in pool["loaded_models"] if m["model_id"] == model and m["provider"] == provider]
+        assert len(used) == 1, pool
+        counts.append(used[0]["use_count"])
+    assert counts[0] == counts[1] >= 1 and source.read_bytes() == original
+    assert float(frames[1].mean() - frames[0].mean()) > 1.0
+    print(f"Portrait preview {tier} {model} {provider}: {times[0]}s, exposure change {times[1]}s", flush=True)
+    return {"model": model, "provider": provider, "first_seconds": times[0],
+            "exposure_seconds": times[1], "matte_uses": counts}
+
+
 def exercise_installed_packs(port):
     """Match the actual first-run download endpoint, without starting any downloads."""
     from portrait_craft.ai_runtime.apple_check import SLOTS
 
-    for tier in ("pro", "ultra"):
+    for tier in ("pro", "pro_max", "ultra"):
         request(port, "/system/acceleration", {
             "tier_override": tier, "model_preference": "quality", "execution_mode": "serial",
         })
@@ -282,7 +320,12 @@ def verify(path, work):
             report = output.with_name(f"packaged-{tier}-full.json")
             run(engine, "--apple-model-check", "--models-dir", models, "--tier", tier,
                 "--cycles", "2", "--edge", "768", "--portrait", "--denoise-control",
-                "--output", report, timeout=2800)
+                "--compare-cpu", "--large-photo", "--save-samples", "--output", report, timeout=6000)
+            folder = report.with_name(report.stem + "-samples")
+            for name in ("portrait", "alpha", "cutout", "depth", "restore-input", "restore-output"):
+                with Image.open(folder / f"{name}.png") as sample:
+                    assert sample.size == (576, 768)
+                    sample.verify()
             measured = json.loads(report.read_text())
             assert measured["packaged"] and measured["build"] == identity and measured["backend_mode"] == "auto"
             assert measured["complete"] and not measured["errors"] and len(measured["results"]) == 28
@@ -291,8 +334,22 @@ def verify(path, work):
             assert len(summary["mlx_slots"]) == 12 and summary["cpu_slots"] == ["face_detector", "human_parsing"]
             assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
             assert len({c["graph"] for item in measured["results"] for c in item["calls"]}) == 16
-            assert "missing_denoise_improvement" not in summary["limitations"]
-            print(f"Packaged {tier}: 14 tools, two cycles, 12 MLX and two CPU routes", flush=True)
+            assert measured["compare_cpu"] and summary["photo_24mp_passed"], summary
+            assert set(summary["limitations"]) <= {
+                "physical_m_series_unconfirmed", "below_target_memory", "insufficient_memory_headroom",
+            }, summary
+            print(f"Packaged {tier}: 14 tools, two cycles, 12 MLX and two CPU routes, 24 MP passed", flush=True)
+        # Pro Max has one graph not covered by either of the other two tiers.
+        culling = output.with_name("packaged-pro-max-culling.json")
+        run(engine, "--apple-model-check", "--models-dir", models, "--tier", "pro_max",
+            "--slot", "culling_iq", "--cycles", "2", "--portrait", "--compare-cpu",
+            "--require-mlx", "--output", culling, timeout=480)
+        large = json.loads(culling.read_text())
+        assert large["build"] == identity and large["complete"] and not large["errors"]
+        assert large["backend_mode"] == "auto" and large["results"][0]["comparison"]["passed"]
+        assert len(large["results"]) == 2 and all(
+            row["model"] == "siglip2-large-vision-fp16" for row in large["results"]
+        )
         noisy = output.with_name("packaged-ultra-noise.json")
         run(engine, "--apple-model-check", "--models-dir", models, "--tier", "ultra",
             "--slot", "restore", "--cycles", "2", "--edge", "512", "--portrait",
@@ -353,6 +410,10 @@ def verify(path, work):
         args = [engine, "--port", str(port), "--data-dir", work / "model-center"]
         with launched(args, port, work / "model-center.log", env=env):
             exercise_installed_packs(port)
+            timings = {tier: exercise_portrait_preview(port, work, tier=tier) for tier in ("pro", "ultra")}
+            output.with_name("packaged-preview.json").write_text(
+                json.dumps({"build": identity, "previews": timings}, indent=2) + "\n", encoding="utf-8",
+            )
     log = work / "desktop.log"
     with launched([desktop], 8765, log) as health:
         assert health["version"] == info["version"]

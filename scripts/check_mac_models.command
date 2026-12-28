@@ -22,25 +22,33 @@ ram_bytes="$(sysctl -n hw.memsize)"
 ram_gb=$((ram_bytes / 1073741824))
 tier="${1:-auto}"
 if [ "$tier" = auto ]; then
-  if [ "$ram_gb" -ge 32 ]; then tier=ultra; else tier=pro; fi
+  if [ "$ram_gb" -ge 32 ]; then
+    tier=ultra
+  elif [ "$ram_gb" -ge 24 ]; then
+    tier=pro_max
+  else
+    tier=pro
+  fi
 fi
-if [ "$tier" != pro ] && [ "$tier" != ultra ]; then
-  echo "请选择 pro 或 ultra。"
-  exit 2
-fi
-if [ "$ram_gb" -lt 16 ] || { [ "$tier" = ultra ] && [ "$ram_gb" -lt 32 ]; }; then
-  echo "本次验收建议 Pro 至少 16 GB、Ultra 至少 32 GB 统一内存。当前为 $ram_gb GB。"
+case "$tier" in
+  pro) minimum=16 ;;
+  pro_max) minimum=24 ;;
+  ultra) minimum=32 ;;
+  *) echo "请选择 pro、pro_max 或 ultra。"; exit 2 ;;
+esac
+if [ "$ram_gb" -lt "$minimum" ]; then
+  echo "验收 $tier 档至少需 $minimum GB 统一内存。当前为 $ram_gb GB。"
   exit 2
 fi
 umask 077
 out="$(mktemp -d "$HOME/Desktop/Portrait-Craft-$tier.XXXXXX")"
 echo "正在测试 $tier 档。请保持接通电源，并关闭其他高负载应用。"
 echo "包含两轮模型对照和 2400 万像素样片测试，可能需要较长时间。"
-echo "报告保存在 $out"
+echo "报告和内置样片的处理结果保存在 $out"
 unset PORTRAIT_CRAFT_APPLE_BACKEND PORTRAIT_CRAFT_METAL_LUT
 ok=1
 "$engine" --apple-benchmark --mlx --fixed-crops --edge 512 --runs 3 --output "$out/builtin.json" || ok=0
-"$engine" --apple-model-check --tier "$tier" --cycles 2 --device-check --output "$out/models.json" || ok=0
+"$engine" --apple-model-check --tier "$tier" --cycles 2 --device-check --save-samples --output "$out/models.json" || ok=0
 if [ "$ok" -eq 1 ]; then
   echo "设备检测通过。仍需检查实际照片的画质和导出结果。"
 else
