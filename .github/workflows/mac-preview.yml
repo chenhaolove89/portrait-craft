@@ -56,9 +56,14 @@ jobs:
       - name: Compile Metal and check Apple inference paths
         run: |
           bash native/apple-metal/build.sh
-          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_apple_cli.py backend/tests/test_apple_check.py backend/tests/test_auto_updater.py
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_apple_cli.py backend/tests/test_apple_check.py backend/tests/test_apple_precision.py backend/tests/test_auto_updater.py
       - name: Freeze and test the offline engine and Go bridge
         run: bash scripts/build_offline_installer_macos.sh --sidecar-only
+      - name: Check Metal and MLX inside the frozen engine before packaging
+        env:
+          PORTRAIT_CRAFT_PREVIEW_SMOKE: "1"
+        run: |
+          backend/.venv/bin/python scripts/verify_mac_preview.py --engine apps/desktop/src-tauri/binaries/portrait-craft-backend-aarch64-apple-darwin
       - name: Package the ad hoc signed app and disk image
         run: bash scripts/package_mac_preview.sh
       - name: Prepare verified AI models outside the application

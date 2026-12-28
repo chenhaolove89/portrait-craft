@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import hashlib
 import os
+import sys
 import tempfile
 import threading
 from collections.abc import Sequence
@@ -142,6 +144,27 @@ def _verify_weight(path: Path) -> None:
         raise ValueError("Apple graph preparation requires original model center weights")
 
 
+@lru_cache(maxsize=1)
+def _bind_embedded_metal(plugin: Path) -> Any:
+    """Keep MLX-C loaded and point it at the shader library inside the extracted engine.
+
+    The main bundle belongs to the desktop app and PyInstaller can alias dylibs at
+    the extraction root. Neither is a reliable location to discover mlx.metallib.
+    """
+    folder = plugin.resolve(strict=True).parent
+    shaders = folder / "mlx.metallib"
+    with shaders.open("rb") as handle:
+        if handle.read(4) != b"MTLB":
+            raise RuntimeError("Invalid bundled MLX shader library")
+    lib = ctypes.CDLL(str(folder / "libmlxc.dylib"))
+    set_path = lib.mlx_metal_set_metallib_path
+    set_path.argtypes = [ctypes.c_char_p]
+    set_path.restype = ctypes.c_int
+    if set_path(os.fsencode(shaders)) != 0:
+        raise RuntimeError("Failed to select the packaged MLX shader library")
+    return lib
+
+
 def configure_mlx(opts: Any) -> None:
     global _registered
     if not is_apple_silicon():
@@ -150,6 +173,8 @@ def configure_mlx(opts: Any) -> None:
         if not _registered:
             import onnxruntime_ep_mlx
 
+            if getattr(sys, "frozen", False):
+                _bind_embedded_metal(Path(onnxruntime_ep_mlx.library_path()))
             onnxruntime_ep_mlx.register_execution_provider_library()
             _registered = True
     # This allocator setting is process-wide. Do not pin unified memory for a model.

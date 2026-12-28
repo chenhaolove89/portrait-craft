@@ -173,6 +173,33 @@ def test_apple_routes_are_specific_and_respect_forced_cpu(monkeypatch: pytest.Mo
     assert apple_providers("sam2-1-hiera-tiny", (COREML, CPU)) == (COREML, CPU)
 
 
+def test_embedded_mlx_binds_the_shader_file_before_loading_a_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from unittest.mock import Mock
+
+    from portrait_craft.ai_runtime import mlx_provider as backend
+
+    plugin = tmp_path / "libonnxruntime_mlx_ep.dylib"
+    plugin.touch()
+    shader = tmp_path / "mlx.metallib"
+    shader.write_bytes(b"bad")
+    native = SimpleNamespace(mlx_metal_set_metallib_path=Mock(return_value=0))
+    loader = Mock(return_value=native)
+    monkeypatch.setattr(backend.ctypes, "CDLL", loader)
+    with pytest.raises(RuntimeError, match="Invalid bundled"):
+        backend._bind_embedded_metal(plugin)
+    loader.assert_not_called()
+    shader.write_bytes(b"MTLB")
+    try:
+        assert backend._bind_embedded_metal(plugin) == backend._bind_embedded_metal(plugin)
+        loader.assert_called_once_with(str(plugin.resolve().with_name("libmlxc.dylib")))
+        native.mlx_metal_set_metallib_path.assert_called_once_with(os.fsencode(shader.resolve()))
+    finally:
+        backend._bind_embedded_metal.cache_clear()
+
+
 def test_apple_mlx_is_thread_affine_and_serialized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
     from concurrent.futures import ThreadPoolExecutor

@@ -119,9 +119,11 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
         from portrait_craft.core.metal_lut import _native_library, device_info, memory_info
         from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite
 
+        _log_sidecar("Apple self-test: native Metal library")
         _native_library()  # The dylib must load even on a VM without a Metal device.
         apple_checks["metal_device"] = device_info() is not None
         apple_checks["memory_mb"] = memory_info()
+        _log_sidecar("Apple self-test: ONNX and MLX libraries")
         import onnx
         import onnxruntime_ep_mlx
 
@@ -130,17 +132,29 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
         if apple_checks["metal_device"]:
             from portrait_craft.ai_runtime.apple_benchmark import _measure_lut
 
+            _log_sidecar("Apple self-test: Metal LUT")
             result = _measure_lut(1, cpu_only=False)["metal"]
             if result["max_abs"] > 2e-6:
                 raise RuntimeError("Metal LUT parity failure")
             apple_checks["metal_lut"] = result
+        from portrait_craft.ai_runtime.mlx_provider import _bind_embedded_metal
+
+        if getattr(sys, "frozen", False):
+            _log_sidecar("Apple self-test: embedded MLX shader library")
+            _bind_embedded_metal(Path(onnxruntime_ep_mlx.library_path()))
+        _log_sidecar("Apple self-test: skin inference")
         suite = BuiltinMicroModelSuite()
-        prediction = suite.predict_skin_unet(
-            np.full((96, 128, 3), 125, np.uint8), np.full((96, 128), 255, np.uint8),
-        )
-        if prediction is None or prediction[0].shape != (96, 128):
-            raise RuntimeError("Packaged skin inference failed")
-        apple_checks["skin_session"] = suite.active_providers()
+        try:
+            prediction = suite.predict_skin_unet(
+                np.full((96, 128, 3), 125, np.uint8), np.full((96, 128), 255, np.uint8),
+            )
+            if prediction is None or prediction[0].shape != (96, 128):
+                raise RuntimeError("Packaged skin inference failed")
+            apple_checks["skin_session"] = suite.active_providers()
+        finally:
+            _log_sidecar("Apple self-test: release inference sessions")
+            suite.close()
+        _log_sidecar("Apple self-test: complete")
     return {
         **apple_checks,
         "status": "ok",

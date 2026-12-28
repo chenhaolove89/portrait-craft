@@ -22,8 +22,48 @@ from urllib.request import Request, urlopen
 from PIL import Image
 
 
+def _report_native_failure(binary: str, started: float) -> None:
+    # Restrict diagnostics to the crashing sidecar on this disposable runner. Never
+    # publish the complete IPS, paths, environment, registers or other processes.
+    if os.environ.get("GITHUB_ACTIONS") != "true" or binary not in {
+        "portrait-craft-backend", "portrait-craft-backend-aarch64-apple-darwin",
+    }:
+        return
+    folder = Path.home() / "Library/Logs/DiagnosticReports"
+    for _ in range(15):
+        for path in folder.glob(f"{binary}*.ips"):
+            try:
+                if path.stat().st_mtime < started - 1:
+                    continue
+                data = json.loads(path.read_text().split("\n", 1)[1])
+                if data.get("procName") != binary:
+                    continue
+                images = data["usedImages"]
+                thread = data["threads"][data["faultingThread"]]
+                print("macOS crash", data["exception"]["type"], thread.get("queue"))
+                for frame in thread["frames"][:30]:
+                    library = images[frame["imageIndex"]].get("name")
+                    print(library, frame.get("symbol", "?")[:160], frame.get("imageOffset"))
+                return
+            except (IndexError, KeyError, ValueError, OSError, TypeError):
+                continue
+        time.sleep(1)
+    # A hosted runner may not persist .ips reports. Show only runtime warnings
+    # and errors of this test process from the last minute.
+    subprocess.run([
+        "/usr/bin/log", "show", "--last", "1m", "--style", "compact", "--predicate",
+        f'process == "{binary}" AND (messageType == "Error" OR messageType == "Fault")',
+    ], check=False, timeout=30)
+
+
 def run(*args, timeout=180):
-    subprocess.run(args, check=True, timeout=timeout)
+    started = time.time()
+    try:
+        subprocess.run(args, check=True, timeout=timeout)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode < 0:
+            _report_native_failure(Path(args[0]).name, started)
+        raise
 
 
 def request(port, route, payload=None):
@@ -98,6 +138,17 @@ def exercise_engine(port, work):
     print("Preview, batch export, non-ASCII paths and source preservation passed")
 
 
+def verify_engine(engine, work):
+    os.environ["PORTRAIT_CRAFT_PREVIEW_SMOKE"] = "1"
+    report = work / "report.json"
+    run(engine, "--self-test", "--self-test-out", report, "--data-dir", work / "selftest")
+    info = json.loads(report.read_text())
+    assert info["frozen"] and "CoreMLExecutionProvider" in info["dependencies"]["ort_providers"]
+    assert info["metal_device"] and info["memory_mb"] and info["mlx_plugin"]
+    assert info["skin_session"]["pc_skin_unet_v2.onnx"] == "MLXExecutionProvider"
+    return info
+
+
 def verify(path, work):
     mount = work / "mounted"
     app = work / "Portrait Craft Preview.app"
@@ -120,13 +171,7 @@ def verify(path, work):
     for binary in (desktop, engine, bridge):
         run("lipo", binary, "-verify_arch", "arm64")
         run("codesign", "--verify", "--strict", binary)
-    os.environ["PORTRAIT_CRAFT_PREVIEW_SMOKE"] = "1"
-    report = work / "report.json"
-    run(engine, "--self-test", "--self-test-out", report, "--data-dir", work / "selftest")
-    info = json.loads(report.read_text())
-    assert info["frozen"] and "CoreMLExecutionProvider" in info["dependencies"]["ort_providers"]
-    assert info["metal_device"] and info["memory_mb"] and info["mlx_plugin"]
-    assert info["skin_session"]["pc_skin_unet_v2.onnx"] == "MLXExecutionProvider"
+    info = verify_engine(engine, work)
     if models := os.environ.get("PC_TEST_MODELS"):
         output = Path(os.environ.get("PC_TEST_REPORT", work / "packaged.json"))
         run(engine, "--apple-model-check", "--models-dir", models, "--tier", "pro",
@@ -166,4 +211,7 @@ if __name__ == "__main__":
     if sys.platform != "darwin" or platform.machine() != "arm64" or not __debug__:
         raise SystemExit("Run with regular arm64 Python on a clean macOS test host")
     with tempfile.TemporaryDirectory(prefix="pc-dmg-") as tmp:
-        verify(Path(sys.argv[1]).resolve(strict=True), Path(tmp))
+        if sys.argv[1] == "--engine":
+            verify_engine(Path(sys.argv[2]).resolve(strict=True), Path(tmp))
+        else:
+            verify(Path(sys.argv[1]).resolve(strict=True), Path(tmp))
