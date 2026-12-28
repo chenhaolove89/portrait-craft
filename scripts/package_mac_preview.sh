@@ -9,6 +9,8 @@ npx --no-install tauri build --bundles app --config src-tauri/tauri.sidecar.conf
   --config src-tauri/tauri.mac-preview.conf.json
 app="src-tauri/target/release/bundle/macos/Portrait Craft Preview.app"
 test -d "$app"
+mkdir -p "$app/Contents/Resources"
+git rev-parse --verify HEAD > "$app/Contents/Resources/portrait-craft-revision.txt"
 for binary in portrait-craft-backend portrait-craft-tsnet; do
   test -x "$app/Contents/MacOS/$binary"
   codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$binary"

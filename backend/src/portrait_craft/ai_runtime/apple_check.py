@@ -18,6 +18,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from portrait_craft.ai_runtime.apple_benchmark import build_identity
 from portrait_craft.ai_runtime.apple_metrics import compare_output
 from portrait_craft.ai_runtime.coreml import COREML, CPU, is_apple_silicon
 from portrait_craft.ai_runtime.hardware import GPUDeviceInfo, HardwareProfiler
@@ -44,6 +45,7 @@ SLOTS = (
     "depth",
     "matte",
 )
+PHOTO_SLOTS = ("depth", "matte", "restore")
 # CodeFormer is available for an explicit lab test, outside the editor download pack.
 AVAILABLE_CHECKS = (*SLOTS, "face_restore")
 # These two small graphs ran faster on CPU. They cannot substitute for an accelerated large model.
@@ -134,7 +136,6 @@ def exercise(
         maps = suite.predict_scene_parsing(image)
         return _mask_stack((h, w), maps.person, maps.sky, maps.building_structure, maps.vegetation)
 
-
     def demographics() -> np.ndarray:
         prediction = suite.predict_face_demographics(crop)
         return np.asarray([prediction.age_years, prediction.female_prob, prediction.confidence])
@@ -216,6 +217,72 @@ def sample_image(index: int, edge: int, *, noise_sigma: int = 0) -> np.ndarray:
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
+def photo_sample() -> np.ndarray:
+    """The same repository image enlarged and cropped, never a user's original."""
+    image = sample_image(0, 6000)
+    if image.shape[:2] != (6000, 4500):
+        raise ValueError("Unexpected portrait aspect ratio")
+    return image[:, 250:4250].copy()
+
+
+def _photo_result(
+    suite: HeavyAIVisionSuite, image: np.ndarray, slot: str, events: list[dict], filename: str,
+) -> dict[str, Any]:
+    """Check full resolution and a subsequent cache hit without keeping two large outputs."""
+    events.clear()
+    original = hashlib.sha256(image).digest()
+    started = time.perf_counter()
+    value = exercise(suite, image, slot, portrait=True)
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    shape = image.shape if slot == "restore" else image.shape[:2]
+    if value.shape != shape or value.min() < -1e-4 or value.max() > 1.0001 or np.ptp(value) < 0.1:
+        raise ValueError("Invalid full-resolution output")
+    if not events or any(
+        event["graph"] != filename or event["provider"] != MLX
+        or not (event.get("first_kernel_calls") or {}).get(MLX)
+        for event in events
+    ):
+        raise ValueError("Wrong full-resolution model or missing MLX kernel")
+    calls = len(events)
+    if slot == "restore" and calls < 2:
+        raise ValueError("Large photo did not exercise tiled restoration")
+    result = {
+        "slot": slot, "graph": filename, "provider": MLX, "calls": calls,
+        "shape": list(shape), "input_shapes": events[0]["shapes"],
+        "first_kernel_calls": events[0]["first_kernel_calls"], "total_ms": elapsed_ms,
+    }
+    checksum = hashlib.sha256(np.ascontiguousarray(value)).digest()
+    del value
+    events.clear()
+    started = time.perf_counter()
+    cached = exercise(suite, image, slot, portrait=True)
+    result["cache_ms"] = round((time.perf_counter() - started) * 1000, 2)
+    if (
+        events or cached.shape != shape or hashlib.sha256(np.ascontiguousarray(cached)).digest() != checksum
+        or hashlib.sha256(image).digest() != original
+    ):
+        raise ValueError("Input changed, cache recomputed or cached result changed")
+    stats = suite.manager.pool.status()
+    if stats.last_fallback_reason or stats.oom_events:
+        raise ValueError("Full-resolution check encountered memory pressure or fallback")
+    result.update(cache_equal=True, memory_mb=memory_info())
+    return result
+
+
+def _photo_passed(rows: list[dict]) -> bool:
+    return [r["slot"] for r in rows] == list(PHOTO_SLOTS) and all(
+        r.get("provider") == MLX and (r.get("first_kernel_calls") or {}).get(MLX)
+        and r.get("memory_mb") and r.get("cache_equal")
+        and r["shape"] == ([6000, 4000, 3] if r["slot"] == "restore" else [6000, 4000])
+        and r["calls"] >= (2 if r["slot"] == "restore" else 1)
+        for r in rows
+    )
+
+
+def _required_ram(tier: str) -> int:
+    return 16384 if tier == "pro" else 32768
+
+
 def _hardware_model() -> str | None:
     if not is_apple_silicon():
         return None
@@ -244,17 +311,29 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
         call["graph"] for item in results for call in item["calls"]
         if call["provider"] == MLX and (call.get("first_kernel_calls") or {}).get(MLX)
     }
-    peak = max((item["memory_mb"][2] for item in results if item["memory_mb"]), default=0)
+    photo_rows = report.get("photo_24mp", [])
+    peak = max((item["memory_mb"][2] for item in [*results, *photo_rows] if item["memory_mb"]), default=0)
     failures = []
     if report["cpu_only"]:
         failures.append("cpu_reference")
+    build = report.get("build") or {}
+    if (
+        not report.get("packaged") or not build.get("version")
+        or not re.fullmatch("[0-9a-f]{40}", build.get("revision") or "")
+        or not re.fullmatch("[0-9a-f]{64}", build.get("engine_sha256") or "")
+    ):
+        failures.append("unidentified_package")
+    if report.get("backend_mode") != "auto":
+        failures.append("nondefault_backend")
     hardware = report.get("hardware_model") or ""
     if (
         "virtual" in (report["chip"] + hardware).lower()
         or not report["chip"].startswith("Apple M") or not hardware.startswith(("Mac", "iMac"))
     ):
         failures.append("physical_m_series_unconfirmed")
-    if report["ram_mb"] < (16384 if report["tier"] == "pro" else 32768):
+    if not _photo_passed(photo_rows):
+        failures.append("missing_large_photo_check")
+    if report["ram_mb"] < _required_ram(report["tier"]):
         failures.append("below_target_memory")
     if report["cycles"] < 2 or report["fixture"] != "portrait":
         failures.append("two_portrait_cycles_required")
@@ -300,6 +379,7 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
             )
         }),
         "peak_footprint_mb": peak,
+        "photo_24mp_passed": _photo_passed(photo_rows),
         "device_check_passed": not failures,
         "limitations": failures,
     }
@@ -368,6 +448,7 @@ def main(argv: list[str] | None = None) -> int:
     slots = tuple(dict.fromkeys(args.slot or SLOTS))
     report: dict[str, Any] = {
         "platform": platform.platform(),
+        "build": build_identity(),
         "hardware_model": _hardware_model(),
         "metal_device": device_info(),
         "packaged": bool(getattr(sys, "frozen", False)),
@@ -504,6 +585,25 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
                 _write_report(output, report)
+        if args.device_check and not report["errors"] and snap.ram_total_mb >= _required_ram(args.tier):
+            # Release the previous 768px test session. The large-photo sequence uses
+            # the same pool as the app and must switch models without manual eviction.
+            manager.pool.unload_all()
+            image = photo_sample()
+            report["photo_24mp"] = []
+            for slot in PHOTO_SLOTS:
+                print(f"4000 x 6000  {slot} ...", flush=True)
+                try:
+                    spec = manager.catalog.get(targets[slot])
+                    row = _photo_result(suite, image, slot, events, spec.filename)
+                    report["photo_24mp"].append(row)
+                    print(slot, row["total_ms"], "ms,", row["calls"], "calls", flush=True)
+                except Exception as exc:  # noqa: BLE001 - keep partial measurements if a stage fails
+                    report["errors"].append(f"24mp {slot}: {_redact(str(exc), locations)}")
+                    break
+                finally:
+                    _write_report(output, report)
+            del image
         manager.pool.unload_all()
         report["after_unload_mb"] = memory_info()
     report["complete"] = True

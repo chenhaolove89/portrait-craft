@@ -1194,7 +1194,10 @@ class HeavyAIVisionSuite:
         primary_id = candidates[0][0].id
         cached = self.manager.map_cache.get(sha, "restore", primary_id, variant)
         if cached is not None and "restored_rgb" in cached and np.all(np.isfinite(cached["restored_rgb"])):
-            return cached["restored_rgb"], primary_id, self.manager.snapshot.active_profile.tile_size
+            # Retain the effective size after a unified-memory cap or OOM retry.
+            cached_size = cached.get("tile_size")
+            tile = int(cached_size.item()) if cached_size is not None else self.manager.snapshot.active_profile.tile_size
+            return cached["restored_rgb"], primary_id, tile
 
         snap = self.manager.snapshot
         requested_edge = snap.active_profile.tile_size
@@ -1280,7 +1283,8 @@ class HeavyAIVisionSuite:
             return None
         restored_f32 = res.value
         self.manager.map_cache.put(
-            sha, "restore", res.model_id, {"restored_rgb": restored_f32}, variant,
+            sha, "restore", res.model_id,
+            {"restored_rgb": restored_f32, "tile_size": np.array([res.tile_size], dtype=np.int32)}, variant,
         )
         return restored_f32, res.model_id, res.tile_size
 

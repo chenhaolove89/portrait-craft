@@ -445,6 +445,62 @@ def test_scunet_8gb_directml_uses_overlapping_native_scale_tiles(tmp_path: Path)
     np.testing.assert_allclose(restored[0], full, atol=1 / 255, rtol=0)
 
 
+@pytest.mark.parametrize(
+    ("ram", "model", "cap", "limit", "actual"),
+    [
+        (16384, "scunet-psnr-denoise", 384, None, 384),
+        (32768, "nafnet-sidd-width64", 512, None, 512),
+        (16384, "scunet-psnr-denoise", 384, 256, 256),
+        (32768, "nafnet-sidd-width64", 512, 256, 256),
+    ],
+)
+def test_apple_restore_retries_at_distinct_sizes_and_caches_actual_tile(
+    tmp_path: Path, ram: int, model: str, cap: int, limit: int | None, actual: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.ai_runtime.coreml import COREML, CPU
+    from portrait_craft.ai_runtime.mlx_provider import MLX
+
+    monkeypatch.delenv("PORTRAIT_CRAFT_APPLE_BACKEND", raising=False)
+    _, catalog = _install_fake_models(tmp_path, [model])
+    profiler = HardwareProfiler(
+        ram_probe=lambda: (ram, ram * 3 // 4),
+        ort_probe=lambda: (True, "1.32.0", [COREML, CPU]),
+        gpu_probe=lambda *_: GPUDeviceInfo(
+            name="Apple M3", vendor="apple", backend="coreml", vram_total_mb=ram * 3 // 5,
+            vram_free_mb=ram // 2, fp16_supported=True,
+        ),
+    )
+    manager = ModelManager(
+        models_dir=tmp_path / "models", cache_dir=tmp_path / "cache", profiler=profiler, catalog=catalog,
+    )
+    sessions = []
+
+    def fake(path, providers):
+        assert providers[0] == MLX
+        session = _FakeV42Session(path, providers, oom_above_tile=limit)
+        sessions.append(session)
+        return session
+
+    manager.pool._session_factory = fake
+    pixels = np.random.default_rng(13).random((575, 619, 3), dtype=np.float32)
+    original = pixels.copy()
+    suite = HeavyAIVisionSuite(manager)
+    result = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert result is not None and result[1:] == (model, actual)
+    shapes = [shape for session in sessions for shape in session.tile_shapes]
+    retries = [(n, n) for n in (512, 384) if actual < n <= cap]
+    assert shapes[:len(retries)] == retries and manager.pool.status().oom_events == len(retries)
+    assert len(shapes) - len(retries) > 1 and set(shapes[len(retries):]) == {(actual, actual)}
+    np.testing.assert_array_equal(pixels, original)
+    reference = cv2.GaussianBlur(pixels, (0, 0), 1.0, borderType=cv2.BORDER_REFLECT101)
+    np.testing.assert_allclose(result[0], reference, atol=1 / 255, rtol=0)
+    cached = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert cached is not None and cached[1:] == result[1:]
+    np.testing.assert_array_equal(result[0], cached[0])
+    assert shapes == [shape for session in sessions for shape in session.tile_shapes]
+
+
 def test_tiled_restore_oom_circuit_breaker_shrinks_tile_and_recovers(tmp_path: Path) -> None:
     mgr, _ = _install_fake_models(tmp_path, ["scunet-psnr-denoise"])
     created_sessions: list[_FakeV42Session] = []

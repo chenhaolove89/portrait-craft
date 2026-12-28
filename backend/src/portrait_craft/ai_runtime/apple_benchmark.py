@@ -34,6 +34,30 @@ from portrait_craft.core.metal_lut import device_info, memory_info, metal_lut, t
 MODELS = Path(__file__).resolve().parents[1] / "models"
 
 
+def build_identity() -> dict[str, str | None]:
+    """Identify the actual frozen engine without collecting local paths or host identifiers."""
+    import hashlib
+
+    from portrait_craft import __version__
+
+    revision = os.environ.get("GITHUB_SHA", "")
+    digest = None
+    if getattr(sys, "frozen", False):
+        engine = Path(sys.executable).resolve()
+        stamp = engine.parent.parent / "Resources" / "portrait-craft-revision.txt"
+        try:
+            revision = stamp.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            revision = ""
+        with engine.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {
+        "version": __version__,
+        "revision": revision if re.fullmatch(r"[0-9a-f]{40}", revision) else None,
+        "engine_sha256": digest,
+    }
+
+
 def _feeds(inputs: list[Any], edge: int) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(610)
     dimensions = {"batch": 1, "height": edge, "width": edge}
@@ -285,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         paths = [MODELS / spec["filename"] for spec in manifest.values()]
     report: dict[str, Any] = {
         "platform": platform.platform(), "ort": ort.__version__, "runs": args.runs,
+        "build": build_identity(), "packaged": bool(getattr(sys, "frozen", False)),
         "cpu_only": args.cpu_only, "models": {}, "issues": [], "review": [],
     }
     if is_apple_silicon():

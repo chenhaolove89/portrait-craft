@@ -17,6 +17,8 @@ from portrait_craft.ai_runtime.mlx_provider import MLX
 
 def _report() -> dict:
     return {
+        "packaged": True, "backend_mode": "auto",
+        "build": {"version": "0.4.2b2", "revision": "b" * 40, "engine_sha256": "a" * 64},
         "ram_mb": 16384, "chip": "Apple M2 Unified GPU", "cpu_only": False,
         "complete": True, "metal_device": [10000, 256, False], "hardware_model": "Mac14,2",
         "tier": "pro", "cycles": 2, "fixture": "portrait", "compare_cpu": True,
@@ -27,6 +29,14 @@ def _report() -> dict:
                 "cpu_calls": [{"graph": slot, "provider": CPU, "shapes": [[1, 3]]}],
             }
             for slot in apple_check.SLOTS for i in (1, 2)
+        ],
+        "photo_24mp": [
+            {
+                "slot": slot, "calls": 2, "provider": MLX, "first_kernel_calls": {MLX: 1},
+                "shape": [6000, 4000, 3] if slot == "restore" else [6000, 4000],
+                "cache_equal": True, "memory_mb": [5200, 1300, 5600],
+            }
+            for slot in apple_check.PHOTO_SLOTS
         ],
         "after_unload_mb": [9200, 400, 5000], "errors": [],
     }
@@ -46,6 +56,37 @@ def test_device_check_covers_the_real_editor_download_pack(tier: str, tmp_path: 
     assert "face_restore" in apple_check.AVAILABLE_CHECKS and "face_restore" not in apple_check.SLOTS
 
 
+def test_device_check_rejects_source_build_forced_backend_and_missing_identity() -> None:
+    report = _report()
+    report.update(packaged=False, backend_mode="mlx")
+    assert set(apple_check.summarize(report)["limitations"]) == {"unidentified_package", "nondefault_backend"}
+    report.update(packaged=True, backend_mode="auto")
+    for field in ("version", "revision", "engine_sha256"):
+        copy = {**report, "build": {**report["build"], field: None}}
+        assert "unidentified_package" in apple_check.summarize(copy)["limitations"]
+
+
+def test_package_identity_reads_the_signed_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    from portrait_craft.ai_runtime.apple_benchmark import build_identity
+
+    engine = tmp_path / "MacOS" / "sidecar"
+    engine.parent.mkdir()
+    engine.write_bytes(b"test-engine")
+    monkeypatch.setattr(sys, "executable", str(engine))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    assert build_identity()["revision"] is None
+    revision = tmp_path / "Resources" / "portrait-craft-revision.txt"
+    revision.parent.mkdir()
+    revision.write_text("b" * 40 + "\n", encoding="ascii")
+    identity = build_identity()
+    assert identity["revision"] == "b" * 40
+    assert identity["engine_sha256"] == hashlib.sha256(engine.read_bytes()).hexdigest()
+    assert str(tmp_path) not in json.dumps(identity)
+
+
 def test_device_report_distinguishes_hardware_and_scope() -> None:
     report = _report()
     assert apple_check.summarize(report)["device_check_passed"]
@@ -61,6 +102,52 @@ def test_device_report_distinguishes_hardware_and_scope() -> None:
     report["cpu_only"] = False
     report["results"].pop()
     assert "incomplete_slot_coverage" in apple_check.summarize(report)["limitations"]
+
+
+def test_device_report_requires_a_complete_large_photo_sequence() -> None:
+    report = _report()
+    assert apple_check.summarize(report)["photo_24mp_passed"]
+    report["photo_24mp"][-1]["calls"] = 1
+    assert "missing_large_photo_check" in apple_check.summarize(report)["limitations"]
+    report["photo_24mp"] = []
+    assert not apple_check.summarize(report)["device_check_passed"]
+
+
+@pytest.mark.parametrize("fault", ["none", "changed", "rerun", "cpu", "mutation", "oom"])
+def test_photo_check_verifies_cache_model_and_input(
+    fault: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image = apple_check.sample_image(0, 512)
+    events = []
+    count = 0
+    graph = "scunet_psnr.onnx"
+
+    def simulate(_suite, pixels, slot, portrait):
+        nonlocal count
+        count += 1
+        assert portrait and slot == "restore"
+        if count == 1 or fault == "rerun":
+            events.extend([{
+                "graph": graph, "shapes": [[1, 3, 384, 384]], "provider": CPU if fault == "cpu" else MLX,
+                "first_kernel_calls": {MLX: 1},
+            }] * 2)
+        value = pixels.astype(np.float32) / 255
+        if count == 2 and fault == "changed":
+            value[0, 0] = 0
+        if fault == "mutation" and count == 2:
+            pixels[0, 0] = 0
+        return value
+
+    monkeypatch.setattr(apple_check, "exercise", simulate)
+    monkeypatch.setattr(apple_check, "memory_info", lambda: [8900, 1400, 3200])
+    stats = SimpleNamespace(oom_events=int(fault == "oom"), last_fallback_reason=None)
+    suite = SimpleNamespace(manager=SimpleNamespace(pool=SimpleNamespace(status=lambda: stats)))
+    if fault != "none":
+        with pytest.raises(ValueError):
+            apple_check._photo_result(suite, image, "restore", events, graph)
+        return
+    measured = apple_check._photo_result(suite, image, "restore", events, graph)
+    assert measured["cache_equal"] and measured["calls"] == 2 and measured["shape"] == list(image.shape)
 
 
 def test_device_report_rejects_unknown_hardware_or_excess_memory() -> None:

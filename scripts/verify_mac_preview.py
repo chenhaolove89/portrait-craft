@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -172,6 +173,13 @@ def verify(path, work):
         run("lipo", binary, "-verify_arch", "arm64")
         run("codesign", "--verify", "--strict", binary)
     info = verify_engine(engine, work)
+    with engine.open("rb") as stream:
+        identity = {
+            "version": info["version"],
+            "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+            "engine_sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
+        }
+    print("Checked package identity", identity, flush=True)
     if models := os.environ.get("PC_TEST_MODELS"):
         output = Path(os.environ.get("PC_TEST_REPORT", work / "packaged.json"))
         run(engine, "--apple-model-check", "--models-dir", models, "--tier", "pro",
@@ -179,6 +187,7 @@ def verify(path, work):
             "--slot", "depth", "--slot", "restore", "--cycles", "2", "--edge", "512",
             "--portrait", "--require-mlx", "--output", output, timeout=650)
         measured = json.loads(output.read_text())
+        assert measured["packaged"] and measured["build"] == identity and measured["backend_mode"] == "auto"
         assert measured["complete"] and not measured["errors"] and len(measured["results"]) == 10
         assert len(measured["summary"]["mlx_graphs"]) == 7
         assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
@@ -187,6 +196,7 @@ def verify(path, work):
     benchmark = work / "benchmark.json"
     run(engine, "--apple-benchmark", "--cpu-only", "--edge", "128", "--runs", "1", "--output", benchmark)
     reference = json.loads(benchmark.read_text())
+    assert reference["packaged"] and reference["build"] == identity
     assert len(reference["models"]) >= 13 and not reference["issues"] and reference["lut"]["cpu"]
     print("Bundled diagnostics passed on all model references and LUT")
     run(bridge, "--self-test")

@@ -13,6 +13,11 @@ if [ ! -x "$engine" ]; then
   echo "请先把 Portrait Craft Preview 安装到应用程序目录。"
   exit 2
 fi
+reference="./Portrait Craft Preview.app/Contents/MacOS/portrait-craft-backend"
+if [ -x "$reference" ] && ! cmp -s "$reference" "$engine"; then
+  echo "已安装的应用与此磁盘映像版本不同，请先安装映像内的版本。"
+  exit 2
+fi
 ram_bytes="$(sysctl -n hw.memsize)"
 ram_gb=$((ram_bytes / 1073741824))
 tier="${1:-auto}"
@@ -30,6 +35,7 @@ fi
 umask 077
 out="$(mktemp -d "$HOME/Desktop/Portrait-Craft-$tier.XXXXXX")"
 echo "正在测试 $tier 档。请保持接通电源，并关闭其他高负载应用。"
+echo "包含两轮模型对照和 2400 万像素样片测试，可能需要较长时间。"
 echo "报告保存在 $out"
 unset PORTRAIT_CRAFT_APPLE_BACKEND PORTRAIT_CRAFT_METAL_LUT
 ok=1
