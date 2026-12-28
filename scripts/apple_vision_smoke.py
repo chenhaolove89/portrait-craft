@@ -39,7 +39,7 @@ async def prepare(tier: str, slots: list[str]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tier", choices=["pro", "ultra"], default="pro")
+    parser.add_argument("--tier", choices=["pro", "pro_max", "ultra"], default="pro")
     parser.add_argument("--slot", action="append", choices=AVAILABLE_CHECKS)
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")

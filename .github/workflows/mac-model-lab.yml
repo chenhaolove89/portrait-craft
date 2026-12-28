@@ -14,8 +14,8 @@ permissions:
 
 jobs:
   measure:
-    runs-on: macos-latest
-    timeout-minutes: 205
+    runs-on: macos-26
+    timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       UV_PYTHON: "3.12"
@@ -38,39 +38,36 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-      - name: Measure the 24 GB tier's SigLIP Large graph
-        run: |
-          backend/.venv/bin/python scripts/apple_model_probe.py --download --portrait --timeout 420 \
-            --ep mlx_fp32_fixed --model siglip2-large-vision-fp16 --report-name large-culling --runs 3
-      - name: Save SigLIP measurements
+      - name: Measure t3-culling
+        if: ${{ !cancelled() }}
+        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro_max --cycles 2 --report-name t3-culling --slot culling_iq --require-mlx --edge 768 --noise-sigma 0
+      - name: Save t3-culling measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-large-culling-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/large-culling.json
+          name: apple-t3-culling-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/t3-culling.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure pro-complete
-        timeout-minutes: 96
+      - name: Measure t3-culling-noisy
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --report-name pro-complete --denoise-control --large-photo
-      - name: Save pro-complete measurements
+        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro_max --cycles 2 --report-name t3-culling-noisy --slot culling_iq --require-mlx --edge 512 --noise-sigma 28
+      - name: Save t3-culling-noisy measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-pro-complete-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/pro-complete.json
+          name: apple-t3-culling-noisy-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/t3-culling-noisy.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure ultra-complete
-        timeout-minutes: 96
+      - name: Measure t3-culling-detail
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-complete --denoise-control --large-photo
-      - name: Save ultra-complete measurements
+        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro_max --cycles 2 --report-name t3-culling-detail --slot culling_iq --require-mlx --edge 1536 --noise-sigma 0
+      - name: Save t3-culling-detail measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-ultra-complete-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/ultra-complete.json
+          name: apple-t3-culling-detail-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/t3-culling-detail.json
           if-no-files-found: warn
           retention-days: 14

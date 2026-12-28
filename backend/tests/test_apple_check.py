@@ -44,7 +44,7 @@ def _report() -> dict:
     }
 
 
-@pytest.mark.parametrize("tier", ["pro", "ultra"])
+@pytest.mark.parametrize("tier", ["pro", "pro_max", "ultra"])
 def test_device_check_covers_the_real_editor_download_pack(tier: str, tmp_path: Path) -> None:
     from portrait_craft.ai_runtime.manager import _NON_EDITOR_PACK_SLOTS, ModelManager
 
@@ -298,7 +298,7 @@ def test_check_rejects_an_output_next_to_weights_and_preserves_settings(tmp_path
     assert saved.read_text() == '{"tier_override": "lite"}'
 
 
-@pytest.mark.parametrize("tier", ["pro", "ultra"])
+@pytest.mark.parametrize("tier", ["pro", "pro_max", "ultra"])
 def test_large_photo_lab_uses_the_complete_pack_without_explicit_slot_filters(
     tier: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

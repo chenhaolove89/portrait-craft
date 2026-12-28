@@ -51,6 +51,7 @@ _METAL_MODELS = frozenset({
 _PROMOTE = frozenset({
     "segformer_b5_face_parsing_fp16.onnx", "metric3d_v2_vits_fp16.onnx",
     "metric3d_v2_vitl_fp16.onnx", "siglip2_so400m_384_vision_fp16.onnx",
+    "siglip2_large_384_vision_fp16.onnx",
     "fairface_age_vit_fp16.onnx", "fairface_gender_vit_fp16.onnx", "vitpose_base_simple_fp16.onnx",
 })
 _PRESERVE_CASTS = frozenset({"codeformer_fp16.onnx"})
@@ -69,6 +70,7 @@ _CPU_MODELS = frozenset({
 # dimensions before partitioning avoids hundreds of CPU/MLX transfers per face.
 _FIXED_INPUTS = {
     "segformer_b5_face_parsing_fp16.onnx": {"batch_size": 1, "num_channels": 3, "height": 512, "width": 512},
+    "siglip2_large_384_vision_fp16.onnx": {"batch_size": 1, "num_channels": 3, "height": 384, "width": 384},
     "siglip2_so400m_384_vision_fp16.onnx": {"batch_size": 1, "num_channels": 3, "height": 384, "width": 384},
     "codeformer_fp16.onnx": {"batch": 1},
     "codeformer_fp32.onnx": {"batch": 1},
@@ -105,6 +107,8 @@ def apple_providers(model_id: str, providers: Sequence[str]) -> Sequence[str]:
         return (CPU,)
     if mode == "coreml":
         return providers
+    if model_id == "siglip2-large-vision-fp16" and mode == "mlx":
+        return (MLX, CPU)
     if model_id in _METAL_MODELS:
         return (MLX, CPU)
     if model_id in _CPU_MODELS:

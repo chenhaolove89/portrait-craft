@@ -302,7 +302,7 @@ def _photo_passed(rows: list[dict]) -> bool:
 
 
 def _required_ram(tier: str) -> int:
-    return 16384 if tier == "pro" else 32768
+    return {"pro": 16384, "pro_max": 24576, "ultra": 32768}[tier]
 
 
 def _hardware_model() -> str | None:
@@ -430,7 +430,7 @@ def _redact(detail: str, locations: tuple[Path, ...]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tier", choices=["pro", "ultra"], default="pro")
+    parser.add_argument("--tier", choices=["pro", "pro_max", "ultra"], default="pro")
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument("--slot", action="append", choices=AVAILABLE_CHECKS)
     parser.add_argument("--cycles", type=int, default=2)
