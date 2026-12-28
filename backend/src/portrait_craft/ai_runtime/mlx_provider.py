@@ -43,6 +43,7 @@ _METAL_MODELS = frozenset({
     "depth-anything-v3-mono-large-fp16",
     "metric3d-v2-vits-normal-fp16",
     "metric3d-v2-vitl-normal-fp16",
+    "siglip2-large-vision-fp16",
     "siglip2-so400m-vision-fp16",
     "nafnet-sidd-width64",
     "birefnet-portrait-fp16",
@@ -107,8 +108,6 @@ def apple_providers(model_id: str, providers: Sequence[str]) -> Sequence[str]:
         return (CPU,)
     if mode == "coreml":
         return providers
-    if model_id == "siglip2-large-vision-fp16" and mode == "mlx":
-        return (MLX, CPU)
     if model_id in _METAL_MODELS:
         return (MLX, CPU)
     if model_id in _CPU_MODELS:

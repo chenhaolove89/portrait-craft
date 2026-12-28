@@ -495,11 +495,37 @@ def test_apple_restore_retries_at_distinct_sizes_and_caches_actual_tile(
     assert len(shapes) - len(retries) > 1 and set(shapes[len(retries):]) == {(actual, actual)}
     np.testing.assert_array_equal(pixels, original)
     reference = cv2.GaussianBlur(pixels, (0, 0), 1.0, borderType=cv2.BORDER_REFLECT101)
+    if model == "scunet-psnr-denoise":
+        from portrait_craft.ai_runtime.tiled import preserve_scunet_texture
+
+        reference = preserve_scunet_texture(pixels, reference)
     np.testing.assert_allclose(result[0], reference, atol=1 / 255, rtol=0)
     cached = suite.restore_image_tiled(pixels, local_onnx_only=True)
     assert cached is not None and cached[1:] == result[1:]
     np.testing.assert_array_equal(result[0], cached[0])
     assert shapes == [shape for session in sessions for shape in session.tile_shapes]
+
+
+def test_scunet_retains_dark_woven_detail_and_denoises_adjacent_flat_areas() -> None:
+    from portrait_craft.ai_runtime.tiled import preserve_scunet_texture
+
+    rng = np.random.default_rng(121)
+    yy, xx = np.mgrid[:149, :256]
+    # A smooth series of dark ridges and a noisy flat patch in the same tile.
+    pattern = 0.16 + 0.07 * np.cos(xx / 2 + np.sin(yy / 4))
+    pixels = np.repeat(pattern.astype(np.float32)[..., None], 3, axis=2)
+    target = np.full_like(pixels, 0.16)
+    pixels[:, 128:] = np.clip(0.16 + rng.normal(0, 28 / 255, pixels[:, 128:].shape), 0, 1)
+    original = pixels.copy()
+    output = preserve_scunet_texture(pixels, target)
+    np.testing.assert_array_equal(pixels, original)
+    assert np.mean(np.abs(pixels[:, :110] - target[:, :110])) > 0.04
+    assert np.mean(np.abs(pixels[:, :110] - output[:, :110])) < 0.012
+    assert np.mean(np.abs(output[:, 150:] - target[:, 150:])) < 0.002
+    assert output.dtype == np.float32
+    assert preserve_scunet_texture(pixels, pixels) is pixels
+    with pytest.raises(ValueError, match="SCUNet"):
+        preserve_scunet_texture(pixels, target * 255)
 
 
 def test_sidd_uses_one_noise_level_per_photo_without_changing_normal_images() -> None:

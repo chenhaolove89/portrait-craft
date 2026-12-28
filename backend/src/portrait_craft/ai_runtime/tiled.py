@@ -11,6 +11,32 @@ from numpy.typing import NDArray
 FloatRGB = NDArray[np.float32]
 
 
+def preserve_scunet_texture(source: FloatRGB, denoised: FloatRGB) -> FloatRGB:
+    """Limit SCUNet when it mistakes coherent texture for stronger sensor noise.
+
+    Estimate local noise power from the diagonal Haar detail. Its 2x2 kernel
+    has unit noise gain and cancels horizontal and vertical gradients. A shared
+    RGB weight preserves hue. A small floor allows mild corrections even when
+    the high frequencies are nearly zero, as on an upscaled photo.
+    """
+    if source.shape != denoised.shape or denoised.min() < -0.5 or denoised.max() > 1.5:
+        raise ValueError("Invalid SCUNet unit RGB output")
+
+    def local_power(values: FloatRGB) -> FloatRGB:
+        power = np.mean(values * values, axis=2)
+        return cv2.boxFilter(power, -1, (15, 15), borderType=cv2.BORDER_REFLECT_101)
+
+    kernel = np.array([[0.5, -0.5], [-0.5, 0.5]], dtype=np.float32)
+    detail = cv2.filter2D(source, -1, kernel, borderType=cv2.BORDER_REFLECT_101)
+    limit = (2.0 / 255.0) ** 2 + (1.28 ** 2) * local_power(detail)
+    delta = source - denoised
+    power = local_power(delta)
+    if np.all(power <= limit):
+        return denoised
+    amount = np.sqrt(np.minimum(1.0, limit / np.maximum(power, 1e-10)))
+    return denoised + delta * (1.0 - amount[..., None])
+
+
 def nafnet_noise_mix(image: FloatRGB) -> float:
     """Robust noise estimate from diagonal Haar coefficients, shared by all tiles.
 

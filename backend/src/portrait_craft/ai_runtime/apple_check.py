@@ -227,6 +227,37 @@ def photo_sample() -> np.ndarray:
     return image[:, 250:4250].copy()
 
 
+def _save_sample(folder: Path, slot: str, image: np.ndarray, result: np.ndarray) -> None:
+    """Export only the packaged portrait and its first-cycle outputs for visual inspection."""
+    if slot not in PHOTO_SLOTS:
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def save(name: str, array: np.ndarray) -> None:
+        pixels = cv2.cvtColor(array, cv2.COLOR_RGB2BGR) if array.ndim == 3 else array
+        ok, stream = cv2.imencode(".png", pixels)
+        if not ok:
+            raise ValueError("Sample PNG encoding failed")
+        with (folder / f"{name}.png").open("xb") as handle:
+            handle.write(stream)
+
+    def as_u8(array: np.ndarray) -> np.ndarray:
+        return np.rint(np.clip(array, 0, 1) * 255).astype(np.uint8)
+
+    if slot == "restore":
+        save("restore-input", image)
+        save("restore-output", as_u8(result))
+    elif slot == "matte":
+        save("portrait", image)
+        save("alpha", as_u8(result))
+        alpha = result[..., None]
+        foreground = image.astype(np.float32) / 255
+        background = np.array([0.76, 0.82, 0.88], dtype=np.float32)
+        save("cutout", as_u8(alpha * foreground + (1 - alpha) * background))
+    elif slot == "depth":
+        save("depth", as_u8(result))
+
+
 def _photo_restore_error(image: np.ndarray, restored: np.ndarray) -> float:
     """Reject a damaged region even if the rest of the enlarged clean portrait looks fine."""
     # Keep the comparison to one strip. On a 24 MP image a second full-size RGB
@@ -271,7 +302,7 @@ def _photo_result(
     if slot == "restore":
         result["worst_patch_mae"] = _photo_restore_error(image, value)
         if result["worst_patch_mae"] > 0.04:
-            raise ValueError("Restoration changed a clean region of the enlarged portrait excessively")
+            raise ValueError(f"Excessive local change on the clean portrait (MAE {result['worst_patch_mae']:.6f})")
     checksum = hashlib.sha256(np.ascontiguousarray(value)).digest()
     del value
     events.clear()
@@ -442,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compare-cpu", action="store_true", help="Compare each accelerated tool's first result to CPU")
     parser.add_argument("--noise-sigma", type=int, default=0, help="Add reproducible noise to the built-in sample")
     parser.add_argument("--denoise-control", action="store_true", help="Add noise only to the first restore test")
+    parser.add_argument("--save-samples", action="store_true", help="Save visual results for the packaged portrait")
     parser.add_argument("--large-photo", action="store_true", help="Include the 24 MP workload on a lab Mac")
     parser.add_argument("--device-check", action="store_true", help="Require the complete on-device diagnostic")
     args = parser.parse_args(argv)
@@ -455,6 +487,8 @@ def main(argv: list[str] | None = None) -> int:
         args.denoise_control = True
     if args.large_photo and (args.cpu_only or args.device_check or args.slot or not args.portrait):
         parser.error("Use --large-photo with the complete --portrait pack on an Apple lab host")
+    if args.save_samples and (not args.portrait or args.noise_sigma or args.edge > 1536):
+        parser.error("Use --save-samples with the built-in portrait up to 1536 px and no global noise")
     if args.denoise_control and (args.noise_sigma or not args.portrait):
         parser.error("Use --denoise-control with --portrait and without --noise-sigma")
     if not 0 <= args.noise_sigma <= 64 or (args.noise_sigma and not args.portrait):
@@ -501,6 +535,10 @@ def main(argv: list[str] | None = None) -> int:
     output = args.output.expanduser().resolve()
     if output.is_relative_to(args.models_dir.expanduser().resolve()):
         parser.error("Choose a report location outside your models directory")
+
+    samples = output.with_name(output.stem + "-samples")
+    if args.save_samples and samples.exists():
+        parser.error("Choose a new output name to avoid replacing an existing sample directory")
 
     class DiagnosticManager(ModelManager):
         _write_receipts = False
@@ -554,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
                 record = {"slot": slot, "model": expected, "cycle": i + 1, "expected": route}
                 start = time.perf_counter()
                 reference = None
+                value = None
                 try:
                     if i == 0 and baseline is not None and route != CPU:
                         manager.pool.unload_all()
@@ -618,6 +657,11 @@ def main(argv: list[str] | None = None) -> int:
                     oom=stats.oom_events,
                     last_fallback=_redact(stats.last_fallback_reason, locations) if stats.last_fallback_reason else None,
                 )
+                if i == 0 and args.save_samples and value is not None and "error" not in record:
+                    try:
+                        _save_sample(samples, slot, image, value)
+                    except (OSError, ValueError, cv2.error) as exc:
+                        report["errors"].append(f"{slot} sample: {_redact(str(exc), locations)}")
                 report["results"].append(record)
                 print(
                     slot,

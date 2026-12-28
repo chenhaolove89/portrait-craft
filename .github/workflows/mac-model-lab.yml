@@ -14,8 +14,8 @@ permissions:
 
 jobs:
   measure:
-    runs-on: macos-26
-    timeout-minutes: 45
+    runs-on: macos-latest
+    timeout-minutes: 260
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       UV_PYTHON: "3.12"
@@ -38,36 +38,61 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-      - name: Measure t3-culling
+      - name: Measure pro-complete
+        timeout-minutes: 96
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro_max --cycles 2 --report-name t3-culling --slot culling_iq --require-mlx --edge 768 --noise-sigma 0
-      - name: Save t3-culling measurements
+        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --report-name pro-complete --denoise-control --large-photo
+      - name: Save pro-complete measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-t3-culling-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/t3-culling.json
+          name: apple-pro-complete-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/pro-complete.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure t3-culling-noisy
+      - name: Measure ultra-complete
+        timeout-minutes: 96
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro_max --cycles 2 --report-name t3-culling-noisy --slot culling_iq --require-mlx --edge 512 --noise-sigma 28
-      - name: Save t3-culling-noisy measurements
+        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-complete --denoise-control --large-photo
+      - name: Save ultra-complete measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-t3-culling-noisy-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/t3-culling-noisy.json
+          name: apple-ultra-complete-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/ultra-complete.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure t3-culling-detail
+      - name: Measure pro-max-complete
+        timeout-minutes: 40
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro_max --cycles 2 --report-name t3-culling-detail --slot culling_iq --require-mlx --edge 1536 --noise-sigma 0
-      - name: Save t3-culling-detail measurements
+        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro_max --cycles 2 --report-name pro-max-complete --denoise-control
+      - name: Save pro-max-complete measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-t3-culling-detail-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/t3-culling-detail.json
+          name: apple-pro-max-complete-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/pro-max-complete.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure pro-tile-384
+        if: ${{ !cancelled() }}
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --ep mlx_fixed --model scunet-psnr-denoise --edge 384 --portrait --runs 3 --timeout 420 --report-name pro-tile-384
+      - name: Save pro-tile-384 measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-pro-tile-384-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/pro-tile-384.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure ultra-tile-512
+        if: ${{ !cancelled() }}
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --ep mlx_fixed --model nafnet-sidd-width64 --edge 512 --portrait --runs 3 --timeout 420 --report-name ultra-tile-512
+      - name: Save ultra-tile-512 measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-ultra-tile-512-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/ultra-tile-512.json
           if-no-files-found: warn
           retention-days: 14

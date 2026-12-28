@@ -32,6 +32,7 @@ from portrait_craft.ai_runtime.manifest import ModelSpec
 from portrait_craft.ai_runtime.pool import LoadedSession, NonFiniteOutputError
 from portrait_craft.ai_runtime.tiled import (
     nafnet_noise_mix,
+    preserve_scunet_texture,
     run_nafnet_tile,
     run_tiled_rgb_inference,
     select_adaptive_tile_size,
@@ -1194,6 +1195,8 @@ class HeavyAIVisionSuite:
 
         def local_variant(model_id: str) -> str:
             # Never reuse SIDD outputs from the former max > 2 rescaling heuristic.
+            if model_id == "scunet-psnr-denoise":
+                return f"{variant}_scunet_texture_v1"
             return f"{variant}_sidd_v5" if model_id == "nafnet-sidd-width64" else variant
 
         primary_id = candidates[0][0].id
@@ -1269,7 +1272,9 @@ class HeavyAIVisionSuite:
                 if fixed_hw is not None and (ph, pw) != fixed_hw:
                     work = cv2.resize(patch_float, (fixed_hw[1], fixed_hw[0]), interpolation=cv2.INTER_LINEAR)
                 pred = run_nafnet_tile(work, _predict, noise_mix) if is_sidd else _predict(work)
-                if not is_sidd and float(pred.max()) > 2.0:
+                if loaded.model_id == "scunet-psnr-denoise":
+                    pred = preserve_scunet_texture(work, pred)
+                elif not is_sidd and float(pred.max()) > 2.0:
                     pred = pred / 255.0
                 pred = np.clip(pred, 0.0, 1.0).astype(np.float32)
                 if pred.shape[:2] != (ph, pw):

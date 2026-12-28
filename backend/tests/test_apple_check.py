@@ -327,6 +327,35 @@ def test_large_photo_lab_uses_the_complete_pack_without_explicit_slot_filters(
     assert measured[-2:] == ["--slot", "matte"]
 
 
+def test_saved_samples_are_only_the_builtin_portrait_and_visual_outputs(tmp_path: Path) -> None:
+    import cv2
+
+    folder = tmp_path / "samples"
+    original = apple_check.sample_image(0, 512)
+    pixels = original.astype(np.float32) / 255
+    mask = np.zeros(original.shape[:2], dtype=np.float32)
+    mask[:128] = 1
+    apple_check._save_sample(folder, "face_embed", original, np.ones(512))
+    assert not folder.exists()
+    apple_check._save_sample(folder, "matte", original, mask)
+    apple_check._save_sample(folder, "depth", original, mask)
+    apple_check._save_sample(folder, "restore", original, pixels)
+    assert sorted(p.stem for p in folder.iterdir()) == [
+        "alpha", "cutout", "depth", "portrait", "restore-input", "restore-output",
+    ]
+
+    def read(name):
+        return cv2.imdecode(np.frombuffer((folder / f"{name}.png").read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+
+    np.testing.assert_array_equal(read("alpha"), mask * 255)
+    np.testing.assert_array_equal(read("depth"), mask * 255)
+    np.testing.assert_array_equal(read("cutout")[:128, :, ::-1], original[:128])
+    for item in ("portrait", "restore-input", "restore-output"):
+        np.testing.assert_array_equal(read(item)[:, :, ::-1], original)
+    with pytest.raises(FileExistsError):
+        apple_check._save_sample(folder, "matte", original, mask)
+
+
 def test_samples_vary_without_user_images() -> None:
     a = apple_check.sample_image(0, 768)
     b = apple_check.sample_image(1, 768)
@@ -431,7 +460,7 @@ def test_apple_routes_match_the_validated_model_packs(tmp_path: Path, monkeypatc
 
     monkeypatch.delenv("PORTRAIT_CRAFT_APPLE_BACKEND", raising=False)
     manager = ModelManager(models_dir=tmp_path / "models", strict_commercial_edition=False)
-    for tier in ("pro", "ultra"):
+    for tier in ("pro", "pro_max", "ultra"):
         targets = manager.recommended_models_for_tier(tier)
         for slot in apple_check.SLOTS:
             expected = CPU if slot in apple_check.CPU_ALLOWED else MLX
