@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 import sqlite3
@@ -23,6 +22,8 @@ from portrait_craft.ai_runtime.orchestrator import (
 from portrait_craft.core.delivery import (
     PreparedDeliveryItem,
     file_fingerprint,
+    manifest_progress,
+    record_manifest_item,
     result_files,
     verify_manifest,
     write_manifest,
@@ -123,7 +124,8 @@ class JobManager:
         self._heavy_frame_workers = asyncio.Semaphore(_resolve_heavy_high_mp_concurrency())
         self._state_db_path = Path(state_db_path) if state_db_path is not None else None
         self._jobs: dict[str, BatchJobStatus] = {}
-        self._requests: dict[str, tuple[str, dict[str, object]]] = {}
+        # Immutable retry payloads may contain hundreds of independent edit recipes.
+        self._requests: dict[str, tuple[str, str]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancelled: set[str] = set()
         self._subscribers: dict[str, set[asyncio.Queue[None]]] = {}
@@ -154,68 +156,110 @@ class JobManager:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_item_updates (
+                    job_id TEXT NOT NULL,
+                    item_index INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    result_json TEXT NOT NULL,
+                    PRIMARY KEY (job_id, item_index)
+                ) WITHOUT ROWID
+                """
+            )
             conn.commit()
 
     def _load_persisted_jobs(self) -> None:
         assert self._state_db_path is not None
         try:
             with contextlib.closing(sqlite3.connect(self._state_db_path)) as conn:
+                # One read transaction keeps checkpoints and their deltas consistent.
+                conn.execute("BEGIN")
                 rows = conn.execute(
                     "SELECT job_id, status_json, request_kind, request_json FROM job_snapshots "
                     "ORDER BY updated_at DESC LIMIT 200"
-                ).fetchall()
-        except sqlite3.Error:
-            return
-        for job_id, status_json, req_kind, req_json in rows:
-            try:
-                job = BatchJobStatus.model_validate_json(status_json)
-            except Exception:
-                continue
-            if job.status not in TERMINAL_JOB_STATUSES:
-                for item in job.results:
-                    if item.status in {"pending", "running"}:
-                        item.status = "failed"
-                        item.error = item.error or "Interrupted before completion; retry available."
-                job.failed_images = sum(1 for item in job.results if item.status == "failed")
-                job.completed_images = sum(
-                    1 for item in job.results if item.status in {"succeeded", "failed"}
                 )
-                job.status = "partial_failed" if job.succeeded_images > 0 else "failed"
-                job.current_file = None
-                job.error = job.error or "Interrupted before completion; retry available."
-            self._jobs[job_id] = job
-            if req_kind and req_json:
-                with contextlib.suppress(Exception):
-                    self._requests[job_id] = (str(req_kind), json.loads(req_json))
+                for job_id, status_json, req_kind, req_json in rows:
+                    try:
+                        job = BatchJobStatus.model_validate_json(status_json)
+                    except ValueError:
+                        continue
+                    if job.status not in TERMINAL_JOB_STATUSES:
+                        self._restore_interrupted_job(conn, job)
+                    self._jobs[job_id] = job
+                    if req_kind and req_json:
+                        self._requests[job_id] = (req_kind, req_json)
+        except sqlite3.Error:
+            logger.exception("Could not load saved jobs")
+
+    @staticmethod
+    def _restore_interrupted_job(conn: sqlite3.Connection, job: BatchJobStatus) -> None:
+        for index, updated_at, result_json in conn.execute(
+            "SELECT item_index, updated_at, result_json FROM job_item_updates WHERE job_id = ?",
+            (job.job_id,),
+        ):
+            try:
+                result = ImageTaskResult.model_validate_json(result_json)
+                timestamp = datetime.fromisoformat(updated_at)
+            except ValueError:
+                continue
+            if 0 <= index < len(job.results) and result.source_path == job.results[index].source_path:
+                job.results[index] = result
+                job.updated_at = max(job.updated_at, timestamp)
+        for item in job.results:
+            if item.status in {"pending", "running"}:
+                item.status = "failed"
+                item.error = item.error or "Interrupted before completion; retry available."
+        job.failed_images = sum(item.status == "failed" for item in job.results)
+        job.succeeded_images = sum(item.status == "succeeded" for item in job.results)
+        job.completed_images = job.succeeded_images + job.failed_images
+        job.status = "partial_failed" if job.succeeded_images else "failed"
+        job.current_file = None
+        job.error = job.error or "Interrupted before completion; retry available."
+
+    def _persist_result(self, job_id: str, index: int, updated_at: str, result_json: str) -> None:
+        assert self._state_db_path is not None
+        with contextlib.closing(sqlite3.connect(self._state_db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO job_item_updates "
+                "(job_id, item_index, updated_at, result_json) VALUES (?, ?, ?, ?)",
+                (job_id, index, updated_at, result_json),
+            )
+            conn.commit()
+
+    async def _notify_result(self, job: BatchJobStatus, index: int) -> None:
+        if self._state_db_path is not None:
+            try:
+                await asyncio.to_thread(
+                    self._persist_result, job.job_id, index, job.updated_at.isoformat(),
+                    job.results[index].model_dump_json(),
+                )
+            except sqlite3.Error:
+                logger.exception("Could not save result %d for job %s", index, job.job_id)
+        self._notify(job, persist=False)
 
     def _persist_job(self, job: BatchJobStatus) -> None:
         if self._state_db_path is None:
             return
-        req_entry = self._requests.get(job.job_id)
-        req_kind = req_entry[0] if req_entry else None
-        req_json = json.dumps(req_entry[1]) if req_entry else None
-        with contextlib.suppress(sqlite3.Error), contextlib.closing(
-            sqlite3.connect(self._state_db_path),
-        ) as conn:
-            conn.execute(
-                """
-                INSERT INTO job_snapshots (job_id, updated_at, status_json, request_kind, request_json)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(job_id) DO UPDATE SET
-                    updated_at = excluded.updated_at,
-                    status_json = excluded.status_json,
-                    request_kind = COALESCE(excluded.request_kind, job_snapshots.request_kind),
-                    request_json = COALESCE(excluded.request_json, job_snapshots.request_json)
-                """,
-                (
-                    job.job_id,
-                    job.updated_at.isoformat(),
-                    job.model_dump_json(),
-                    req_kind,
-                    req_json,
-                ),
-            )
-            conn.commit()
+        snapshot = (job.updated_at.isoformat(), job.model_dump_json(), job.job_id)
+        try:
+            with contextlib.closing(sqlite3.connect(self._state_db_path)) as conn:
+                updated = conn.execute(
+                    "UPDATE job_snapshots SET updated_at = ?, status_json = ? WHERE job_id = ?",
+                    snapshot,
+                )
+                if not updated.rowcount:
+                    conn.execute(
+                        "INSERT INTO job_snapshots "
+                        "(updated_at, status_json, job_id, request_kind, request_json) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (*snapshot, *self._requests.get(job.job_id, (None, None))),
+                    )
+                if job.status in TERMINAL_JOB_STATUSES:
+                    conn.execute("DELETE FROM job_item_updates WHERE job_id = ?", (job.job_id,))
+                conn.commit()
+        except sqlite3.Error:
+            logger.exception("Could not save job %s", job.job_id)
 
     def list_jobs(self) -> list[BatchJobStatus]:
         return [
@@ -622,7 +666,7 @@ class JobManager:
             updated_at=now,
         )
         self._jobs[job_id] = job
-        self._requests[job_id] = (kind, request.model_dump(mode="json"))
+        self._requests[job_id] = (kind, request.model_dump_json())
         self._prune_inactive_jobs()
         self._persist_job(job)
 
@@ -828,7 +872,7 @@ class JobManager:
             raise ValueError("Original request parameters are unavailable for retry.")
         req_kind, req_data = req_entry
         if req_kind == "selection":
-            original = DeliveryRequest.model_validate(req_data)
+            original = DeliveryRequest.model_validate_json(req_data)
             retry_items = []
             if len(job.results) == len(original.items):
                 for idx, _ in failed_entries:
@@ -876,9 +920,9 @@ class JobManager:
                 preferred_stems=retry_stems if len(job.results) == len(original.items) else None,
             )
         if req_kind == "single":
-            original_single = SingleRetouchRequest.model_validate(req_data)
+            original_single = SingleRetouchRequest.model_validate_json(req_data)
             return await self.submit_single(original_single, preferred_stem=retry_stems[0])
-        original_batch = BatchRequest.model_validate(req_data)
+        original_batch = BatchRequest.model_validate_json(req_data)
         retry_paths = [path for _, path in failed_entries]
         retry_offsets = [
             (
@@ -997,25 +1041,9 @@ class JobManager:
             ],
         )
 
+        await write_manifest(manifest_path, manifest, sources, self.path_guard)
+        self._notify(job)
         save_lock = asyncio.Lock()
-
-        async def save() -> None:
-            async with save_lock:
-                manifest.status = job.status
-                manifest.updated_at = job.updated_at
-                await write_manifest(manifest_path, manifest, sources, self.path_guard)
-                self._notify(job)
-
-        try:
-            output_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            job.status = "failed"
-            job.error = f"Unable to initialize output directory: {exc}"
-            job.current_file = None
-            job.updated_at = datetime.now(UTC)
-            self._notify(job)
-            return
-        await save()
         session_targets: dict[str, list[SessionToneTarget]] = {}
         target_sources = session_sources if session_sources and len(session_sources) >= 2 else sources
         if session_tone_consistency and len(target_sources) >= 2:
@@ -1114,7 +1142,7 @@ class JobManager:
                     if not result.output_export_path:
                         raise ValueError("The export pipeline returned no deliverable image.")
                     manifest.items[index].outputs = await result_files(
-                        result, output_dir, sources, self.path_guard,
+                        result, output_dir, sources, self.path_guard, source_keys=source_keys,
                     )
                     manifest.items[index].status = "succeeded"
                     result.planned_output_stem = resolved_stem
@@ -1134,32 +1162,37 @@ class JobManager:
                 finally:
                     job.completed_images += 1
                     job.updated_at = datetime.now(UTC)
-                    await save()
+                    async with save_lock:
+                        await asyncio.to_thread(
+                            record_manifest_item, progress, index, manifest.items[index],
+                        )
+                    await self._notify_result(job, index)
 
-        outcomes = await asyncio.gather(
-            *(
-                _process_delivery_item(index, item, planned[index][1])
-                for index, item in enumerate(items)
-            ),
-            return_exceptions=True,
-        )
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                raise outcome
+        with manifest_progress(manifest_path, sources, self.path_guard, source_keys) as progress:
+            outcomes = await asyncio.gather(
+                *(
+                    _process_delivery_item(index, item, planned[index][1])
+                    for index, item in enumerate(items)
+                ),
+                return_exceptions=True,
+            )
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
 
-        job.current_file = None
-        if job_id in self._cancelled:
-            manifest.status = "cancelled"
-        elif job.failed_images == 0:
-            manifest.status = "completed"
-        elif job.succeeded_images > 0:
-            manifest.status = "partial_failed"
-        else:
-            manifest.status = "failed"
-            job.error = "All images in the delivery failed."
-        job.updated_at = datetime.now(UTC)
-        manifest.updated_at = job.updated_at
-        await write_manifest(manifest_path, manifest, sources, self.path_guard)
+            job.current_file = None
+            if job_id in self._cancelled:
+                manifest.status = "cancelled"
+            elif job.failed_images == 0:
+                manifest.status = "completed"
+            elif job.succeeded_images > 0:
+                manifest.status = "partial_failed"
+            else:
+                manifest.status = "failed"
+                job.error = "All images in the delivery failed."
+            job.updated_at = datetime.now(UTC)
+            manifest.updated_at = job.updated_at
+            await write_manifest(manifest_path, manifest, sources, self.path_guard)
         job.status = manifest.status
         self._notify(job)
 
@@ -1396,7 +1429,7 @@ class JobManager:
                 finally:
                     job.completed_images += 1
                     job.updated_at = datetime.now(UTC)
-                    self._notify(job)
+                    await self._notify_result(job, idx)
 
         outcomes = await asyncio.gather(
             *(

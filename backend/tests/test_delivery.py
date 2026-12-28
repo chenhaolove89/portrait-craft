@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -12,11 +14,14 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageStat
 
 from portrait_craft.api.app import create_app
+from portrait_craft.core import jobs
 from portrait_craft.core.jobs import JobManager
 from portrait_craft.core.models import (
+    BatchRequest,
     DeliveryItem,
     DeliveryRequest,
     ExportRecipe,
+    ImageTaskResult,
     SingleRetouchRequest,
 )
 from portrait_craft.core.security import PathSecurityError
@@ -256,3 +261,162 @@ async def test_cancelled_queued_delivery_can_retry_its_reserved_name(tmp_path: P
     retry = await manager.wait_for_job(retry.job_id)
     assert retry.status == "completed"
     assert retry.results[0].output_export_path == str(output / "exports" / "frame.jpg")
+
+
+async def _copy_export(*, source_path: Path, output_dir: Path, output_stem_override: str, **kwargs):
+    target = output_dir / "exports" / f"{output_stem_override}.jpg"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(source_path.read_bytes())
+    return ImageTaskResult(
+        source_path=str(source_path), status="succeeded", output_export_path=str(target),
+    )
+
+
+@pytest.mark.parametrize("selection", [False, True])
+async def test_restart_replays_completed_items_and_retries_only_remaining_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: bool,
+) -> None:
+    sources = [tmp_path / "in" / f"photo{i}.jpg" for i in range(4)]
+    sources[0].parent.mkdir()
+    for i, source in enumerate(sources):
+        _photo(source, 150 + i)
+    output = tmp_path / "delivery"
+    db = tmp_path / "jobs.sqlite3"
+    container = create_container(read_roots=[tmp_path], write_roots=[output])
+    manager = JobManager(container.pipeline, container.path_guard, state_db_path=db, max_concurrency=1)
+    paused = asyncio.Event()
+    release = asyncio.Event()
+    notify = manager._notify_result
+
+    async def checkpoint(job, index):
+        await notify(job, index)
+        if index == 1:
+            paused.set()
+            await release.wait()
+
+    async def fail_second(**kwargs):
+        if kwargs["source_path"] == sources[1]:
+            raise ValueError("Unreadable input")
+        return await _copy_export(**kwargs)
+
+    monkeypatch.setattr(manager, "_notify_result", checkpoint)
+    monkeypatch.setattr(container.pipeline, "process_image", fail_second)
+    if selection:
+        submitted = await manager.submit_delivery(DeliveryRequest(
+            output_dir=str(output), items=[_item(source, i / 10) for i, source in enumerate(sources)],
+        ))
+    else:
+        submitted = await manager.submit_batch(BatchRequest(
+            output_dir=str(output), input_paths=[str(source) for source in sources],
+        ))
+    job_id = submitted.job_id
+    try:
+        await asyncio.wait_for(paused.wait(), 10)
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("SELECT count(*) FROM job_item_updates").fetchone() == (2,)
+            snapshot, request = conn.execute("SELECT status_json, request_json FROM job_snapshots").fetchone()
+            assert json.loads(snapshot)["completed_images"] == 0
+            assert json.loads(request)["output_dir"] == str(output)
+        restarted = JobManager(container.pipeline, container.path_guard, state_db_path=db)
+        interrupted = restarted.get_job(job_id)
+        assert interrupted.status == "partial_failed"
+        assert (interrupted.succeeded_images, interrupted.failed_images, interrupted.completed_images) == (1, 3, 4)
+        assert interrupted.results[1].error == "Unreadable input"
+        assert "Interrupted" in interrupted.results[2].error
+        if selection:
+            verification = await restarted.verify_delivery(job_id)
+            assert not verification.valid
+            assert verification.checked_files == 1
+            journal = next(output.glob("*.progress.jsonl"))
+            entries = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            assert [entry["index"] for entry in entries] == [0, 1]
+            assert all("recipe" not in entry for entry in entries)
+            assert entries[0]["source_sha256"] == hashlib.sha256(sources[0].read_bytes()).hexdigest()
+    finally:
+        await manager.cancel_job(job_id)
+        release.set()
+        stopped = await manager.wait_for_job(job_id)
+    assert stopped.status == "cancelled"
+    assert stopped.completed_images == 2
+    assert not list(output.glob("*.progress.jsonl"))
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM job_item_updates").fetchone() == (0,)
+    if selection:
+        assert not (await manager.verify_delivery(job_id)).valid
+    monkeypatch.setattr(container.pipeline, "process_image", _copy_export)
+    retry = await restarted.retry_failed_job(job_id)
+    retry = await restarted.wait_for_job(retry.job_id)
+    assert retry.status == "completed"
+    assert [result.planned_output_stem for result in retry.results] == ["photo1", "photo2", "photo3"]
+    assert (output / "exports" / "photo0.jpg").read_bytes() == sources[0].read_bytes()
+    if selection:
+        manifest = json.loads(Path(retry.delivery_manifest_path).read_bytes())
+        assert [e["recipe"]["adjustments"]["color"]["exposure"] for e in manifest["items"]] == [0.1, 0.2, 0.3]
+
+
+@pytest.mark.parametrize("fail_final", [False, True])
+async def test_manifest_is_published_twice_and_incomplete_journal_never_certifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_final: bool,
+) -> None:
+    sources = [tmp_path / "in" / f"photo{i}.jpg" for i in range(8)]
+    sources[0].parent.mkdir()
+    for i, source in enumerate(sources):
+        _photo(source, 150 + i)
+    output = tmp_path / "delivery"
+    container = create_container(read_roots=[tmp_path], write_roots=[output])
+    manager = JobManager(container.pipeline, container.path_guard, max_concurrency=4)
+    writes = []
+    publish = jobs.write_manifest
+
+    async def traced(path, manifest, *args):
+        writes.append(manifest.status)
+        if fail_final and manifest.status == "completed":
+            raise OSError("Cannot publish final manifest")
+        await publish(path, manifest, *args)
+
+    monkeypatch.setattr(jobs, "write_manifest", traced)
+    monkeypatch.setattr(container.pipeline, "process_image", _copy_export)
+    job = await manager.submit_delivery(DeliveryRequest(
+        output_dir=str(output), items=[_item(source, 0) for source in sources],
+    ))
+    finished = await manager.wait_for_job(job.job_id)
+    assert writes == ["running", "completed"]
+    assert not list(output.glob("*.tmp"))
+    if fail_final:
+        assert finished.status == "failed"
+        assert finished.error == "Cannot publish final manifest"
+        journal = next(output.glob("*.progress.jsonl"))
+        with journal.open("ab") as stream:
+            stream.write(b'{"index":')
+    else:
+        assert finished.status == "completed"
+        assert not list(output.glob("*.progress.jsonl"))
+    verification = await manager.verify_delivery(job.job_id)
+    assert verification.checked_files == len(sources)
+    assert verification.valid is not fail_final
+    (output / "exports" / "photo0.jpg").write_bytes(b"changed")
+    assert any("SHA-256 mismatch" in issue for issue in (await manager.verify_delivery(job.job_id)).issues)
+
+
+async def test_precomputed_delivery_sources_still_protect_every_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = [tmp_path / "in" / f"photo{i}.jpg" for i in range(2)]
+    sources[0].parent.mkdir()
+    for source in sources:
+        _photo(source, 150)
+    output = tmp_path / "delivery"
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
+
+    async def wrong_path(**kwargs):
+        return ImageTaskResult(
+            source_path=str(kwargs["source_path"]), status="succeeded", output_export_path=str(sources[1]),
+        )
+
+    monkeypatch.setattr(container.pipeline, "process_image", wrong_path)
+    job = await container.job_manager.submit_delivery(DeliveryRequest(
+        output_dir=str(output), items=[_item(source, 0) for source in sources],
+    ))
+    finished = await container.job_manager.wait_for_job(job.job_id)
+    assert finished.status == "failed"
+    assert all("Refusing to overwrite original" in item.error for item in finished.results)
