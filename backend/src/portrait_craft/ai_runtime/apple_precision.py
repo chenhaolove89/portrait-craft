@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 
-def promote_fp16(source: Path, target: Path) -> None:
+def promote_fp16(source: Path, target: Path, *, depth_edge: int | None = None) -> None:
     """Write a separate working graph. Caller owns its lifetime, never modify installed weights."""
     import onnx
     from onnx import AttributeProto, TensorProto, helper, numpy_helper
@@ -18,6 +18,8 @@ def promote_fp16(source: Path, target: Path) -> None:
     graph = model.graph
     if graph.sparse_initializer or model.functions or model.training_info:
         raise ValueError("Expected an inference graph with embedded dense tensors")
+    if depth_edge is not None:
+        _specialize_depth(graph, depth_edge)
     converted = 0
 
     def promote(tensor: TensorProto) -> None:
@@ -65,3 +67,70 @@ def promote_fp16(source: Path, target: Path) -> None:
     for name in sorted(outputs):
         graph.node.append(helper.make_node("Cast", [rename[name]], [name], to=TensorProto.FLOAT16))
     onnx.save_model(model, target)
+
+
+def _specialize_depth(graph, edge: int) -> None:
+    """Select a catalog DA3 branch and express its fused QKV as MLX-compatible MHA."""
+    from onnx import AttributeProto, helper, numpy_helper
+
+    if edge not in (252, 364, 518, 728, 1036):
+        raise ValueError("Unsupported DA3 input size")
+    initializers = {v.name: v for v in graph.initializer}
+    if len(graph.input) != 1 or len(graph.output) != 1 or graph.input[0].name != "input":
+        raise ValueError("Unknown DA3 boundary")
+    if int(numpy_helper.to_array(initializers[f"disp::c{edge}"])) != edge:
+        raise ValueError("Unexpected DA3 dispatch constant")
+
+    dispatcher = graph
+    for _ in range(5):
+        condition = dispatcher.node[-1]
+        if condition.op_type != "If":
+            raise ValueError("Missing DA3 size selector")
+        branches = {a.name: a.g for a in condition.attribute if a.type == AttributeProto.GRAPH}
+        if list(condition.input) == [f"disp::is{edge}"]:
+            branch = branches["then_branch"]
+            break
+        dispatcher = branches["else_branch"]
+    else:
+        raise ValueError("No DA3 branch for this size")
+    shape = [d.dim_value for d in branch.output[0].type.tensor_type.shape.dim]
+    if branch.name != f"branch_{edge}" or shape != [1, 1, edge, edge]:
+        raise ValueError("DA3 branch output mismatch")
+
+    nodes = []
+    attention_count = 0
+    for node in branch.node:
+        if node.domain != "com.microsoft" or node.op_type != "Attention":
+            nodes.append(node)
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        if len(node.input) != 3 or len(node.output) != 1 or attrs != {"num_heads": 16}:
+            raise ValueError("Unexpected DA3 attention parameters")
+        tokens, weights, bias = node.input
+        if list(initializers[weights].dims) != [1024, 3072] or list(initializers[bias].dims) != [3072]:
+            raise ValueError("DA3 requires equal query, key and value dimensions")
+        prefix = f"pc_da3_{attention_count}_"
+        mm, qkv = prefix + "mm", prefix + "qkv"
+        split = [prefix + key for key in ("q", "k", "v")]
+        nodes.extend([
+            helper.make_node("MatMul", [tokens, weights], [mm]),
+            helper.make_node("Add", [mm, bias], [qkv]),
+            helper.make_node("Split", [qkv], split, axis=-1, num_outputs=3),
+            helper.make_node("MultiHeadAttention", split, list(node.output),
+                             domain="com.microsoft", num_heads=attrs["num_heads"]),
+        ])
+        attention_count += 1
+    if attention_count != 24:
+        raise ValueError("Unexpected DA3 block count")
+    nodes.append(helper.make_node("Identity", [branch.output[0].name], [graph.output[0].name]))
+    used = {name for n in nodes for name in n.input}
+    # Copy the selected branch's constants before releasing the nested subgraphs.
+    graph.initializer.extend(branch.initializer)
+    for i in reversed(range(len(graph.initializer))):
+        if graph.initializer[i].name not in used:
+            del graph.initializer[i]
+    for v in (graph.input[0], graph.output[0]):
+        for dim in v.type.tensor_type.shape.dim[-2:]:
+            dim.dim_value = edge
+    del graph.node[:]
+    graph.node.extend(nodes)

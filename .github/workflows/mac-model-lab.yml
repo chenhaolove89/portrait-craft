@@ -38,25 +38,47 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-      - name: Measure metal-proof
+      - name: Measure denoise-fixed
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_model_probe.py --model rtmpose-m-wholebody --download --capture --ep mlx --runs 4
-      - name: Save metal-proof measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 520 --model scunet-psnr-denoise --model nafnet-sidd-width64 --ep mlx_fixed --edge 256 --runs 2
+      - name: Save denoise-fixed measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-metal-proof-${{ github.run_attempt }}
+          name: apple-denoise-fixed-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/all.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure precision
+      - name: Measure depth-native
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_model_probe.py --model vitpose-base-fp16 --model fairface-age-vit-fp16 --model segformer-b5-face-parsing-fp16 --model metric3d-v2-vits-normal-fp16 --model codeformer-fp16 --download --ep mlx_fp32 --runs 2 --timeout 300
-      - name: Save precision measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 520 --model depth-anything-v3-mono-large-q4f16 --ep mlx_fixed --edge 728 --runs 1
+      - name: Save depth-native measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-precision-${{ github.run_attempt }}
+          name: apple-depth-native-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/all.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure depth-fp32
+        if: ${{ !cancelled() }}
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 520 --model depth-anything-v3-mono-large-q4f16 --model depth-anything-v3-mono-large-fp16 --ep mlx_fp32 --edge 728 --runs 1
+      - name: Save depth-fp32 measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-depth-fp32-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/all.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure portrait-fp32
+        if: ${{ !cancelled() }}
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 520 --model birefnet-portrait-fp16 --ep mlx_fp32 --runs 1
+      - name: Save portrait-fp32 measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-portrait-fp32-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/all.json
           if-no-files-found: warn
           retention-days: 14

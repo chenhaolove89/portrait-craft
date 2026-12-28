@@ -59,11 +59,13 @@ def specs(group: str) -> list[ModelSpec]:
     return sorted(selected, key=lambda m: m.size_bytes)
 
 
-def make_feeds(spec: ModelSpec, inputs: list[Any]) -> dict[str, np.ndarray]:
+def make_feeds(
+    spec: ModelSpec, inputs: list[Any], edge: int | None = None
+) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(738)
-    size = 256 if spec.slot == "restore" else spec.input_size
+    size = (edge or 256) if spec.slot == "restore" else spec.input_size
     if spec.slot == "depth":
-        size = 518
+        size = edge or 518
     height, width = spec.preprocess.get("input_hw", (size, size))
     feeds = {}
     for item in inputs:
@@ -109,7 +111,9 @@ def make_feeds(spec: ModelSpec, inputs: list[Any]) -> dict[str, np.ndarray]:
     return feeds
 
 
-def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> dict:
+def measure(
+    path: Path, spec: ModelSpec, mode: str, work: Path, runs: int, edge: int | None
+) -> dict:
     import onnxruntime as ort
 
     options = ort.SessionOptions()
@@ -125,7 +129,11 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
 
             start = time.perf_counter()
             promoted = work / "promoted.onnx"
-            promote_fp16(path, promoted)
+            promote_fp16(
+                path,
+                promoted,
+                depth_edge=(edge or 518) if spec.slot == "depth" else None,
+            )
             promote_ms = (time.perf_counter() - start) * 1000
             path = promoted
         configure_mlx(options)
@@ -135,10 +143,10 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
         providers.insert(
             0, coreml_provider(path, units=units, profile=True, cache_root=work / mode)
         )
-        if mode.endswith("_fixed"):
-            dims = json.loads((work / "shapes.json").read_text())
-            for dim, value in dims.items():
-                options.add_free_dimension_override_by_name(dim, value)
+    if mode.endswith("_fixed"):
+        dims = json.loads((work / "shapes.json").read_text())
+        for dim, value in dims.items():
+            options.add_free_dimension_override_by_name(dim, value)
     start = time.perf_counter()
     try:
         session = ort.InferenceSession(
@@ -154,7 +162,7 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
     load_ms = 1000 * (time.perf_counter() - start)
     session.disable_fallback()
     inputs = session.get_inputs()
-    feeds = make_feeds(spec, inputs)
+    feeds = make_feeds(spec, inputs, edge)
     dims = {
         d: actual
         for item in inputs
@@ -215,6 +223,34 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
         report["within_review_tolerance"] = None
         return report
     report.update(_errors(result, reference))
+    if spec.slot == "matte":
+
+        def alpha(value):
+            v = np.asarray(value, np.float32)
+            if v.min() < 0 or v.max() > 1:
+                v = 1 / (1 + np.exp(-np.clip(v, -20.0, 20.0)))
+            return v
+
+        a, b = alpha(result[0]), alpha(reference[0])
+        report["alpha"] = _errors([a], [b])
+        report["alpha"]["p99"] = float(np.percentile(np.abs(a - b), 99))
+    if spec.slot == "relight":
+        for a, b in zip(result, reference, strict=True):
+            if a.ndim == 4 and a.shape[1] == 3:
+
+                def unit(x):
+                    x = x.astype(np.float32)
+                    return x / np.maximum(
+                        np.linalg.norm(x, axis=1, keepdims=True), 1e-8
+                    )
+
+                angles = np.degrees(
+                    np.arccos(np.clip((unit(a) * unit(b)).sum(axis=1), -1, 1))
+                )
+                report["normal_degrees"] = {
+                    "mean": float(angles.mean()),
+                    "p99": float(np.percentile(angles, 99)),
+                }
     return report
 
 
@@ -247,6 +283,7 @@ def worker(path: Path, spec: ModelSpec, work: Path, mode: str, args: Any) -> dic
                     str(work),
                     "--runs",
                     str(args.runs),
+                    *(["--edge", str(args.edge)] if args.edge else []),
                 ],
                 timeout=args.timeout,
                 env=env,
@@ -285,12 +322,17 @@ def main() -> int:
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument(
-        "--ep", choices=["mlx", "mlx_fp32", "CPUAndGPU_fixed"], default="mlx"
+        "--ep",
+        choices=["mlx", "mlx_fp32", "mlx_fixed", "CPUAndGPU_fixed"],
+        default="mlx",
     )
     parser.add_argument(
         "--capture",
         action="store_true",
         help="Capture one Metal evaluation in temporary storage",
+    )
+    parser.add_argument(
+        "--edge", type=int, choices=(252, 256, 364, 512, 518, 728, 1036)
     )
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=180)
@@ -302,7 +344,9 @@ def main() -> int:
     if not selection or not 1 <= args.runs <= 100:
         parser.error("Select existing model IDs and 1-100 runs")
     if args.graph:
-        row = measure(args.graph, selection[0], args.mode, args.work, args.runs)
+        row = measure(
+            args.graph, selection[0], args.mode, args.work, args.runs, args.edge
+        )
         (args.work / f"{args.mode}.json").write_text(json.dumps(row, allow_nan=False))
         return 0
     if not args.cpu_only and (
