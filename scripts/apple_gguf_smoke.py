@@ -64,7 +64,7 @@ class ObservedRunner(SdCppRunner):
         # DGL loaders in this pinned revision do not honor CLI component mappings.
         # Only edit a lab copy of the already verified upstream graph.
         source = Path(cmd[cmd.index("--script") + 1]).read_text(encoding="utf-8")
-        for op, backend, params in (("vae", "cpu", "cpu"), ("dit", "metal", "disk")):
+        for op, backend, params in (("vae", "cpu", "cpu"), ("dit", "metal", "metal")):
             original = f"load_{op}({op}_path)"
             assert source.count(original) == 1
             source = source.replace(
@@ -73,6 +73,9 @@ class ObservedRunner(SdCppRunner):
         program = LAB / "seedvr-metal-lab.dgl"
         program.write_text(source, encoding="utf-8")
         cmd[cmd.index("--script") + 1] = str(program)
+        # Leave the input tensor graph on CPU. Only the diffusion component uses Metal.
+        cmd[cmd.index("--backend") + 1] = "cpu"
+        cmd.remove("--mmap")
         return [*cmd, "--verbose"], plan
 
     def _execute_command(self, command, **kwargs):
@@ -92,6 +95,7 @@ class ObservedRunner(SdCppRunner):
         ]
         self.evidence = list(dict.fromkeys(self.evidence))[-65:]
         if code:
+            print("\n".join([s for s in lines if "pipeline:" not in s][-50:])[-6500:])
             print("\n".join([line for line in lines if "[E]" in line][:8] + lines[-25:])[-5000:])
         print("\n".join(self.evidence), flush=True)
         return result
