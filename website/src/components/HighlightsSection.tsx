@@ -1,3 +1,4 @@
+import { useLayoutEffect } from "react";
 import { Download, FlaskConical, QrCode } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import { FAQ_ITEMS, HIGHLIGHTS, RELEASES_STATIC } from "../data/showcase";
@@ -12,7 +13,16 @@ interface HighlightsSectionProps {
 
 export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSectionProps) {
   const t = COPY[lang];
+  const mac = gh.macPreview;
   const isEn = lang === "en";
+
+  // Shared download links can arrive before React has mounted the fragment target.
+  useLayoutEffect(() => {
+    const id = window.location.hash.slice(1);
+    if (id === "download" || id === "download-mac") {
+      document.getElementById(id)?.scrollIntoView({ behavior: "instant" });
+    }
+  }, []);
 
   const dlCount =
     gh.totalDownloads !== null
@@ -76,6 +86,43 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
                     {t.dlSha}
                     <span className="visually-hidden"> ({gh.latestTag})</span>
                   </a>
+                </span>
+              </div>
+            </div>
+
+            <div className="download-row" id="download-mac">
+              <div className="download-info">
+                <div className="download-platform">
+                  <span translate="no">{t.dlMacName}</span>
+                  <span className="version-tag" translate="no">v{mac.version}</span>
+                </div>
+                <p className="download-sub" id="mac-signing">{t.dlMacMeta}</p>
+              </div>
+
+              <div className="download-controls">
+                <a
+                  href={mac.dmgUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn--primary btn--sm"
+                  aria-describedby="mac-signing"
+                >
+                  <Download size={14} aria-hidden="true" />
+                  <span>
+                    <span className="visually-hidden">Mac </span>
+                    {mac.dmgSize ? `${t.dlMacDmg} (${mac.dmgSize})` : t.dlMacDmg}
+                  </span>
+                </a>
+                <span className="download-aux-links">
+                  <a href={mac.releaseUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
+                    {t.dlMacGuide}
+                  </a>
+                  {mac.shaUrl && (
+                    <a href={mac.shaUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
+                      {t.dlSha}
+                      <span className="visually-hidden"> (Mac v{mac.version})</span>
+                    </a>
+                  )}
                 </span>
               </div>
             </div>
