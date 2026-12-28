@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import platform
 import re
 import statistics
@@ -118,7 +119,15 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
     options.enable_profiling = True
     options.profile_file_prefix = str(work / mode)
     providers: list[Any] = [CPU]
-    if mode == "mlx":
+    if mode.startswith("mlx"):
+        if mode == "mlx_fp32":
+            from portrait_craft.ai_runtime.apple_precision import promote_fp16
+
+            start = time.perf_counter()
+            promoted = work / "promoted.onnx"
+            promote_fp16(path, promoted)
+            promote_ms = (time.perf_counter() - start) * 1000
+            path = promoted
         configure_mlx(options)
         providers.insert(0, MLX)
     elif mode != "cpu":
@@ -189,6 +198,8 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
         report["peak_rss_mb"] = round(
             resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
         )
+    if mode == "mlx_fp32":
+        report["promote_ms"] = promote_ms
     del session
     report["ort_kernel_calls"] = _execution_counts(json.loads(profile.read_text()))
     if mode == "cpu":
@@ -212,6 +223,14 @@ def sanitized(error: str) -> str:
 
 
 def worker(path: Path, spec: ModelSpec, work: Path, mode: str, args: Any) -> dict:
+    env = os.environ.copy()
+    trace_path = work / "compute.gputrace"
+    if args.capture and mode.startswith("mlx"):
+        env.update(
+            MTL_CAPTURE_ENABLED="1",
+            METAL_CAPTURE_ENABLED="1",
+            ONNXRUNTIME_EP_MLX_GPU_CAPTURE=str(trace_path),
+        )
     with (work / "worker.log").open("wb") as log:
         try:
             proc = subprocess.run(
@@ -230,6 +249,7 @@ def worker(path: Path, spec: ModelSpec, work: Path, mode: str, args: Any) -> dic
                     str(args.runs),
                 ],
                 timeout=args.timeout,
+                env=env,
                 stdout=log,
                 stderr=log,
                 check=False,
@@ -240,6 +260,14 @@ def worker(path: Path, spec: ModelSpec, work: Path, mode: str, args: Any) -> dic
     if proc.returncode:
         return {"error": f"exit {proc.returncode}: {sanitized(lines)}"}
     row = json.loads((work / f"{mode}.json").read_text())
+    if args.capture and mode.startswith("mlx"):
+        # Keep the trace in the disposable per-model directory. Report counts only.
+        row["metal_capture"] = {
+            "completed": "Metal GPU capture STOPPED" in lines,
+            "bytes": sum(
+                p.stat().st_size for p in trace_path.rglob("*") if p.is_file()
+            ),
+        }
     row["plan_preferred_devices"] = _plan_devices(lines)
     return row
 
@@ -256,7 +284,14 @@ def main() -> int:
     parser.add_argument("--models-dir", type=Path, default=LAB / "models")
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--cpu-only", action="store_true")
-    parser.add_argument("--ep", choices=["mlx", "CPUAndGPU_fixed"], default="mlx")
+    parser.add_argument(
+        "--ep", choices=["mlx", "mlx_fp32", "CPUAndGPU_fixed"], default="mlx"
+    )
+    parser.add_argument(
+        "--capture",
+        action="store_true",
+        help="Capture one Metal evaluation in temporary storage",
+    )
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--graph", type=Path)
@@ -271,7 +306,10 @@ def main() -> int:
         (args.work / f"{args.mode}.json").write_text(json.dumps(row, allow_nan=False))
         return 0
     if not args.cpu_only and (
-        not is_apple_silicon() or COREML not in ort.get_available_providers()
+        not is_apple_silicon()
+        or (
+            args.ep == "CPUAndGPU_fixed" and COREML not in ort.get_available_providers()
+        )
     ):
         parser.error("Apple Silicon and the Core ML execution provider are required")
     reports = LAB / "reports"
@@ -340,9 +378,7 @@ def main() -> int:
                                 row["speedup"] = (
                                     rows["cpu"]["median_ms"] / row["median_ms"]
                                 )
-                            provider = (
-                                "MLXExecutionProvider" if mode == "mlx" else COREML
-                            )
+                            provider = MLX if mode.startswith("mlx") else COREML
                             if not row["ort_kernel_calls"].get(provider):
                                 report["errors"].append(
                                     f"{path.stem} {mode}: no {provider} kernels"

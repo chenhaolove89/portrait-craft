@@ -698,6 +698,19 @@ wheels = [
 ]
 
 [[package]]
+name = "onnx"
+version = "1.17.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "protobuf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9a/54/0e385c26bf230d223810a9c7d06628d954008a5e5e4b73ee26ef02327282/onnx-1.17.0.tar.gz", hash = "sha256:48ca1a91ff73c1d5e3ea2eef20ae5d0e709bb8a2355ed798ffc2169753013fd3", size = 12165120, upload-time = "2024-10-01T21:48:40.63Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/dd/c416a11a28847fafb0db1bf43381979a0f522eb9107b831058fde012dd56/onnx-1.17.0-cp312-cp312-macosx_12_0_universal2.whl", hash = "sha256:0e906e6a83437de05f8139ea7eaf366bf287f44ae5cc44b2850a30e296421f2f", size = 16651271, upload-time = "2024-10-01T21:46:16.084Z" },
+]
+
+[[package]]
 name = "onnxruntime"
 version = "1.32.0"
 source = { registry = "https://pypi.org/simple" }
@@ -876,6 +889,7 @@ dependencies = [
     { name = "nvidia-cudnn-cu12", marker = "sys_platform == 'win32'" },
     { name = "nvidia-cufft-cu12", marker = "sys_platform == 'win32'" },
     { name = "nvidia-curand-cu12", marker = "sys_platform == 'win32'" },
+    { name = "onnx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "onnxruntime", marker = "sys_platform != 'win32'" },
     { name = "onnxruntime-ep-mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "onnxruntime-gpu", marker = "sys_platform == 'win32'" },
@@ -933,6 +947,7 @@ requires-dist = [
     { name = "nvidia-cufft-cu12", marker = "(platform_machine == 'AMD64' and extra == 'cuda') or (platform_machine == 'x86_64' and extra == 'cuda')", specifier = ">=11.2,<12" },
     { name = "nvidia-curand-cu12", marker = "sys_platform == 'win32'", specifier = ">=10.3,<11" },
     { name = "nvidia-curand-cu12", marker = "(platform_machine == 'AMD64' and extra == 'cuda') or (platform_machine == 'x86_64' and extra == 'cuda')", specifier = ">=10.3,<11" },
+    { name = "onnx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==1.17.0" },
     { name = "onnxruntime", marker = "sys_platform != 'win32'", specifier = ">=1.19,<2" },
     { name = "onnxruntime-directml", marker = "sys_platform == 'win32' and extra == 'directml'", specifier = ">=1.19,<2" },
     { name = "onnxruntime-ep-mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.31.2" },

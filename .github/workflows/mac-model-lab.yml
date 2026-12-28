@@ -38,47 +38,25 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-      - name: Measure builtin-mlx
+      - name: Measure metal-proof
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --mlx --runs 3 --edge 256 --output backend/build/apple-lab/reports/builtin-mlx.json
-      - name: Save builtin-mlx measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --model rtmpose-m-wholebody --download --capture --ep mlx --runs 4
+      - name: Save metal-proof measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-builtin-mlx-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/builtin-mlx.json
+          name: apple-metal-proof-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/all.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure pro
+      - name: Measure precision
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_model_probe.py --group pro --download --ep mlx --runs 1 --timeout 480
-      - name: Save pro measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --model vitpose-base-fp16 --model fairface-age-vit-fp16 --model segformer-b5-face-parsing-fp16 --model metric3d-v2-vits-normal-fp16 --model codeformer-fp16 --download --ep mlx_fp32 --runs 2 --timeout 300
+      - name: Save precision measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-pro-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/pro.json
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Measure ultra
-        if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_model_probe.py --group ultra --download --ep mlx --runs 1 --timeout 480
-      - name: Save ultra measurements
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-ultra-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/ultra.json
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Measure builtin-coreml
-        if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --runs 3 --edge 256 --output backend/build/apple-lab/reports/builtin-coreml.json
-      - name: Save builtin-coreml measurements
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-builtin-coreml-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/builtin-coreml.json
+          name: apple-precision-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/all.json
           if-no-files-found: warn
           retention-days: 14
