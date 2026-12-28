@@ -1127,7 +1127,7 @@ class HeavyAIVisionSuite:
                 else cv2.resize(run_res.image, (w, h), interpolation=cv2.INTER_CUBIC)
             )
             restored_f32 = np.ascontiguousarray(out_rgb.astype(np.float32) / 255.0, dtype=np.float32)
-            self.manager.map_cache.put(sha, "restore", spec.id, {"restored_rgb": restored_f32.copy()}, variant)
+            self.manager.map_cache.put(sha, "restore", spec.id, {"restored_rgb": restored_f32}, variant)
             return restored_f32, spec.id, run_res.size_used
         except Exception:
             return None
@@ -1158,7 +1158,7 @@ class HeavyAIVisionSuite:
                 )
                 if cloud_out is not None:
                     self.manager.map_cache.put(
-                        sha, "restore", cloud_out[1], {"restored_rgb": cloud_out[0].copy()}, variant
+                        sha, "restore", cloud_out[1], {"restored_rgb": cloud_out[0]}, variant
                     )
                     return cloud_out[0], cloud_out[1], cloud_spec.max_input_size
 
@@ -1279,7 +1279,7 @@ class HeavyAIVisionSuite:
             return None
         restored_f32 = res.value
         self.manager.map_cache.put(
-            sha, "restore", res.model_id, {"restored_rgb": restored_f32.copy()}, variant,
+            sha, "restore", res.model_id, {"restored_rgb": restored_f32}, variant,
         )
         return restored_f32, res.model_id, res.tile_size
 

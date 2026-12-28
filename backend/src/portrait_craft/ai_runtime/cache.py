@@ -94,13 +94,15 @@ class AssetMapCache:
         if disk_path is not None and disk_path.is_file():
             try:
                 with np.load(disk_path, allow_pickle=False) as loaded:
-                    arrays = {name: np.array(loaded[name], copy=True) for name in loaded.files}
+                    # NPZ already returns standalone ndarrays. Only make a second array
+                    # when the object stays resident and a caller could mutate it.
+                    arrays = {name: loaded[name] for name in loaded.files}
                 if arrays:
                     self._touch_disk_mtime(disk_path)
-                    self._insert_memory(key, arrays)
+                    retained = self._insert_memory(key, arrays)
                     with self._lock:
                         self._hits += 1
-                    return {k: v.copy() for k, v in arrays.items()}
+                    return {k: v.copy() for k, v in arrays.items()} if retained else arrays
                 with contextlib.suppress(OSError):
                     disk_path.unlink(missing_ok=True)
             except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error):
@@ -123,8 +125,10 @@ class AssetMapCache:
         if not arrays:
             raise ValueError("Cannot cache an empty array dictionary.")
         key = self.make_key(source_sha256, slot, model_id, variant)
-        copied = {name: np.ascontiguousarray(arr) for name, arr in arrays.items()}
-        self._insert_memory(key, copied)
+        contiguous = {name: np.ascontiguousarray(arr) for name, arr in arrays.items()}
+        # Do not allocate a second full-size photo just to discard it above the
+        # memory budget. The synchronous disk writer borrows the caller's data.
+        self._insert_memory(key, contiguous, snapshot=True)
         disk_path = self._disk_path(key)
         if disk_path is not None and self.max_disk_bytes > 0:
             disk_path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,7 +142,7 @@ class AssetMapCache:
                     delete=False,
                 ) as tmp_file:
                     tmp_path = Path(tmp_file.name)
-                    np.savez(tmp_file, **copied)
+                    np.savez(tmp_file, **contiguous)
                     tmp_file.flush()
                 os.replace(tmp_path, disk_path)
                 tmp_path = None
@@ -149,23 +153,25 @@ class AssetMapCache:
                         tmp_path.unlink(missing_ok=True)
         return key
 
-    def _insert_memory(self, key: str, arrays: dict[str, NDArray[Any]]) -> None:
+    def _insert_memory(self, key: str, arrays: dict[str, NDArray[Any]], *, snapshot: bool = False) -> bool:
         size_bytes = sum(int(arr.nbytes) for arr in arrays.values())
         with self._lock:
             if key in self._memory:
                 old_size, _ = self._memory.pop(key)
                 self._memory_bytes = max(0, self._memory_bytes - old_size)
             if size_bytes > self.max_memory_bytes:
-                # Single entry exceeds memory budget; keep disk copy only without blowing RAM.
-                return
-            self._memory[key] = (size_bytes, arrays)
-            self._memory_bytes += size_bytes
+                return False
             while (
-                len(self._memory) > self.max_memory_items
-                or self._memory_bytes > self.max_memory_bytes
+                len(self._memory) >= self.max_memory_items
+                or self._memory_bytes + size_bytes > self.max_memory_bytes
             ):
                 _, (evicted_size, _) = self._memory.popitem(last=False)
                 self._memory_bytes = max(0, self._memory_bytes - evicted_size)
+            if snapshot:
+                arrays = {name: arr.copy() for name, arr in arrays.items()}
+            self._memory[key] = (size_bytes, arrays)
+            self._memory_bytes += size_bytes
+            return True
 
     @staticmethod
     def _touch_disk_mtime(path: Path) -> None:
