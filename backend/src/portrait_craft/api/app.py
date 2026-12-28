@@ -2173,6 +2173,7 @@ def create_app(
     async def edit_preview(
         request: EditPreviewRequest,
         include_semantic_mask: bool = True,
+        include_clothing_mask: bool = False,
         delivery: Literal["inline", "url"] = "inline",
     ) -> dict[str, Any]:
         try:
@@ -2212,6 +2213,7 @@ def create_app(
                     full_resolution_roi=request.full_resolution_roi,
                     freq_sep_view=request.freq_sep_view,
                     include_semantic_mask=include_semantic_mask,
+                    include_clothing_mask=include_clothing_mask,
                 )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

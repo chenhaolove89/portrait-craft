@@ -173,6 +173,8 @@ export interface EditWorkbenchProps {
   previewReady: boolean;
   clothingCoverage: number | null;
   clothingMaskAvailable: boolean;
+  clothingModelAvailable?: boolean;
+  onClothingPanelActive?: (active: boolean) => void;
   showClothingMask: boolean;
   onShowClothingMask: (visible: boolean) => void;
   onRequestSemanticMask?: () => void;
@@ -255,6 +257,8 @@ export function EditWorkbench({
   previewReady,
   clothingCoverage,
   clothingMaskAvailable,
+  clothingModelAvailable = true,
+  onClothingPanelActive,
   showClothingMask,
   onShowClothingMask,
   onRequestSemanticMask,
@@ -305,6 +309,12 @@ export function EditWorkbench({
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
   const [colorSubTab, setColorSubTab] = useState<ColorSubTab>("tone");
   const [scope, setScope] = useState<DarkroomColorScope>("color");
+  const clothingDisabled = !clothingModelAvailable || (previewReady && clothingCoverage !== null && clothingCoverage < 0.001);
+  const clothingPanelActive = activeCategory === "clothing" || (activeCategory === "color" && scope === "clothing");
+  useEffect(() => {
+    onClothingPanelActive?.(clothingPanelActive);
+    return () => onClothingPanelActive?.(false);
+  }, [clothingPanelActive, onClothingPanelActive]);
   const [hue, setHue] = useState<Hue>("blue");
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -669,6 +679,7 @@ export function EditWorkbench({
             onSelectFace={onSelectFace}
             clothingCoverage={clothingCoverage}
             clothingMaskAvailable={clothingMaskAvailable}
+            clothingModelAvailable={clothingModelAvailable}
             showClothingMask={showClothingMask}
             onShowClothingMask={onShowClothingMask}
             onJumpClothingColor={() => {
@@ -715,8 +726,8 @@ export function EditWorkbench({
               {scope === "clothing" && (colorSubTab === "tone" || colorSubTab === "regions") && (
                 <div className="semantic-clothing-controls">
                   <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`} role="status">
-                    {clothingCoverage === null
-                      ? "刷新预览以检测衣物区域。"
+                    {!clothingModelAvailable ? "衣物识别模型不可用" : clothingCoverage === null
+                      ? (previewReady ? "衣物蒙版不可用" : "正在识别衣物…")
                       : clothingCoverage < 0.001
                         ? "未检测到可靠的衣物区域。"
                         : `衣物覆盖画面的 ${(clothingCoverage * 100).toFixed(1)}%。`}
@@ -726,7 +737,7 @@ export function EditWorkbench({
                     <input
                       type="checkbox"
                       aria-label="显示衣物蒙版"
-                      disabled={!clothingMaskAvailable}
+                      disabled={!clothingMaskAvailable || clothingDisabled}
                       checked={showClothingMask}
                       onChange={(event) => onShowClothingMask(event.target.checked)}
                     />
@@ -739,11 +750,7 @@ export function EditWorkbench({
                   recipe={recipe}
                   presetDefaults={effectivePresetDefaults}
                   scope={scope}
-                  scopeDisabled={
-                    scope === "clothing" &&
-                    previewReady &&
-                    (!clothingMaskAvailable || (clothingCoverage !== null && clothingCoverage < 0.001))
-                  }
+                  scopeDisabled={scope === "clothing" && clothingDisabled}
                   histogram={histogram}
                   previewReady={previewReady}
                   wbEyedropperActive={wbEyedropperActive}
@@ -783,12 +790,9 @@ export function EditWorkbench({
                     ))}
                   </div>
                   {(() => {
-                    const hslDisabled =
-                      scope === "clothing" &&
-                      previewReady &&
-                      (!clothingMaskAvailable || (clothingCoverage !== null && clothingCoverage < 0.001));
-                    const hslCap = hslDisabled ? "未检出衣物" : undefined;
-                    const hslCapTitle = hslDisabled ? "当前照片未检出衣物区域，衣物分区 HSL 暂不可用" : undefined;
+                    const hslDisabled = scope === "clothing" && clothingDisabled;
+                    const hslCap = hslDisabled ? (clothingModelAvailable ? "未检出衣物" : "需衣物模型") : undefined;
+                    const hslCapTitle = hslDisabled ? (clothingModelAvailable ? "未检出衣物区域" : "衣物识别模型不可用") : undefined;
                     return (
                       <>
                         <OpticalSlider

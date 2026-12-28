@@ -732,6 +732,7 @@ class RetouchPipeline:
         full_resolution_roi: bool = False,
         freq_sep_view: FreqSepSoloView = "composite",
         include_semantic_mask: bool = True,
+        include_clothing_mask: bool = False,
     ) -> PreviewRender:
         preset = mix_ai_adjustments(preset)
         self._foreground_generation += 1
@@ -754,7 +755,7 @@ class RetouchPipeline:
         before = WorkingImage(entry.before.rgb.copy())
         view = entry.view
         faces = entry.face_summary
-        clothing_results = [] if preset.adjustments.clothing != ColorAdjustments() else None
+        clothing_results = [] if include_clothing_mask or preset.adjustments.clothing != ColorAdjustments() else None
         mask_preview = (
             (portrait_mask, np.zeros((view.height, view.width), dtype=np.uint8))
             if portrait_mask else None
@@ -936,6 +937,13 @@ class RetouchPipeline:
             stage1_cache_entry=entry,
             capture_geom_outputs=preview_geom_outputs,
         )
+
+        if include_clothing_mask and not clothing_results:
+            # Neutral clothing color skips the adjustment callback. Only the
+            # inspector requests this extra output, and it shares the fit cache.
+            warped = preview_geom_outputs.get("warped_retouched")
+            mask_source = np.asarray(warped.to_image(), dtype=np.uint8) if warped is not None else view_arr
+            await asyncio.to_thread(cached_clothing_matte, mask_source)
 
         if prepared_color_match is not None and prepared_color_match.settings.strength > 0:
             stat = source.stat()

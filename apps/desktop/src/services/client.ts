@@ -772,6 +772,7 @@ export interface PreviewEditsOptions {
   untrimmedFraming?: boolean;
   freqSepView?: FreqSepSoloView;
   includeSemanticMask?: boolean;
+  includeClothingMask?: boolean;
   delivery?: "inline" | "url";
   signal?: AbortSignal;
 }
@@ -798,6 +799,7 @@ export async function previewEdits(
   if (opts.includeSemanticMask === false) {
     params.set("include_semantic_mask", "false");
   }
+  if (opts.includeClothingMask) params.set("include_clothing_mask", "true");
   if (opts.delivery === "url") {
     params.set("delivery", "url");
   }

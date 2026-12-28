@@ -123,6 +123,7 @@ import type {
 } from "./types/api";
 
 interface RenderedPreview {
+  clothingRequested?: boolean;
   modelKey: string;
   path: string;
   key: string;
@@ -224,6 +225,7 @@ export function App({
     preview: EditPreview;
   } | null>(null);
   const [showClothingMask, setShowClothingMask] = useState(false);
+  const [clothingPanelActive, setClothingPanelActive] = useState(false);
   const [zoomMode, setZoomMode] = useState<ZoomMode>("fit");
   const [holdingBefore, setHoldingBefore] = useState(false);
   const [panKeyActive, setPanKeyActive] = useState(false);
@@ -1108,8 +1110,11 @@ export function App({
     acceleration?.hardware.effective_tier,
     Object.values(acceleration?.slots ?? {}).map((slot) => slot.active_model_id),
   ]), [acceleration]);
-  const requestKey = useMemo(() => JSON.stringify([previewSource, renderKey, modelKey, maskTarget, localMaskTargetId]),
-    [localMaskTargetId, maskTarget, modelKey, previewSource, renderKey]);
+  const clothingModelAvailable = health?.compute.local.clothing_segmentation !== false;
+  const requestClothing = (clothingPanelActive || showClothingMask) && clothingModelAvailable;
+  const requestKey = useMemo(() => JSON.stringify([
+    previewSource, renderKey, modelKey, maskTarget, localMaskTargetId, ...(requestClothing ? ["clothing"] : []),
+  ]), [localMaskTargetId, maskTarget, modelKey, previewSource, renderKey, requestClothing]);
   const rendered = renderedPreview.current;
   const activePreview = rendered?.path === previewSource ? editPreview : null;
   const { preview: activeFitPreview, requestSemanticMask } = usePreviewSemanticMask(
@@ -1123,9 +1128,10 @@ export function App({
     localMaskTargetId &&
     (activeFitPreview?.local_mask_layer_id !== localMaskTargetId || !activeFitPreview?.local_mask),
   );
+  const clothingPending = requestClothing && !activeFitPreview?.clothing_mask && !rendered?.clothingRequested;
   const previewCurrent = !!activePreview && rendered?.key === renderKey && rendered.modelKey === modelKey
-    && !maskPending && !localMaskPending;
-  const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending || localMaskPending);
+    && !maskPending && !localMaskPending && !clothingPending;
+  const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending || localMaskPending || clothingPending);
   const stagedPreview = agentPreview?.baseRecipe === recipe ? agentPreview : null;
   const previewReady = previewCurrent && !previewBusy && !stagedPreview;
 
@@ -1156,6 +1162,7 @@ export function App({
         untrimmedFraming: cropMode,
         freqSepView: activeFreqSepView,
         includeSemanticMask: needInitialSemanticMask,
+        includeClothingMask: requestClothing,
         delivery: "url",
         signal: controller.signal,
       });
@@ -1170,6 +1177,7 @@ export function App({
             ? { ...preview, semantic_mask: prevFit.semantic_mask }
             : preview;
         renderedPreview.current = {
+          clothingRequested: requestClothing,
           path: previewSource, key: renderKey, modelKey, manualKey, framing: effectivePreviewRecipe.adjustments.framing,
         };
         setRenderedRecipeState({ path: previewSource, recipe: effectivePreviewRecipe });
@@ -1214,7 +1222,7 @@ export function App({
       if (previewAbortRef.current === controller) previewAbortRef.current = null;
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
-  }, [activeFreqSepView, cropMode, effectivePreviewRecipe, localMaskTargetId, manualKey, maskTarget, modelKey, previewSource, renderKey, requestKey]);
+  }, [activeFreqSepView, cropMode, effectivePreviewRecipe, localMaskTargetId, manualKey, maskTarget, modelKey, previewSource, renderKey, requestClothing, requestKey]);
 
   const handleRequestRoi = useCallback((cropRect: PreviewCropRect) => {
     if (cropMode || mode !== "edit" || !previewSource || !health || healthError || stagedPreview) return;
@@ -2287,6 +2295,8 @@ export function App({
               }}
               clothingCoverage={activeFitPreview?.clothing_coverage ?? activePreview?.clothing_coverage ?? null}
               clothingMaskAvailable={!!(activeFitPreview?.clothing_mask ?? activePreview?.clothing_mask)}
+              clothingModelAvailable={clothingModelAvailable}
+              onClothingPanelActive={setClothingPanelActive}
               showClothingMask={showClothingMask}
               onShowClothingMask={setShowClothingMask}
               previewReady={previewReady}

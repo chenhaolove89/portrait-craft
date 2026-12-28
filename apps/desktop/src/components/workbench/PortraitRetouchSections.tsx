@@ -111,6 +111,7 @@ export interface PortraitRetouchSectionsProps {
   onSelectFace: (faceIndex: number | null) => void;
   clothingCoverage?: number | null;
   clothingMaskAvailable?: boolean;
+  clothingModelAvailable?: boolean;
   showClothingMask?: boolean;
   onShowClothingMask?: (visible: boolean) => void;
   onJumpClothingColor?: () => void;
@@ -133,6 +134,7 @@ export function PortraitRetouchSections({
   onSelectFace,
   clothingCoverage = null,
   clothingMaskAvailable = false,
+  clothingModelAvailable = true,
   showClothingMask = false,
   onShowClothingMask,
   onJumpClothingColor,
@@ -180,7 +182,7 @@ export function PortraitRetouchSections({
     : bodyFaceIndices.includes(selectedFace);
   const bodyToneDisabled = !bodyToneAvailable || (previewReady && !hasBodyToneSubject);
   const clothingUnavailable =
-    previewReady && (!clothingMaskAvailable || (clothingCoverage !== null && clothingCoverage < 0.001));
+    !clothingModelAvailable || (previewReady && clothingCoverage !== null && clothingCoverage < 0.001);
 
   const isGlobalOnlyPortraitField = (field: PortraitField): field is "warmth_shift" | "highlight_recovery" | "shadow_lift" =>
     field === "warmth_shift" || field === "highlight_recovery" || field === "shadow_lift";
@@ -308,7 +310,7 @@ export function PortraitRetouchSections({
               : field === "body_skin_tone" && bodyToneDisabled
                 ? (!bodyToneAvailable ? "需姿态模型" : "未检出体态")
                 : isClothingDep && clothingUnavailable
-                  ? "未检出衣物"
+                  ? (clothingModelAvailable ? "未检出衣物" : "需衣物模型")
                   : isTeethOverridden
                     ? "已由亮白增强接管"
                     : isPreserveTextureIdle
@@ -324,7 +326,7 @@ export function PortraitRetouchSections({
               : field === "body_skin_tone" && bodyToneDisabled
                 ? (!bodyToneAvailable ? "需待人体姿态模型就绪后启用" : "当前照片未检出可靠人体姿态，该滑块暂不可用")
                 : isClothingDep && clothingUnavailable
-                  ? "当前照片未检出衣物区域，该滑块暂不可用"
+                  ? (clothingModelAvailable ? "未检出衣物区域" : "衣物识别模型不可用")
                   : isTeethOverridden
                     ? "已开启「牙齿亮白增强」，当前由该模块统一控制美白强度"
                     : isPreserveTextureIdle
@@ -970,8 +972,8 @@ export function PortraitRetouchSections({
               <div className="edit-subdivider">衣物区域语义识别</div>
               <div className="semantic-clothing-controls">
                 <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`} role="status">
-                  {clothingCoverage === null
-                    ? "刷新预览以检测衣物区域。"
+                  {!clothingModelAvailable ? "衣物识别模型不可用" : clothingCoverage === null
+                    ? (previewReady ? "衣物蒙版不可用" : "正在识别衣物…")
                     : clothingCoverage < 0.001
                       ? "未检测到可靠的衣物区域。"
                       : `已识别衣物区域，覆盖画面 ${(clothingCoverage * 100).toFixed(1)}%。`}
@@ -981,7 +983,7 @@ export function PortraitRetouchSections({
                   <input
                     type="checkbox"
                     aria-label="显示衣物蒙版叠加"
-                    disabled={!clothingMaskAvailable}
+                    disabled={!clothingMaskAvailable || clothingUnavailable}
                     checked={showClothingMask}
                     onChange={(event) => onShowClothingMask(event.target.checked)}
                   />
