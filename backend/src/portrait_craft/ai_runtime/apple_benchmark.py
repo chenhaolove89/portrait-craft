@@ -27,8 +27,9 @@ from portrait_craft.ai_runtime.coreml import (
     is_apple_silicon,
     micro_coreml,
 )
+from portrait_craft.ai_runtime.mlx_provider import MLX, configure_mlx
 from portrait_craft.core.luts import CubeLUT, _apply_lut_cpu
-from portrait_craft.core.metal_lut import metal_lut
+from portrait_craft.core.metal_lut import device_info, memory_info, metal_lut, task_gpu_counter
 
 MODELS = Path(__file__).resolve().parents[1] / "models"
 
@@ -156,7 +157,10 @@ def _session(
     opts.log_severity_level = 3
     providers: list[Any] = [CPU]
     source: str | bytes = str(path)
-    if units and path.parent != MODELS:
+    if units == MLX:
+        configure_mlx(opts)
+        providers.insert(0, MLX)
+    elif units and path.parent != MODELS:
         providers.insert(0, coreml_provider(path, units=units, profile=trace, cache_root=work / "cache"))
     elif units:
         source, provider = micro_coreml(
@@ -197,7 +201,10 @@ def _measure_graph(
         )
         inputs = session.get_inputs()
         feeds = _feeds(inputs, edge) if path.parent == MODELS else _image_feeds(inputs, edge, path)
+        before = task_gpu_counter()
         result, timing = _timed(partial(session.run, None, feeds), repeats)
+        after = task_gpu_counter()
+        stats = device_info()
         registered = session.get_providers()
         del session
         # Profile separately to keep instrumentation out of the measured latency.
@@ -217,6 +224,9 @@ def _measure_graph(
             "variable_crop": variable_crop,
             "input_shapes": {name: list(value.shape) for name, value in feeds.items()},
             "registered": registered,
+            "task_gpu_delta": None if before is None or after is None else after - before,
+            "metal_allocated_mb": stats[1] if stats else None,
+            "memory_mb": memory_info(),
             "ort_kernel_calls": counts,
             "plan_preferred_devices": devices,
             **_errors(result, reference if reference is not None else result),
@@ -243,7 +253,9 @@ def main(argv: list[str] | None = None) -> int:
     import onnxruntime as ort
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cpu-only", action="store_true", help="Check the reference path on any OS")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cpu-only", action="store_true", help="Check the reference path on any OS")
+    mode.add_argument("--mlx", action="store_true", help="Measure the Metal-backed MLX provider")
     parser.add_argument("--edge", type=int, choices=(128, 256, 384, 512), default=256)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--onnx", action="append", type=Path, help="Limit to specified local ONNX graph(s)")
@@ -251,8 +263,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not 1 <= args.runs <= 100:
         parser.error("--runs must be between 1 and 100")
-    if not args.cpu_only and (not is_apple_silicon() or COREML not in ort.get_available_providers()):
-        parser.error("Apple Silicon and the Core ML execution provider are required")
+    if not args.cpu_only and not is_apple_silicon():
+        parser.error("Apple Silicon is required")
+    if not args.cpu_only and not args.mlx and COREML not in ort.get_available_providers():
+        parser.error("Core ML is required")
     if args.onnx:
         paths = [p.expanduser().resolve() for p in args.onnx]
         if any(p.suffix.lower() != ".onnx" or not p.is_file() for p in paths):
@@ -286,8 +300,8 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if args.cpu_only:
             continue
-        modes = [("CPUAndGPU", False), ("ALL", False)]
-        if row["cpu"]["variable_crop"]:
+        modes = [(MLX, False)] if args.mlx else [("CPUAndGPU", False), ("ALL", False)]
+        if not args.mlx and row["cpu"]["variable_crop"]:
             modes.extend([("CPUAndGPU", True), ("ALL", True)])
         for units, fixed in modes:
             mode = f"{units}_fixed" if fixed else units
@@ -295,13 +309,14 @@ def main(argv: list[str] | None = None) -> int:
                 probe, _ = _measure_graph(ort, path, units, args.edge, args.runs, reference, fixed=fixed)
                 row[mode] = probe
                 probe["speedup"] = row["cpu"]["median_ms"] / probe["median_ms"]
-                if COREML not in probe["registered"] or not probe["ort_kernel_calls"].get(COREML):
-                    issues.append(f"{name} {mode}: no Core ML kernel observed")
+                provider = MLX if args.mlx else COREML
+                if provider not in probe["registered"] or not probe["ort_kernel_calls"].get(provider):
+                    issues.append(f"{name} {mode}: no {provider} kernel observed")
                 if not probe["within_review_tolerance"]:
                     issues.append(f"{name} {mode}: review output difference vs CPU")
                 if probe["speedup"] < 1:
                     report["review"].append(f"{name} {mode}: slower than CPU")
-                if not probe["plan_preferred_devices"].get("gpu"):
+                if not args.mlx and not probe["plan_preferred_devices"].get("gpu"):
                     report["review"].append(f"{name} {mode}: no GPU preference observed")
             except Exception as exc:
                 issues.append(f"{name} {mode}: {exc}")

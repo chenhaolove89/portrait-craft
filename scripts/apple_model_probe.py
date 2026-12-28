@@ -33,6 +33,7 @@ from portrait_craft.ai_runtime.manifest import (
     load_builtin_manifest,
     load_extended_onnx_manifest,
 )
+from portrait_craft.ai_runtime.mlx_provider import MLX, configure_mlx
 from portrait_craft.core.metal_lut import device_info, memory_info, task_gpu_counter
 
 LAB = Path(__file__).resolve().parents[1] / "backend/build/apple-lab"
@@ -118,11 +119,8 @@ def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> di
     options.profile_file_prefix = str(work / mode)
     providers: list[Any] = [CPU]
     if mode == "mlx":
-        import onnxruntime_ep_mlx
-
-        onnxruntime_ep_mlx.register_execution_provider_library()
-        options.add_session_config_entry("ep.mlx.cache_limit_bytes", str(128 << 20))
-        providers.insert(0, "MLXExecutionProvider")
+        configure_mlx(options)
+        providers.insert(0, MLX)
     elif mode != "cpu":
         units = mode.split("_")[0]
         providers.insert(

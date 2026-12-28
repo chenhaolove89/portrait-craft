@@ -14,20 +14,12 @@ permissions:
 
 jobs:
   measure:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 115
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {group: pro, os: macos-15}
-          - {group: shared, os: macos-latest}
-          - {group: ultra, os: macos-26}
+    runs-on: macos-latest
+    timeout-minutes: 155
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       UV_PYTHON: "3.12"
       PYTHONUNBUFFERED: "1"
-      PC_GROUP: ${{ matrix.group }}
       PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
     steps:
       - uses: actions/checkout@v4
@@ -46,26 +38,47 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-      - name: Exercise Metal through MLX on a real detector
-        continue-on-error: true
-        run: |
-          backend/.venv/bin/python scripts/apple_model_probe.py --model yunet-face-detector --download --ep mlx --runs 2
-      - name: Save initial device measurements
+      - name: Measure builtin-mlx
+        if: !cancelled()
+        run: backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --mlx --runs 3 --edge 256 --output backend/build/apple-lab/reports/builtin-mlx.json
+      - name: Save builtin-mlx measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: detector-${{ matrix.group }}-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/all.json
+          name: apple-builtin-mlx-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/builtin-mlx.json
           if-no-files-found: warn
-          retention-days: 7
-      - name: Measure actual model execution
-        run: |
-          backend/.venv/bin/python scripts/apple_model_probe.py --group "$PC_GROUP" --download --ep mlx --runs 1 --timeout 390
-      - name: Save measurements without weights or image data
+          retention-days: 14
+      - name: Measure pro
+        if: !cancelled()
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --group pro --download --ep mlx --runs 1 --timeout 480
+      - name: Save pro measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-${{ matrix.group }}-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/*.json
+          name: apple-pro-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/pro.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure ultra
+        if: !cancelled()
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --group ultra --download --ep mlx --runs 1 --timeout 480
+      - name: Save ultra measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-ultra-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/ultra.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure builtin-coreml
+        if: !cancelled()
+        run: backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --runs 3 --edge 256 --output backend/build/apple-lab/reports/builtin-coreml.json
+      - name: Save builtin-coreml measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-builtin-coreml-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/builtin-coreml.json
           if-no-files-found: warn
           retention-days: 14
