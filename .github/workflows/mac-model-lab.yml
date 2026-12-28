@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   measure:
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 150
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -38,18 +38,6 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-      - name: Measure hr-editor
-        timeout-minutes: 30
-        if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --tier ultra --slot matte --cycles 2 --edge 768 --portrait --require-mlx --report-name hr-editor
-      - name: Save hr-editor measurements
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-hr-editor-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/hr-editor.json
-          if-no-files-found: warn
-          retention-days: 14
       - name: Measure ultra-noise
         if: ${{ !cancelled() }}
         run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-noise --slot restore --edge 512 --require-mlx --noise-sigma 28
@@ -72,26 +60,36 @@ jobs:
           path: backend/build/apple-lab/reports/pro-noise.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure pro-complete
+      - name: Measure ultra-noise-wide
         if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --report-name pro-complete
-      - name: Save pro-complete measurements
+        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-noise-wide --slot restore --edge 768 --require-mlx --noise-sigma 16
+      - name: Save ultra-noise-wide measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-pro-complete-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/pro-complete.json
+          name: apple-ultra-noise-wide-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/ultra-noise-wide.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure ultra-complete
-        timeout-minutes: 75
+      - name: Measure ultra-noise-heavy
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-complete
-      - name: Save ultra-complete measurements
+        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-noise-heavy --slot restore --edge 768 --require-mlx --noise-sigma 45
+      - name: Save ultra-noise-heavy measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-ultra-complete-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/ultra-complete.json
+          name: apple-ultra-noise-heavy-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/ultra-noise-heavy.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure hr-compact-pair
+        if: ${{ !cancelled() }}
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 2100 --portrait --ep mlx_matte --model birefnet-hr-matting --compact-reference --runs 1
+      - name: Save hr-compact-pair measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-hr-compact-pair-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/all.json
           if-no-files-found: warn
           retention-days: 14

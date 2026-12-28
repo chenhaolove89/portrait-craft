@@ -68,6 +68,7 @@ jobs:
         run: bash scripts/package_mac_preview.sh
       - name: Prepare verified AI models outside the application
         run: |
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier ultra --slot restore
           backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --slot interactive_seg --slot scene_parsing --slot demographics --slot depth --slot restore
       - name: Verify the mounted DMG and exercise MLX, preview, export and desktop startup
         env:

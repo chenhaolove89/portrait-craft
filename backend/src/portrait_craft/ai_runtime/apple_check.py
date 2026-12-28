@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from portrait_craft.ai_runtime.apple_benchmark import build_identity
-from portrait_craft.ai_runtime.apple_metrics import compare_output
+from portrait_craft.ai_runtime.apple_metrics import compare_output, denoise_quality
 from portrait_craft.ai_runtime.coreml import COREML, CPU, is_apple_silicon
 from portrait_craft.ai_runtime.hardware import GPUDeviceInfo, HardwareProfiler
 from portrait_craft.ai_runtime.manager import ModelManager, RuntimeConfig, default_models_root
@@ -331,6 +331,11 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
         or not report["chip"].startswith("Apple M") or not hardware.startswith(("Mac", "iMac"))
     ):
         failures.append("physical_m_series_unconfirmed")
+    if not any(
+        i["slot"] == "restore" and i["cycle"] == 1 and i.get("noise_sigma") == 28
+        and i.get("quality", {}).get("gain_db", 0) >= 3.0 for i in results
+    ):
+        failures.append("missing_denoise_improvement")
     if not _photo_passed(photo_rows):
         failures.append("missing_large_photo_check")
     if report["ram_mb"] < _required_ram(report["tier"]):
@@ -513,7 +518,8 @@ def main(argv: list[str] | None = None) -> int:
             graphs = {f.filename for f in [spec, *spec.auxiliary_files]}
             route = CPU if args.cpu_only else apple_providers(spec.id, (COREML, CPU))[0]
             for i in range(args.cycles):
-                image = sample_image(i, args.edge, noise_sigma=args.noise_sigma) if args.portrait else synthetic(i)
+                noise = 28 if args.device_check and slot == "restore" and i == 0 else args.noise_sigma
+                image = sample_image(i, args.edge, noise_sigma=noise) if args.portrait else synthetic(i)
                 original = hashlib.sha256(image).digest()
                 events.clear()
                 record = {"slot": slot, "model": expected, "cycle": i + 1, "expected": route}
@@ -557,6 +563,11 @@ def main(argv: list[str] | None = None) -> int:
                     if args.portrait and slot in {"matte", "depth"} and np.ptp(value) < 0.1:
                         raise ValueError("Unexpectedly flat portrait prediction")
                     record.update(shape=list(value.shape), mean=float(value.mean()))
+                    if slot == "restore" and noise >= 16:
+                        record["noise_sigma"] = noise
+                        record["quality"] = denoise_quality(image, value, sample_image(i, args.edge))
+                        if not record["quality"]["passed"]:
+                            raise ValueError("Denoising did not improve the noisy portrait by 3 dB")
                     if reference is not None:
                         if not _same_inputs(cpu_events, events):
                             raise ValueError("CPU and accelerated inputs used different graphs or shapes")

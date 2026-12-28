@@ -5,6 +5,26 @@ from __future__ import annotations
 import numpy as np
 
 
+def denoise_quality(noisy: np.ndarray, restored: np.ndarray, clean: np.ndarray) -> dict:
+    """The same error on CPU and MLX can still be a broken image. Use a clean reference."""
+    if noisy.shape != restored.shape or noisy.shape != clean.shape:
+        raise ValueError("Image size mismatch")
+    if not np.isfinite(restored).all() or restored.min() < 0.0 or restored.max() > 1.0:
+        raise ValueError("Invalid restored RGB")
+
+    def psnr(array: np.ndarray) -> float:
+        mse = float(np.mean(np.square(array - reference), dtype=np.float64))
+        return -10.0 * float(np.log10(max(mse, 1e-12)))
+
+    reference = clean.astype(np.float32) / 255
+    before = psnr(noisy.astype(np.float32) / 255)
+    after = psnr(restored)
+    return {
+        "input_psnr_db": before, "output_psnr_db": after,
+        "gain_db": after - before, "passed": after - before >= 3.0,
+    }
+
+
 def compare_output(slot: str, actual: np.ndarray, expected: np.ndarray) -> dict:
     """Separate display-space errors from raw ONNX tensor differences in the per-graph probe."""
     if actual.shape != expected.shape or not actual.size:

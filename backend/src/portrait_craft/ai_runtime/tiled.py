@@ -11,6 +11,42 @@ from numpy.typing import NDArray
 FloatRGB = NDArray[np.float32]
 
 
+def nafnet_noise_mix(image: FloatRGB) -> float:
+    """Robust noise estimate from diagonal Haar coefficients, shared by all tiles.
+
+    SIDD targets sensor noise. Independent, high-amplitude RGB noise can produce
+    finite but wildly out-of-range responses. Sample adjacent 2x2 blocks without
+    downsampling the photo or allocating another full-size buffer.
+    """
+    h, w = image.shape[:2]
+    if min(h, w) < 2:
+        return 0.0
+    sy, sx = max(2, (h + 191) // 192), max(2, (w + 191) // 192)
+    detail = (
+        image[:-1:sy, :-1:sx] + image[1::sy, 1::sx]
+        - image[1::sy, :-1:sx] - image[:-1:sy, 1::sx]
+    )
+    # The unnormalized HH filter has noise gain 2. MAD = 0.67449 sigma.
+    detail -= np.median(detail, axis=(0, 1))
+    sigma = float(np.max(np.median(np.abs(detail), axis=(0, 1)))) * (255.0 / 1.34898)
+    # Full-strength protection before the observed instability at sigma 16.
+    return min(1.0, max(0.0, (sigma - 8.0) / 6.0))
+
+
+def check_nafnet_tile(prediction: FloatRGB, model_input: FloatRGB, mix: float) -> FloatRGB:
+    """Reject corrupted unit-range predictions before clipping, blending or caching."""
+    if prediction.shape != model_input.shape or prediction.min() < -0.5 or prediction.max() > 1.5:
+        raise ValueError("Invalid NAFNet SIDD unit RGB output")
+    delta = model_input - prediction
+    if float(np.mean(np.abs(delta))) > 0.18 or float(np.max(np.abs(delta.mean(axis=(0, 1))))) > 0.08:
+        raise ValueError("Excessive NAFNet SIDD color or intensity shift")
+    if mix > 0.0:
+        # Preserve the low-frequency color of the conditioned input. The model
+        # still supplies fine detail, including on dark, heavily clipped photos.
+        return prediction + mix * cv2.GaussianBlur(delta, (0, 0), 3.5, borderType=cv2.BORDER_REFLECT101)
+    return prediction
+
+
 def select_adaptive_tile_size(
     available_vram_mb: int,
     requested_tile_size: int = 768,

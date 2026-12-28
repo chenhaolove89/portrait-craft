@@ -24,7 +24,9 @@ def _report() -> dict:
         "tier": "pro", "cycles": 2, "fixture": "portrait", "compare_cpu": True,
         "results": [
             {
-                "slot": slot, "cycle": i, "expected": MLX, "comparison": {"passed": True}, "memory_mb": [5000, 1300, 5000], "oom": 0, "last_fallback": None,
+                "slot": slot, "cycle": i, "expected": MLX, "comparison": {"passed": True},
+                "memory_mb": [5000, 1300, 5000], "oom": 0, "last_fallback": None,
+                "noise_sigma": 28 if slot == "restore" and i == 1 else 0, "quality": {"gain_db": 8},
                 "calls": [{"graph": slot, "provider": MLX, "shapes": [[1, 3]], "first_kernel_calls": {MLX: 1}}],
                 "cpu_calls": [{"graph": slot, "provider": CPU, "shapes": [[1, 3]]}],
             }
@@ -87,6 +89,54 @@ def test_package_identity_reads_the_signed_bundle(tmp_path: Path, monkeypatch: p
     assert str(tmp_path) not in json.dumps(identity)
 
 
+def test_review_requires_both_real_model_packs_and_the_same_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import assess_mac_reports as review
+
+    args = ["--revision", "b" * 40]
+    builtin_names = [Path(m["filename"]).stem for m in review._read(review.MODELS / "builtin_micro_models.json").values()]
+    for tier, ram in review.RAM.items():
+        directory = tmp_path / tier
+        directory.mkdir()
+        args.extend([f"--{tier}", str(directory)])
+        report = _report()
+        report.update(tier=tier, ram_mb=ram)
+        catalog = review._expected(tier)
+        for item in report["results"]:
+            slot = item["slot"]
+            item["model"], graphs = catalog[slot]
+            item["expected"] = CPU if slot in apple_check.CPU_ALLOWED else MLX
+            item["calls"] = [
+                {**item["calls"][0], "graph": graph, "provider": item["expected"]} for graph in sorted(graphs)
+            ]
+            item["cpu_calls"] = [{**c, "provider": CPU} for c in item["calls"]]
+        for item in report["photo_24mp"]:
+            item["graph"] = next(iter(catalog[item["slot"]][1]))
+            item["total_ms"] = 1000
+        builtin = {
+            "packaged": True, "build": report["build"], "issues": [], "runs": 3,
+            "lut": {"metal": {"max_abs": 0}}, "unified_memory_mb": ram, "chip": report["chip"],
+            "models": {n: {MLX: {"within_review_tolerance": True, "ort_kernel_calls": {MLX: 1}}} for n in builtin_names},
+        }
+        (directory / "models.json").write_text(json.dumps(report))
+        (directory / "builtin.json").write_text(json.dumps(builtin))
+    assert review.main(args) == 0
+    assert review.main(["--revision", "c" * 40, *args[2:]]) == 1
+    report["results"][-1]["model"] = "birefnet-portrait-fp16"
+    assert "unexpected_model_matte" in review.assess("ultra", report, builtin, args[1])["limitations"]
+    report["build"]["engine_sha256"] = "c" * 64
+    report["results"][-1]["model"] = catalog["matte"][0]
+    (directory / "models.json").write_text(json.dumps(report))
+    (directory / "builtin.json").write_text(json.dumps(builtin))
+    assert review.main(args) == 1
+    builtin["models"].pop(builtin_names[0])
+    assert "builtin_or_lut_issue" in review.assess("ultra", report, builtin, args[1])["limitations"]
+    (directory / "models.json").write_text("{}")
+    assert review.main(args) == 2
+
+
 def test_device_report_distinguishes_hardware_and_scope() -> None:
     report = _report()
     assert apple_check.summarize(report)["device_check_passed"]
@@ -102,6 +152,19 @@ def test_device_report_distinguishes_hardware_and_scope() -> None:
     report["cpu_only"] = False
     report["results"].pop()
     assert "incomplete_slot_coverage" in apple_check.summarize(report)["limitations"]
+
+
+def test_denoising_must_improve_the_photo_even_when_it_matches_cpu() -> None:
+    clean = apple_check.sample_image(0, 512)
+    noisy = apple_check.sample_image(0, 512, noise_sigma=28)
+    good = apple_check.denoise_quality(noisy, clean.astype(np.float32) / 255, clean)
+    assert good["passed"] and good["gain_db"] > 3
+    for bad in (np.zeros_like(noisy, np.float32), noisy.astype(np.float32) / 255):
+        assert apple_check.compare_output("restore", bad, bad)["passed"]
+        assert not apple_check.denoise_quality(noisy, bad, clean)["passed"]
+    report = _report()
+    next(i for i in report["results"] if i["slot"] == "restore" and i["cycle"] == 1)["quality"]["gain_db"] = 0
+    assert "missing_denoise_improvement" in apple_check.summarize(report)["limitations"]
 
 
 def test_device_report_requires_a_complete_large_photo_sequence() -> None:

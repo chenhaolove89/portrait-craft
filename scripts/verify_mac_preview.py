@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import plistlib
+import shutil
 import signal
 import socket
 import subprocess
@@ -75,9 +76,9 @@ def request(port, route, payload=None):
 
 
 @contextmanager
-def launched(args, port, log):
+def launched(args, port, log, *, env=None):
     with log.open("wb") as output:
-        proc = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        proc = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=env)
         try:
             for _ in range(180):
                 if proc.poll() is not None:
@@ -104,6 +105,66 @@ def launched(args, port, log):
                 except subprocess.TimeoutExpired:
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait(timeout=10)
+
+
+def exercise_restore(port, work, *, tier, provider="MLXExecutionProvider"):
+    """Check selection, preview and export with both tiers installed on the same device."""
+    import numpy as np
+    from portrait_craft.ai_runtime.apple_check import sample_image
+
+    def frame(data):
+        with Image.open(io.BytesIO(base64.b64decode(data.split(",", 1)[1]))) as photo:
+            return np.asarray(photo.convert("RGB"), np.float32)
+
+    def pool():
+        state = request(port, "/system/acceleration")["pool"]
+        assert not state["oom_events"] and not state["last_fallback_reason"], state
+        return {(m["model_id"], m["provider"]) for m in state["loaded_models"]}
+
+    model = "scunet-psnr-denoise" if tier == "pro" else "nafnet-sidd-width64"
+    state = request(port, "/system/acceleration", {"tier_override": tier, "execution_mode": "serial"})
+    assert state["hardware"]["effective_tier"] == tier
+    work = work / tier
+    work.mkdir()
+    source = work / "模型 预览"
+    source.mkdir()
+    image = source / "带噪人像.png"
+    Image.fromarray(sample_image(0, 512, noise_sigma=28)).save(image)
+    original = image.read_bytes()
+    base = {"preset": "vivid_portrait", "export_max_edge": 512}
+    recipe = {**base, "adjustments": {"restore": {"mode": "denoise", "strength": 100, "detail_preserve": 0}}}
+    clean_path = work / "无噪样片.png"
+    Image.fromarray(sample_image(0, 512)).save(clean_path)
+    clean = frame(request(port, "/edit/preview", {"input_path": str(clean_path), **base})["after"])
+    control = request(port, "/edit/preview", {"input_path": str(image), **base})
+    assert (model, provider) not in pool()
+    preview = request(port, "/edit/preview", {"input_path": str(image), **recipe})
+    assert preview["source_size"] == [384, 512]
+    assert (model, provider) in pool(), pool()
+    after = frame(preview["after"])
+    noisy = frame(control["after"])
+    change = float(np.mean(np.abs(after - noisy)))
+    before_error = float(np.mean(np.abs(noisy - clean)))
+    after_error = float(np.mean(np.abs(after - clean)))
+    print(f"{model} {provider} MAE to clean preview {before_error:.3f} -> {after_error:.3f}", flush=True)
+    assert after_error < 0.7 * before_error, (before_error, after_error)
+    assert 0.5 < change < 80, change
+    out = work / "模型 导出"
+    job = request(port, "/jobs", {"input_dir": str(source), "output_dir": str(out), **recipe})
+    for _ in range(360):
+        status = request(port, "/jobs/" + job["job_id"])
+        if status["status"] in {"failed", "partial_failed", "cancelled", "completed"}:
+            break
+        time.sleep(0.5)
+    assert status["status"] == "completed", str(status)[:1100]
+    exported = Path(status["results"][0]["output_export_path"]).resolve()
+    assert exported.is_relative_to(out.resolve()) and image.read_bytes() == original
+    with Image.open(exported) as result:
+        assert result.size == (384, 512), result.size
+        diff = float(np.mean(np.abs(after - np.asarray(result.convert("RGB"), np.float32))))
+    assert diff < 5 and diff < change, (diff, change)
+    pool()
+    print(f"{model} {provider}: preview MAE vs disabled={change:.3f}, vs export={diff:.3f}", flush=True)
 
 
 def exercise_engine(port, work):
@@ -203,8 +264,22 @@ def verify(path, work):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    with launched([engine, "--port", str(port), "--data-dir", work / "engine"], port, work / "engine.log"):
+    env = os.environ.copy()
+    if models:
+        # Keep diagnostics and the desktop API off the user's real settings and cached maps.
+        isolated = work / "isolated-models"
+        for model, name in (
+            ("scunet-psnr-denoise", "scunet_psnr.onnx"), ("nafnet-sidd-width64", "nafnet_sidd_width64.onnx"),
+        ):
+            (isolated / model).mkdir(parents=True)
+            shutil.copyfile(Path(models) / model / name, isolated / model / name)
+        env["PORTRAIT_CRAFT_MODELS_DIR"] = str(isolated)
+        env["PORTRAIT_CRAFT_DATA_DIR"] = str(work / "engine")
+    with launched([engine, "--port", str(port), "--data-dir", work / "engine"], port, work / "engine.log", env=env):
         exercise_engine(port, work)
+        if models:
+            for tier in ("pro", "ultra"):
+                exercise_restore(port, work, tier=tier)
     log = work / "desktop.log"
     with launched([desktop], 8765, log) as health:
         assert health["version"] == info["version"]

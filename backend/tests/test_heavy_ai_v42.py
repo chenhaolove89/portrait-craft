@@ -483,7 +483,8 @@ def test_apple_restore_retries_at_distinct_sizes_and_caches_actual_tile(
         return session
 
     manager.pool._session_factory = fake
-    pixels = np.random.default_rng(13).random((575, 619, 3), dtype=np.float32)
+    # Smooth low-noise detail isolates the geometry test from SIDD high-noise protection.
+    pixels = cv2.GaussianBlur(np.random.default_rng(13).random((575, 619, 3), dtype=np.float32), (0, 0), 1.6)
     original = pixels.copy()
     suite = HeavyAIVisionSuite(manager)
     result = suite.restore_image_tiled(pixels, local_onnx_only=True)
@@ -499,6 +500,51 @@ def test_apple_restore_retries_at_distinct_sizes_and_caches_actual_tile(
     assert cached is not None and cached[1:] == result[1:]
     np.testing.assert_array_equal(result[0], cached[0])
     assert shapes == [shape for session in sessions for shape in session.tile_shapes]
+
+
+def test_sidd_uses_one_noise_level_per_photo_without_changing_normal_images() -> None:
+    from portrait_craft.ai_runtime.tiled import check_nafnet_tile, nafnet_noise_mix
+
+    ramp = np.linspace(0.05, 0.95, 521, dtype=np.float32)
+    image = np.broadcast_to(ramp[None, :, None], (373, 521, 3)).copy()
+    rng = np.random.default_rng(23)
+    assert nafnet_noise_mix(image) == 0.0 and nafnet_noise_mix(image[:1]) == 0.0
+    assert nafnet_noise_mix(image + rng.standard_normal(image.shape, dtype=np.float32) * (4 / 255)) == 0.0
+    noisy = np.clip(image + rng.standard_normal(image.shape, dtype=np.float32) * (28 / 255), 0, 1)
+    assert nafnet_noise_mix(noisy) == 1.0
+    assert check_nafnet_tile(image, image, 0) is image
+    corrected = check_nafnet_tile(image + 0.03, image, 1)
+    np.testing.assert_allclose(corrected, image, atol=1e-6)
+    for value in (image + 0.2, image * 255, image * 0, -2 * image):
+        with pytest.raises(ValueError, match="NAFNet"):
+            check_nafnet_tile(value, image, 1)
+
+
+def test_sidd_rejects_corrupt_output_before_clipping_or_caching(tmp_path: Path) -> None:
+    model = "nafnet-sidd-width64"
+    manager, _ = _install_fake_models(tmp_path, [model])
+    manager.set_runtime_config(tier_override="ultra")
+    image = np.random.default_rng(42).random((256, 256, 3), dtype=np.float32)
+    original = image.copy()
+    calls = []
+
+    class Broken(_FakeV42Session):
+        def run(self, outputs, feeds):
+            calls.append(feeds["input"].copy())
+            return [feeds["input"] * 255.0]
+
+    manager.pool._session_factory = Broken
+    suite = HeavyAIVisionSuite(manager)
+    assert suite.restore_image_tiled(image, local_onnx_only=True) is None
+    assert calls
+    assert "NAFNet" in manager.pool.status().last_fallback_reason
+    np.testing.assert_array_equal(image, original)
+    np.testing.assert_allclose(calls[0][0].transpose(1, 2, 0), cv2.medianBlur(image, 3))
+    manager.pool.unload_all()
+    manager.pool._session_factory = _FakeV42Session
+    valid = suite.restore_image_tiled(image, local_onnx_only=True)
+    assert valid is not None and valid[1] == model
+    assert 0 < float(valid[0].std()) < float(image.std())
 
 
 def test_tiled_restore_oom_circuit_breaker_shrinks_tile_and_recovers(tmp_path: Path) -> None:
