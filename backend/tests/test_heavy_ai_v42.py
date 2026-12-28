@@ -515,9 +515,33 @@ def test_sidd_uses_one_noise_level_per_photo_without_changing_normal_images() ->
     assert check_nafnet_tile(image, image, 0) is image
     corrected = check_nafnet_tile(image + 0.03, image, 1)
     np.testing.assert_allclose(corrected, image, atol=1e-6)
-    for value in (image + 0.2, image * 255, image * 0, -2 * image):
+    for value in (image + 0.2, image * 255, image * 0, -2 * image, image * np.nan):
         with pytest.raises(ValueError, match="NAFNet"):
             check_nafnet_tile(value, image, 1)
+
+
+def test_sidd_chroma_preserves_luminance_and_does_not_blur_color_boundaries() -> None:
+    import cv2
+
+    from portrait_craft.ai_runtime.tiled import _reduce_sidd_chroma
+
+    rng = np.random.default_rng(99)
+    rgb = np.full((120, 128, 3), 0.5, np.float32)
+    rgb[:, 64:, 0] += 0.3
+    rgb[:, 64:, 1] -= 0.3 * 0.299 / 0.587
+    noisy = rgb + rng.standard_normal(rgb.shape, dtype=np.float32) * 0.008
+    noisy[30:34] += 0.15
+    before = noisy.copy()
+    assert _reduce_sidd_chroma(noisy, 0) is noisy
+    filtered = _reduce_sidd_chroma(noisy, 1.0)
+    np.testing.assert_array_equal(noisy, before)
+    np.testing.assert_allclose(
+        cv2.cvtColor(filtered, cv2.COLOR_RGB2GRAY), cv2.cvtColor(noisy, cv2.COLOR_RGB2GRAY), atol=2e-6,
+    )
+    for region in (slice(5, 50), slice(78, 118)):
+        crop = filtered[:, region]
+        assert (crop[..., 0] - crop[..., 1]).std() < 0.006
+    assert np.abs(filtered[:, 63:65] - noisy[:, 63:65]).max() < 0.01
 
 
 def test_sidd_dark_tiles_use_an_invertible_input_transform_and_recheck_output() -> None:

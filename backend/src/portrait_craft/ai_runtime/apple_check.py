@@ -48,7 +48,7 @@ SLOTS = (
 PHOTO_SLOTS = ("depth", "matte", "restore")
 # CodeFormer is available for an explicit lab test, outside the editor download pack.
 AVAILABLE_CHECKS = (*SLOTS, "face_restore")
-# These two small graphs ran faster on CPU. They cannot substitute for an accelerated large model.
+# YuNet is fast on the CPU. SCHP INT8 stays there for numerical parity.
 CPU_ALLOWED = frozenset({"face_detector", "human_parsing"})
 
 
@@ -83,6 +83,8 @@ class ObservedSession:
                 "shapes": [list(t.shape) for t in feeds.values()],
             }
         )
+        if len(self.events) % 24 == 0:
+            print(f"{self.name}  {len(self.events)} calls ...", flush=True)
         return result
 
 
@@ -225,6 +227,21 @@ def photo_sample() -> np.ndarray:
     return image[:, 250:4250].copy()
 
 
+def _photo_restore_error(image: np.ndarray, restored: np.ndarray) -> float:
+    """Reject a damaged region even if the rest of the enlarged clean portrait looks fine."""
+    # Keep the comparison to one strip. On a 24 MP image a second full-size RGB
+    # float buffer alone would artificially inflate the memory peak by 275 MiB.
+    worst = 0.0
+    for y in range(0, image.shape[0], 128):
+        delta = image[y:y + 128].astype(np.float32)
+        delta /= 255.0
+        delta -= restored[y:y + 128]
+        np.abs(delta, out=delta)
+        for x in range(0, image.shape[1], 128):
+            worst = max(worst, float(delta[:, x:x + 128].mean()))
+    return worst
+
+
 def _photo_result(
     suite: HeavyAIVisionSuite, image: np.ndarray, slot: str, events: list[dict], filename: str,
 ) -> dict[str, Any]:
@@ -251,6 +268,10 @@ def _photo_result(
         "shape": list(shape), "input_shapes": events[0]["shapes"],
         "first_kernel_calls": events[0]["first_kernel_calls"], "total_ms": elapsed_ms,
     }
+    if slot == "restore":
+        result["worst_patch_mae"] = _photo_restore_error(image, value)
+        if result["worst_patch_mae"] > 0.04:
+            raise ValueError("Restoration changed a clean region of the enlarged portrait excessively")
     checksum = hashlib.sha256(np.ascontiguousarray(value)).digest()
     del value
     events.clear()
@@ -275,6 +296,7 @@ def _photo_passed(rows: list[dict]) -> bool:
         and r.get("memory_mb") and r.get("cache_equal")
         and r["shape"] == ([6000, 4000, 3] if r["slot"] == "restore" else [6000, 4000])
         and r["calls"] >= (2 if r["slot"] == "restore" else 1)
+        and (r["slot"] != "restore" or 0 <= r.get("worst_patch_mae", -1) <= 0.04)
         for r in rows
     )
 
@@ -333,7 +355,7 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
         failures.append("physical_m_series_unconfirmed")
     if not any(
         i["slot"] == "restore" and i["cycle"] == 1 and i.get("noise_sigma") == 28
-        and i.get("quality", {}).get("gain_db", 0) >= 3.0 for i in results
+        and i.get("quality", {}).get("passed") and i["quality"].get("gain_db", 0) >= 3.0 for i in results
     ):
         failures.append("missing_denoise_improvement")
     if not _photo_passed(photo_rows):
@@ -419,6 +441,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--edge", type=int, default=768, help="Long edge of the sample, 512 to 6000 px")
     parser.add_argument("--compare-cpu", action="store_true", help="Compare each accelerated tool's first result to CPU")
     parser.add_argument("--noise-sigma", type=int, default=0, help="Add reproducible noise to the built-in sample")
+    parser.add_argument("--denoise-control", action="store_true", help="Add noise only to the first restore test")
+    parser.add_argument("--large-photo", action="store_true", help="Include the 24 MP workload on a lab Mac")
     parser.add_argument("--device-check", action="store_true", help="Require the complete on-device diagnostic")
     args = parser.parse_args(argv)
     if args.device_check:
@@ -428,6 +452,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("Device check requires the default Apple backend")
         args.portrait = True
         args.compare_cpu = True
+        args.denoise_control = True
+    if args.large_photo and (args.cpu_only or args.device_check or args.slot or not args.portrait):
+        parser.error("Use --large-photo with the complete --portrait pack on an Apple lab host")
+    if args.denoise_control and (args.noise_sigma or not args.portrait):
+        parser.error("Use --denoise-control with --portrait and without --noise-sigma")
     if not 0 <= args.noise_sigma <= 64 or (args.noise_sigma and not args.portrait):
         parser.error("Use --portrait and --noise-sigma from 0 to 64")
     if args.compare_cpu and args.cpu_only:
@@ -518,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
             graphs = {f.filename for f in [spec, *spec.auxiliary_files]}
             route = CPU if args.cpu_only else apple_providers(spec.id, (COREML, CPU))[0]
             for i in range(args.cycles):
-                noise = 28 if args.device_check and slot == "restore" and i == 0 else args.noise_sigma
+                noise = 28 if args.denoise_control and slot == "restore" and i == 0 else args.noise_sigma
                 image = sample_image(i, args.edge, noise_sigma=noise) if args.portrait else synthetic(i)
                 original = hashlib.sha256(image).digest()
                 events.clear()
@@ -529,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
                     if i == 0 and baseline is not None and route != CPU:
                         manager.pool.unload_all()
                         try:
+                            print(f"{slot} CPU reference ...", flush=True)
                             cpu_events.clear()
                             reference = exercise(
                                 HeavyAIVisionSuite(baseline), image.copy(), slot, portrait=args.portrait,
@@ -545,6 +575,7 @@ def main(argv: list[str] | None = None) -> int:
                             baseline.pool.unload_all()
                         record["cpu_ms"] = round((time.perf_counter() - start) * 1000, 2)
                         start = time.perf_counter()
+                    print(f"{slot} {route} {i + 1}/{args.cycles} ...", flush=True)
                     value = exercise(suite, image, slot, portrait=args.portrait)
                     if original != hashlib.sha256(image).digest():
                         raise ValueError("Input modified")
@@ -554,8 +585,8 @@ def main(argv: list[str] | None = None) -> int:
                         e["provider"] != MLX or not (e["first_kernel_calls"] or {}).get(MLX) for e in events
                     ):
                         raise ValueError("MLX kernel execution missing or CPU fallback occurred")
-                    if manager.pool.status().oom_events:
-                        raise ValueError("Memory exhaustion occurred during this run")
+                    if manager.pool.status().oom_events or manager.pool.status().last_fallback_reason:
+                        raise ValueError("Memory exhaustion or fallback occurred during this run")
                     if route == CPU and any(e["provider"] != CPU for e in events):
                         raise ValueError("A CPU reference was requested")
                     if slot == "relight" and not np.allclose(np.linalg.norm(value, axis=2), 1.0, atol=0.01):
@@ -596,7 +627,8 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
                 _write_report(output, report)
-        if args.device_check and not report["errors"] and snap.ram_total_mb >= _required_ram(args.tier):
+        check_large = args.large_photo or (args.device_check and snap.ram_total_mb >= _required_ram(args.tier))
+        if check_large and not report["errors"]:
             # Release the previous 768px test session. The large-photo sequence uses
             # the same pool as the app and must switch models without manual eviction.
             manager.pool.unload_all()

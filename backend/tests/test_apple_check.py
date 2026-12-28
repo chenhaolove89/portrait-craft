@@ -26,7 +26,7 @@ def _report() -> dict:
             {
                 "slot": slot, "cycle": i, "expected": MLX, "comparison": {"passed": True},
                 "memory_mb": [5000, 1300, 5000], "oom": 0, "last_fallback": None,
-                "noise_sigma": 28 if slot == "restore" and i == 1 else 0, "quality": {"gain_db": 8},
+                "noise_sigma": 28 if slot == "restore" and i == 1 else 0, "quality": {"gain_db": 8, "passed": True},
                 "calls": [{"graph": slot, "provider": MLX, "shapes": [[1, 3]], "first_kernel_calls": {MLX: 1}}],
                 "cpu_calls": [{"graph": slot, "provider": CPU, "shapes": [[1, 3]]}],
             }
@@ -36,7 +36,7 @@ def _report() -> dict:
             {
                 "slot": slot, "calls": 2, "provider": MLX, "first_kernel_calls": {MLX: 1},
                 "shape": [6000, 4000, 3] if slot == "restore" else [6000, 4000],
-                "cache_equal": True, "memory_mb": [5200, 1300, 5600],
+                "cache_equal": True, "memory_mb": [5200, 1300, 5600], "worst_patch_mae": 0.002,
             }
             for slot in apple_check.PHOTO_SLOTS
         ],
@@ -170,13 +170,16 @@ def test_denoising_must_improve_the_photo_even_when_it_matches_cpu() -> None:
 def test_device_report_requires_a_complete_large_photo_sequence() -> None:
     report = _report()
     assert apple_check.summarize(report)["photo_24mp_passed"]
+    report["photo_24mp"][-1]["worst_patch_mae"] = 0.15
+    assert not apple_check.summarize(report)["photo_24mp_passed"]
+    report["photo_24mp"][-1]["worst_patch_mae"] = 0.005
     report["photo_24mp"][-1]["calls"] = 1
     assert "missing_large_photo_check" in apple_check.summarize(report)["limitations"]
     report["photo_24mp"] = []
     assert not apple_check.summarize(report)["device_check_passed"]
 
 
-@pytest.mark.parametrize("fault", ["none", "changed", "rerun", "cpu", "mutation", "oom"])
+@pytest.mark.parametrize("fault", ["none", "changed", "rerun", "cpu", "mutation", "oom", "damaged_patch"])
 def test_photo_check_verifies_cache_model_and_input(
     fault: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -195,6 +198,8 @@ def test_photo_check_verifies_cache_model_and_input(
                 "first_kernel_calls": {MLX: 1},
             }] * 2)
         value = pixels.astype(np.float32) / 255
+        if fault == "damaged_patch":
+            value[:128, :128] = 0.6
         if count == 2 and fault == "changed":
             value[0, 0] = 0
         if fault == "mutation" and count == 2:
@@ -380,8 +385,7 @@ def test_apple_routes_match_the_validated_model_packs(tmp_path: Path, monkeypatc
     for tier in ("pro", "ultra"):
         targets = manager.recommended_models_for_tier(tier)
         for slot in apple_check.SLOTS:
-            pending_hr = tier == "ultra" and slot == "matte"
-            expected = CPU if slot in apple_check.CPU_ALLOWED or pending_hr else MLX
+            expected = CPU if slot in apple_check.CPU_ALLOWED else MLX
             assert mlx_provider.apple_providers(targets[slot], (COREML, CPU))[0] == expected
 
 

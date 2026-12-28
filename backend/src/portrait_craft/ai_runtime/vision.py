@@ -1194,7 +1194,7 @@ class HeavyAIVisionSuite:
 
         def local_variant(model_id: str) -> str:
             # Never reuse SIDD outputs from the former max > 2 rescaling heuristic.
-            return f"{variant}_sidd_v4" if model_id == "nafnet-sidd-width64" else variant
+            return f"{variant}_sidd_v5" if model_id == "nafnet-sidd-width64" else variant
 
         primary_id = candidates[0][0].id
         cached = self.manager.map_cache.get(sha, "restore", primary_id, local_variant(primary_id))

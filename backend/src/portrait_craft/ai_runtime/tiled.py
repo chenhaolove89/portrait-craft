@@ -35,7 +35,10 @@ def nafnet_noise_mix(image: FloatRGB) -> float:
 
 def check_nafnet_tile(prediction: FloatRGB, model_input: FloatRGB, mix: float) -> FloatRGB:
     """Reject corrupted unit-range predictions before clipping, blending or caching."""
-    if prediction.shape != model_input.shape or prediction.min() < -0.5 or prediction.max() > 1.5:
+    if (
+        prediction.shape != model_input.shape or not np.isfinite(prediction).all()
+        or prediction.min() < -0.5 or prediction.max() > 1.5
+    ):
         raise ValueError("Invalid NAFNet SIDD unit RGB output")
     delta = model_input - prediction
     if float(np.mean(np.abs(delta))) > 0.18 or float(np.max(np.abs(delta.mean(axis=(0, 1))))) > 0.08:
@@ -47,6 +50,29 @@ def check_nafnet_tile(prediction: FloatRGB, model_input: FloatRGB, mix: float) -
     return prediction
 
 
+def _reduce_sidd_chroma(rgb: FloatRGB, mix: float) -> FloatRGB:
+    """Use the denoised luminance as a guide only for high-noise photographs."""
+    if mix <= 0.0:
+        return rgb
+
+    def mean(values: FloatRGB) -> FloatRGB:
+        return cv2.boxFilter(values, -1, (11, 11), borderType=cv2.BORDER_REFLECT101)
+
+    y = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    avg = mean(y)
+    avg_rgb = mean(rgb)
+    variance = np.maximum(mean(y * y) - avg * avg, 0)
+    covariance = mean(rgb * y[..., None]) - avg[..., None] * avg_rgb
+    slope = covariance / (variance[..., None] + 0.001)
+    guided = mean(slope) * y[..., None] + mean(avg_rgb - slope * avg[..., None])
+    # Restore the original luminance exactly and limit color bleeding at
+    # saturated boundaries that have little or no luminance contrast.
+    delta = guided - rgb
+    delta -= cv2.cvtColor(delta, cv2.COLOR_RGB2GRAY)[..., None]
+    weight = mix / (1.0 + np.sum(delta * delta, axis=2, keepdims=True) / (0.03 ** 2))
+    return rgb + weight * delta
+
+
 def run_nafnet_tile(work: FloatRGB, predict: Callable[[FloatRGB], FloatRGB], mix: float) -> FloatRGB:
     """Keep SIDD in a stable intensity range, including uniform dark backgrounds."""
     if mix > 0.0:
@@ -54,17 +80,20 @@ def run_nafnet_tile(work: FloatRGB, predict: Callable[[FloatRGB], FloatRGB], mix
     if work.max() >= 0.30:
         prediction = predict(work)
         try:
-            return check_nafnet_tile(prediction, work, mix)
+            result = check_nafnet_tile(prediction, work, mix)
         except ValueError:
             # Some dark blocks also contain one bright feature. Retry only that
             # block on the same provider. Runtime and allocation errors propagate.
             pass
+        else:
+            return _reduce_sidd_chroma(result, mix)
 
     # Near-flat values around 0.05–0.12 caused large finite responses in this
     # specific model. Remap [0, 1] into [0.32, 1] without clipping, then invert.
     # Preserve the low-frequency tone across adjacent tiles with differing ranges.
     shifted = predict(0.32 + 0.68 * work)
-    return check_nafnet_tile((shifted - 0.32) / 0.68, work, 1.0)
+    result = check_nafnet_tile((shifted - 0.32) / 0.68, work, 1.0)
+    return _reduce_sidd_chroma(result, mix)
 
 
 def select_adaptive_tile_size(

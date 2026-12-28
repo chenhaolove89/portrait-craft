@@ -46,6 +46,7 @@ _METAL_MODELS = frozenset({
     "siglip2-so400m-vision-fp16",
     "nafnet-sidd-width64",
     "birefnet-portrait-fp16",
+    "birefnet-hr-matting",
 })
 _PROMOTE = frozenset({
     "segformer_b5_face_parsing_fp16.onnx", "metric3d_v2_vits_fp16.onnx",
@@ -61,7 +62,6 @@ _DENOISE_DIMS = {
     "nafnet_sidd_width64.onnx": ("batch", 3, "width", "height"),
 }
 _REWRITE = _PROMOTE | _PRESERVE_CASTS | _COMPACT_MATTE
-_TRIAL_MODELS = frozenset({"birefnet-hr-matting"})
 _CPU_MODELS = frozenset({
     "yunet-face-detector", "schp-atr-18-int8",
 })
@@ -105,8 +105,6 @@ def apple_providers(model_id: str, providers: Sequence[str]) -> Sequence[str]:
         return (CPU,)
     if mode == "coreml":
         return providers
-    if model_id in _TRIAL_MODELS:
-        return (MLX, CPU) if mode == "mlx" else (CPU,)
     if model_id in _METAL_MODELS:
         return (MLX, CPU)
     if model_id in _CPU_MODELS:

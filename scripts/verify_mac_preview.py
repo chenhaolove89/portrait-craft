@@ -253,18 +253,22 @@ def verify(path, work):
     print("Checked package identity", identity, flush=True)
     if models := os.environ.get("PC_TEST_MODELS"):
         output = Path(os.environ.get("PC_TEST_REPORT", work / "packaged.json"))
-        run(engine, "--apple-model-check", "--models-dir", models, "--tier", "pro",
-            "--slot", "interactive_seg", "--slot", "scene_parsing", "--slot", "demographics",
-            "--slot", "depth", "--slot", "restore", "--cycles", "2", "--edge", "512",
-            "--portrait", "--require-mlx", "--output", output, timeout=650)
-        measured = json.loads(output.read_text())
-        assert measured["packaged"] and measured["build"] == identity and measured["backend_mode"] == "auto"
-        assert measured["complete"] and not measured["errors"] and len(measured["results"]) == 10
-        assert len(measured["summary"]["mlx_graphs"]) == 7
-        assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
-        assert all(c["first_kernel_calls"]["MLXExecutionProvider"] for item in measured["results"] for c in item["calls"])
-        print("Packaged SAM, scene, demographics, DA3 and SCUNet passed two MLX cycles")
-        noisy = output.with_name("packaged-ultra.json")
+        for tier in ("pro", "ultra"):
+            report = output.with_name(f"packaged-{tier}-full.json")
+            run(engine, "--apple-model-check", "--models-dir", models, "--tier", tier,
+                "--cycles", "2", "--edge", "768", "--portrait", "--denoise-control",
+                "--output", report, timeout=2800)
+            measured = json.loads(report.read_text())
+            assert measured["packaged"] and measured["build"] == identity and measured["backend_mode"] == "auto"
+            assert measured["complete"] and not measured["errors"] and len(measured["results"]) == 28
+            summary = measured["summary"]
+            assert summary["slots_passed"] == 14 and len(summary["mlx_graphs"]) == 14, summary
+            assert len(summary["mlx_slots"]) == 12 and summary["cpu_slots"] == ["face_detector", "human_parsing"]
+            assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
+            assert len({c["graph"] for item in measured["results"] for c in item["calls"]}) == 16
+            assert "missing_denoise_improvement" not in summary["limitations"]
+            print(f"Packaged {tier}: 14 tools, two cycles, 12 MLX and two CPU routes", flush=True)
+        noisy = output.with_name("packaged-ultra-noise.json")
         run(engine, "--apple-model-check", "--models-dir", models, "--tier", "ultra",
             "--slot", "restore", "--cycles", "2", "--edge", "512", "--portrait",
             "--noise-sigma", "28", "--compare-cpu", "--require-mlx", "--output", noisy, timeout=500)

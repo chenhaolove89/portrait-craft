@@ -47,6 +47,8 @@ def main() -> int:
     parser.add_argument("--require-mlx", action="store_true")
     parser.add_argument("--portrait", action="store_true")
     parser.add_argument("--compare-cpu", action="store_true")
+    parser.add_argument("--denoise-control", action="store_true")
+    parser.add_argument("--large-photo", action="store_true")
     parser.add_argument("--edge", type=int, default=768)
     parser.add_argument("--noise-sigma", type=int, default=0)
     parser.add_argument("--cycles", type=int, default=2)
@@ -78,6 +80,10 @@ def main() -> int:
         params.append("--cpu-only")
     if args.portrait:
         params.extend(["--portrait", "--edge", str(args.edge)])
+    if args.large_photo:
+        params.append("--large-photo")
+    if args.denoise_control:
+        params.append("--denoise-control")
     if args.compare_cpu:
         params.append("--compare-cpu")
     if args.require_mlx:
