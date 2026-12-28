@@ -3,9 +3,17 @@ import { useEffect, useState } from "react";
 export const GITHUB_REPO = "chenhaolove89/portrait-craft";
 export const REPO_URL = `https://github.com/${GITHUB_REPO}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
-export const LATEST_MSI_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait.Craft_0.4.1_x64_en-US.msi`;
-export const LATEST_EXE_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait.Craft_0.4.1_x64-setup.exe`;
+export const LATEST_MSI_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait.Craft.Personal_0.4.1_x64_en-US.msi`;
+export const LATEST_EXE_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait.Craft.Personal_0.4.1_x64-setup.exe`;
 export const LATEST_APK_FALLBACK_URL = `${RELEASES_URL}/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
+
+interface MacPreview {
+  version: string;
+  dmgUrl: string;
+  dmgSize: string;
+  releaseUrl: string;
+  shaUrl: string | null;
+}
 
 export interface BetaReleaseState {
   tag: string;
@@ -29,6 +37,7 @@ export interface GitHubSyncState {
   shaName: string;
   apkUrl: string;
   apkSize: string;
+  macPreview: MacPreview;
   beta: BetaReleaseState | null;
   totalDownloads: number | null;
   stars: number | null;
@@ -86,7 +95,33 @@ interface ReleasesSnapshotPayload {
   releases?: GhRelease[];
 }
 
-const CACHE_KEY = "pc-site-gh-sync-v1";
+// Mac previews have their own version sequence and checksum, independent of Windows and Android.
+const MAC_PREFIX = "mac-preview-";
+const MAC_FALLBACK_VERSION = "0.4.2-beta.2";
+const MAC_FALLBACK_TAG = `${MAC_PREFIX}${MAC_FALLBACK_VERSION}`;
+const MAC_FALLBACK_BASE = `${RELEASES_URL}/download/${MAC_FALLBACK_TAG}`;
+
+function newestMacPreview(releases: GhRelease[]): MacPreview | null {
+  let latest: MacPreview | null = null;
+  for (const release of releases) {
+    const tag = release.tag_name;
+    if (release.draft || !release.prerelease || !tag?.startsWith(MAC_PREFIX)) continue;
+    const version = tag.slice(MAC_PREFIX.length);
+    if (!SEMVER_TAG_RE.test(version) || (latest && compareSemverTags(version, latest.version) <= 0)) continue;
+    const dmg = release.assets?.find((a) => /[-_](arm64|aarch64)\.dmg$/i.test(a.name));
+    if (!dmg?.browser_download_url) continue;
+    latest = {
+      version,
+      dmgUrl: dmg.browser_download_url,
+      dmgSize: formatFileSize(dmg.size),
+      releaseUrl: release.html_url || `${RELEASES_URL}/tag/${tag}`,
+      shaUrl: release.assets?.find((a) => /^SHA256SUMS\.txt$/i.test(a.name))?.browser_download_url || null,
+    };
+  }
+  return latest;
+}
+
+const CACHE_KEY = "pc-site-gh-sync-v2";
 
 const DEFAULT_STATE: GitHubSyncState = {
   latestTag: "v0.4.1",
@@ -99,6 +134,13 @@ const DEFAULT_STATE: GitHubSyncState = {
   shaName: "",
   apkUrl: LATEST_APK_FALLBACK_URL,
   apkSize: "",
+  macPreview: {
+    version: MAC_FALLBACK_VERSION,
+    dmgUrl: `${MAC_FALLBACK_BASE}/Portrait-Craft-Preview-${MAC_FALLBACK_VERSION}-arm64.dmg`,
+    dmgSize: formatFileSize(397391046),
+    releaseUrl: `${RELEASES_URL}/tag/${MAC_FALLBACK_TAG}`,
+    shaUrl: `${MAC_FALLBACK_BASE}/SHA256SUMS.txt`,
+  },
   beta: null,
   totalDownloads: null,
   stars: null,
@@ -116,6 +158,7 @@ function readCachedState(): GitHubSyncState {
     return {
       ...DEFAULT_STATE,
       ...parsed,
+      macPreview: parsed.macPreview?.dmgUrl ? parsed.macPreview : DEFAULT_STATE.macPreview,
       beta:
         parsed.beta && typeof parsed.beta === "object" && typeof parsed.beta.tag === "string"
           ? parsed.beta
@@ -147,7 +190,8 @@ function applyReleasesToState(
   );
   const stableReleases = releases.filter((r) => !r.draft && !r.prerelease);
   const latest = stableReleases[0];
-  if (!latest) return null;
+  const macPreview = newestMacPreview(releases) ?? prev.macPreview;
+  if (!latest) return { ...prev, macPreview };
   const tag = latest.tag_name || "v0.4.1";
   const assets = latest.assets || [];
 
@@ -208,6 +252,7 @@ function applyReleasesToState(
     shaName: shaAsset?.name || "",
     apkUrl: apkAsset?.browser_download_url || LATEST_APK_FALLBACK_URL,
     apkSize: formatFileSize(apkAsset?.size),
+    macPreview,
     beta,
     totalDownloads,
     stars: typeof starsOverride === "number" ? starsOverride : prev.stars,
