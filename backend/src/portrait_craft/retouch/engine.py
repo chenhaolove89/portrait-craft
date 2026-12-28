@@ -1916,7 +1916,13 @@ class LocalRetouchEngine:
                     and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
                 )
                 ox_img, oy_img = image_origin
-                for face_index, face, strengths, _ in face_plans:
+                for face_index, face, strengths, (fx0, fy0, fx1, fy1) in face_plans:
+                    # Jaw smoothing uses a reduced grid. Its sampling phase must
+                    # depend only on this face, never on the viewport or other faces.
+                    face_region = np.s_[
+                        fy0 - compute_bounds[1] : fy1 - compute_bounds[1],
+                        fx0 - compute_bounds[0] : fx1 - compute_bounds[0],
+                    ]
                     rigid_protect: NDArray[np.float32] | None = None
                     parsed_g: FaceParsingMaps | None = None
                     px0 = py0 = px1 = py1 = 0
@@ -1945,21 +1951,20 @@ class LocalRetouchEngine:
                             )
                             / 255.0
                         )
-                        rigid_protect = np.zeros(ai_dx.shape, dtype=np.float32)
-                        ix0, iy0 = max(px0, compute_bounds[0]), max(py0, compute_bounds[1])
-                        ix1, iy1 = min(px1, compute_bounds[2]), min(py1, compute_bounds[3])
+                        rigid_protect = np.zeros((fy1 - fy0, fx1 - fx0), dtype=np.float32)
+                        ix0, iy0 = max(px0, fx0), max(py0, fy0)
+                        ix1, iy1 = min(px1, fx1), min(py1, fy1)
                         if ix1 > ix0 and iy1 > iy0:
-                            rigid_protect[
-                                iy0 - compute_bounds[1] : iy1 - compute_bounds[1],
-                                ix0 - compute_bounds[0] : ix1 - compute_bounds[0],
-                            ] = rim_soft[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
+                            rigid_protect[iy0 - fy0 : iy1 - fy0, ix0 - fx0 : ix1 - fx0] = rim_soft[
+                                iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0
+                            ]
                     accumulate_face_reshape_displacement(
-                        ai_dx,
-                        ai_dy,
-                        ai_affected,
+                        ai_dx[face_region],
+                        ai_dy[face_region],
+                        ai_affected[face_region],
                         face.landmarks,
                         strengths,
-                        offset=(compute_bounds[0], compute_bounds[1]),
+                        offset=(fx0, fy0),
                         rigid_protect_mask=rigid_protect,
                         pose_matrix=face.pose_matrix,
                     )
