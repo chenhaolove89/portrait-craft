@@ -117,9 +117,9 @@ const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
   label: string;
   hint: string;
 }> = [
-  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅 1 个重模型，8GB 显卡零 OOM" },
-  { value: "auto", code: "AUTO", label: "智能均衡", hint: "按档位显存预算 LRU 缓存多个模型" },
-  { value: "resident", code: "RESIDENT", label: "多模型常驻", hint: "16GB+ 大显存 / 云端大卡零切换开销" },
+  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅运行一个重模型" },
+  { value: "auto", code: "AUTO", label: "智能均衡", hint: "按档位预算自动释放模型" },
+  { value: "resident", code: "RESIDENT", label: "多模型常驻", hint: "保留模型以减少重复加载" },
 ];
 
 const MODEL_PREFERENCES: ReadonlyArray<{ value: ModelPreference; label: string }> = [
@@ -642,6 +642,10 @@ export function AIModelCenterDialog({
 
   const activeAccel = acceleration ?? externalAcceleration;
   const hw = activeAccel?.hardware;
+  const apple = hw?.gpu.vendor === "apple";
+  const appleSerial = apple && hw.ram_total_mb < 24576;
+  const tierBadge = (tier: HardwareTier) =>
+    (apple && hw.profiles[tier]?.label) || TIER_BADGE_LABELS[tier];
   const pool = activeAccel?.pool;
   const slots = activeAccel?.slots;
   const effectiveTier = hw?.effective_tier;
@@ -703,7 +707,7 @@ export function AIModelCenterDialog({
   }, [readiness.coreSlots, slots, models, capFilter]);
 
   const modelPreference = activeAccel?.runtime_config.model_preference ?? "quality";
-  const executionMode = activeAccel?.runtime_config.execution_mode ?? "serial";
+  const executionMode = appleSerial ? "serial" : activeAccel?.runtime_config.execution_mode ?? "serial";
   const commercialOnlyLocked =
     isCommercialEditionActive() || Boolean(activeAccel?.compliance?.commercial_only_locked);
   const commercialOnly = commercialOnlyLocked || (activeAccel?.runtime_config.commercial_only ?? false);
@@ -746,8 +750,8 @@ export function AIModelCenterDialog({
         emitNotice(
           "success",
           tierOverride === "auto"
-            ? `已切换为自动档位（${TIER_BADGE_LABELS[next.hardware.effective_tier]}）`
-            : `已切换为 ${TIER_BADGE_LABELS[next.hardware.effective_tier]} 运行档位`,
+            ? `已切换为自动档位（${tierBadge(next.hardware.effective_tier)}）`
+            : `已切换为 ${tierBadge(next.hardware.effective_tier)} 运行档位`,
         );
       },
       "切换硬件档位失败",
@@ -1204,10 +1208,12 @@ export function AIModelCenterDialog({
               <span>{hw.gpu.name}</span>
               <span>{BACKEND_LABELS[hw.gpu.backend] ?? hw.selected_provider}</span>
               <span>
-                显存：{hw.gpu.vram_total_mb > 0 ? formatMb(hw.gpu.vram_total_mb) : "共享内存"}
+                {apple
+                  ? `统一内存 ${formatMb(hw.ram_total_mb)}`
+                  : `显存：${hw.gpu.vram_total_mb > 0 ? formatMb(hw.gpu.vram_total_mb) : "共享内存"}`}
               </span>
               <span>
-                已占 {pool.used_vram_mb} MB /{" "}
+                {apple ? "模型预估" : "已占"} {pool.used_vram_mb} MB /{" "}
                 {pool.vram_budget_mb > 0 ? `${pool.vram_budget_mb} MB 预算上限` : "CPU 模式"}
               </span>
             </div>
@@ -1845,7 +1851,7 @@ export function AIModelCenterDialog({
                         <div className="ai-model-info">
                           <div className="ai-model-title-row">
                             <strong>{model.name}</strong>
-                            <span className="ai-model-tag">{TIER_BADGE_LABELS[model.tier]}</span>
+                            <span className="ai-model-tag">{tierBadge(model.tier)}</span>
                             <span className="ai-model-tag">{model.precision.toUpperCase()}</span>
                             <span className="ai-model-tag">{formatBytes(modelTotalBytes(model))}</span>
                             {model.active_for_slot && (
@@ -2068,6 +2074,8 @@ export function AIModelCenterDialog({
               <div className="ai-tier-pills ai-pills-4" role="group" aria-label="AI 引擎性能档位">
                 {TIER_OPTIONS.map((opt) => {
                   const selected = (activeAccel?.runtime_config.tier_override ?? "auto") === opt.value;
+                  const profile = apple && opt.value !== "auto" && !opt.value.startsWith("cloud_")
+                    ? hw.profiles[opt.value] : undefined;
                   return (
                     <button
                       key={opt.value}
@@ -2078,8 +2086,8 @@ export function AIModelCenterDialog({
                       onClick={() => void handleTierChange(opt.value)}
                     >
                       <span className="ai-tier-pill-code">{opt.code}</span>
-                      <span className="ai-tier-pill-name">{opt.label}</span>
-                      <span className="ai-tier-pill-hint">{opt.hint}</span>
+                      <span className="ai-tier-pill-name">{profile?.label.replace(/^T\d+ · /, "") ?? opt.label}</span>
+                      <span className="ai-tier-pill-hint">{profile?.summary ?? opt.hint}</span>
                     </button>
                   );
                 })}
@@ -2090,7 +2098,7 @@ export function AIModelCenterDialog({
               <div className="ai-section-head">
                 <span className="ai-section-title">显存调度模式</span>
                 <span className="ai-section-caption">
-                  严格串行按阶段逐个加载并卸载重模型，8GB 显卡稳定不爆显存
+                  {appleSerial ? "当前统一内存仅启用严格串行" : "严格串行按阶段逐个加载并卸载重模型"}
                 </span>
               </div>
               <div className="ai-tier-pills ai-pills-3" role="group" aria-label="显存串行或常驻调度切换">
@@ -2102,7 +2110,7 @@ export function AIModelCenterDialog({
                       type="button"
                       className={`ai-tier-pill ${selected ? "selected" : ""}`}
                       aria-pressed={selected}
-                      disabled={busyAction !== null}
+                      disabled={busyAction !== null || (appleSerial && opt.value !== "serial")}
                       onClick={() => void handleExecutionModeChange(opt.value)}
                     >
                       <span className="ai-tier-pill-code">{opt.code}</span>

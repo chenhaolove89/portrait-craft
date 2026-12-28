@@ -235,6 +235,25 @@ function buildAcceleration(): AccelerationStatus {
 }
 
 describe("Heavy AI v4.1 UI, recipes and API client", () => {
+  it("uses Apple unified memory for the tier display and locks constrained Macs to serial", () => {
+    const accel = buildAcceleration();
+    accel.hardware.ram_total_mb = 16384;
+    Object.assign(accel.hardware.gpu, {
+      name: "Apple M2", vendor: "apple", backend: "coreml", vram_total_mb: 10649,
+    });
+    Object.assign(accel.hardware.active_profile, {
+      tier: "pro", tier_code: "T2", label: "T2 · 专业档", summary: "建议 16 GB 统一内存",
+    });
+    accel.runtime_config.execution_mode = "resident";
+    const html = renderToStaticMarkup(
+      <AIModelCenterDialog open onClose={() => undefined} acceleration={accel} />,
+    );
+    expect(html).toContain("统一内存 16.0 GB");
+    expect(html).toContain("建议 16 GB 统一内存");
+    expect(html).toMatch(/aria-pressed="false" disabled=""[^>]*><span[^>]*>RESIDENT/);
+    expect(html).not.toContain("RTX 2080/4060");
+  });
+
   it("renders Dark Liquid Glass AIModelCenterDialog with GPU hardware profile, T0-T6 tier selector and slots", () => {
     const accel = buildAcceleration();
     const html = renderToStaticMarkup(

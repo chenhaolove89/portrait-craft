@@ -125,6 +125,30 @@ function makeAcceleration(overrides?: Partial<AccelerationStatus>): Acceleration
 }
 
 describe("First-run GPU-matched model setup", () => {
+  it("shows total unified memory and the Mac tier during initial setup", () => {
+    const accel = makeAcceleration();
+    accel.hardware.ram_total_mb = 16384;
+    Object.assign(accel.hardware.gpu, {
+      name: "Apple M2", vendor: "apple", backend: "coreml", vram_total_mb: 10649,
+    });
+    Object.assign(accel.hardware.active_profile, {
+      tier: "pro", tier_code: "T2", label: "T2 · 专业档", summary: "建议 16 GB 统一内存",
+    });
+    accel.hardware.effective_tier = "pro";
+    const noop = () => {};
+    const html = renderToStaticMarkup(
+      <FirstRunModelSetupDialog
+        open models={[makeModel({recommended_tiers: ["pro"]})]} acceleration={accel}
+        selectedMirror="official" onChangeMirror={noop} onStartDownload={noop}
+        onPauseDownload={noop} onRetryFailed={noop} onContinueInBackground={noop}
+        onSkip={noop} onCompleteClose={noop} onOpenModelCenter={noop}
+      />,
+    );
+    expect(html).toContain("统一内存 16 GB");
+    expect(html).toContain("T2 · 专业档");
+    expect(html).not.toContain("10 GB");
+  });
+
   it("excludes cloud_slot and sdcpp_gguf from first-run recommended pack and aggregates progress smoothly", () => {
     const models: AIModelSpec[] = [
       makeModel({

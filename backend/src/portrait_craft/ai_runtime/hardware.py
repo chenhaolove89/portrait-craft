@@ -819,9 +819,22 @@ class HardwareProfiler:
         effective: HardwareTier = recommended if tier_override == "auto" else tier_override
         profiles = build_tier_profiles(gpu)
         if gpu.vendor == "apple" and gpu.vram_total_mb:
+            apple_tiers = {
+                "lite": ("轻量兼容", 8),
+                "standard": ("均衡标准", 12),
+                "pro": ("专业", 16),
+                "pro_max": ("专业进阶", 24),
+                "ultra": ("旗舰", 32),
+            }
             for tier in LOCAL_TIER_ORDER:
                 profile = profiles[tier]
+                title, ram_gb = apple_tiers[tier]
+                profile.label = f"{profile.tier_code} · {title}档"
+                profile.summary = f"建议 {ram_gb} GB 统一内存"
                 profile.vram_budget_mb = min(profile.vram_budget_mb, gpu.vram_total_mb)
+                if ram_total_mb < 24576:
+                    profile.max_loaded_models = 1
+                    profile.keep_resident = False
         ultra_class = (
             cloud_ultra_class
             if cloud_ultra_class is not None

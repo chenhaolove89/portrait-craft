@@ -126,7 +126,9 @@ function formatGpuSummary(acceleration: AccelerationStatus | null): string {
     return `${gpu.name || "CPU 模式"}（未检测到独立显卡）`;
   }
   const vramGb = (gpu.vram_total_mb / 1024).toFixed(gpu.vram_total_mb >= 10240 ? 0 : 1);
-  const memLabel = gpu.vendor === "apple" ? `统一内存约 ${vramGb} GB` : `${vramGb} GB 显存`;
+  const memLabel = gpu.vendor === "apple"
+    ? `统一内存 ${Math.round(acceleration.hardware.ram_total_mb / 1024)} GB`
+    : `${vramGb} GB 显存`;
   return `${gpu.name} · ${memLabel}`;
 }
 
@@ -209,7 +211,9 @@ export function FirstRunModelSetupDialog({
   const overallPct = Math.round(pack.overallProgress * 100);
   const speedText = formatSpeed(pack.totalSpeedBytesPerSec);
   const etaText = formatEta(pack.etaSeconds);
-  const tierLabel = effectiveTier ? TIER_SHORT_LABELS[effectiveTier] : "自动匹配档位";
+  const tierLabel = acceleration?.hardware.gpu.vendor === "apple"
+    ? acceleration.hardware.active_profile.label
+    : effectiveTier ? TIER_SHORT_LABELS[effectiveTier] : "自动匹配档位";
   const backendLabel = acceleration
     ? BACKEND_LABELS[acceleration.hardware.gpu.backend] ?? acceleration.hardware.gpu.backend
     : "检测中";
