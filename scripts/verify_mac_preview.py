@@ -177,6 +177,31 @@ def exercise_restore(port, work, *, tier, provider="MLXExecutionProvider"):
         assert delta.mean() < 3 and np.percentile(delta, 99) <= 10
 
 
+def exercise_installed_packs(port):
+    """Match the actual first-run download endpoint, without starting any downloads."""
+    from portrait_craft.ai_runtime.apple_check import SLOTS
+
+    for tier in ("pro", "ultra"):
+        request(port, "/system/acceleration", {
+            "tier_override": tier, "model_preference": "quality", "execution_mode": "serial",
+        })
+        state = request(port, "/models")
+        acceleration = state["acceleration"]
+        assert acceleration["hardware"]["effective_tier"] == tier
+        selected = [
+            m for m in state["models"]
+            if m["runtime"] == "onnx" and m["slot"] in SLOTS and m["recommended_for_current_tier"]
+        ]
+        assert len(selected) == len(SLOTS) == 14 and {m["slot"] for m in selected} == set(SLOTS)
+        assert sum(1 + len(m["auxiliary_files"]) for m in selected) == 16
+        assert all(m["installed"] and m["active_for_slot"] for m in selected)
+        assert all(acceleration["slots"][m["slot"]]["active_model_id"] == m["id"] for m in selected)
+        tasks = request(port, "/models/install-recommended", {"tier": tier, "include_heavy_generative": False})["tasks"]
+        assert len(tasks) == len(selected) and all(t["status"] == "completed" for t in tasks)
+        assert {t["model_id"]: t["verified_sha256"] for t in tasks} == {m["id"]: m["sha256"] for m in selected}
+        print(f"Model Center {tier}: 14 verified tools, 16 files, no pending downloads", flush=True)
+
+
 def exercise_engine(port, work):
     source = work / "测试 images"
     source.mkdir()
@@ -312,6 +337,22 @@ def verify(path, work):
         if models:
             for tier in ("pro", "ultra"):
                 exercise_restore(port, work, tier=tier)
+    if models:
+        # Use the same frozen engine with both complete packs, but no saved
+        # overrides from the preparation, benchmark or individual route tests.
+        combined = work / "combined-models"
+        for source in Path(models).glob("*/*.onnx"):
+            target = combined / source.parent.name / source.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copyfile(source, target)
+        env["PORTRAIT_CRAFT_MODELS_DIR"] = str(combined)
+        env["PORTRAIT_CRAFT_DATA_DIR"] = str(work / "model-center")
+        args = [engine, "--port", str(port), "--data-dir", work / "model-center"]
+        with launched(args, port, work / "model-center.log", env=env):
+            exercise_installed_packs(port)
     log = work / "desktop.log"
     with launched([desktop], 8765, log) as health:
         assert health["version"] == info["version"]

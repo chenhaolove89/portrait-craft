@@ -251,6 +251,7 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     );
     expect(html).toContain("统一内存 16.0 GB");
     expect(html).toContain("释放内存");
+    expect(html).toContain("硬件加速与统一内存状态");
     expect(html).toContain("MLX · Metal");
     expect(html).toContain("内存调度模式");
     expect(html).not.toContain("显存驻留");

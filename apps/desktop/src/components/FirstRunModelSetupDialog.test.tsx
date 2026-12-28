@@ -149,6 +149,23 @@ describe("First-run GPU-matched model setup", () => {
     expect(html).not.toContain("10 GB");
   });
 
+  it.each([
+    ["pro", "codeformer-fp16"],
+    ["ultra", "codeformer-fp32"],
+  ] as const)("finishes the %s editor pack without downloading optional face restoration", (tier, id) => {
+    const models = [
+      makeModel({ id: "matte", tier, slot: "matte", installed: true }),
+      makeModel({ id: "restore", tier, slot: "restore", installed: true }),
+      makeModel({ id, tier, slot: "face_restore", installed: false }),
+    ];
+    const stats = resolveRecommendedPackStats(models, tier);
+    expect(stats.models.map((item) => item.id)).toEqual(["matte", "restore"]);
+    expect(stats.allInstalled).toBe(true);
+    expect(stats.overallProgress).toBe(1);
+    expect(stats.pendingModels).toHaveLength(0);
+    expect(stats.totalBytes).toBe(200 * 1024 * 1024);
+  });
+
   it("excludes cloud_slot and sdcpp_gguf from first-run recommended pack and aggregates progress smoothly", () => {
     const models: AIModelSpec[] = [
       makeModel({
@@ -347,6 +364,7 @@ describe("First-run GPU-matched model setup", () => {
       />,
     );
     expect(doneHtml).toContain("AI 修图引擎已就绪");
+    expect(doneHtml).toContain("推荐模型已校验通过，可离线修图");
     expect(doneHtml).toContain("开始使用");
   });
 

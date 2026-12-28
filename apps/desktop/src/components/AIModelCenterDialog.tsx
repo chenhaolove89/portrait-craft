@@ -795,7 +795,7 @@ export function AIModelCenterDialog({
         await refresh(true);
         if (!isCurrent()) return;
         const picked = EXECUTION_MODE_OPTIONS.find((item) => item.value === mode);
-        emitNotice("success", `显存调度已切换为：${picked?.label ?? mode}`);
+        emitNotice("success", `已切换为${picked?.label ?? mode}`);
       },
       apple ? "切换内存调度模式失败" : "切换显存调度模式失败",
     );
@@ -875,7 +875,7 @@ export function AIModelCenterDialog({
         if (!isCurrent()) return;
         emitNotice(
           "info",
-          res.unloaded > 0 ? `已释放 ${res.unloaded} 个驻留显存会话` : "当前无驻留显存会话",
+          res.unloaded > 0 ? `已卸载 ${res.unloaded} 个模型` : "当前没有已加载的模型",
         );
       },
       apple ? "释放内存失败" : "释放显存失败",
@@ -1141,7 +1141,7 @@ export function AIModelCenterDialog({
         )}
 
         {hw && pool && (
-          <section className="ai-hardware-card" aria-label="硬件加速与显存池状态">
+          <section className="ai-hardware-card" aria-label={apple ? "硬件加速与统一内存状态" : "硬件加速与显存池状态"}>
             <div className="ai-hardware-top">
               <div className="ai-gpu-name-row">
                 <span className="ai-readiness-headline">

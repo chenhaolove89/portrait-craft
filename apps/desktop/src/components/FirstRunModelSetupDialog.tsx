@@ -270,15 +270,15 @@ export function FirstRunModelSetupDialog({
                 {isCompleted
                   ? "AI 修图引擎已就绪"
                   : isDownloading
-                    ? "正在按显卡配置下载 AI 模型"
+                    ? "正在下载推荐的 AI 模型"
                     : "首次使用 · 准备本地 AI 引擎"}
               </h2>
               <p className="first-run-subtitle">
                 {isCompleted
-                  ? "整套推荐模型已全部下载并校验通过，所有 AI 功能可离线使用。"
+                  ? "推荐模型已校验通过，可离线修图。"
                   : isDownloading
                     ? "小模型会优先完成并立即生效，你可以转到后台继续创建项目或浏览。"
-                    : "已根据你的显卡自动匹配整套本地推荐模型，只需下载一次即可离线运行。"}
+                    : "已按本机配置匹配模型，下载后可离线修图。"}
               </p>
             </div>
           </div>
