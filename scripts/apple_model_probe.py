@@ -1,0 +1,349 @@
+"""Isolated Apple Silicon ONNX measurements. No photos, weights or raw traces in the report."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from portrait_craft.ai_runtime.apple_benchmark import (
+    _errors,
+    _execution_counts,
+    _plan_devices,
+)
+from portrait_craft.ai_runtime.coreml import (
+    COREML,
+    CPU,
+    coreml_provider,
+    is_apple_silicon,
+)
+from portrait_craft.ai_runtime.manifest import (
+    ModelSpec,
+    load_builtin_manifest,
+    load_extended_onnx_manifest,
+)
+from portrait_craft.core.metal_lut import device_info, task_gpu_counter
+
+LAB = Path(__file__).resolve().parents[1] / "backend/build/apple-lab"
+
+
+def specs(group: str) -> list[ModelSpec]:
+    catalog = load_builtin_manifest().merged(load_extended_onnx_manifest())
+    selected = []
+    for spec in catalog.models:
+        tiers = set(spec.recommended_tiers)
+        if spec.runtime != "onnx" or not tiers.intersection({"pro", "ultra"}):
+            continue
+        bucket = (
+            "shared"
+            if {"pro", "ultra"} <= tiers
+            else "pro"
+            if "pro" in tiers
+            else "ultra"
+        )
+        if group == bucket or group == "all":
+            selected.append(spec)
+    return sorted(selected, key=lambda m: m.size_bytes)
+
+
+def make_feeds(spec: ModelSpec, inputs: list[Any]) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(738)
+    size = 256 if spec.slot == "restore" else spec.input_size
+    height, width = spec.preprocess.get("input_hw", (size, size))
+    feeds = {}
+    for item in inputs:
+        name = item.name
+        if name == "point_coords":
+            feeds[name] = np.array([[[512, 512], [32, 32]]], np.float32)
+            continue
+        if name == "point_labels":
+            feeds[name] = np.array([[1, 0]], np.int64)
+            continue
+        if name == "w":
+            feeds[name] = np.array(
+                0.65, np.float64 if "double" in item.type else np.float32
+            )
+            continue
+        if len(item.shape) != 4:
+            raise ValueError(f"Unknown input {name} {item.shape}")
+        shape = tuple(
+            d if isinstance(d, int) else default
+            for d, default in zip(item.shape, (1, 3, height, width), strict=True)
+        )
+        value = rng.random(shape, dtype=np.float32)
+        if shape[1] == 1:
+            value[:] = 0
+            value[:, :, 160:270, 180:260] = 1
+        elif shape[1] == 3:
+            if (
+                spec.preprocess.get("range") == "raw_0_255"
+                or spec.slot == "face_detector"
+            ):
+                value *= 255
+            elif "mean" in spec.preprocess:
+                value -= np.asarray(spec.preprocess["mean"], np.float32)[
+                    None, :, None, None
+                ]
+                value /= np.asarray(spec.preprocess["std"], np.float32)[
+                    None, :, None, None
+                ]
+            elif spec.slot in ("face_restore", "face_embed"):
+                value = value * 2 - 1
+        dtype = {"tensor(float16)": np.float16, "tensor(float)": np.float32}[item.type]
+        feeds[name] = value.astype(dtype, copy=False)
+    return feeds
+
+
+def measure(path: Path, spec: ModelSpec, mode: str, work: Path, runs: int) -> dict:
+    import onnxruntime as ort
+
+    options = ort.SessionOptions()
+    options.log_severity_level = 3
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
+    options.enable_profiling = True
+    options.profile_file_prefix = str(work / mode)
+    providers: list[Any] = [CPU]
+    if mode != "cpu":
+        units = mode.split("_")[0]
+        providers.insert(
+            0, coreml_provider(path, units=units, profile=True, cache_root=work / mode)
+        )
+        if mode.endswith("_fixed"):
+            dims = json.loads((work / "shapes.json").read_text())
+            for dim, value in dims.items():
+                options.add_free_dimension_override_by_name(dim, value)
+    start = time.perf_counter()
+    try:
+        session = ort.InferenceSession(
+            str(path), sess_options=options, providers=providers
+        )
+        opt = "default"
+    except Exception:  # noqa: BLE001 - ORT reports graph fusion errors with several exception classes
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        session = ort.InferenceSession(
+            str(path), sess_options=options, providers=providers
+        )
+        opt = "basic"
+    load_ms = 1000 * (time.perf_counter() - start)
+    session.disable_fallback()
+    inputs = session.get_inputs()
+    feeds = make_feeds(spec, inputs)
+    dims = {
+        d: actual
+        for item in inputs
+        for d, actual in zip(item.shape, feeds[item.name].shape, strict=True)
+        if isinstance(d, str) and d
+    }
+    if mode == "cpu":
+        (work / "shapes.json").write_text(json.dumps(dims))
+    start = time.perf_counter()
+    first = session.run(None, feeds)
+    first_ms = (time.perf_counter() - start) * 1000
+    profile = Path(session.end_profiling())
+    if not all(np.isfinite(value).all() for value in first):
+        raise ValueError("Non-finite first result")
+    del first
+    timings = []
+    before = task_gpu_counter()
+    for _ in range(runs):
+        start = time.perf_counter()
+        result = session.run(None, feeds)
+        timings.append((time.perf_counter() - start) * 1000)
+    after = task_gpu_counter()
+    stats = device_info()
+    report = {
+        "registered": session.get_providers(),
+        "optimization": opt,
+        "input_shapes": {name: list(value.shape) for name, value in feeds.items()},
+        "output_shapes": [list(value.shape) for value in result],
+        "dynamic": bool(dims),
+        "load_ms": load_ms,
+        "first_profiled_ms": first_ms,
+        "median_ms": statistics.median(timings),
+        "runs_ms": timings,
+        "task_gpu_delta": None if before is None or after is None else after - before,
+        "metal_allocated_mb": stats[1] if stats else None,
+    }
+    if sys.platform == "darwin":
+        import resource
+
+        report["peak_rss_mb"] = round(
+            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+        )
+    del session
+    report["ort_kernel_calls"] = _execution_counts(json.loads(profile.read_text()))
+    if mode == "cpu":
+        for i, value in enumerate(result):
+            np.save(work / f"ref{i}.npy", value, allow_pickle=False)
+        reference = result
+    else:
+        reference = [
+            np.load(work / f"ref{i}.npy", mmap_mode="r") for i in range(len(result))
+        ]
+    report.update(_errors(result, reference))
+    return report
+
+
+def sanitized(error: str) -> str:
+    return re.sub(r"https?://[^\s'\"]+", "[url]", error)[-650:]
+
+
+def worker(path: Path, spec: ModelSpec, work: Path, mode: str, args: Any) -> dict:
+    with (work / "worker.log").open("wb") as log:
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    __file__,
+                    "--model",
+                    spec.id,
+                    "--graph",
+                    str(path),
+                    "--mode",
+                    mode,
+                    "--work",
+                    str(work),
+                    "--runs",
+                    str(args.runs),
+                ],
+                timeout=args.timeout,
+                stdout=log,
+                stderr=log,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {"error": f"timeout {args.timeout}s"}
+    lines = (work / "worker.log").read_text(errors="replace")
+    if proc.returncode:
+        return {"error": f"exit {proc.returncode}: {sanitized(lines)}"}
+    row = json.loads((work / f"{mode}.json").read_text())
+    row["plan_preferred_devices"] = _plan_devices(lines)
+    return row
+
+
+def main() -> int:
+    import onnxruntime as ort
+    from portrait_craft.ai_runtime.manager import ModelManager
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--group", choices=["shared", "pro", "ultra", "all"], default="all"
+    )
+    parser.add_argument("--model", action="append")
+    parser.add_argument("--models-dir", type=Path, default=LAB / "models")
+    parser.add_argument("--download", action="store_true")
+    parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--runs", type=int, default=2)
+    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--graph", type=Path)
+    parser.add_argument("--mode")
+    parser.add_argument("--work", type=Path)
+    args = parser.parse_args()
+    selection = [s for s in specs(args.group) if not args.model or s.id in args.model]
+    if not selection or not 1 <= args.runs <= 100:
+        parser.error("Select existing model IDs and 1-100 runs")
+    if args.graph:
+        row = measure(args.graph, selection[0], args.mode, args.work, args.runs)
+        (args.work / f"{args.mode}.json").write_text(json.dumps(row, allow_nan=False))
+        return 0
+    if not args.cpu_only and (
+        not is_apple_silicon() or COREML not in ort.get_available_providers()
+    ):
+        parser.error("Apple Silicon and the Core ML execution provider are required")
+    reports = LAB / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    manager = None
+    if args.download:
+        if args.models_dir.resolve() != (LAB / "models").resolve():
+            parser.error("Downloads use the isolated lab directory only")
+        manager = ModelManager(
+            models_dir=args.models_dir, strict_commercial_edition=False
+        )
+        manager.set_runtime_config(download_mirror="official")
+    report = {
+        "platform": platform.platform(),
+        "ort": ort.__version__,
+        "models": {},
+        "device": device_info(),
+        "errors": [],
+    }
+    if manager:
+        report["memory_mb"] = manager.snapshot.ram_total_mb
+        report["chip"] = manager.snapshot.gpu.name
+    output = reports / f"{args.group}.json"
+
+    def save() -> None:
+        output.write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
+
+    for spec in selection:
+        print(f"Preparing {spec.id}", flush=True)
+        try:
+            if manager:
+                for attempt in range(3):
+                    try:
+                        asyncio.run(
+                            asyncio.wait_for(
+                                manager.download_model(spec.id), timeout=180
+                            )
+                        )
+                        break
+                    except Exception:
+                        if attempt == 2:
+                            raise
+                        time.sleep(2 + attempt)
+            for artifact in [spec, *spec.auxiliary_files]:
+                path = args.models_dir / spec.id / artifact.filename
+                with path.open("rb") as stream:
+                    if (
+                        path.stat().st_size != artifact.size_bytes
+                        or hashlib.file_digest(stream, "sha256").hexdigest()
+                        != artifact.sha256
+                    ):
+                        raise ValueError(f"Checksum mismatch: {path.name}")
+                rows = report["models"][path.stem] = {}
+                with tempfile.TemporaryDirectory(dir=LAB) as tmp:
+                    modes = ["cpu"] if args.cpu_only else ["cpu", "CPUAndGPU_fixed"]
+                    for mode in modes:
+                        row = rows[mode] = worker(
+                            path.resolve(), spec, Path(tmp), mode, args
+                        )
+                        if "error" in row:
+                            report["errors"].append(
+                                f"{path.stem} {mode}: {row['error']}"
+                            )
+                        elif mode != "cpu":
+                            row["speedup"] = rows["cpu"]["median_ms"] / row["median_ms"]
+                            if not row["ort_kernel_calls"].get(COREML):
+                                report["errors"].append(
+                                    f"{path.stem} {mode}: no Core ML kernels"
+                                )
+                            if not row["within_review_tolerance"]:
+                                report["errors"].append(
+                                    f"{path.stem} {mode}: parity review needed"
+                                )
+                        print(path.stem, mode, row, flush=True)
+                        save()
+                        if mode == "cpu" and "error" in row:
+                            break
+        except Exception as exc:  # noqa: BLE001 - report each broken model independently
+            error = f"{spec.id}: {type(exc).__name__} {sanitized(str(exc))}"
+            report["errors"].append(error)
+            print(error, flush=True)
+        save()
+    return int(bool(report["errors"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

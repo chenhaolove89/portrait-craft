@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
+#include <mach/mach.h>
 #include <cstdint>
 #include <cstring>
 
@@ -44,6 +45,17 @@ kernel void trilinear(device const float *rgb [[buffer(0)]],
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> pipeline;
+
+// This is a per-task counter, not an estimate based on the Core ML compute plan.
+// Some virtual GPUs never update it, even when Metal commands are completing.
+extern "C" int pc_task_gpu_counter(uint64_t *value) {
+    task_power_info_v2_data_t info = {};
+    mach_msg_type_number_t count = TASK_POWER_INFO_V2_COUNT;
+    if (!value || task_info(mach_task_self(), TASK_POWER_INFO_V2,
+                            reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return 1;
+    *value = info.gpu_energy.task_gpu_utilisation;
+    return 0;
+}
 
 // Query the device without forcing shader compilation at startup.
 extern "C" int pc_metal_device_info(uint64_t *workingSet, uint64_t *allocated, int *bf16) {

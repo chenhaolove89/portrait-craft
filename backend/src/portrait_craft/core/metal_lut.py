@@ -71,6 +71,20 @@ def _native_library() -> ctypes.CDLL:
     return ctypes.CDLL(str(library))
 
 
+def task_gpu_counter() -> int | None:
+    """Read macOS's per-process GPU counter. Zero can also mean unsupported."""
+    try:
+        query = _native_library().pc_task_gpu_counter
+        query.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+        query.restype = ctypes.c_int
+        value = ctypes.c_uint64()
+        if query(ctypes.byref(value)) == 0:
+            return value.value
+    except (OSError, AttributeError, RuntimeError):
+        pass
+    return None
+
+
 def device_info() -> tuple[int, int, bool] | None:
     """Return Metal's recommended working set and process allocations (MiB), plus BF16."""
     try:

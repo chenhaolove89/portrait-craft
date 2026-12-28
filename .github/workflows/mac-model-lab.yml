@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [builtin]
+        group: [shared, pro, ultra]
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       UV_PYTHON: "3.12"
@@ -45,7 +45,11 @@ jobs:
           mkdir -p backend/build/apple-lab/reports
       - name: Measure actual model execution
         run: |
-          backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --edge 256 --runs 3 --output backend/build/apple-lab/reports/builtin.json
+          if [[ "$PC_GROUP" = builtin ]]; then
+            backend/.venv/bin/python -m portrait_craft.ai_runtime.apple_benchmark --edge 256 --runs 3 --output backend/build/apple-lab/reports/builtin.json
+          else
+            backend/.venv/bin/python scripts/apple_model_probe.py --group "$PC_GROUP" --download
+          fi
       - name: Save measurements without weights or image data
         if: always()
         uses: actions/upload-artifact@v4
