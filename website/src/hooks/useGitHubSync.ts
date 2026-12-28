@@ -7,7 +7,7 @@ export const LATEST_MSI_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait
 export const LATEST_EXE_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait.Craft.Personal_0.4.1_x64-setup.exe`;
 export const LATEST_APK_FALLBACK_URL = `${RELEASES_URL}/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
 
-interface MacPreview {
+interface MacDownload {
   version: string;
   dmgUrl: string;
   dmgSize: string;
@@ -37,7 +37,8 @@ export interface GitHubSyncState {
   shaName: string;
   apkUrl: string;
   apkSize: string;
-  macPreview: MacPreview;
+  macStable: MacDownload;
+  macPreview: MacDownload | null;
   beta: BetaReleaseState | null;
   totalDownloads: number | null;
   stars: number | null;
@@ -95,33 +96,46 @@ interface ReleasesSnapshotPayload {
   releases?: GhRelease[];
 }
 
-// Mac previews have their own version sequence and checksum, independent of Windows and Android.
+// Stable DMGs ship with the corresponding Windows release. Mac betas have separate tags.
 const MAC_PREFIX = "mac-preview-";
+const MAC_STABLE_VERSION = "0.4.1";
+const MAC_STABLE_BASE = `${RELEASES_URL}/download/v${MAC_STABLE_VERSION}`;
+const MAC_STABLE_GUIDE = `${REPO_URL}/blob/mac-stable-${MAC_STABLE_VERSION}/docs/apple-silicon-gpu.md`;
 const MAC_FALLBACK_VERSION = "0.4.2-beta.2";
 const MAC_FALLBACK_TAG = `${MAC_PREFIX}${MAC_FALLBACK_VERSION}`;
 const MAC_FALLBACK_BASE = `${RELEASES_URL}/download/${MAC_FALLBACK_TAG}`;
 
-function newestMacPreview(releases: GhRelease[]): MacPreview | null {
-  let latest: MacPreview | null = null;
+function newestMacDownload(releases: GhRelease[], preview: boolean): MacDownload | null {
+  let latest: MacDownload | null = null;
   for (const release of releases) {
     const tag = release.tag_name;
-    if (release.draft || !release.prerelease || !tag?.startsWith(MAC_PREFIX)) continue;
-    const version = tag.slice(MAC_PREFIX.length);
-    if (!SEMVER_TAG_RE.test(version) || (latest && compareSemverTags(version, latest.version) <= 0)) continue;
-    const dmg = release.assets?.find((a) => /[-_](arm64|aarch64)\.dmg$/i.test(a.name));
+    if (release.draft || !tag || Boolean(release.prerelease) !== preview) continue;
+    if (preview && !tag.startsWith(MAC_PREFIX)) continue;
+    const version = preview ? tag.slice(MAC_PREFIX.length) : tag.replace(/^v/, "");
+    const parsed = SEMVER_TAG_RE.exec(version);
+    if (!parsed || Boolean(parsed[4]) !== preview) continue;
+    // Older archives predate this Apple Silicon build. A stale snapshot must not offer them.
+    if (!preview && compareSemverTags(version, MAC_STABLE_VERSION) < 0) continue;
+    if (latest && compareSemverTags(version, latest.version) <= 0) continue;
+    const assets = release.assets || [];
+    const dmg = assets.find((a) => /[-_](arm64|aarch64)\.dmg$/i.test(a.name));
     if (!dmg?.browser_download_url) continue;
+    const sha = assets.find((a) => /^SHA256SUMS_macOS\.txt$/i.test(a.name))
+      ?? assets.find((a) => /^SHA256SUMS\.txt$/i.test(a.name));
     latest = {
       version,
       dmgUrl: dmg.browser_download_url,
       dmgSize: formatFileSize(dmg.size),
-      releaseUrl: release.html_url || `${RELEASES_URL}/tag/${tag}`,
-      shaUrl: release.assets?.find((a) => /^SHA256SUMS\.txt$/i.test(a.name))?.browser_download_url || null,
+      releaseUrl: tag === `v${MAC_STABLE_VERSION}`
+        ? MAC_STABLE_GUIDE
+        : release.html_url || `${RELEASES_URL}/tag/${tag}`,
+      shaUrl: sha?.browser_download_url || null,
     };
   }
   return latest;
 }
 
-const CACHE_KEY = "pc-site-gh-sync-v2";
+const CACHE_KEY = "pc-site-gh-sync-v3";
 
 const DEFAULT_STATE: GitHubSyncState = {
   latestTag: "v0.4.1",
@@ -134,6 +148,13 @@ const DEFAULT_STATE: GitHubSyncState = {
   shaName: "",
   apkUrl: LATEST_APK_FALLBACK_URL,
   apkSize: "",
+  macStable: {
+    version: MAC_STABLE_VERSION,
+    dmgUrl: `${MAC_STABLE_BASE}/Portrait-Craft-Personal-${MAC_STABLE_VERSION}-arm64.dmg`,
+    dmgSize: "",
+    releaseUrl: MAC_STABLE_GUIDE,
+    shaUrl: `${MAC_STABLE_BASE}/SHA256SUMS_macOS.txt`,
+  },
   macPreview: {
     version: MAC_FALLBACK_VERSION,
     dmgUrl: `${MAC_FALLBACK_BASE}/Portrait-Craft-Preview-${MAC_FALLBACK_VERSION}-arm64.dmg`,
@@ -158,7 +179,8 @@ function readCachedState(): GitHubSyncState {
     return {
       ...DEFAULT_STATE,
       ...parsed,
-      macPreview: parsed.macPreview?.dmgUrl ? parsed.macPreview : DEFAULT_STATE.macPreview,
+      macStable: parsed.macStable?.dmgUrl ? parsed.macStable : DEFAULT_STATE.macStable,
+      macPreview: parsed.macPreview?.dmgUrl ? parsed.macPreview : null,
       beta:
         parsed.beta && typeof parsed.beta === "object" && typeof parsed.beta.tag === "string"
           ? parsed.beta
@@ -178,9 +200,9 @@ function writeCachedState(state: GitHubSyncState): void {
   }
 }
 
-function applyReleasesToState(
+export function applyReleasesToState(
   releases: GhRelease[],
-  prev: GitHubSyncState,
+  prev: GitHubSyncState = DEFAULT_STATE,
   starsOverride?: number | null
 ): GitHubSyncState | null {
   if (!Array.isArray(releases) || releases.length === 0) return null;
@@ -190,14 +212,18 @@ function applyReleasesToState(
   );
   const stableReleases = releases.filter((r) => !r.draft && !r.prerelease);
   const latest = stableReleases[0];
-  const macPreview = newestMacPreview(releases) ?? prev.macPreview;
-  if (!latest) return { ...prev, macPreview };
+  const macStable = newestMacDownload(releases, false) ?? prev.macStable;
+  const candidate = newestMacDownload(releases, true);
+  const macPreview = candidate && compareSemverTags(candidate.version, macStable.version) > 0
+    ? candidate
+    : null;
+  if (!latest) return { ...prev, macStable, macPreview };
   const tag = latest.tag_name || "v0.4.1";
   const assets = latest.assets || [];
 
   const msiAsset = assets.find((a) => /\.msi$/i.test(a.name));
   const exeAsset = assets.find((a) => /\.exe$/i.test(a.name));
-  const shaAsset = assets.find((a) => /sha256/i.test(a.name));
+  const shaAsset = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a.name));
 
   const apkRelease =
     stableReleases.find((r) => r.assets?.some((a) => /\.apk$/i.test(a.name))) || latest;
@@ -212,7 +238,7 @@ function applyReleasesToState(
         r.prerelease &&
         typeof r.tag_name === "string" &&
         compareSemverTags(r.tag_name, tag) > 0 &&
-        (r.assets?.length ?? 0) > 0
+        r.assets?.some((a) => /\.(exe|msi|apk)$/i.test(a.name))
     )
     .sort((a, b) => compareSemverTags(b.tag_name || "", a.tag_name || ""));
 
@@ -225,7 +251,7 @@ function applyReleasesToState(
     const bWin = bMsi || bExe;
     const bApkList = bAssets.filter((a) => /\.apk$/i.test(a.name));
     const bApk = bApkList.find((a) => /_\d+\.\d+/i.test(a.name)) || bApkList[0];
-    const bSha = bAssets.find((a) => /sha256/i.test(a.name));
+    const bSha = bAssets.find((a) => /^SHA256SUMS\.txt$/i.test(a.name));
     if (bWin || bApk) {
       beta = {
         tag: latestBeta.tag_name,
@@ -252,6 +278,7 @@ function applyReleasesToState(
     shaName: shaAsset?.name || "",
     apkUrl: apkAsset?.browser_download_url || LATEST_APK_FALLBACK_URL,
     apkSize: formatFileSize(apkAsset?.size),
+    macStable,
     macPreview,
     beta,
     totalDownloads,

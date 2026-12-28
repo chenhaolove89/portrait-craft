@@ -223,12 +223,12 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
               </a>
 
               <a
-                href={gh.macPreview.dmgUrl}
+                href={gh.macStable.dmgUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn btn--primary btn--hero"
                 onPointerMove={handleButtonSpotlight}
-                aria-label={isEn ? "Download Mac Beta for Apple Silicon" : "下载 Mac 测试版（仅限 M 系列）"}
+                aria-label={isEn ? "Download Mac for Apple Silicon" : "下载 Mac 正式版（仅限 M 系列）"}
                 aria-describedby="mac-signing"
                 title={`${t.dlMacName} · ${t.dlMacMeta}`}
               >
