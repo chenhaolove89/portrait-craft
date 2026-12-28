@@ -47,6 +47,26 @@ def check_nafnet_tile(prediction: FloatRGB, model_input: FloatRGB, mix: float) -
     return prediction
 
 
+def run_nafnet_tile(work: FloatRGB, predict: Callable[[FloatRGB], FloatRGB], mix: float) -> FloatRGB:
+    """Keep SIDD in a stable intensity range, including uniform dark backgrounds."""
+    if mix > 0.0:
+        work = cv2.addWeighted(work, 1.0 - mix, cv2.medianBlur(work, 3), mix, 0)
+    if work.max() >= 0.30:
+        prediction = predict(work)
+        try:
+            return check_nafnet_tile(prediction, work, mix)
+        except ValueError:
+            # Some dark blocks also contain one bright feature. Retry only that
+            # block on the same provider. Runtime and allocation errors propagate.
+            pass
+
+    # Near-flat values around 0.05–0.12 caused large finite responses in this
+    # specific model. Remap [0, 1] into [0.32, 1] without clipping, then invert.
+    # Preserve the low-frequency tone across adjacent tiles with differing ranges.
+    shifted = predict(0.32 + 0.68 * work)
+    return check_nafnet_tile((shifted - 0.32) / 0.68, work, 1.0)
+
+
 def select_adaptive_tile_size(
     available_vram_mb: int,
     requested_tile_size: int = 768,

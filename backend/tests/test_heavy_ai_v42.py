@@ -520,6 +520,36 @@ def test_sidd_uses_one_noise_level_per_photo_without_changing_normal_images() ->
             check_nafnet_tile(value, image, 1)
 
 
+def test_sidd_dark_tiles_use_an_invertible_input_transform_and_recheck_output() -> None:
+    from portrait_craft.ai_runtime.tiled import run_nafnet_tile
+
+    dark = np.full((128, 128, 3), 0.12, np.float32)
+    history = []
+
+    def sensitive(image):
+        history.append(float(image.min()))
+        if image.min() < 0.2:
+            return image * 150
+        return image.copy()
+
+    result = run_nafnet_tile(dark, sensitive, 0)
+    assert len(history) == 1 and history[0] > 0.3
+    np.testing.assert_allclose(result, dark, atol=2e-6)
+    dark[48:55, :2] = 1.0
+    history.clear()
+    result = run_nafnet_tile(dark, sensitive, 0)
+    assert len(history) == 2 and history[0] < 0.2 < history[1]
+    np.testing.assert_allclose(result, dark, atol=2e-6)
+    with pytest.raises(ValueError, match="NAFNet"):
+        run_nafnet_tile(dark, lambda image: image * 255, 0)
+
+    def oom(_image):
+        raise MemoryError("not enough memory")
+
+    with pytest.raises(MemoryError):
+        run_nafnet_tile(dark, oom, 0)
+
+
 def test_sidd_rejects_corrupt_output_before_clipping_or_caching(tmp_path: Path) -> None:
     model = "nafnet-sidd-width64"
     manager, _ = _install_fake_models(tmp_path, [model])

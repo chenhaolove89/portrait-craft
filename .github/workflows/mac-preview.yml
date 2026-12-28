@@ -17,7 +17,7 @@ permissions:
 jobs:
   preview:
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       UV_PYTHON: "3.12"
@@ -80,7 +80,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: apple-packaged-models-${{ github.run_attempt }}
-          path: backend/build/apple-lab/packaged.json
+          path: backend/build/apple-lab/packaged*.json
           if-no-files-found: warn
           retention-days: 14
       - name: Upload verified testing package

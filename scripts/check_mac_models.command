@@ -39,7 +39,7 @@ echo "包含两轮模型对照和 2400 万像素样片测试，可能需要较�
 echo "报告保存在 $out"
 unset PORTRAIT_CRAFT_APPLE_BACKEND PORTRAIT_CRAFT_METAL_LUT
 ok=1
-"$engine" --apple-benchmark --mlx --edge 256 --runs 3 --output "$out/builtin.json" || ok=0
+"$engine" --apple-benchmark --mlx --fixed-crops --edge 512 --runs 3 --output "$out/builtin.json" || ok=0
 "$engine" --apple-model-check --tier "$tier" --cycles 2 --device-check --output "$out/models.json" || ok=0
 if [ "$ok" -eq 1 ]; then
   echo "设备检测通过。仍需检查实际照片的画质和导出结果。"

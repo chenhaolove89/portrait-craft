@@ -162,9 +162,19 @@ def exercise_restore(port, work, *, tier, provider="MLXExecutionProvider"):
     with Image.open(exported) as result:
         assert result.size == (384, 512), result.size
         diff = float(np.mean(np.abs(after - np.asarray(result.convert("RGB"), np.float32))))
-    assert diff < 5 and diff < change, (diff, change)
+    assert diff < 2 and diff < change, (diff, change)
     pool()
     print(f"{model} {provider}: preview MAE vs disabled={change:.3f}, vs export={diff:.3f}", flush=True)
+    if tier == "ultra":
+        # A smooth, dim background crop caused a finite but corrupt SIDD result.
+        dark = work / "深灰背景.png"
+        Image.fromarray(sample_image(0, 6000)[:512, 250:634]).save(dark)
+        dim_control = request(port, "/edit/preview", {"input_path": str(dark), **base})
+        dim_after = request(port, "/edit/preview", {"input_path": str(dark), **recipe})
+        delta = np.abs(frame(dim_control["after"]) - frame(dim_after["after"]))
+        assert (model, provider) in pool(), pool()
+        print(f"Dark region change: mean={delta.mean():.3f}, p99={np.percentile(delta, 99):.3f}", flush=True)
+        assert delta.mean() < 3 and np.percentile(delta, 99) <= 10
 
 
 def exercise_engine(port, work):
@@ -254,12 +264,30 @@ def verify(path, work):
         assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
         assert all(c["first_kernel_calls"]["MLXExecutionProvider"] for item in measured["results"] for c in item["calls"])
         print("Packaged SAM, scene, demographics, DA3 and SCUNet passed two MLX cycles")
-    benchmark = work / "benchmark.json"
-    run(engine, "--apple-benchmark", "--cpu-only", "--edge", "128", "--runs", "1", "--output", benchmark)
+        noisy = output.with_name("packaged-ultra.json")
+        run(engine, "--apple-model-check", "--models-dir", models, "--tier", "ultra",
+            "--slot", "restore", "--cycles", "2", "--edge", "512", "--portrait",
+            "--noise-sigma", "28", "--compare-cpu", "--require-mlx", "--output", noisy, timeout=500)
+        detail = json.loads(noisy.read_text())
+        assert detail["build"] == identity and detail["complete"] and not detail["errors"]
+        assert detail["results"][0]["comparison"]["passed"]
+        assert len(detail["results"]) == 2 and all(
+            row["model"] == "nafnet-sidd-width64" and row["quality"]["passed"]
+            and not row["last_fallback"] and row["oom"] == 0 for row in detail["results"]
+        )
+        print("Packaged Ultra NAFNet passed the CPU and clean-portrait comparisons")
+    benchmark = Path(os.environ.get("PC_TEST_REPORT", work / "packaged.json")).with_name("packaged-builtin.json")
+    run(engine, "--apple-benchmark", "--mlx", "--edge", "512", "--fixed-crops", "--runs", "3",
+        "--output", benchmark, timeout=720)
     reference = json.loads(benchmark.read_text())
     assert reference["packaged"] and reference["build"] == identity
     assert len(reference["models"]) >= 13 and not reference["issues"] and reference["lut"]["cpu"]
-    print("Bundled diagnostics passed on all model references and LUT")
+    assert reference["lut"]["metal"]["max_abs"] <= 2e-6
+    assert all(
+        row["MLXExecutionProvider"]["ort_kernel_calls"].get("MLXExecutionProvider", 0) > 0
+        for row in reference["models"].values()
+    )
+    print("Bundled diagnostics passed on all model references, MLX and Metal LUT")
     run(bridge, "--self-test")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
