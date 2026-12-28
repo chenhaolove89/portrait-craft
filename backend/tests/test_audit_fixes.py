@@ -146,6 +146,38 @@ def test_skin_grade_matches_export_on_clothing_and_faint_mask_edges() -> None:
     assert not np.array_equal(no_faces.rgb[32:], full.rgb[32:])
 
 
+def test_native_grade_matte_matches_full_feather_even_when_skin_is_outside_crop() -> None:
+    shape = (157, 235)
+    masks = [np.zeros(shape, dtype=np.uint8) for _ in range(2)]
+    masks[0][3:33, 10:105] = 255
+    masks[1][8:31, 62:148] = 170
+    masks[1][110:, 198:] = 153
+    faces = [
+        AnalyzedFace(np.zeros((478, 2), dtype=np.float32), mask, (0, 0, 235, 157))
+        for mask in masks
+    ]
+    boxes = [(0, 0, 56, 47), (53, 12, 138, 29), (97, 39, 130, 88),
+             (54, 69, 101, 77), (176, 124, 235, 157), (0, 0, 235, 157)]
+    for mode in ("regular", "faint", "isolated", "empty"):
+        if mode == "faint":
+            for mask in masks:
+                mask[mask != 0] = 1
+        if mode in ("isolated", "empty"):
+            for mask in masks:
+                mask.fill(0)
+            if mode == "isolated":
+                masks[1][63, 122] = 1
+        full = build_grade_skin_matte(faces, shape)
+        assert (full is None) == (mode in ("isolated", "empty"))
+        for box in boxes:
+            left, top, right, bottom = box
+            crop = build_grade_skin_matte(faces, shape, roi_bounds=box)
+            if full is None:
+                assert crop is None
+            else:
+                np.testing.assert_array_equal(crop, full[top:bottom, left:right])
+
+
 def test_grade_strips_match_full_frame_with_overlapping_skin_masks() -> None:
     provider = LocalComputeProvider()
     rng = np.random.default_rng(103)

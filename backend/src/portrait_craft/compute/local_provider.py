@@ -194,14 +194,27 @@ def _geometry_requested(preset: PresetConfig) -> bool:
 def build_grade_skin_matte(
     faces: Sequence[AnalyzedFace] | None,
     shape: tuple[int, int],
+    *,
+    roi_bounds: tuple[int, int, int, int] | None = None,
 ) -> NDArray[np.float32] | None:
-    """Build a feathered float32 [0, 1] skin matte from analyzed face skin masks for tonal skin-scoping."""
+    """Feather skin at native scale. Only a globally empty matte permits subject fallback."""
     if not faces:
         return None
     h_g, w_g = shape
     valid_masks = [face.skin_mask for face in faces if face.skin_mask.shape == (h_g, w_g)]
     if not valid_masks:
         return None
+    # A float32 Gaussian with sigma 2.5 has 21 taps. A single value >= 16
+    # contributes more than 1e-3 at its center, even if the ROI is all clothes.
+    # For exceptionally faint masks keep the full-frame validity check.
+    x0, y0, x1, y1 = roi_bounds or (0, 0, w_g, h_g)
+    local = roi_bounds is not None and any(mask.max(initial=0) >= 16 for mask in valid_masks)
+    if local:
+        # Keep the exact row width. Changing it can move the SIMD tail and
+        # round pixels near the right edge differently from a full export.
+        top, bottom = max(0, y0 - 10), min(h_g, y1 + 10)
+        valid_masks = [mask[top:bottom] for mask in valid_masks]
+        y0, y1 = y0 - top, y1 - top
     # Do not stack a full-resolution mask per person just to take the maximum.
     merged_u8 = valid_masks[0]
     if len(valid_masks) > 1:
@@ -209,12 +222,16 @@ def build_grade_skin_matte(
         for mask in valid_masks[1:]:
             np.maximum(merged_u8, mask, out=merged_u8)
     if not np.any(merged_u8):
+        if local:
+            return np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
         return None
     skin_f = merged_u8.astype(np.float32)
     skin_f *= np.float32(1.0 / 255.0)
     cv2.GaussianBlur(skin_f, (0, 0), 2.5, dst=skin_f)
-    if float(skin_f.max()) <= 1e-3:
+    if not local and float(skin_f.max()) <= 1e-3:
         return None
+    if roi_bounds is not None:
+        skin_f = skin_f[y0:y1, x0:x1]
     return np.clip(skin_f, 0.0, 1.0, out=skin_f)
 
 

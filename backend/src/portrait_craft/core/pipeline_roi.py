@@ -617,17 +617,12 @@ async def render_fullres_roi_preview(
                         if needs_portrait_grade
                         else None
                     )
-                    full_grade_skin_matte = (
-                        build_grade_skin_matte(roi_faces, (h, w))
+                    roi_skin_matte = (
+                        build_grade_skin_matte(roi_faces, (h, w), roi_bounds=box)
                         if (
                             preset.strengths.warmth_shift != 0
                             or preset.strengths.highlight_recovery > 0
                         )
-                        else None
-                    )
-                    roi_skin_matte = (
-                        full_grade_skin_matte[by0:by1, bx0:bx1]
-                        if full_grade_skin_matte is not None
                         else None
                     )
                     try:
