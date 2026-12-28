@@ -24,9 +24,9 @@ RUNTIME = LAB / "gguf"
 WEIGHTS = LAB / "seedvr-weights"
 FILES = (
     (
-        "cmeka/SeedVR2-GGUF", "de058a1261f2fc4bb41f39e9ddf313877e4ebf0d",
-        "seedvr2_ema_3b-Q4_K_M.gguf", 1995344224,
-        "e665e3909de1a8c88a69c609bca9d43ff5a134647face2ce4497640cc3597f0e",
+        "Comfy-Org/SeedVR2", "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce",
+        "seedvr2_3b_int8_convrot.safetensors", 3458259704,
+        "c3dec8bcc5916843a8a858572970597462e1f2dc598d6dfd818f6cd40f53a157",
     ),
     (
         "numz/SeedVR2_comfyUI", "09ced71023636e9bc8cdf9cdecfb2625d1e691e8",
@@ -42,7 +42,8 @@ def download_models() -> None:
     for repo, revision, name, size, expected in FILES:
         target = folder / name
         transient = target.with_suffix(".part")
-        url = f"https://huggingface.co/{repo}/resolve/{revision}/{name}"
+        directory = "diffusion_models/" if repo == "Comfy-Org/SeedVR2" else ""
+        url = f"https://huggingface.co/{repo}/resolve/{revision}/{directory}{name}"
         if not target.exists():
             subprocess.run(
                 ["curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
@@ -68,7 +69,7 @@ class ObservedRunner(SdCppRunner):
             line[:220] for line in lines if re.search(r"metal|backend|compute buffer", line, re.IGNORECASE)
         ][-32:]
         if code:
-            print("\n".join(lines[-25:])[-4000:])
+            print("\n".join([line for line in lines if "[E]" in line][:8] + lines[-25:])[-5000:])
         print("\n".join(self.evidence), flush=True)
         return result
 
@@ -77,8 +78,16 @@ def main() -> None:
     if not is_apple_silicon():
         raise RuntimeError("Use the isolated Apple Silicon lab")
     download_models()
-    spec = load_personal_catalog().get("seedvr2-3b-q4")
-    assert spec is not None
+    # Check the upstream DGL format before offering it through the Mac model center.
+    # The old GGUF lacks positive_conditioning and cannot be loaded as SeedVR2.
+    base = load_personal_catalog().get("seedvr2-3b-q4")
+    assert base and base.sdcpp_recipe
+    spec = base.model_copy(deep=True)
+    spec.id = spec.sdcpp_recipe.recipe_id = "seedvr2-3b-int8-metal"
+    spec.precision = "int8"
+    for weight, (_, _, name, _, digest) in zip(spec.sdcpp_recipe.weights, FILES, strict=True):
+        weight.relative_path = f"seedvr2/{name}"
+        weight.sha256 = digest
     snapshot = HardwareProfiler().profile(tier_override="pro")
     runner = ObservedRunner(RUNTIME, WEIGHTS, gpu=snapshot.gpu, tier="pro")
     image = cv2.resize(sample_image(0, 512), (256, 256), interpolation=cv2.INTER_AREA)
