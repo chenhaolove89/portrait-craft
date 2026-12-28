@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   measure:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 155
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -38,36 +38,69 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-      - name: Measure pro-shared
+      - name: Measure depth-portrait
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --slot face_detector --slot demographics --slot body_pose --slot face_embed --slot face_parsing --slot face_restore --slot culling_iq --slot interactive_seg --slot scene_parsing --slot human_parsing --slot inpaint
-      - name: Save pro-shared measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --report-name depth-portrait --ep mlx_fixed --portrait --runs 2 --edge 728 --model depth-anything-v3-mono-large-q4f16 --model depth-anything-v3-mono-large-fp16
+      - name: Save depth-portrait measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-pro-shared-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/pipeline-pro.json
+          name: apple-depth-portrait-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/depth-portrait.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure pro-large
+      - name: Measure denoise-384
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --slot depth --slot relight --slot restore --slot matte --edge 512
-      - name: Save pro-large measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --report-name denoise-384 --ep mlx_fixed --portrait --runs 2 --edge 384 --model scunet-psnr-denoise --model nafnet-sidd-width64
+      - name: Save denoise-384 measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-pro-large-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/pipeline-pro.json
+          name: apple-denoise-384-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/denoise-384.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure ultra-distinct
+      - name: Measure denoise-512
         if: ${{ !cancelled() }}
-        run: PORTRAIT_CRAFT_APPLE_BACKEND=mlx backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --slot face_restore --slot culling_iq --slot relight --slot restore --slot depth --edge 512
-      - name: Save ultra-distinct measurements
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --report-name denoise-512 --ep mlx_fixed --portrait --runs 2 --edge 512 --model scunet-psnr-denoise --model nafnet-sidd-width64
+      - name: Save denoise-512 measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-ultra-distinct-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/pipeline-ultra.json
+          name: apple-denoise-512-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/denoise-512.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure face-person
+        if: ${{ !cancelled() }}
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --report-name face-person --ep mlx_fixed --portrait --runs 2 --model yunet-face-detector --model schp-atr-18-int8
+      - name: Save face-person measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-face-person-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/face-person.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure denoise-eager
+        if: ${{ !cancelled() }}
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --report-name denoise-eager --ep mlx_eager_fixed --portrait --runs 2 --edge 256 --model nafnet-sidd-width64
+      - name: Save denoise-eager measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-denoise-eager-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/denoise-eager.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure denoise-basic
+        if: ${{ !cancelled() }}
+        run: backend/.venv/bin/python scripts/apple_model_probe.py --download --timeout 480 --report-name denoise-basic --ep mlx_basic_fixed --portrait --runs 2 --edge 256 --model nafnet-sidd-width64
+      - name: Save denoise-basic measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-denoise-basic-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/denoise-basic.json
           if-no-files-found: warn
           retention-days: 14

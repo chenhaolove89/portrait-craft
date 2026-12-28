@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
+import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -22,7 +25,7 @@ from portrait_craft.ai_runtime.manager import ModelManager, RuntimeConfig, defau
 from portrait_craft.ai_runtime.mlx_provider import MLX, AppleSession, apple_providers
 from portrait_craft.ai_runtime.pool import default_onnx_session_factory
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
-from portrait_craft.core.metal_lut import memory_info, task_gpu_counter
+from portrait_craft.core.metal_lut import device_info, memory_info, task_gpu_counter
 from portrait_craft.retouch.face import AnalyzedFace
 
 SLOTS = (
@@ -37,11 +40,14 @@ SLOTS = (
     "culling_iq",
     "relight",
     "inpaint",
-    "face_restore",
     "restore",
     "depth",
     "matte",
 )
+# CodeFormer is available for an explicit lab test, outside the editor download pack.
+AVAILABLE_CHECKS = (*SLOTS, "face_restore")
+# These two small graphs ran faster on CPU. They cannot substitute for an accelerated large model.
+CPU_ALLOWED = frozenset({"face_detector", "human_parsing"})
 
 
 class ObservedSession:
@@ -78,30 +84,72 @@ class ObservedSession:
         return result
 
 
-def exercise(suite: HeavyAIVisionSuite, image: np.ndarray, slot: str) -> np.ndarray:
+def _mask_stack(shape: tuple[int, int], *arrays: np.ndarray) -> np.ndarray:
+    # Keep each plane separate. In the bundled portrait the sky plane is almost empty.
+    for plane in arrays:
+        if plane.shape != shape or not np.isfinite(plane).all() or plane.min() < -1e-4 or plane.max() > 1.0001:
+            raise ValueError("Invalid semantic mask")
+    return np.stack(arrays)
+
+
+def exercise(
+    suite: HeavyAIVisionSuite, image: np.ndarray, slot: str, *, portrait: bool = False,
+) -> np.ndarray:
     h, w = image.shape[:2]
     mask = np.zeros((h, w), np.uint8)
     mask[130:165, 120:177] = 255
     bounds = (0, 0, w, h)
+    # The fixture's face lies near (0.46 w, 0.36 h). Use the same square crop on CPU
+    # and GPU without involving an extra model or relying on a cached detection.
+    face_bounds = (w // 8, h // 10, w * 19 // 24, h * 6 // 10) if portrait else bounds
+    x0, y0, x1, y1 = face_bounds
     face = AnalyzedFace(
-        landmarks=np.empty((0, 2), np.float32), skin_mask=mask, bounds=bounds
+        landmarks=np.empty((0, 2), np.float32), skin_mask=mask, bounds=face_bounds,
     )
-    crop = cv2.resize(image, (512, 512))
+    crop = cv2.resize(image[y0:y1, x0:x1], (512, 512))
+
+    def face_detector() -> np.ndarray:
+        detections = suite.detect_faces(image)
+        if detections is None:
+            raise ValueError("Face detector unavailable")
+        if not detections:
+            if portrait:
+                raise ValueError("No face detected in portrait")
+            return np.zeros(5, np.float32)
+        best = max(detections, key=lambda item: item.score)
+        left, top, right, bottom = best.bounds
+        if portrait and not (left < 0.46 * w < right and top < 0.36 * h < bottom and best.score >= 0.5):
+            raise ValueError("Unexpected portrait detection")
+        return np.asarray([len(detections), *best.bounds], dtype=np.float32)
+
+    def face_parsing() -> np.ndarray:
+        maps = suite.predict_face_parsing_for_crop(crop)
+        return _mask_stack(crop.shape[:2], maps.skin, maps.hair, maps.lips_and_brows)
+
+    def human_parsing() -> np.ndarray:
+        maps = suite.predict_human_parsing(image)
+        return _mask_stack((h, w), maps.person, maps.hair, maps.clothing, maps.face_neck_skin)
+
+    def scene_parsing() -> np.ndarray:
+        maps = suite.predict_scene_parsing(image)
+        return _mask_stack((h, w), maps.person, maps.sky, maps.building_structure, maps.vegetation)
+
+
     def demographics() -> np.ndarray:
         prediction = suite.predict_face_demographics(crop)
         return np.asarray([prediction.age_years, prediction.female_prob, prediction.confidence])
 
     actions = {
-        "face_detector": lambda: np.asarray([len(suite.detect_faces(image))]),
-        "face_parsing": lambda: suite.predict_face_parsing_for_crop(crop).skin,
+        "face_detector": face_detector,
+        "face_parsing": face_parsing,
         "face_restore": lambda: suite.restore_face_crop(crop)[0],
         "face_embed": lambda: suite.embed_face(image, face)[0],
         "body_pose": lambda: suite.refine_body_pose_rtmpose(
             image, bounds, np.zeros((33, 3), np.float32)
         ),
         "demographics": demographics,
-        "human_parsing": lambda: suite.predict_human_parsing(image).person,
-        "scene_parsing": lambda: suite.predict_scene_parsing(image).sky,
+        "human_parsing": human_parsing,
+        "scene_parsing": scene_parsing,
         "interactive_seg": lambda: (
             suite.predict_interactive_mask(
                 image,
@@ -122,9 +170,11 @@ def exercise(suite: HeavyAIVisionSuite, image: np.ndarray, slot: str) -> np.ndar
         )[0],
     }
     result = actions[slot]()
-    if result.size == 0 or not np.isfinite(result).all():
+    if result is None or result.size == 0 or not np.isfinite(result).all():
         raise ValueError("Empty or non-finite result")
-    if slot in {"depth", "matte", "human_parsing", "scene_parsing", "interactive_seg"} and (
+    if portrait and slot in {"face_parsing", "human_parsing", "scene_parsing"} and result[0].max() < 0.5:
+        raise ValueError("No person or face mask on the portrait")
+    if slot in {"depth", "matte", "interactive_seg"} and (
         result.shape != (h, w) or result.min() < -1e-4 or result.max() > 1.0001
     ):
         raise ValueError("Mask size or range mismatch")
@@ -160,9 +210,30 @@ def sample_image(index: int, edge: int) -> np.ndarray:
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
+def _hardware_model() -> str | None:
+    if not is_apple_silicon():
+        return None
+    try:
+        model = subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.model"], text=True, timeout=2).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return model or None
+
+
+def _same_inputs(reference: list[dict], measured: list[dict]) -> bool:
+    return bool(reference) and [(e["graph"], e["shapes"]) for e in reference] == [
+        (e["graph"], e["shapes"]) for e in measured
+    ] and all(e["provider"] == CPU for e in reference)
+
+
 def summarize(report: dict[str, Any]) -> dict[str, Any]:
     results = report["results"]
-    seen = {item["slot"] for item in results if not item.get("error")}
+    cycles = set(range(1, report["cycles"] + 1))
+    seen = {
+        slot for slot in SLOTS if {
+            item["cycle"] for item in results if item["slot"] == slot and not item.get("error")
+        } == cycles
+    }
     graphs = {
         call["graph"] for item in results for call in item["calls"]
         if call["provider"] == MLX and (call.get("first_kernel_calls") or {}).get(MLX)
@@ -171,19 +242,28 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
     failures = []
     if report["cpu_only"]:
         failures.append("cpu_reference")
-    if "virtual" in report["chip"].lower() or not report["chip"].startswith("Apple M"):
+    hardware = report.get("hardware_model") or ""
+    if (
+        "virtual" in (report["chip"] + hardware).lower()
+        or not report["chip"].startswith("Apple M") or not hardware.startswith(("Mac", "iMac"))
+    ):
         failures.append("physical_m_series_unconfirmed")
     if report["ram_mb"] < (16384 if report["tier"] == "pro" else 32768):
         failures.append("below_target_memory")
     if report["cycles"] < 2 or report["fixture"] != "portrait":
         failures.append("two_portrait_cycles_required")
-    counts = {slot: {item["cycle"] for item in results if item["slot"] == slot} for slot in SLOTS}
-    if seen != set(SLOTS) or any(cycles != set(range(1, report["cycles"] + 1)) for cycles in counts.values()):
+    if not report.get("complete") or seen != set(SLOTS) or len(results) != len(SLOTS) * len(cycles):
         failures.append("incomplete_slot_coverage")
-    if not peak or not report.get("after_unload_mb"):
+    if not peak or not report.get("after_unload_mb") or any(not i["memory_mb"] for i in results):
         failures.append("missing_memory_measurement")
     if not graphs:
         failures.append("no_mlx_execution")
+    if any(i.get("expected") != MLX and i["slot"] not in CPU_ALLOWED for i in results):
+        failures.append("heavy_model_not_accelerated")
+    if not report.get("metal_device"):
+        failures.append("missing_metal_device")
+    if peak > report["ram_mb"] * 0.65:
+        failures.append("insufficient_memory_headroom")
     if any(
         item.get("expected") == MLX and (not item["calls"] or any(
             c["provider"] != MLX or not (c.get("first_kernel_calls") or {}).get(MLX) for c in item["calls"]
@@ -192,7 +272,10 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
     ):
         failures.append("unexpected_cpu_execution")
     if not report.get("compare_cpu") or any(
-        item.get("cycle") == 1 and item.get("expected") != CPU and not item.get("comparison", {}).get("passed")
+        item.get("cycle") == 1 and item.get("expected") != CPU and (
+            not item.get("comparison", {}).get("passed")
+            or not _same_inputs(item.get("cpu_calls", []), item["calls"])
+        )
         for item in results
     ):
         failures.append("missing_cpu_parity")
@@ -201,6 +284,15 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
     return {
         "slots_passed": len(seen),
         "mlx_graphs": sorted(graphs),
+        "cpu_slots": sorted({item["slot"] for item in results if item["expected"] == CPU}),
+        "mlx_slots": sorted({
+            slot for slot in seen if all(
+                i["expected"] == MLX and i["calls"] and all(
+                    c["provider"] == MLX and (c.get("first_kernel_calls") or {}).get(MLX)
+                    for c in i["calls"]
+                ) for i in results if i["slot"] == slot
+            )
+        }),
         "peak_footprint_mb": peak,
         "device_check_passed": not failures,
         "limitations": failures,
@@ -219,6 +311,7 @@ def _write_report(path: Path, data: dict[str, Any]) -> None:
 def _redact(detail: str, locations: tuple[Path, ...]) -> str:
     for location in locations:
         detail = detail.replace(str(location), "[local]")
+    detail = re.sub(r"https?://[^\s'\"]+", "[url]", detail)
     return detail[-350:]
 
 
@@ -226,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tier", choices=["pro", "ultra"], default="pro")
     parser.add_argument("--cpu-only", action="store_true")
-    parser.add_argument("--slot", action="append", choices=SLOTS)
+    parser.add_argument("--slot", action="append", choices=AVAILABLE_CHECKS)
     parser.add_argument("--cycles", type=int, default=2)
     parser.add_argument("--models-dir", type=Path, default=default_models_root())
     parser.add_argument("--output", type=Path, required=True)
@@ -239,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.device_check:
         if args.slot or args.cpu_only or args.cycles < 2 or args.require_mlx:
             parser.error("Device check uses all slots and the automatic providers for at least two cycles")
+        if os.environ.get("PORTRAIT_CRAFT_APPLE_BACKEND", "auto").lower() != "auto":
+            parser.error("Device check requires the default Apple backend")
         args.portrait = True
         args.compare_cpu = True
     if args.compare_cpu and args.cpu_only:
@@ -264,6 +359,10 @@ def main(argv: list[str] | None = None) -> int:
     slots = tuple(dict.fromkeys(args.slot or SLOTS))
     report: dict[str, Any] = {
         "platform": platform.platform(),
+        "hardware_model": _hardware_model(),
+        "metal_device": device_info(),
+        "packaged": bool(getattr(sys, "frozen", False)),
+        "backend_mode": os.environ.get("PORTRAIT_CRAFT_APPLE_BACKEND", "auto").lower(),
         "tier": args.tier,
         "fixture": "portrait" if args.portrait else "synthetic",
         "sample_edge": args.edge if args.portrait else None,
@@ -311,7 +410,8 @@ def main(argv: list[str] | None = None) -> int:
             baseline = DiagnosticManager(
                 models_dir=manager.models_dir, cache_dir=Path(cache) / "cpu", profiler=profiler,
             )
-            baseline.pool._session_factory = lambda p, eps: default_onnx_session_factory(p, [CPU])
+            cpu_events: list[dict] = []
+            baseline.pool._session_factory = lambda p, eps: ObservedSession(p, [CPU], cpu_events)
         _write_report(output, report)
         for slot in slots:
             expected = targets[slot]
@@ -332,14 +432,23 @@ def main(argv: list[str] | None = None) -> int:
                     if i == 0 and baseline is not None and route != CPU:
                         manager.pool.unload_all()
                         try:
-                            reference = exercise(HeavyAIVisionSuite(baseline), image.copy(), slot)
-                            if baseline.pool.status().last_fallback_reason:
-                                raise ValueError("CPU baseline fell back to another model")
+                            cpu_events.clear()
+                            reference = exercise(
+                                HeavyAIVisionSuite(baseline), image.copy(), slot, portrait=args.portrait,
+                            )
+                            record["cpu_calls"] = list(cpu_events)
+                            status = baseline.pool.status()
+                            if status.last_fallback_reason or status.oom_events:
+                                raise ValueError("CPU baseline encountered memory or inference failure")
+                            if graphs != {e["graph"] for e in cpu_events} or any(
+                                e["provider"] != CPU for e in cpu_events
+                            ):
+                                raise ValueError("CPU baseline used the wrong graph or provider")
                         finally:
                             baseline.pool.unload_all()
                         record["cpu_ms"] = round((time.perf_counter() - start) * 1000, 2)
                         start = time.perf_counter()
-                    value = exercise(suite, image, slot)
+                    value = exercise(suite, image, slot, portrait=args.portrait)
                     if original != hashlib.sha256(image).digest():
                         raise ValueError("Input modified")
                     if graphs != {e["graph"] for e in events}:
@@ -358,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
                         raise ValueError("Unexpectedly flat portrait prediction")
                     record.update(shape=list(value.shape), mean=float(value.mean()))
                     if reference is not None:
+                        if not _same_inputs(cpu_events, events):
+                            raise ValueError("CPU and accelerated inputs used different graphs or shapes")
                         metrics = compare_output(slot, value, reference)
                         record["comparison"] = metrics
                         if not metrics["passed"]:

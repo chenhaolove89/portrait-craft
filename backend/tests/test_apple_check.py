@@ -18,16 +18,32 @@ from portrait_craft.ai_runtime.mlx_provider import MLX
 def _report() -> dict:
     return {
         "ram_mb": 16384, "chip": "Apple M2 Unified GPU", "cpu_only": False,
+        "complete": True, "metal_device": [10000, 256, False], "hardware_model": "Mac14,2",
         "tier": "pro", "cycles": 2, "fixture": "portrait", "compare_cpu": True,
         "results": [
             {
                 "slot": slot, "cycle": i, "expected": MLX, "comparison": {"passed": True}, "memory_mb": [5000, 1300, 5000], "oom": 0, "last_fallback": None,
-                "calls": [{"graph": slot, "provider": MLX, "first_kernel_calls": {MLX: 1}}],
+                "calls": [{"graph": slot, "provider": MLX, "shapes": [[1, 3]], "first_kernel_calls": {MLX: 1}}],
+                "cpu_calls": [{"graph": slot, "provider": CPU, "shapes": [[1, 3]]}],
             }
             for slot in apple_check.SLOTS for i in (1, 2)
         ],
         "after_unload_mb": [9200, 400, 5000], "errors": [],
     }
+
+
+@pytest.mark.parametrize("tier", ["pro", "ultra"])
+def test_device_check_covers_the_real_editor_download_pack(tier: str, tmp_path: Path) -> None:
+    from portrait_craft.ai_runtime.manager import _NON_EDITOR_PACK_SLOTS, ModelManager
+
+    manager = ModelManager(models_dir=tmp_path / "models", strict_commercial_edition=False)
+    specs = [
+        manager.catalog.get(mid) for mid in manager.recommended_models_for_tier(tier).values() if mid
+    ]
+    editor = [m for m in specs if m and m.runtime == "onnx" and m.slot not in _NON_EDITOR_PACK_SLOTS]
+    assert set(apple_check.SLOTS) == {m.slot for m in editor}
+    assert sum(1 + len(m.auxiliary_files) for m in editor) == 16
+    assert "face_restore" in apple_check.AVAILABLE_CHECKS and "face_restore" not in apple_check.SLOTS
 
 
 def test_device_report_distinguishes_hardware_and_scope() -> None:
@@ -45,6 +61,39 @@ def test_device_report_distinguishes_hardware_and_scope() -> None:
     report["cpu_only"] = False
     report["results"].pop()
     assert "incomplete_slot_coverage" in apple_check.summarize(report)["limitations"]
+
+
+def test_device_report_rejects_unknown_hardware_or_excess_memory() -> None:
+    report = _report()
+    report.update(hardware_model="VirtualMac2,1", metal_device=None)
+    report["results"][1]["memory_mb"][2] = 13000
+    found = apple_check.summarize(report)["limitations"]
+    assert "missing_metal_device" in found and "physical_m_series_unconfirmed" in found
+    assert "insufficient_memory_headroom" in found
+
+
+def test_device_report_requires_heavy_gpu_coverage_and_matching_references() -> None:
+    report = _report()
+    report["results"][0]["cpu_calls"][0]["shapes"] = [[2, 3]]
+    report["results"][2]["expected"] = CPU
+    report["results"][3]["error"] = "inference error"
+    summary = apple_check.summarize(report)
+    assert "missing_cpu_parity" in summary["limitations"]
+    assert "heavy_model_not_accelerated" in summary["limitations"]
+    assert summary["slots_passed"] == len(apple_check.SLOTS) - 1
+
+
+def test_portrait_diagnostic_rejects_wrong_face_and_blank_mask() -> None:
+    image = apple_check.sample_image(0, 512)
+    fake = SimpleNamespace(detect_faces=lambda *_: [SimpleNamespace(bounds=(0, 0, 20, 20), score=0.9)])
+    with pytest.raises(ValueError, match="detection"):
+        apple_check.exercise(fake, image, "face_detector", portrait=True)
+    mask = np.zeros(image.shape[:2], np.float32)
+    fake.predict_scene_parsing = lambda *_: SimpleNamespace(
+        person=mask, sky=mask, building_structure=mask, vegetation=mask,
+    )
+    with pytest.raises(ValueError, match="person"):
+        apple_check.exercise(fake, image, "scene_parsing", portrait=True)
 
 
 def test_device_report_catches_registration_without_dispatch_and_fallback() -> None:

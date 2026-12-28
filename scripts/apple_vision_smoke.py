@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 import sys
 from pathlib import Path
 
-from portrait_craft.ai_runtime.apple_check import SLOTS
+from portrait_craft.ai_runtime.apple_check import AVAILABLE_CHECKS, SLOTS
 from portrait_craft.ai_runtime.apple_check import main as check
 from portrait_craft.ai_runtime.manager import ModelManager
 
@@ -39,7 +40,7 @@ async def prepare(tier: str, slots: list[str]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tier", choices=["pro", "ultra"], default="pro")
-    parser.add_argument("--slot", action="append", choices=SLOTS)
+    parser.add_argument("--slot", action="append", choices=AVAILABLE_CHECKS)
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--cpu-only", action="store_true")
@@ -48,7 +49,11 @@ def main() -> int:
     parser.add_argument("--compare-cpu", action="store_true")
     parser.add_argument("--edge", type=int, default=768)
     parser.add_argument("--cycles", type=int, default=2)
+    parser.add_argument("--report-name", help="Unique basename for each measurement in a shared lab")
     args = parser.parse_args()
+    if args.report_name and not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.report_name):
+        parser.error("Expected a report basename without directory components")
+    basename = args.report_name or f"pipeline-{args.tier}"
     slots = args.slot or list(SLOTS)
     if args.download:
         asyncio.run(prepare(args.tier, slots))
@@ -62,7 +67,7 @@ def main() -> int:
         "--tier",
         args.tier,
         "--output",
-        str(LAB / "reports" / f"pipeline-{args.tier}.json"),
+        str(LAB / "reports" / f"{basename}.json"),
         "--cycles",
         str(args.cycles),
     ]

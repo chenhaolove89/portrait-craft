@@ -156,6 +156,10 @@ def measure(
             promote_ms = (time.perf_counter() - start) * 1000
             path = promoted
         configure_mlx(options)
+        if mode == "mlx_eager_fixed":
+            options.add_session_config_entry("ep.mlx.enable_compile", "0")
+        if mode == "mlx_basic_fixed":
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         providers.insert(0, MLX)
     elif mode != "cpu":
         units = mode.split("_")[0]
@@ -171,7 +175,7 @@ def measure(
         session = ort.InferenceSession(
             str(path), sess_options=options, providers=providers
         )
-        opt = "default"
+        opt = "basic" if mode == "mlx_basic_fixed" else "default"
     except Exception:  # noqa: BLE001 - ORT reports graph fusion errors with several exception classes
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         session = ort.InferenceSession(
@@ -374,7 +378,10 @@ def main() -> int:
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument(
         "--ep",
-        choices=["mlx", "mlx_fp32", "mlx_fp32_fixed", "mlx_fixed", "mlx_matte", "CPUAndGPU_fixed"],
+        choices=[
+            "mlx", "mlx_fp32", "mlx_fp32_fixed", "mlx_fixed", "mlx_matte",
+            "mlx_eager_fixed", "mlx_basic_fixed", "CPUAndGPU_fixed",
+        ],
         default="mlx",
     )
     parser.add_argument(
@@ -383,7 +390,7 @@ def main() -> int:
         help="Capture one Metal evaluation in temporary storage",
     )
     parser.add_argument(
-        "--edge", type=int, choices=(252, 256, 364, 512, 518, 728, 1036)
+        "--edge", type=int, choices=(252, 256, 364, 384, 512, 518, 728, 1036)
     )
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=180)
@@ -392,7 +399,10 @@ def main() -> int:
     parser.add_argument("--graph", type=Path)
     parser.add_argument("--mode")
     parser.add_argument("--work", type=Path)
+    parser.add_argument("--report-name", help="Unique basename for each measurement in a shared lab")
     args = parser.parse_args()
+    if args.report_name and not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.report_name):
+        parser.error("Expected a report basename without directory components")
     selection = [s for s in specs(args.group) if not args.model or s.id in args.model]
     if args.model and set(args.model) != {spec.id for spec in selection}:
         parser.error("Unknown model or model outside selected group")
@@ -438,7 +448,7 @@ def main() -> int:
     if manager:
         report["memory_mb"] = manager.snapshot.ram_total_mb
         report["chip"] = manager.snapshot.gpu.name
-    output = reports / f"{args.group}.json"
+    output = reports / f"{args.report_name or args.group}.json"
 
     def save() -> None:
         output.write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
