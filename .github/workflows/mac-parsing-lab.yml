@@ -28,7 +28,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
-      - name: Prepare verified YuNet and SCHP weights
+      - name: Verify original YuNet before testing the two upsampling layers
         run: |
           test "$(uname -m)" = arm64
           sw_vers
@@ -38,14 +38,14 @@ jobs:
           bash native/apple-metal/build.sh
           backend/.venv/bin/python -m pytest -q backend/tests/test_apple_parsing_lab.py
           backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only \
-            --tier pro --slot face_detector --slot human_parsing
+            --tier pro --slot face_detector
       - name: Measure CPU and MLX using the editor's five inputs
-        run: backend/.venv/bin/python scripts/apple_parsing_lab.py
+        run: backend/.venv/bin/python scripts/apple_parsing_lab.py --yunet-grid
       - name: Save timings, kernel counts and numerical checks only
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: face-body-${{ github.run_attempt }}
+          name: detector-grids-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/face-and-body/*.json
           if-no-files-found: warn
           retention-days: 14

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import platform
 import statistics
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 import cv2
@@ -25,6 +27,7 @@ from portrait_craft.core.metal_lut import device_info, memory_info
 
 SAMPLES = ("portrait", "fit", "dark", "pair", "original")
 ORDER = ("cpu-1", "fixed-1", "eager-1", "eager-2", "fixed-2", "cpu-2")
+GRID_ORDER = ("cpu-1", "fixed-1", "gather-1", "broadcast-1", "broadcast-2", "gather-2", "fixed-2", "cpu-2")
 PLANES = ("person", "hair", "clothing", "face_neck_skin", "body_skin", "footwear", "hands_skin")
 OUT = LAB / "reports/face-and-body"
 
@@ -53,6 +56,81 @@ def _editor_error(slot: str, result: np.ndarray, baseline: np.ndarray) -> dict:
     grouped = compare_output(slot, result[:4], baseline[:4])
     return {"passed": grouped["passed"] and all(m["passed"] for m in masks.values()),
             "editor_masks": grouped, "planes": masks}
+
+
+def _double_nearest(model, mode: str) -> None:
+    """Replace only YuNet's two verified nearest 2x feature maps in a temporary graph."""
+    import onnx
+    from onnx import helper as h
+    from onnx import numpy_helper as arrays
+
+    if mode not in ("gather", "broadcast"):
+        raise ValueError("Unknown nearest variant")
+    graph = model.graph
+    inferred = onnx.shape_inference.infer_shapes(model)
+    shapes = {
+        x.name: [d.dim_value for d in x.type.tensor_type.shape.dim] for x in inferred.graph.value_info
+    }
+    init = {x.name: x for x in graph.initializer}
+    removed = set()
+    nodes = []
+    count = 0
+    for node in graph.node:
+        if node.op_type != "Resize":
+            nodes.append(node)
+            continue
+        attrs = {a.name: h.get_attribute_value(a) for a in node.attribute}
+        if (node.domain or len(node.input) != 3 or len(node.output) != 1
+                or attrs.get("mode") != b"nearest" or attrs.get("nearest_mode") != b"floor"
+                or attrs.get("coordinate_transformation_mode") != b"asymmetric"
+                or arrays.to_array(init[node.input[1]]).size
+                or not np.array_equal(arrays.to_array(init[node.input[2]]), [1, 1, 2, 2])):
+            raise ValueError("Expected the verified YuNet nearest 2x operator")
+        removed.update(node.input[1:])
+        before, after = node.input[0], node.output[0]
+        n, c, y, x = shapes[before]
+        if n != 1 or min(c, y, x) < 1 or shapes[after] != [1, c, 2 * y, 2 * x]:
+            raise ValueError("Expected a static 2x grid")
+        tag = f"pc_grid_{count}_"
+        count += 1
+        if mode == "gather":
+            for axis, edge in ((2, y), (3, x)):
+                key = tag + str(axis)
+                graph.initializer.append(arrays.from_array(np.arange(2 * edge, dtype=np.int64) // 2, key))
+                nodes.append(h.make_node("Gather", [before, key], [tag] if axis == 2 else [after], axis=axis))
+                before = tag
+        else:
+            for key, shape in (("out", [n, c, 2 * y, 2 * x]), ("expand", [n, c, y, 2, x, 2])):
+                graph.initializer.append(arrays.from_array(np.array(shape, np.int64), tag + key))
+            nodes += [
+                h.make_node("Unsqueeze", [before], [tag + "view"], axes=[3, 5]),
+                h.make_node("Expand", [tag + "view", tag + "expand"], [tag + "values"]),
+                h.make_node("Reshape", [tag + "values", tag + "out"], [after]),
+            ]
+    if count != 2:
+        raise ValueError("Expected two feature maps")
+    del graph.node[:]
+    graph.node.extend(nodes)
+    used = {k for n in nodes for k in n.input}
+    for k in removed - used:
+        graph.initializer.remove(init[k])
+    onnx.checker.check_model(model)
+
+
+def _grid_graph(path: Path, dims: tuple[int, ...], mode: str) -> bytes:
+    import onnx
+    from portrait_craft.ai_runtime.mlx_provider import _verify_weight
+
+    _verify_weight(path)
+    if (path.name != "face_detection_yunet_2026may.onnx" or dims[:2] != (1, 3) or len(dims) != 4
+            or any(x < 32 or x % 32 for x in dims[2:])):
+        raise ValueError("Expected original YuNet model and aligned editor input")
+    model = onnx.load(path)
+    value, = model.graph.input
+    for axis, dim in zip(value.type.tensor_type.shape.dim, dims, strict=True):
+        axis.dim_value = dim
+    _double_nearest(model, mode)
+    return model.SerializeToString()
 
 
 class _Probe:
@@ -96,7 +174,9 @@ class _Probe:
                 for axis, size in zip(self.inputs[0].shape, dims, strict=True):
                     if isinstance(axis, str) and axis:
                         opts.add_free_dimension_override_by_name(axis, size)
-            engine = ort.InferenceSession(str(self.path), sess_options=opts, providers=self.get_providers())
+            mode = self.trial.split("-")[0]
+            graph = _grid_graph(self.path, dims, mode) if mode in {"gather", "broadcast"} else str(self.path)
+            engine = ort.InferenceSession(graph, sess_options=opts, providers=self.get_providers())
             engine.disable_fallback()
             if engine.get_providers()[0] != provider:
                 raise ValueError("Provider silently changed")
@@ -107,10 +187,17 @@ class _Probe:
         loaded = time.perf_counter()
         raw = engine.run(names, feeds)
         finished = time.perf_counter()
-        kernels = None
+        kernels, cpu_ops = None, None
         if first:
             trace = Path(engine.end_profiling())
-            kernels = _execution_counts(json.loads(trace.read_text()))
+            events = json.loads(trace.read_text())
+            kernels = _execution_counts(events)
+            cpu_ops = dict(Counter(
+                e["args"].get("op_name", "?") for e in events
+                if e.get("cat") == "Node" and e.get("args", {}).get("provider") == CPU
+            ))
+            if sum(cpu_ops.values()) != kernels.get(CPU, 0):
+                raise ValueError("Inconsistent CPU dispatch evidence")
             if not kernels.get(provider):
                 raise ValueError("Missing measured dispatch")
         warm = []
@@ -121,7 +208,7 @@ class _Probe:
             if any(not np.array_equal(a, b) for a, b in zip(raw, repeated, strict=True)):
                 raise ValueError("Inconsistent output for identical inputs")
         self.calls.append({
-            "provider": provider, "kernels": kernels, "shape": list(dims),
+            "provider": provider, "kernels": kernels, "cpu_ops": cpu_ops, "shape": list(dims),
             "input": hashlib.sha256(np.ascontiguousarray(value)).hexdigest(),
             "load_ms": round((loaded - start) * 1000, 3) if first else 0,
             "run_ms": round((finished - loaded) * 1000, 3), "warm_ms": warm,
@@ -199,8 +286,8 @@ def _trial(slot: str, trial: str, temp: Path) -> dict:
     return {"trial": trial, "slot": slot, "model": target, "weights": spec.sha256, "samples": rows}
 
 
-def _compare(trials):
-    if [r["trial"] for r in trials] != list(ORDER):
+def _compare(trials, order=ORDER):
+    if [r["trial"] for r in trials] != list(order):
         raise ValueError("Missing face or body trials")
     base = trials[0]
     if tuple(s["label"] for s in base["samples"]) != SAMPLES:
@@ -232,31 +319,36 @@ def _compare(trials):
     if not all(counts[key][k] for key in ("cpu-1", "cpu-2") for k in ("raw_pass", "editor_pass")):
         raise ValueError("Unstable CPU reference")
     for pair in zip(*(t["samples"] for t in trials), strict=True):
-        if any(pair[a]["output"] != pair[b]["output"] for a, b in [(0, 5), (1, 4), (2, 3)]):
+        if any(pair[i]["output"] != pair[-1-i]["output"] for i in range(len(order) // 2)):
             raise ValueError("Different editor output on repeat")
     return counts
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--yunet-grid", action="store_true")
+    grid = parser.parse_args().yunet_grid
+    order = GRID_ORDER if grid else ORDER
     if not is_apple_silicon() or not device_info():
         raise RuntimeError("Use native Apple Silicon with Metal")
     OUT.mkdir(parents=True, exist_ok=True)
     hw = ModelManager(models_dir=LAB / "models").snapshot
-    for slot in ("face_detector", "human_parsing"):
+    for slot in (("face_detector",) if grid else ("face_detector", "human_parsing")):
         report = {
-            "scope": "forced_cpu_slot_comparison", "device_check_passed": False,
+            "scope": "yunet_grid_experiment" if grid else "forced_cpu_slot_comparison",
+            "device_check_passed": False,
             "revision": os.environ.get("GITHUB_SHA"), "platform": platform.platform(),
             "ram_mb": hw.ram_total_mb, "chip": hw.gpu.name, "trials": [], "completed": False,
         }
         output = OUT / f"{slot}.json"
         with tempfile.TemporaryDirectory(prefix="pc-face-") as temp:
-            for trial in ORDER:
+            for trial in order:
                 row = _trial(slot, trial, Path(temp))
                 report["trials"].append(row)
                 report["memory_mb"] = memory_info()
                 apple_check._write_report(output, report)
                 print(slot, trial, [s["warm_ms"] for s in row["samples"]], flush=True)
-        report["summary"] = _compare(report["trials"])
+        report["summary"] = _compare(report["trials"], order)
         report["completed"] = True
         apple_check._write_report(output, report)
         print(json.dumps(report["summary"], indent=2))
