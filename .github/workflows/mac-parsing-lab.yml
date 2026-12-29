@@ -1,0 +1,51 @@
+name: Mac face and body model comparison
+
+on:
+  push:
+    branches: [codex/mac-model-lab]
+    paths:
+      - '.github/workflows/mac-parsing-lab.yml'
+      - 'scripts/apple_parsing_lab.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 35
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Prepare verified YuNet and SCHP weights
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_parsing_lab.py
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only \
+            --tier pro --slot face_detector --slot human_parsing
+      - name: Measure CPU and MLX using the editor's five inputs
+        run: backend/.venv/bin/python scripts/apple_parsing_lab.py
+      - name: Save timings, kernel counts and numerical checks only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: face-body-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/face-and-body/*.json
+          if-no-files-found: warn
+          retention-days: 14
