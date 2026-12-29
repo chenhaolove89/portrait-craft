@@ -29,6 +29,7 @@ from portrait_craft.ai_runtime.heavy_perception import (
 )
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import ModelSpec
+from portrait_craft.ai_runtime.mlx_provider import MLX, apple_providers, denoiser_precision
 from portrait_craft.ai_runtime.pool import LoadedSession, NonFiniteOutputError
 from portrait_craft.ai_runtime.tiled import (
     nafnet_noise_mix,
@@ -1193,11 +1194,19 @@ class HeavyAIVisionSuite:
                 + [c for c in others if c[0].id != override_id]
             )
 
-        def local_variant(model_id: str) -> str:
+        def local_variant(model: ModelSpec) -> str:
+            model_id = model.id
             # Older SIDD cache entries can contain finite color spikes on dark fabrics.
+            key = variant
             if model_id == "scunet-psnr-denoise":
-                return f"{variant}_scunet_texture_v1"
-            return f"{variant}_sidd_v6" if model_id == "nafnet-sidd-width64" else variant
+                key += "_scunet_texture_v1"
+            elif model_id == "nafnet-sidd-width64":
+                key += "_sidd_v6"
+            if snap.gpu.vendor == "apple" and apple_providers(model_id, self._providers())[0] == MLX:
+                mode = denoiser_precision(model.filename, (1, 3, requested_edge, requested_edge))
+                if mode != "fp32":
+                    key += f"_mlx_{mode}_v1"
+            return key
 
         snap = self.manager.snapshot
         requested_edge = snap.active_profile.tile_size
@@ -1285,7 +1294,7 @@ class HeavyAIVisionSuite:
         # tier after the previous model exhausted its own device and tile retries.
         # A saved fallback must not masquerade as a successful higher-tier result.
         for spec, path in candidates:
-            key = local_variant(spec.id)
+            key = local_variant(spec)
             cached = self.manager.map_cache.get(sha, "restore", spec.id, key)
             if cached is not None and "restored_rgb" in cached and np.all(np.isfinite(cached["restored_rgb"])):
                 cached_size = cached.get("tile_size")

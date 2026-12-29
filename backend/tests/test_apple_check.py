@@ -604,6 +604,9 @@ def test_apple_tile_binding_preserves_real_dimensions(
     monkeypatch.setattr(mlx_provider, "_verify_weight", lambda p: None)
     monkeypatch.setattr("portrait_craft.core.metal_lut.memory_info", lambda: (6500, 300, 900))
     monkeypatch.setattr("portrait_craft.core.metal_lut.device_info", lambda: (8000, 300, False))
+    monkeypatch.setattr(
+        "portrait_craft.ai_runtime.apple_precision.prepare_denoiser", lambda src, out, mode: out.write_bytes(b"tile"),
+    )
     session = mlx_provider.AppleSession(tmp_path / name)
     try:
         for h, w in [(256, 256), (256, 256), (192, 128), (256, 256)]:
@@ -631,3 +634,123 @@ def test_use_small_cache_when_memory_is_tight_or_unknown(monkeypatch, ram, gpu):
     assert mlx_provider._tile_cache_mb("scunet_psnr.onnx", (1, 3, 384, 384)) == 128
     assert mlx_provider._tile_cache_mb("nafnet_sidd_width64.onnx", (1, 3, 512, 512)) == 128
     assert mlx_provider._tile_cache_mb("other.onnx", (1, 3, 512, 512)) == 128
+
+
+@pytest.mark.parametrize(("filename", "precision"), [("scunet_psnr.onnx", "fp16"), ("nafnet_sidd_width64.onnx", "conv")])
+@pytest.mark.parametrize("failure", ["none", "convert", "inference", "nan", "dimensions", "range_or_dtype", "both", "oom", "unknown_weight"])
+def test_compact_tile_can_retry_the_original_on_the_same_thread(tmp_path, monkeypatch, failure, filename, precision):
+    import threading
+
+    original = tmp_path / filename
+    original.write_bytes(b"catalog weight")
+    calls = []
+    thread_ids = set()
+    working_files = []
+
+    class Options:
+        def add_free_dimension_override_by_name(self, *_args):
+            pass
+
+    def verify(source):
+        assert source == original and source.read_bytes() == b"catalog weight"
+        if failure == "unknown_weight":
+            raise ValueError("weight mismatch")
+
+    def prepare(source, target, requested):
+        assert source == original and requested == precision and source.parent != target.parent
+        thread_ids.add(threading.get_ident())
+        working_files.append(target)
+        if failure == "convert":
+            raise RuntimeError("failed conversion")
+        target.write_bytes(b"compact")
+
+    class Fake:
+        def __init__(self, path, sess_options, providers):
+            assert providers == [MLX, CPU]
+            self.compact = Path(path) != original
+            thread_ids.add(threading.get_ident())
+
+        def get_inputs(self):
+            return [SimpleNamespace(shape=[1, 3, 256, 256])]
+
+        def get_providers(self):
+            return [MLX, CPU]
+
+        def disable_fallback(self):
+            pass
+
+        def run(self, _outputs, feeds):
+            thread_ids.add(threading.get_ident())
+            calls.append(self.compact)
+            image = feeds["input"]
+            if failure == "both":
+                raise RuntimeError("both failed")
+            if self.compact:
+                if failure == "oom":
+                    raise MemoryError()
+                if failure == "inference":
+                    raise RuntimeError("unsupported graph")
+                if failure == "nan":
+                    return [image * np.nan]
+                if failure == "dimensions":
+                    return [image[:, :, :128, :128]]
+                if failure == "range_or_dtype":
+                    # SIDD validates intensity-conditioned ranges in run_nafnet_tile.
+                    return [image * 4] if precision == "fp16" else [image.astype(np.float16)]
+            return [image.copy()]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=Fake, SessionOptions=Options))
+    monkeypatch.setattr(mlx_provider, "_verify_weight", verify)
+    monkeypatch.setattr(mlx_provider, "configure_mlx", lambda *args, **kwargs: None)
+    monkeypatch.setattr("portrait_craft.ai_runtime.apple_precision.prepare_denoiser", prepare)
+    session = mlx_provider.AppleSession(original)
+    inputs = {"input": np.ones((1, 3, 256, 256), dtype=np.float32)}
+    try:
+        if failure == "unknown_weight":
+            with pytest.raises(ValueError, match="weight mismatch"):
+                session.run(None, inputs)
+            assert not working_files and not calls
+        elif failure == "oom":
+            with pytest.raises(MemoryError):
+                session.run(None, inputs)
+            assert calls == [True] and session.precision_fallback is None
+        elif failure == "both":
+            with pytest.raises(RuntimeError, match="both failed"):
+                session.run(None, inputs)
+            assert calls == [True, False]
+        else:
+            for _ in range(2):
+                np.testing.assert_array_equal(session.run(None, inputs)[0], inputs["input"])
+            if failure == "none":
+                assert calls == [True, True] and session.tile_precision == precision
+                assert session.precision_fallback is None
+            else:
+                assert calls == ([False, False] if failure == "convert" else [True, False, False])
+                assert session.tile_precision == "fp32" and session.precision_fallback
+    finally:
+        session.close()
+    assert len(thread_ids) <= 1 and threading.get_ident() not in thread_ids
+    assert len(working_files) <= 1 and all(not p.parent.exists() for p in working_files)
+    assert original.read_bytes() == b"catalog weight"
+
+
+def test_same_device_precision_retry_is_reported_separately_from_cpu_fallback():
+    report = _report()
+    row = next(r for r in report["results"] if r["slot"] == "restore")
+    row["calls"][0]["precision_fallback"] = "NonFiniteOutputError"
+    summary = apple_check.summarize(report)
+    assert "unexpected_precision_fallback" in summary["limitations"]
+    assert "unexpected_cpu_execution" not in summary["limitations"]
+    assert not summary["device_check_passed"]
+
+
+def test_only_validated_denoiser_shapes_can_run_reduced_precision():
+    select = mlx_provider.denoiser_precision
+    assert select("scunet_psnr.onnx", (1, 3, 384, 384)) == "fp16"
+    assert select("scunet_psnr.onnx", (1, 3, 256, 256)) == "fp16"
+    for shape in ((), (1, 3, 256, 320), (1, 3, 128, 128), (2, 3, 384, 384), (1, 3, 512, 512)):
+        assert select("scunet_psnr.onnx", shape) == "fp32"
+    assert select("other.onnx", (1, 3, 384, 384)) == "fp32"
+    assert select("nafnet_sidd_width64.onnx", (1, 3, 256, 256)) == "conv"
+    assert select("nafnet_sidd_width64.onnx", (1, 3, 512, 512)) == "conv"
+    assert select("nafnet_sidd_width64.onnx", (1, 3, 384, 384)) == "fp32"

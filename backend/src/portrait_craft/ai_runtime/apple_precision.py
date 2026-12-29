@@ -1,4 +1,4 @@
-"""Promote reviewed FP16 ONNX graphs to FP32 without changing their public tensor types."""
+"""Adapt the precision of reviewed ONNX graphs without changing public tensor types."""
 
 from __future__ import annotations
 
@@ -6,6 +6,55 @@ from pathlib import Path
 from typing import BinaryIO
 
 import numpy as np
+
+
+def _compact_sidd_convolutions(model) -> None:
+    """Keep residuals, normalization and gates in fp32. SIDD variance squares can exceed 1e6."""
+    from onnx import TensorProto, helper, numpy_helper
+
+    graph = model.graph
+    initial = {w.name: w for w in graph.initializer}
+    changed = set()
+    nodes = []
+    for n in graph.node:
+        if n.op_type != "Conv":
+            nodes.append(n)
+            continue
+        for key in n.input[1:]:
+            if key not in changed:
+                values = numpy_helper.to_array(initial[key]).astype(np.float16)
+                if not np.isfinite(values).all():
+                    raise ValueError("Unrepresentable convolution weight")
+                initial[key].CopyFrom(numpy_helper.from_array(values, key))
+                changed.add(key)
+        target = n.output[0]
+        name = target + "_input_f16"
+        nodes.append(helper.make_node("Cast", [n.input[0]], [name], to=TensorProto.FLOAT16))
+        n.input[0] = name
+        n.output[0] = target + "_f16"
+        nodes.extend([n, helper.make_node("Cast", [n.output[0]], [target], to=TensorProto.FLOAT)])
+    if not changed:
+        raise ValueError("Missing NAFNet convolutions")
+    del graph.node[:]
+    graph.node.extend(nodes)
+
+
+def prepare_denoiser(source: Path, target: Path, precision: str) -> None:
+    """Create a private working graph, retaining the editor's fp32 inputs and outputs."""
+    import onnx
+
+    if target.exists() or source.resolve() == target.resolve():
+        raise ValueError("A new working file is required")
+    if (source.name, precision) == ("scunet_psnr.onnx", "fp16"):
+        from onnxruntime.transformers.float16 import convert_float_to_float16
+
+        model = convert_float_to_float16(onnx.load(str(source)), keep_io_types=True)
+    elif (source.name, precision) == ("nafnet_sidd_width64.onnx", "conv"):
+        model = onnx.load(str(source))
+        _compact_sidd_convolutions(model)
+    else:
+        raise ValueError("Unsupported denoiser precision")
+    onnx.save(model, str(target))
 
 
 def preserve_cpu_rounding(source: Path, target: Path) -> None:

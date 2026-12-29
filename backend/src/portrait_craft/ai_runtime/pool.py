@@ -721,6 +721,11 @@ class ModelPool:
                                     value = runner(loaded, tile)
                             finally:
                                 self._unpin_session(loaded)
+                        if loaded.provider == MLX and getattr(loaded.session, "precision_fallback", None):
+                            with self._lock:
+                                self._last_fallback_reason = (
+                                    f"{spec.id} retried on MLX in fp32 after {loaded.session.precision_fallback}"
+                                )
                         if mlx_failure and loaded.provider == CPU:
                             with self._lock:
                                 self._mlx_fallbacks.add(weight_key)

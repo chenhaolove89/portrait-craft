@@ -173,6 +173,14 @@ _LARGE_CACHE_MB = 512
 _CACHE_TILES = {"scunet_psnr.onnx": 384, "nafnet_sidd_width64.onnx": 512}
 
 
+def denoiser_precision(filename: str, shape: tuple[int, ...]) -> str:
+    if filename == "scunet_psnr.onnx" and shape in ((1, 3, 256, 256), (1, 3, 384, 384)):
+        return "fp16"
+    if filename == "nafnet_sidd_width64.onnx" and shape in ((1, 3, 256, 256), (1, 3, 512, 512)):
+        return "conv"
+    return "fp32"
+
+
 def _tile_cache_mb(filename: str, shape: tuple[int, ...]) -> int:
     """Expand the free-buffer cache only for measured workloads with live headroom."""
     edge = _CACHE_TILES.get(filename)
@@ -235,6 +243,8 @@ class AppleSession:
         self._lock = threading.Lock()
         self._closed = False
         self._expanded_cache = False
+        self.tile_precision = "fp32"
+        self.precision_fallback: str | None = None
         self._session: Any = None
         self._work: tempfile.TemporaryDirectory[str] | None = None
         self._path = path
@@ -286,18 +296,23 @@ class AppleSession:
             for dim, value in zip(_DENOISE_DIMS[path.name], shape, strict=True):
                 if isinstance(dim, str):
                     opts.add_free_dimension_override_by_name(dim, value)
-        if self._profile or path.name in _REWRITE:
+        if path.name in _DENOISE_DIMS and not self.precision_fallback:
+            self.tile_precision = denoiser_precision(path.name, shape)
+        reduced = self.tile_precision != "fp32"
+        if self._profile or path.name in _REWRITE or reduced:
             self._work = tempfile.TemporaryDirectory(prefix="pc-metal-")
         if self._profile:
             assert self._work is not None
             opts.enable_profiling = True
             opts.profile_file_prefix = str(Path(self._work.name) / "calls")
-        if path.name in _REWRITE:
+        if path.name in _REWRITE or reduced:
             from portrait_craft.ai_runtime import apple_precision
 
             assert self._work is not None
             target = Path(self._work.name) / "working.onnx"
-            if path.name in _PRESERVE_CASTS:
+            if reduced:
+                apple_precision.prepare_denoiser(path, target, self.tile_precision)
+            elif path.name in _PRESERVE_CASTS:
                 apple_precision.preserve_cpu_rounding(path, target)
             elif path.name in _COMPACT_MATTE:
                 apple_precision.optimize_matte(path, target)
@@ -334,6 +349,23 @@ class AppleSession:
         return [MLX, CPU]
 
     def _run(self, outputs: list[str] | None, feeds: dict) -> list[Any]:
+        from portrait_craft.ai_runtime.pool import is_oom_error
+
+        try:
+            return self._execute(outputs, feeds)
+        except Exception as exc:
+            # Only retry a failed compact denoiser. Memory errors must shrink
+            # the tile, never allocate a larger graph under memory pressure.
+            if self.tile_precision == "fp32" or self.precision_fallback or is_oom_error(exc):
+                raise
+            self.precision_fallback = type(exc).__name__
+        # Drop any exception traceback and the compact graph before reopening
+        # the original verified file on the same MLX thread. Retry just once.
+        self._release()
+        self.kernel_calls = {}
+        return self._execute(outputs, feeds)
+
+    def _execute(self, outputs: list[str] | None, feeds: dict) -> list[Any]:
         from portrait_craft.ai_runtime.pool import NonFiniteOutputError
 
         if self._specialize_crop:
@@ -368,6 +400,11 @@ class AppleSession:
                 raise RuntimeError("MLX was registered but no MLX kernel was executed")
         if not values or not all(np.isfinite(value).all() for value in values):
             raise NonFiniteOutputError("Invalid MLX inference output")
+        if self.tile_precision != "fp32":
+            if len(values) != 1 or values[0].shape != self._bound_shape or values[0].dtype != np.float32:
+                raise ValueError("Invalid reduced-precision tile")
+            if self._path.name == "scunet_psnr.onnx" and (values[0].min() < -0.5 or values[0].max() > 1.5):
+                raise ValueError("SCUNet output is outside the expected RGB range")
         return values
 
     def run(self, outputs: list[str] | None, feeds: dict) -> list[Any]:
@@ -378,6 +415,7 @@ class AppleSession:
 
     def _release(self) -> None:
         self._session = None
+        self.tile_precision = "fp32"
         if self._expanded_cache:
             self._expanded_cache = False
             _trim_tile_cache()

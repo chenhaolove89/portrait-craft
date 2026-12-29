@@ -23,7 +23,7 @@ from portrait_craft.ai_runtime.apple_metrics import compare_output, denoise_qual
 from portrait_craft.ai_runtime.coreml import COREML, CPU, is_apple_silicon
 from portrait_craft.ai_runtime.hardware import GPUDeviceInfo, HardwareProfiler
 from portrait_craft.ai_runtime.manager import ModelManager, RuntimeConfig, default_models_root
-from portrait_craft.ai_runtime.mlx_provider import MLX, AppleSession, apple_providers
+from portrait_craft.ai_runtime.mlx_provider import _DENOISE_DIMS, MLX, AppleSession, apple_providers
 from portrait_craft.ai_runtime.pool import default_onnx_session_factory
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 from portrait_craft.core.metal_lut import device_info, memory_info, task_gpu_counter
@@ -76,6 +76,8 @@ class ObservedSession:
                 "graph": self.name,
                 "provider": self.inner.get_providers()[0],
                 "first_kernel_calls": getattr(self.inner, "kernel_calls", None),
+                "tile_precision": getattr(self.inner, "tile_precision", None) if self.name in _DENOISE_DIMS else None,
+                "precision_fallback": getattr(self.inner, "precision_fallback", None),
                 "elapsed_ms": round(elapsed, 2),
                 "gpu_delta": after - before
                 if after is not None and before is not None
@@ -306,6 +308,10 @@ def _photo_result(
         "first_kernel_calls": events[0]["first_kernel_calls"], "total_ms": elapsed_ms,
     }
     if slot == "restore":
+        precisions = {event.get("tile_precision") for event in events}
+        if len(precisions) != 1 or any(event.get("precision_fallback") for event in events):
+            raise ValueError("Unexpected denoiser precision fallback")
+        result["tile_precision"] = events[0].get("tile_precision")
         patch, channel = _photo_restore_error(image, value)
         result.update(worst_patch_mae=patch, worst_channel_mae_15px=channel)
         if patch > 0.04 or channel > 0.06:
@@ -428,6 +434,8 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
         for item in results
     ):
         failures.append("unexpected_cpu_execution")
+    if any(c.get("precision_fallback") for item in results for c in item["calls"]):
+        failures.append("unexpected_precision_fallback")
     if not report.get("compare_cpu") or any(
         item.get("cycle") == 1 and item.get("expected") != CPU and (
             not item.get("comparison", {}).get("passed")

@@ -335,6 +335,13 @@ def verify(path, work):
             assert len(summary["mlx_slots"]) == 12 and summary["cpu_slots"] == ["face_detector", "human_parsing"]
             assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
             assert len({c["graph"] for item in measured["results"] for c in item["calls"]}) == 16
+            expected_precision = {"pro": "fp16", "ultra": "conv"}[tier]
+            restore_calls = [c for item in measured["results"] if item["slot"] == "restore" for c in item["calls"]]
+            assert restore_calls and all(
+                c["tile_precision"] == expected_precision and not c["precision_fallback"] for c in restore_calls
+            ), restore_calls
+            denoised = next(item for item in measured["photo_24mp"] if item["slot"] == "restore")
+            assert denoised["tile_precision"] == expected_precision, denoised
             assert measured["compare_cpu"] and summary["photo_24mp_passed"], summary
             assert set(summary["limitations"]) <= {
                 "physical_m_series_unconfirmed", "below_target_memory", "insufficient_memory_headroom",

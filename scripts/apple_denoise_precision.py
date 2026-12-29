@@ -24,6 +24,7 @@ from portrait_craft.ai_runtime.apple_check import (
     sample_image,
 )
 from portrait_craft.ai_runtime.apple_metrics import compare_output
+from portrait_craft.ai_runtime.apple_precision import prepare_denoiser
 from portrait_craft.ai_runtime.coreml import CPU, is_apple_silicon
 from portrait_craft.ai_runtime.mlx_provider import (
     _DENOISE_DIMS,
@@ -97,49 +98,18 @@ def _protect_sidd_reductions(model) -> None:
     graph.node.extend(nodes)
 
 
-def _conv_only(model) -> None:
-    """Conservative alternative keeping residuals, normalization and gates in fp32."""
-    from onnx import TensorProto, helper, numpy_helper
-
-    graph = model.graph
-    initial = {w.name: w for w in graph.initializer}
-    changed = set()
-    nodes = []
-    for n in graph.node:
-        if n.op_type != "Conv":
-            nodes.append(n)
-            continue
-        for key in n.input[1:]:
-            if key not in changed:
-                values = numpy_helper.to_array(initial[key]).astype(np.float16)
-                if not np.isfinite(values).all():
-                    raise ValueError("Unrepresentable convolution weight")
-                initial[key].CopyFrom(numpy_helper.from_array(values, key))
-                changed.add(key)
-        target = n.output[0]
-        name = target + "_input_f16"
-        nodes.append(helper.make_node("Cast", [n.input[0]], [name], to=TensorProto.FLOAT16))
-        n.input[0] = name
-        n.output[0] = target + "_f16"
-        nodes.extend([n, helper.make_node("Cast", [n.output[0]], [target], to=TensorProto.FLOAT)])
-    del graph.node[:]
-    graph.node.extend(nodes)
-
-
 def _cast(source: Path, directory: Path, mode: str) -> Path:
     import onnx
     from onnxruntime.transformers.float16 import convert_float_to_float16
 
     _verify_weight(source)
     target = directory / "working.onnx"
-    model = onnx.load(str(source))
-    if mode == "conv":
-        _conv_only(model)
+    if mode == "mixed":
+        model = convert_float_to_float16(onnx.load(str(source)), keep_io_types=True)
+        _protect_sidd_reductions(model)
+        onnx.save(model, str(target))
     else:
-        model = convert_float_to_float16(model, keep_io_types=True)
-        if mode == "mixed":
-            _protect_sidd_reductions(model)
-    onnx.save(model, str(target))
+        prepare_denoiser(source, target, mode)
     return target
 
 

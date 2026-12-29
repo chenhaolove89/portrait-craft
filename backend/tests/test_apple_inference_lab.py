@@ -32,17 +32,22 @@ def test_lab_target_tiles_preserve_the_host_and_restore_defaults(monkeypatch, la
     manager = SimpleNamespace(pool=pool, snapshot=SimpleNamespace(ram_total_mb=7168))
     suite = SimpleNamespace(manager=manager)
 
+    filename, precision = ("scunet_psnr.onnx", "fp16") if tier == "pro" else ("nafnet_sidd_width64.onnx", "conv")
+
     def photo(wrapper, image, slot, events, name):
         assert wrapper is suite and slot == "restore"
         pool.run_with_oom_guard([(SimpleNamespace(slot=slot), "path")], None, providers=[MLX, CPU], initial_tile_size=256)
         assert pool.vram_budget_mb == 4600 and manager.snapshot.ram_total_mb == 7168
-        return {"input_shapes": [[1, 3, edge, edge]], "calls": blocks}
+        return {"input_shapes": [[1, 3, edge, edge]], "calls": blocks, "tile_precision": precision}
 
     monkeypatch.setattr(apple_check, "photo_sample", lambda: None)
     monkeypatch.setattr(apple_check, "_photo_result", photo)
-    report = lab.target_photo(suite, tier, "test.onnx", [])
+    report = lab.target_photo(suite, tier, filename, [])
     assert report["host_tile_limit"] == 256 and seen == [([MLX, CPU], edge)]
     assert pool.run_with_oom_guard is run
+    precision = "fp32"
+    with pytest.raises(ValueError, match="denoiser precision"):
+        lab.target_photo(suite, tier, filename, [])
     monkeypatch.setattr(apple_check, "_photo_result", lambda *args: {"input_shapes": [[1, 3, 256, 256]], "calls": 486})
     with pytest.raises(ValueError, match="target workload"):
         lab.target_photo(suite, tier, "test.onnx", [])

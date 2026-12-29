@@ -52,6 +52,10 @@ def target_photo(suite: HeavyAIVisionSuite, tier: str, filename: str, events: li
         result = apple_check._photo_result(suite, apple_check.photo_sample(), "restore", events, filename)
     if len(sizes) != 1 or result["calls"] < required or result["input_shapes"] != [[1, 3, edge, edge]]:
         raise ValueError("The target workload was not executed")
+    if filename in mlx_provider._DENOISE_DIMS and result.get("tile_precision") != mlx_provider.denoiser_precision(
+        filename, (1, 3, edge, edge),
+    ):
+        raise ValueError("Unexpected denoiser precision")
     result.update(host_tile_limit=sizes[0], requested_edge=edge, grid_tiles=required)
     return result
 
