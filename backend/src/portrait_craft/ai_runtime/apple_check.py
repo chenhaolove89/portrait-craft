@@ -23,7 +23,13 @@ from portrait_craft.ai_runtime.apple_metrics import compare_output, denoise_qual
 from portrait_craft.ai_runtime.coreml import COREML, CPU, is_apple_silicon
 from portrait_craft.ai_runtime.hardware import GPUDeviceInfo, HardwareProfiler
 from portrait_craft.ai_runtime.manager import ModelManager, RuntimeConfig, default_models_root
-from portrait_craft.ai_runtime.mlx_provider import _DENOISE_DIMS, MLX, AppleSession, apple_providers
+from portrait_craft.ai_runtime.mlx_provider import (
+    _DENOISE_DIMS,
+    MLX,
+    AppleSession,
+    apple_providers,
+    denoiser_precision,
+)
 from portrait_craft.ai_runtime.pool import default_onnx_session_factory
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 from portrait_craft.core.metal_lut import device_info, memory_info, task_gpu_counter
@@ -308,10 +314,14 @@ def _photo_result(
         "first_kernel_calls": events[0]["first_kernel_calls"], "total_ms": elapsed_ms,
     }
     if slot == "restore":
-        precisions = {event.get("tile_precision") for event in events}
-        if len(precisions) != 1 or any(event.get("precision_fallback") for event in events):
-            raise ValueError("Unexpected denoiser precision fallback")
-        result["tile_precision"] = events[0].get("tile_precision")
+        tile_shape, = result["input_shapes"]
+        precision = denoiser_precision(filename, tuple(tile_shape))
+        if any(
+            event["shapes"] != [tile_shape] or event.get("tile_precision") != precision or event.get("precision_fallback")
+            for event in events
+        ):
+            raise ValueError("Unexpected denoiser input or precision fallback")
+        result["tile_precision"] = precision
         patch, channel = _photo_restore_error(image, value)
         result.update(worst_patch_mae=patch, worst_channel_mae_15px=channel)
         if patch > 0.04 or channel > 0.06:

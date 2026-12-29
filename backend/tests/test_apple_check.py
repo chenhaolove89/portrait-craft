@@ -270,7 +270,9 @@ def test_local_channel_check_matches_the_full_frame_across_strip_edges() -> None
     assert channel == pytest.approx(0.12)
 
 
-@pytest.mark.parametrize("fault", ["none", "changed", "rerun", "cpu", "mutation", "oom", "damaged_patch", "color"])
+@pytest.mark.parametrize("fault", [
+    "none", "changed", "rerun", "cpu", "mutation", "oom", "damaged_patch", "color", "tile_size", "precision", "retry",
+])
 def test_photo_check_verifies_cache_model_and_input(
     fault: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -286,8 +288,14 @@ def test_photo_check_verifies_cache_model_and_input(
         if count == 1 or fault == "rerun":
             events.extend([{
                 "graph": graph, "shapes": [[1, 3, 384, 384]], "provider": CPU if fault == "cpu" else MLX,
-                "first_kernel_calls": {MLX: 1},
-            }] * 2)
+                "first_kernel_calls": {MLX: 1}, "tile_precision": "fp16",
+            } for _ in range(2)])
+            if fault == "tile_size":
+                events[1]["shapes"] = [[1, 3, 256, 256]]
+            if fault == "precision":
+                events[1]["tile_precision"] = "fp32"
+            if fault == "retry":
+                events[1]["precision_fallback"] = "RuntimeError"
         value = pixels.astype(np.float32) / 255
         if fault == "damaged_patch":
             value[:128, :128] = 0.6
@@ -309,6 +317,7 @@ def test_photo_check_verifies_cache_model_and_input(
         return
     measured = apple_check._photo_result(suite, image, "restore", events, graph)
     assert measured["cache_equal"] and measured["calls"] == 2 and measured["shape"] == list(image.shape)
+    assert measured["tile_precision"] == "fp16"
 
 
 @pytest.mark.parametrize("version", ["macOS-14.0-arm64-arm-64bit", "macOS-14.4.1-arm64", "macOS-15.3-x86_64", ""])
@@ -623,12 +632,23 @@ def test_apple_tile_binding_preserves_real_dimensions(
     monkeypatch.setattr(
         "portrait_craft.ai_runtime.apple_precision.prepare_denoiser", lambda src, out, mode: out.write_bytes(b"tile"),
     )
+    from portrait_craft.ai_runtime.pool import ModelPool
+
     session = mlx_provider.AppleSession(tmp_path / name)
+    pool = ModelPool(unified_memory=True, session_factory=lambda *_: session)
+    spec = SimpleNamespace(id="test", tier="pro", slot="restore", est_vram_mb=200)
+    pool.acquire(spec, tmp_path / name, providers=[MLX, CPU])
+    assert "last_tile" not in pool.status().loaded_models[0]
     try:
-        for h, w in [(256, 256), (256, 256), (192, 128), (256, 256)]:
+        for h, w, calls in [(256, 256, 1), (256, 256, 2), (192, 128, 1), (256, 256, 1)]:
             image = np.zeros((1, 3, h, w), dtype=np.float32)
             assert session.get_inputs()[0].shape == dims
             assert session.run(None, {"input": image})[0].shape == image.shape
+            tile = pool.status().loaded_models[0]["last_tile"]
+            assert tile == {
+                "shape": list(image.shape), "calls": calls,
+                "precision": mlx_provider.denoiser_precision(name, image.shape),
+            }
         assert opened == [(1, 3, 256, 256), (1, 3, 192, 128), (1, 3, 256, 256)]
         assert limits == [128, 128, 128] and not trimmed
         edge = 384 if name == "scunet_psnr.onnx" else 512
@@ -730,6 +750,7 @@ def test_compact_tile_can_retry_the_original_on_the_same_thread(tmp_path, monkey
             with pytest.raises(MemoryError):
                 session.run(None, inputs)
             assert calls == [True] and session.precision_fallback is None
+            assert session.last_tile is None
         elif failure == "both":
             with pytest.raises(RuntimeError, match="both failed"):
                 session.run(None, inputs)
@@ -743,6 +764,7 @@ def test_compact_tile_can_retry_the_original_on_the_same_thread(tmp_path, monkey
             else:
                 assert calls == ([False, False] if failure == "convert" else [True, False, False])
                 assert session.tile_precision == "fp32" and session.precision_fallback
+            assert session.last_tile == {"calls": 2, "shape": [1, 3, 256, 256], "precision": session.tile_precision}
     finally:
         session.close()
     assert len(thread_ids) <= 1 and threading.get_ident() not in thread_ids
@@ -762,11 +784,11 @@ def test_same_device_precision_retry_is_reported_separately_from_cpu_fallback():
 
 def test_only_validated_denoiser_shapes_can_run_reduced_precision():
     select = mlx_provider.denoiser_precision
-    assert select("scunet_psnr.onnx", (1, 3, 384, 384)) == "fp16"
-    assert select("scunet_psnr.onnx", (1, 3, 256, 256)) == "fp16"
-    for shape in ((), (1, 3, 256, 320), (1, 3, 128, 128), (2, 3, 384, 384), (1, 3, 512, 512)):
-        assert select("scunet_psnr.onnx", shape) == "fp32"
-    assert select("other.onnx", (1, 3, 384, 384)) == "fp32"
-    assert select("nafnet_sidd_width64.onnx", (1, 3, 256, 256)) == "block"
-    assert select("nafnet_sidd_width64.onnx", (1, 3, 512, 512)) == "block"
-    assert select("nafnet_sidd_width64.onnx", (1, 3, 384, 384)) == "fp32"
+    for edge in (256, 384, 512):
+        shape = (1, 3, edge, edge)
+        assert select("scunet_psnr.onnx", shape) == "fp16"
+        assert select("nafnet_sidd_width64.onnx", shape) == "block"
+        assert select("other.onnx", shape) == "fp32"
+    for shape in ((), (1, 3, 256, 320), (1, 3, 128, 128), (2, 3, 384, 384), (1, 3, 640, 640)):
+        for name in mlx_provider._DENOISE_DIMS:
+            assert select(name, shape) == "fp32"

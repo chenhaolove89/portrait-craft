@@ -290,6 +290,8 @@ def verify(path, work):
     app = work / "Portrait Craft Preview.app"
     run("hdiutil", "attach", path, "-readonly", "-nobrowse", "-mountpoint", mount)
     try:
+        instructions = Path("docs/mac-preview-test.txt").read_bytes()
+        assert (mount / "README.zh-CN.txt").read_bytes() == (path.parent / "README.zh-CN.txt").read_bytes() == instructions
         diagnostic = mount / "Check AI Models.command"
         assert os.access(diagnostic, os.X_OK) and diagnostic.read_bytes() == Path("scripts/check_mac_models.command").read_bytes()
         run("bash", "-n", diagnostic)

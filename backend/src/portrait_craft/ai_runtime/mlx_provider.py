@@ -174,11 +174,9 @@ _CACHE_TILES = {"scunet_psnr.onnx": 384, "nafnet_sidd_width64.onnx": 512}
 
 
 def denoiser_precision(filename: str, shape: tuple[int, ...]) -> str:
-    if filename == "scunet_psnr.onnx" and shape in ((1, 3, 256, 256), (1, 3, 384, 384)):
-        return "fp16"
-    if filename == "nafnet_sidd_width64.onnx" and shape in ((1, 3, 256, 256), (1, 3, 512, 512)):
-        return "block"
-    return "fp32"
+    if shape not in ((1, 3, 256, 256), (1, 3, 384, 384), (1, 3, 512, 512)):
+        return "fp32"
+    return {"scunet_psnr.onnx": "fp16", "nafnet_sidd_width64.onnx": "block"}.get(filename, "fp32")
 
 
 def _tile_cache_mb(filename: str, shape: tuple[int, ...]) -> int:
@@ -245,6 +243,7 @@ class AppleSession:
         self._expanded_cache = False
         self.tile_precision = "fp32"
         self.precision_fallback: str | None = None
+        self.last_tile: dict[str, Any] | None = None
         self._session: Any = None
         self._work: tempfile.TemporaryDirectory[str] | None = None
         self._path = path
@@ -405,6 +404,14 @@ class AppleSession:
                 raise ValueError("Invalid reduced-precision tile")
             if self._path.name == "scunet_psnr.onnx" and (values[0].min() < -0.5 or values[0].max() > 1.5):
                 raise ValueError("SCUNet output is outside the expected RGB range")
+        if self._path.name in _DENOISE_DIMS:
+            # Publish shape and precision only after a successful dispatch.
+            # Replace the whole snapshot so status polling never waits for a tile.
+            self.last_tile = {
+                "calls": 1 + (self.last_tile["calls"] if self.last_tile else 0),
+                "shape": list(self._bound_shape),
+                "precision": self.tile_precision,
+            }
         return values
 
     def run(self, outputs: list[str] | None, feeds: dict) -> list[Any]:
@@ -416,6 +423,7 @@ class AppleSession:
     def _release(self) -> None:
         self._session = None
         self.tile_precision = "fp32"
+        self.last_tile = None
         if self._expanded_cache:
             self._expanded_cache = False
             _trim_tile_cache()

@@ -792,6 +792,10 @@ class ModelPool:
                     "tier": item.tier,
                     "est_vram_mb": item.est_vram_mb,
                     "provider": item.provider,
+                    **(
+                        {"last_tile": tile}
+                        if item.provider == MLX and (tile := getattr(item.session, "last_tile", None)) else {}
+                    ),
                     "use_count": item.use_count,
                     "idle_seconds": round(max(0.0, now - item.last_used_at), 1),
                 }

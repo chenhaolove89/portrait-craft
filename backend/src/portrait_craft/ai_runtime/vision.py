@@ -1205,7 +1205,7 @@ class HeavyAIVisionSuite:
             if snap.gpu.vendor == "apple" and apple_providers(model_id, self._providers())[0] == MLX:
                 mode = denoiser_precision(model.filename, (1, 3, requested_edge, requested_edge))
                 if mode != "fp32":
-                    key += f"_mlx_{mode}_v1"
+                    key += f"_mlx_{mode}_{requested_edge}_v1"
             return key
 
         snap = self.manager.snapshot
