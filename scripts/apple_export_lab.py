@@ -10,6 +10,7 @@ import os
 import platform
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -31,7 +32,7 @@ def _sha(path: Path) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def _cache_shapes(folder: Path) -> dict[str, list]:
+def _cache_shapes(folder: Path, fingerprints: list | None = None) -> dict[str, list]:
     """Inspect the header only, not another copy of the 275 MiB restored image."""
     shapes = {"matte": [], "restored_rgb": []}
     for entry in sorted(folder.glob("*.npz")):
@@ -48,6 +49,9 @@ def _cache_shapes(folder: Path) -> dict[str, list]:
                     if dtype != np.float32:
                         raise ValueError("Unexpected map precision")
                     found.append(list(shape))
+                    if fingerprints is not None:
+                        # A cache hit can touch mtime. A rewrite replaces the inode.
+                        fingerprints.append((entry.name, entry.stat().st_ino, archive.getinfo(key + ".npy").CRC))
     return shapes
 
 
@@ -69,7 +73,23 @@ def _inspect_pool(port: int, tier: str) -> dict:
     }
 
 
-def exercise(port: int, work: Path, output: Path, report: dict, sample: np.ndarray) -> None:
+def _preview(port: int, route: str, payload: dict, webkit: Path | None) -> dict:
+    if webkit is None:
+        return request(port, route, payload, timeout=1500)
+    proc = subprocess.run(
+        [webkit], input=json.dumps({"port": port, "route": route, "payload": payload}),
+        stdout=subprocess.PIPE, text=True, check=True, timeout=1500,
+    )
+    response = json.loads(proc.stdout)
+    stats = response["webkit"]
+    if stats["page"] != "tauri://localhost/" or not 0 < stats["milliseconds"] <= 1_500_000:
+        raise ValueError("Invalid WebKit preview measurement")
+    return response
+
+
+def exercise(
+    port: int, work: Path, output: Path, report: dict, sample: np.ndarray, *, webkit: Path | None = None,
+) -> None:
     tier = report["tier"]
     source = work / "人像 原片"
     source.mkdir()
@@ -93,6 +113,7 @@ def exercise(port: int, work: Path, output: Path, report: dict, sample: np.ndarr
     _write_report(output, report)
     cache = work / "cache/maps"
     previews = []
+    previous_maps = None
     for exposure in (0.0, 0.25):
         recipe = {
             "preset": "vivid_portrait",
@@ -103,15 +124,23 @@ def exercise(port: int, work: Path, output: Path, report: dict, sample: np.ndarr
         }
         route = "/edit/preview?delivery=url" + ("&include_semantic_mask=false" if previews else "")
         started = time.monotonic()
-        response = request(port, route, {"input_path": str(image), **recipe}, timeout=1500)
+        response = _preview(port, route, {"input_path": str(image), **recipe}, webkit)
         after = _frame(port, response["after"])
         if response["source_size"] != [w, h] or response["faces"] < 1:
             raise ValueError("Preview lost native size or face detection")
         if not previews and _frame(port, response["before"]).size != after.size:
             raise ValueError("Unexpected preview dimensions")
+        fingerprints = []
+        maps = _cache_shapes(cache, fingerprints)
+        if previous_maps is not None and fingerprints != previous_maps:
+            raise ValueError("Exposure replaced the cached maps")
+        previous_maps = fingerprints
+        if webkit is not None and response["webkit"]["sizes"] != [list(after.size)] * 2:
+            raise ValueError("WebKit decoded different frame dimensions")
         step = {
             "name": "exposure" if previews else "preview", "seconds": round(time.monotonic() - started, 3),
-            "size": list(after.size), "faces": response["faces"], "maps": _cache_shapes(cache),
+            "size": list(after.size), "faces": response["faces"], "maps": maps,
+            "webkit": response.get("webkit"),
             **_inspect_pool(port, tier),
         }
         previews.append(after)
@@ -179,6 +208,7 @@ def main() -> None:
     parser.add_argument("--tier", choices=("pro", "ultra"), required=True)
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--engine-sha256", required=True)
+    parser.add_argument("--webkit", type=Path, help="Compiled apple_webview_preview.swift probe")
     parser.add_argument("--revision", required=True)
     args = parser.parse_args()
     if sys.platform != "darwin" or platform.machine() != "arm64":
@@ -210,7 +240,7 @@ def main() -> None:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         with launched([engine, "--port", str(port), "--data-dir", work / "data"], port, work / "engine.log", env=env):
-            exercise(port, work, output, report, photo_sample())
+            exercise(port, work, output, report, photo_sample(), webkit=args.webkit)
     observed = report["steps"][-1]["observed_during_export"]
     if any(observed.get(model) != MLX for model in report["selected"].values()):
         raise ValueError("Did not observe both selected MLX models during full-resolution export")

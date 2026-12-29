@@ -27,7 +27,7 @@ def test_headers_only(lab, tmp_path, monkeypatch):
         lab._cache_shapes(tmp_path)
 
 
-@pytest.mark.parametrize("issue", ["none", "changed", "exposure", "small", "fallback", "missing", "warnings", "drift"])
+@pytest.mark.parametrize("issue", ["none", "changed", "exposure", "small", "fallback", "missing", "warnings", "drift", "replaced"])
 def test_editor_workload_protects_input_and_compares_export(lab, tmp_path, monkeypatch, issue):
     cache = tmp_path / "cache/maps"
     cache.mkdir(parents=True)
@@ -50,7 +50,8 @@ def test_editor_workload_protects_input_and_compares_export(lab, tmp_path, monke
             }
         if route.startswith("/edit/preview"):
             assert "delivery=url" in route
-            np.savez(cache / "matte.npz", matte=np.zeros((36, 24), np.float32))
+            changed = issue == "replaced" and payload["adjustments"]["color"]["exposure"] > 0
+            np.savez(cache / "matte.npz", matte=np.full((36, 24), float(changed), np.float32))
             if issue != "missing":
                 np.savez(cache / "restore.npz", restored_rgb=np.zeros((36, 24, 3), np.float32))
             adjusted = payload["adjustments"]["color"]["exposure"] > 0
@@ -82,3 +83,22 @@ def test_editor_workload_protects_input_and_compares_export(lab, tmp_path, monke
         assert report["steps"][-1]["source_unchanged"]
         assert (tmp_path / "pro-preview.png").is_file()
         assert (tmp_path / "pro-export.png").is_file()
+
+
+@pytest.mark.parametrize("page,elapsed", [("tauri://localhost/", 153240), ("about:blank", 4), ("tauri://localhost/", 0)])
+def test_webkit_preview_uses_desktop_scheme(lab, monkeypatch, page, elapsed):
+    import json
+    from types import SimpleNamespace
+
+    def probe(cmd, *, input, stdout, text, check, timeout):
+        assert cmd == [Path("probe")] and text and check and timeout >= 1500
+        assert json.loads(input) == {"port": 4321, "route": "/edit/preview", "payload": {"input_path": "人像.png"}}
+        return SimpleNamespace(stdout=json.dumps({"webkit": {"page": page, "milliseconds": elapsed}}))
+
+    monkeypatch.setattr(lab.subprocess, "run", probe)
+    args = (4321, "/edit/preview", {"input_path": "人像.png"}, Path("probe"))
+    if page == "tauri://localhost/" and elapsed:
+        assert lab._preview(*args)["webkit"]["milliseconds"] == elapsed
+    else:
+        with pytest.raises(ValueError, match="WebKit"):
+            lab._preview(*args)

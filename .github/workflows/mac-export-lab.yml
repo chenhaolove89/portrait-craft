@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/mac-export-lab.yml'
       - 'scripts/apple_export_lab.py'
+      - 'scripts/apple_webview_preview.swift'
   workflow_dispatch:
 
 permissions:
@@ -28,6 +29,8 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
+      - name: Compile the WebKit preview probe
+        run: swiftc -swift-version 5 scripts/apple_webview_preview.swift -o "$RUNNER_TEMP/webkit-preview"
       - name: Locate the verified package at the preview branch tip
         env:
           GH_TOKEN: ${{ github.token }}
@@ -69,7 +72,7 @@ jobs:
         timeout-minutes: 90
         run: |
           backend/.venv/bin/python scripts/apple_export_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
-            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA" --webkit "$RUNNER_TEMP/webkit-preview"
       - name: Save pro timings and project sample comparisons
         if: always()
         uses: actions/upload-artifact@v4
@@ -86,7 +89,7 @@ jobs:
         timeout-minutes: 90
         run: |
           backend/.venv/bin/python scripts/apple_export_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \
-            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA" --webkit "$RUNNER_TEMP/webkit-preview"
       - name: Save ultra timings and project sample comparisons
         if: always()
         uses: actions/upload-artifact@v4
