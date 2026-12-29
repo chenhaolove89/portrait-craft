@@ -67,8 +67,16 @@ def check_nafnet_tile(prediction: FloatRGB, model_input: FloatRGB, mix: float) -
     ):
         raise ValueError("Invalid NAFNet SIDD unit RGB output")
     delta = model_input - prediction
-    if float(np.mean(np.abs(delta))) > 0.18 or float(np.max(np.abs(delta.mean(axis=(0, 1))))) > 0.08:
+    absolute = np.abs(delta)
+    if float(np.mean(absolute)) > 0.18 or float(np.max(np.abs(delta.mean(axis=(0, 1))))) > 0.08:
         raise ValueError("Excessive NAFNet SIDD color or intensity shift")
+    # In dark textured regions, opposing color spikes can cancel in the global
+    # mean and still create orange patches. Check each channel locally. Allow
+    # larger corrections as measured sensor noise increases. The caller retries
+    # an unstable block on the same device with an invertible intensity shift.
+    limit = 0.06 + 0.12 * mix
+    if float(absolute.max()) > limit and float(cv2.blur(absolute, (15, 15)).max()) > limit:
+        raise ValueError("Excessive local NAFNet SIDD color change")
     if mix > 0.0:
         # Preserve the low-frequency color of the conditioned input. The model
         # still supplies fine detail, including on dark, heavily clipped photos.

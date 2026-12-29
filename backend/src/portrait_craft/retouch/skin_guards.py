@@ -138,6 +138,25 @@ def _synthetic_landmarks_valid(landmarks: Landmarks, face_width: float) -> bool:
     return float(np.linalg.norm(nose_pts.max(axis=0) - nose_pts.min(axis=0))) >= face_width * 0.10
 
 
+def _nostril_protection(light: FloatMap, zone: Mask, skin_l_med: float, face_width: float) -> FloatMap:
+    """Keep dark openings protected without tracing the landmark polygon across shaded skin."""
+    cutoff = min(44.0, skin_l_med - 15.0)
+    protection = np.zeros_like(light, dtype=np.float32)
+    x, y, w, h = cv2.boundingRect(zone)
+    if cutoff <= 0 or w == 0 or h == 0:
+        return protection
+    # A fixed one-pixel feather becomes a visible step on full-resolution exports.
+    # Limit the temporary buffers to the nose and keep the falloff proportional to the face.
+    sigma = max(1.0, face_width * 0.010)
+    margin = int(np.ceil(4 * sigma)) + 1
+    region = np.s_[max(0, y - margin):y + h + margin, max(0, x - margin):x + w + margin]
+    darkness = 1.0 - smoothstep(light[region], 0.60 * cutoff, cutoff)
+    darkness[zone[region] == 0] = 0.0
+    soft = _fast_gaussian_blur(darkness, sigma)
+    protection[region] = np.minimum(1.0, soft * 1.15)
+    return protection
+
+
 def _exclude_boundary_hair_and_nostrils(
     lab: NDArray[np.float32],
     landmarks: Landmarks | None,
@@ -224,15 +243,9 @@ def _exclude_boundary_hair_and_nostrils(
     nostril_hull = cv2.convexHull(np.rint(landmarks[list(_NOSTRIL_ZONE_INDICES)]).astype(np.int32))
     nostril_roi = np.zeros((height, width), dtype=np.uint8)
     cv2.fillConvexPoly(nostril_roi, nostril_hull, 255)
-    nostrils = (nostril_roi > 0) & (light < min(44.0, skin_l_med - 15.0))
-    if np.any(nostrils):
-        nk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        nostril_soft = cv2.GaussianBlur(cv2.dilate(nostrils.astype(np.uint8) * 255, nk), (0, 0), 1.0)
-        nostril_f = nostril_soft.astype(np.float32) / 255.0
-        compact_excl = np.maximum(compact_excl, nostril_f)
-        cleaned = np.rint(
-            np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - nostril_f), 0.0, 1.0) * 255.0
-        ).astype(np.uint8)
+    nostril_f = _nostril_protection(light, nostril_roi, skin_l_med, face_width)
+    np.maximum(compact_excl, nostril_f, out=compact_excl)
+    cleaned = np.rint(cleaned.astype(np.float32) * (1.0 - nostril_f)).astype(np.uint8)
 
     # Structural protection map (soft 0..1) preserves 3D nose rim, nose bridge, philtrum,
     # outer lash contrast, and gentle mouth-corner commissure taper.

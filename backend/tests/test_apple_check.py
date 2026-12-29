@@ -37,6 +37,7 @@ def _report() -> dict:
                 "slot": slot, "calls": 2, "provider": MLX, "first_kernel_calls": {MLX: 1},
                 "shape": [6000, 4000, 3] if slot == "restore" else [6000, 4000],
                 "cache_equal": True, "memory_mb": [5200, 1300, 5600], "worst_patch_mae": 0.002,
+                "worst_channel_mae_15px": 0.005,
             }
             for slot in apple_check.PHOTO_SLOTS
         ],
@@ -231,13 +232,29 @@ def test_device_report_requires_a_complete_large_photo_sequence() -> None:
     report["photo_24mp"][-1]["worst_patch_mae"] = 0.15
     assert not apple_check.summarize(report)["photo_24mp_passed"]
     report["photo_24mp"][-1]["worst_patch_mae"] = 0.005
+    report["photo_24mp"][-1]["worst_channel_mae_15px"] = 0.08
+    assert not apple_check.summarize(report)["photo_24mp_passed"]
+    report["photo_24mp"][-1]["worst_channel_mae_15px"] = 0.006
     report["photo_24mp"][-1]["calls"] = 1
     assert "missing_large_photo_check" in apple_check.summarize(report)["limitations"]
     report["photo_24mp"] = []
     assert not apple_check.summarize(report)["device_check_passed"]
 
 
-@pytest.mark.parametrize("fault", ["none", "changed", "rerun", "cpu", "mutation", "oom", "damaged_patch"])
+def test_local_channel_check_matches_the_full_frame_across_strip_edges() -> None:
+    import cv2
+
+    image = np.full((267, 153, 3), 27, dtype=np.uint8)
+    clean = image.astype(np.float32) / 255
+    result = clean.copy()
+    result[121:136, 47:62, 0] += 0.12
+    patch, channel = apple_check._photo_restore_error(image, result)
+    assert patch < 0.001
+    assert channel == pytest.approx(float(cv2.blur(np.abs(result - clean), (15, 15)).max()))
+    assert channel == pytest.approx(0.12)
+
+
+@pytest.mark.parametrize("fault", ["none", "changed", "rerun", "cpu", "mutation", "oom", "damaged_patch", "color"])
 def test_photo_check_verifies_cache_model_and_input(
     fault: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -258,6 +275,8 @@ def test_photo_check_verifies_cache_model_and_input(
         value = pixels.astype(np.float32) / 255
         if fault == "damaged_patch":
             value[:128, :128] = 0.6
+        if fault == "color":
+            value[121:136, 45:62, 0] = np.clip(value[121:136, 45:62, 0] + 0.14, 0.0, 1.0)
         if count == 2 and fault == "changed":
             value[0, 0] = 0
         if fault == "mutation" and count == 2:

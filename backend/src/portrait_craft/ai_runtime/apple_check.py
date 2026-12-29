@@ -258,19 +258,25 @@ def _save_sample(folder: Path, slot: str, image: np.ndarray, result: np.ndarray)
         save("depth", as_u8(result))
 
 
-def _photo_restore_error(image: np.ndarray, restored: np.ndarray) -> float:
+def _photo_restore_error(image: np.ndarray, restored: np.ndarray) -> tuple[float, float]:
     """Reject a damaged region even if the rest of the enlarged clean portrait looks fine."""
     # Keep the comparison to one strip. On a 24 MP image a second full-size RGB
     # float buffer alone would artificially inflate the memory peak by 275 MiB.
-    worst = 0.0
+    worst = channel = 0.0
     for y in range(0, image.shape[0], 128):
-        delta = image[y:y + 128].astype(np.float32)
+        # Include the neighboring seven rows so a 15 px color defect straddling
+        # two strips cannot hide within a much larger RGB patch average.
+        start = max(0, y - 7)
+        region = slice(start, y + 128 + 7)
+        delta = image[region].astype(np.float32)
         delta /= 255.0
-        delta -= restored[y:y + 128]
+        delta -= restored[region]
         np.abs(delta, out=delta)
+        center = slice(y - start, y - start + 128)
+        channel = max(channel, float(cv2.blur(delta, (15, 15))[center].max()))
         for x in range(0, image.shape[1], 128):
-            worst = max(worst, float(delta[:, x:x + 128].mean()))
-    return worst
+            worst = max(worst, float(delta[center, x:x + 128].mean()))
+    return worst, channel
 
 
 def _photo_result(
@@ -300,9 +306,10 @@ def _photo_result(
         "first_kernel_calls": events[0]["first_kernel_calls"], "total_ms": elapsed_ms,
     }
     if slot == "restore":
-        result["worst_patch_mae"] = _photo_restore_error(image, value)
-        if result["worst_patch_mae"] > 0.04:
-            raise ValueError(f"Excessive local change on the clean portrait (MAE {result['worst_patch_mae']:.6f})")
+        patch, channel = _photo_restore_error(image, value)
+        result.update(worst_patch_mae=patch, worst_channel_mae_15px=channel)
+        if patch > 0.04 or channel > 0.06:
+            raise ValueError(f"Excessive local change on the clean portrait (RGB {patch:.6f}, channel {channel:.6f})")
     checksum = hashlib.sha256(np.ascontiguousarray(value)).digest()
     del value
     events.clear()
@@ -327,7 +334,9 @@ def _photo_passed(rows: list[dict]) -> bool:
         and r.get("memory_mb") and r.get("cache_equal")
         and r["shape"] == ([6000, 4000, 3] if r["slot"] == "restore" else [6000, 4000])
         and r["calls"] >= (2 if r["slot"] == "restore" else 1)
-        and (r["slot"] != "restore" or 0 <= r.get("worst_patch_mae", -1) <= 0.04)
+        and (r["slot"] != "restore" or (
+            0 <= r.get("worst_patch_mae", -1) <= 0.04 and 0 <= r.get("worst_channel_mae_15px", -1) <= 0.06
+        ))
         for r in rows
     )
 

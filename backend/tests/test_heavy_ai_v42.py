@@ -570,6 +570,32 @@ def test_sidd_chroma_preserves_luminance_and_does_not_blur_color_boundaries() ->
     assert np.abs(filtered[:, 63:65] - noisy[:, 63:65]).max() < 0.01
 
 
+def test_sidd_retries_finite_local_color_spikes_but_preserves_small_corrections() -> None:
+    from portrait_craft.ai_runtime.tiled import check_nafnet_tile, run_nafnet_tile
+
+    # A few bright threads can let an otherwise dark tile take the direct route.
+    image = np.full((256, 256, 3), 0.12, dtype=np.float32)
+    image[15, 20] = 0.31
+    damaged = image.copy()
+    damaged[110:134:2, 120:144, 0] += 0.10
+    damaged[111:135:2, 120:144, 0] -= 0.10
+    assert np.abs(damaged - image).mean() < 0.001
+    with pytest.raises(ValueError, match="local NAFNet"):
+        check_nafnet_tile(damaged, image, 0)
+    calls = []
+
+    def predict(work):
+        calls.append(float(work.min()))
+        return damaged if work.min() < 0.2 else work.copy()
+
+    np.testing.assert_allclose(run_nafnet_tile(image, predict, 0), image, atol=1e-6)
+    assert len(calls) == 2 and calls[0] < 0.2 < calls[1]
+    clean = image.copy()
+    clean[27, 99, 0] += 0.09  # an isolated correction on the dark background
+    assert check_nafnet_tile(clean, image, 0) is clean
+    assert np.isfinite(check_nafnet_tile(damaged, image, 1.0)).all()
+
+
 def test_sidd_dark_tiles_use_an_invertible_input_transform_and_recheck_output() -> None:
     from portrait_craft.ai_runtime.tiled import run_nafnet_tile
 
