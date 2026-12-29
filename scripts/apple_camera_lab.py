@@ -9,8 +9,11 @@ import os
 import platform
 import shutil
 import socket
+import subprocess
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import cv2
@@ -38,9 +41,10 @@ from apple_preview_profile import _foundation_hashes
 from PIL import Image, ImageCms
 from portrait_craft.adapters.rawpy_decoder import RawpyAdapter
 from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, sample_image
-from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.cache import AssetMapCache, compute_array_sha256
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.manager import ModelManager
+from portrait_craft.ai_runtime.matte_source import grid_key
 from portrait_craft.core.precision import DISPLAY_P3_ICC, _srgb_to_display_p3, read_working_srgb
 
 OUT = LAB / "reports/camera"
@@ -172,38 +176,152 @@ def _inspect_tiff(path: Path, size: list[int], preview: np.ndarray) -> tuple[dic
     }, fitted
 
 
-def _batch(port: int, work: Path, tier: str, recipe: dict, report: dict, path: Path):
-    source, destination = work / "照片 原片", work / "导出 交付"
-    source.mkdir()
-    frames = {}
-    measurements = report["photos"] = {}
+def _process_snapshot(table: str, parent: int, engine: Path) -> dict[int, dict]:
+    """Limit measurements to this invocation and its PyInstaller child, if any."""
+    candidates = {}
+    for line in table.splitlines():
+        fields = line.split(maxsplit=4)
+        if len(fields) != 5 or fields[4] != str(engine):
+            continue
+        pid, ppid, rss = map(int, fields[:3])
+        candidates[pid] = (ppid, {"rss_mib": rss // 1024, "cpu_pct": float(fields[3])})
+    own = {pid for pid, (ppid, _) in candidates.items() if ppid == parent}
+    return {pid: stats for pid, (ppid, stats) in candidates.items() if pid in own or ppid in own}
+
+
+def _stack_counts(text: str) -> dict:
+    """Only emit counts of known components from the call graph, never raw stack data."""
+    calls = text.partition("Call graph:")[2].split("Total number in stack")[0].split("Binary Images:")[0].lower()
+    return {key: calls.count(key) for key in (
+        "libraw", "rawpy", "libomp", "libheif", "opencv", "mlx", "metal", "mtlcommand",
+        "onnxruntime", "accelerate", "semaphore_wait", "psynch", "ulock_wait", "pyeval", "kevent",
+    )}
+
+
+def _progress(work: Path, engine: Path, capture: bool, alpha: str | None) -> dict:
     cache = work / "cache/maps"
-    model = report["models"]["matte"]
-    for name in CASES:
-        original = source / name
-        item, expected = _fixture(original)
+    log = (work / "engine.log").read_bytes()
+    # ps comm is the executable, not the command line. Never send a request
+    # to the server from this observer (including in the unpolled control).
+    table = subprocess.check_output(
+        ["/bin/ps", "-ww", "-Ao", "pid=,ppid=,rss=,%cpu=,comm="], text=True, timeout=5, errors="replace",
+    )
+    owned = _process_snapshot(table, os.getpid(), engine)
+    if owned and capture:
+        pid = max(owned, key=lambda p: owned[p]["rss_mib"])
+        sample = work / "sample.txt"
+        try:
+            subprocess.run(["/usr/bin/sample", str(pid), "1", "5", "-file", str(sample)], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            owned[pid]["frames"] = _stack_counts(sample.read_text(errors="replace"))
+        except (subprocess.SubprocessError, OSError):
+            owned[pid]["sample_unavailable"] = True
+        finally:
+            sample.unlink(missing_ok=True)
+    return {
+        "processes": list(owned.values()), "maps": sum(1 for _ in cache.glob("*.npz")),
+        "alpha_present": (cache / f"{alpha}.npz").is_file() if alpha else None,
+        "preview_responses": log.count(b"/edit/preview"), "state_responses": log.count(b"/system/acceleration"),
+    }
+
+
+@contextmanager
+def _watch(work: Path, engine: Path, stage: str, alpha: str | None = None):
+    if platform.system() != "Darwin" or os.environ.get("GITHUB_ACTIONS") != "true":
+        yield
+        return
+    done = threading.Event()
+
+    def observe():
+        started = time.monotonic()
+        count = 0
+        while not done.wait(60):
+            count += 1
+            try:
+                stats = _progress(work, engine, count in (4, 10), alpha)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                stats = {"unavailable": type(exc).__name__}
+            print(stage, "elapsed", round(time.monotonic() - started), stats, flush=True)
+
+    thread = threading.Thread(target=observe, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+
+
+def _previews(port: int, work: Path, engine: Path, tier: str, recipe: dict, report: dict,
+              path: Path, fixtures: dict, *, poll: bool) -> dict:
+    run_data = report if poll else report["control"]
+    frames = {}
+    measurements = run_data["photos"] = {}
+    cache = work / "cache/maps"
+    if any(cache.glob("*.npz")):
+        raise ValueError("Expected a fresh process and empty camera cache")
+    model = run_data["models"]["matte"]
+    mode = "observed" if poll else "control"
+    for original, (metadata, expected) in fixtures.items():
+        item = metadata.copy()
         key = item["kind"]
         measurements[key] = item
+        if _sha(original) != item["file_sha256"]:
+            raise ValueError("Camera input changed before preview")
         _write_report(path, report)
+        w, h = item["size"]
+        digest = item["decoded_rgb_sha256"]
+        alpha = AssetMapCache.make_key(digest, "matte", model, grid_key(h, w))
         started = time.monotonic()
-        response, item["matte_evidence"] = _preview_with_matte(
-            port, "/edit/preview?delivery=url", {"input_path": str(original), **recipe}, None,
-            cache=cache, tier=tier, model=model, original=item["decoded_rgb_sha256"], size=item["size"],
-        )
-        before = np.asarray(_frame(port, response["before"]))
-        after = np.asarray(_frame(port, response["after"]))
+        route = "/edit/preview?delivery=url"
+        payload = {"input_path": str(original), **recipe}
+        print(tier, mode, key, "starting", flush=True)
+        with _watch(work, engine, f"{tier} {mode} {key}", alpha):
+            if poll:
+                response, item["matte_evidence"] = _preview_with_matte(
+                    port, route, payload, None, cache=cache, tier=tier, model=model, original=digest, size=item["size"],
+                )
+            else:
+                response = request(port, route, payload, timeout=1500)
+            before = np.asarray(_frame(port, response["before"]))
+            after = np.asarray(_frame(port, response["after"]))
         elapsed = time.monotonic() - started
         item.update(
             preview_s=round(elapsed, 3), before_error=_difference(expected, before), faces=response["faces"],
-            preview_sha256=hashlib.sha256(after).hexdigest(), edit_mae=_difference(before, after)["mae"],
-            preview_pool=_inspect_pool(port, tier),
+            before_sha256=hashlib.sha256(before).hexdigest(), preview_sha256=hashlib.sha256(after).hexdigest(),
+            edit_mae=_difference(before, after)["mae"], preview_pool=_inspect_pool(port, tier),
         )
         _write_report(path, report)
         if (response["source_size"] != item["size"] or item["faces"] < 1 or item["before_error"]["mae"] > 3
                 or item["edit_mae"] < 1.0 or _sha(original) != item["file_sha256"]):
             raise ValueError(f"Preview failed for {key}")
-        print(tier, key, "preview", round(elapsed, 2), item["before_error"]["mae"], flush=True)
-        frames[original.resolve()] = (key, before, after)
+        print(tier, mode, key, "preview", round(elapsed, 2), item["before_error"]["mae"], flush=True)
+        if poll:
+            frames[original.resolve()] = (key, before, after)
+    return frames
+
+
+def _verify_control(report: dict):
+    control = report["control"]
+    if (not control["completed"] or control["concurrent_polling"] is not False
+            or any(control[k] != report[k] for k in ("models", "rawpy", "foundation", "chip", "ram_mb"))):
+        raise ValueError("Mismatched camera runtime")
+    for photos in (report["photos"], control["photos"]):
+        if list(photos) != [entry[0] for entry in CASES.values()]:
+            raise ValueError("Incomplete or reordered camera previews")
+    for key, item in report["photos"].items():
+        other = control["photos"][key]
+        if any(item[field] != other[field] for field in (
+            "size", "file_sha256", "decoded_rgb_sha256", "faces", "before_sha256", "preview_sha256",
+        )):
+            raise ValueError(f"Mismatched control pixels or input for {key}")
+
+
+def _export(port: int, work: Path, source: Path, tier: str, recipe: dict, report: dict, path: Path, frames: dict):
+    destination = work / "导出 交付"
+    cache = work / "cache/maps"
+    model = report["models"]["matte"]
+    measurements = report["photos"]
     started = time.monotonic()
     job = request(port, "/jobs", {"input_dir": str(source), "output_dir": str(destination), **recipe, **EXPORT})
     observed = {}
@@ -244,6 +362,48 @@ def _batch(port: int, work: Path, tier: str, recipe: dict, report: dict, path: P
         raise ValueError("Unexpected denoising in the camera batch")
 
 
+def _session(engine: Path, work: Path, source: Path, tier: str, recipe: dict, report: dict,
+             output: Path, fixtures: dict, expected: dict, *, poll: bool):
+    current = report if poll else report["control"]
+    models = work / "models"
+    for src in (LAB / "models").glob("*/*.onnx"):
+        dst = models / src.parent.name / src.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copyfile(src, dst)
+    env = {
+        **os.environ, "PORTRAIT_CRAFT_MODELS_DIR": str(models), "PORTRAIT_CRAFT_DATA_DIR": str(work / "data"),
+        "PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN": "1", "PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN": _TEST_SESSION,
+        "PORTRAIT_CRAFT_APPLE_BACKEND": "auto", "PORTRAIT_CRAFT_METAL_LUT": "1",
+    }
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with (
+        launched([engine, "--port", str(port), "--data-dir", work / "data"], port, work / "engine.log",
+                 env=env, show_log=False) as health,
+        httpx.Client(base_url=f"http://127.0.0.1:{port}", headers={"X-Review-Admin-Token": _TEST_SESSION},
+                     timeout=180, trust_env=False) as client,
+    ):
+        current["foundation"] = _foundation_hashes(client)
+        current["rawpy"] = health["tools"]["rawpy"]["version"]
+        state = request(port, "/system/acceleration", {
+            "tier_override": tier, "execution_mode": "serial", "model_preference": "quality",
+        })
+        current.update(models={s: state["slots"][s]["active_model_id"] for s in SLOTS},
+                       chip=state["hardware"]["gpu"]["name"], ram_mb=state["hardware"]["ram_total_mb"])
+        if current["models"] != expected or not current["rawpy"]:
+            raise ValueError("Unexpected active models or missing LibRaw")
+        frames = _previews(port, work, engine, tier, recipe, report, output, fixtures, poll=poll)
+        if poll:
+            with _watch(work, engine, f"{tier} export"):
+                _export(port, work, source, tier, recipe, report, output, frames)
+        else:
+            current["completed"] = True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True)
@@ -271,43 +431,28 @@ def main():
     recipe["adjustments"]["color"]["exposure"] = report["exposure"]
     with tempfile.TemporaryDirectory(prefix="pc-camera-") as tmp:
         work = Path(tmp)
-        models = work / "models"
         manager = ModelManager(models_dir=LAB / "models", cache_dir=work / "control", strict_commercial_edition=False)
         targets = manager.recommended_models_for_tier(args.tier)
         expected = {slot: targets[slot] for slot in SLOTS}
         if not all(manager.verify_model(key)["verified"] for key in expected.values()):
             raise ValueError("Incomplete pack")
-        for src in (LAB / "models").glob("*/*.onnx"):
-            dst = models / src.parent.name / src.name
-            dst.parent.mkdir(parents=True, exist_ok=True)
+        source = work / "照片 原片"
+        source.mkdir()
+        fixtures = {source / name: _fixture(source / name) for name in CASES}
+        report["control"] = {"completed": False, "concurrent_polling": False}
+        errors = []
+        for poll in (True, False):
+            current = report if poll else report["control"]
             try:
-                os.link(src, dst)
-            except OSError:
-                shutil.copyfile(src, dst)
-        env = {
-            **os.environ, "PORTRAIT_CRAFT_MODELS_DIR": str(models), "PORTRAIT_CRAFT_DATA_DIR": str(work / "data"),
-            "PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN": "1", "PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN": _TEST_SESSION,
-            "PORTRAIT_CRAFT_APPLE_BACKEND": "auto", "PORTRAIT_CRAFT_METAL_LUT": "1",
-        }
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        with (
-            launched([engine, "--port", str(port), "--data-dir", work / "data"], port, work / "engine.log",
-                     env=env, show_log=False) as health,
-            httpx.Client(base_url=f"http://127.0.0.1:{port}", headers={"X-Review-Admin-Token": _TEST_SESSION},
-                         timeout=180, trust_env=False) as client,
-        ):
-            report["foundation"] = _foundation_hashes(client)
-            report["rawpy"] = health["tools"]["rawpy"]["version"]
-            state = request(port, "/system/acceleration", {
-                "tier_override": args.tier, "execution_mode": "serial", "model_preference": "quality",
-            })
-            report.update(models={s: state["slots"][s]["active_model_id"] for s in SLOTS},
-                          chip=state["hardware"]["gpu"]["name"], ram_mb=state["hardware"]["ram_total_mb"])
-            if report["models"] != expected or not report["rawpy"]:
-                raise ValueError("Unexpected active models or missing LibRaw")
-            _batch(port, work, args.tier, recipe, report, output)
+                _session(engine, work / ("observed" if poll else "control-preview"), source, args.tier,
+                         recipe, report, output, fixtures, expected, poll=poll)
+            except Exception as exc:
+                current["error_type"] = type(exc).__name__
+                errors.append(exc)
+            _write_report(output, report)
+        if errors:
+            raise ExceptionGroup("Camera verification failed", errors)
+        _verify_control(report)
         report["completed"] = True
         _write_report(output, report)
 

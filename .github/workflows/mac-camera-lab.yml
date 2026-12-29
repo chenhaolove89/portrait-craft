@@ -67,6 +67,7 @@ jobs:
             backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
           done
       - name: Select and verify the exact preview package
+        id: package
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/prepare_mac_preview.py
@@ -86,6 +87,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Run the ultra mixed camera batch
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 95
         run: |
           backend/.venv/bin/python scripts/apple_camera_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \

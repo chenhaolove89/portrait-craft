@@ -60,3 +60,99 @@ def test_delivery_requires_color_orientation_depth_and_native_pixels(camera, tmp
 def test_dng_rejects_a_partial_bayer_cell(camera, tmp_path):
     with pytest.raises(ValueError, match="even Bayer"):
         camera._write_dng(tmp_path / "incomplete.dng", np.zeros((255, 512, 3), np.uint8))
+
+
+def test_watch_redacts_unrelated_processes_and_stack_text(camera, tmp_path, monkeypatch):
+    engine = tmp_path / "Sensitive Name" / "portrait-craft-backend"
+    table = f"""
+        41 22 1024 0.0 {engine}
+        42 41 6144 87.3 {engine}
+        43 22 1024 0.0 {engine}-other
+        44 31 1024 0.0 {engine}
+        45 44 1024 0.0 {engine}
+    """
+    assert camera._process_snapshot(table, 22, engine) == {
+        41: {"rss_mib": 1, "cpu_pct": 0.0}, 42: {"rss_mib": 6, "cpu_pct": 87.3},
+    }
+    (tmp_path / "engine.log").write_text("/edit/preview /system/acceleration /system/acceleration private")
+    maps = tmp_path / "cache/maps"
+    maps.mkdir(parents=True)
+    (maps / "abc.npz").touch()
+    monkeypatch.setattr(camera.os, "getpid", lambda: 22)
+    monkeypatch.setattr(camera.subprocess, "check_output", lambda *a, **k: table)
+
+    def sample(args, **kwargs):
+        assert args[:2] == ["/usr/bin/sample", "42"]
+        Path(args[-1]).write_text("private rawpy\nCall graph: libraw private mlx mlx lock\nBinary Images: Metal")
+
+    monkeypatch.setattr(camera.subprocess, "run", sample)
+    data = camera._progress(tmp_path, engine, True, "abc")
+    assert data["maps"] == 1 and data["alpha_present"]
+    assert data["state_responses"] == 2 and data["preview_responses"] == 1
+    frames = data["processes"][1]["frames"]
+    assert frames["mlx"] == 2 and frames["libraw"] == 1 and sum(frames.values()) == 3
+    assert "private" not in str(data) and "Sensitive Name" not in str(data)
+    assert not (tmp_path / "sample.txt").exists()
+
+
+@pytest.mark.parametrize("fault", ("models", "rawpy", "foundation", "order", "preview_sha256",
+                                   "before_sha256", "size", "file_sha256", "decoded_rgb_sha256", "faces"))
+def test_control_requires_same_engine_inputs_order_and_pixels(camera, fault):
+    from copy import deepcopy
+
+    scenario = {"completed": True, "models": {"matte": "m"}, "rawpy": "1", "foundation": {"f": "a"},
+                "concurrent_polling": False, "chip": "M1", "ram_mb": 7168, "photos": {}}
+    for kind in ("heic", "tiff", "dng"):
+        scenario["photos"][kind] = {
+            "size": [384, 512], "file_sha256": "a", "decoded_rgb_sha256": "b", "faces": 1,
+            "before_sha256": "c", "preview_sha256": "d",
+        }
+    control = deepcopy(scenario)
+    scenario["control"] = control
+    camera._verify_control(scenario)
+    if fault == "order":
+        control["photos"]["heic"] = control["photos"].pop("heic")
+    elif fault in control:
+        control[fault] = None
+    else:
+        control["photos"]["dng"][fault] = None
+    with pytest.raises(ValueError):
+        camera._verify_control(scenario)
+
+
+def test_unpolled_control_does_not_query_pool_until_both_frames(camera, monkeypatch, tmp_path):
+    event_order = []
+    original = tmp_path / "source"
+    original.write_bytes(b"test")
+    images = np.full((8, 8, 3), 100, np.uint8)
+    item = {"kind": "dng", "size": [8, 8], "file_sha256": camera._sha(original), "decoded_rgb_sha256": "a" * 64}
+
+    def preview(port, route, payload, *, timeout):
+        assert timeout == 1500 and route == "/edit/preview?delivery=url"
+        assert payload["input_path"] == str(original)
+        event_order.append("preview")
+        return {"before": "before", "after": "after", "source_size": [8, 8], "faces": 2}
+
+    def frame(port, route):
+        event_order.append(route)
+        return images + (10 if route == "after" else 0)
+
+    def pool(port, tier):
+        event_order.append("pool")
+        return {}
+
+    monkeypatch.setattr(camera, "request", preview)
+    monkeypatch.setattr(camera, "_frame", frame)
+    monkeypatch.setattr(camera, "_inspect_pool", pool)
+    monkeypatch.setattr(camera, "_preview_with_matte", lambda *a, **kw: pytest.fail("polling during control"))
+    report = {"control": {"models": {"matte": "model"}}}
+    fixtures = {original: (item, images)}
+    args = (1, tmp_path, tmp_path / "engine", "pro", {}, report, tmp_path / "report.json", fixtures)
+    assert camera._previews(*args, poll=False) == {}
+    assert event_order == ["preview", "before", "after", "pool"]
+    assert report["control"]["photos"]["dng"]["edit_mae"] == 10 and "photos" not in report
+    assert "edit_mae" not in item
+    (tmp_path / "cache/maps").mkdir(parents=True)
+    (tmp_path / "cache/maps/stale.npz").touch()
+    with pytest.raises(ValueError, match="empty camera cache"):
+        camera._previews(*args, poll=False)
