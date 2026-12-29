@@ -17,7 +17,15 @@ permissions:
 
 jobs:
   check:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            suffix: ''
+          - runner: macos-latest
+            suffix: '-current'
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:
       UV_PYTHON: "3.12"
@@ -48,7 +56,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: webkit-delay-${{ github.run_attempt }}
+          name: webkit-delay${{ matrix.suffix }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/webkit-delay.json
           if-no-files-found: warn
           retention-days: 14
@@ -66,6 +74,9 @@ jobs:
           id=$(jq -er '.databaseId' <<< "$info")
           attempt=$(jq -er '.attempt' <<< "$info")
           echo "Candidate run $id attempt $attempt at $revision"
+          for file in apps/desktop/src/services/{client,macPreviewTransport}.ts; do
+            test "$(git rev-parse "HEAD:$file")" = "$(gh api "repos/$GITHUB_REPOSITORY/contents/$file?ref=$revision" --jq .sha)"
+          done
           gh run download "$id" -n portrait-craft-mac-preview -D "$RUNNER_TEMP/preview"
           gh run download "$id" -n "apple-packaged-models-$attempt" -D "$RUNNER_TEMP/checks"
           cd "$RUNNER_TEMP/preview"
@@ -94,7 +105,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: editor-install-${{ github.run_attempt }}
+          name: editor-install${{ matrix.suffix }}-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/export/install.json
           if-no-files-found: warn
           retention-days: 14
@@ -108,7 +119,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: editor-pro-${{ github.run_attempt }}
+          name: editor-pro${{ matrix.suffix }}-${{ github.run_attempt }}
           path: |
             backend/build/apple-lab/reports/export/pro.json
             backend/build/apple-lab/reports/export/pro-*.png
@@ -119,13 +130,13 @@ jobs:
         if: ${{ !cancelled() && steps.pro.outcome != 'skipped' }}
         timeout-minutes: 90
         run: |
-          backend/.venv/bin/python scripts/apple_export_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \
+          backend/.venv/bin/python scripts/apple_export_lab.py --tier ultra --desktop --app "$RUNNER_TEMP/preview.app" \
             --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA" --webkit "$RUNNER_TEMP/webkit-preview"
       - name: Save ultra timings and project sample comparisons
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: editor-ultra-${{ github.run_attempt }}
+          name: editor-ultra${{ matrix.suffix }}-${{ github.run_attempt }}
           path: |
             backend/build/apple-lab/reports/export/ultra.json
             backend/build/apple-lab/reports/export/ultra-*.png

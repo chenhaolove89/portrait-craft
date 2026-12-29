@@ -68,9 +68,9 @@ def run(*args, timeout=180):
         raise
 
 
-def request(port, route, payload=None, *, timeout=90):
+def request(port, route, payload=None, *, timeout=90, headers=None):
     body = json.dumps(payload).encode() if payload is not None else None
-    req = Request(f"http://127.0.0.1:{port}{route}", data=body, headers={"Content-Type": "application/json"})
+    req = Request(f"http://127.0.0.1:{port}{route}", data=body, headers={"Content-Type": "application/json", **(headers or {})})
     with urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
@@ -431,9 +431,14 @@ def verify(path, work):
             output.with_name("packaged-preview.json").write_text(
                 json.dumps({"build": identity, "previews": timings}, indent=2) + "\n", encoding="utf-8",
             )
+    exercise_desktop(desktop, work, info["version"])
+
+
+def exercise_desktop(desktop, work, version, *, env=None):
     log = work / "desktop.log"
-    with launched([desktop], 8765, log) as health:
-        assert health["version"] == info["version"]
+    with launched([desktop], 8765, log, env=env) as health:
+        if health["version"] != version:
+            raise ValueError("Desktop did not start the expected engine version")
         for _ in range(90):
             if "webview requested backend status" in log.read_text(errors="replace"):
                 break

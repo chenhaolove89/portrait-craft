@@ -92,7 +92,9 @@ def test_webkit_preview_uses_desktop_scheme(lab, monkeypatch, page, elapsed):
 
     def probe(cmd, *, input, stdout, text, check, timeout):
         assert cmd == [Path("probe")] and text and check and timeout >= 1500
-        assert json.loads(input) == {"port": 4321, "route": "/edit/preview", "payload": {"input_path": "人像.png"}}
+        packet = json.loads(input)
+        assert packet.pop("sessionHeader") == lab._TEST_SESSION
+        assert packet == {"port": 4321, "route": "/edit/preview", "payload": {"input_path": "人像.png"}}
         return SimpleNamespace(stdout=json.dumps({"webkit": {"page": page, "milliseconds": elapsed}}))
 
     monkeypatch.setattr(lab.subprocess, "run", probe)
@@ -171,15 +173,18 @@ def test_fresh_and_incremental_installs_use_the_real_download_routes(lab, tmp_pa
         local_compute=LocalComputeProvider(model_manager=manager, strict_commercial_edition=False),
     )
     monkeypatch.setattr(lab, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: time.sleep(0.01)))
-    with TestClient(create_app(container, require_admin_token=False), client=("127.0.0.1", 50000)) as client:
-        def request(_port, route, payload=None):
-            response = client.get(route) if payload is None else client.post(route, json=payload)
+    app = create_app(container, review_admin_token=lab._TEST_SESSION, require_admin_token=True)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        def engine_request(_port, route, payload=None, *, headers, timeout):
+            assert headers["X-Review-Admin-Token"] == lab._TEST_SESSION and timeout > 0
+            response = client.get(route, headers=headers) if payload is None else client.post(route, json=payload, headers=headers)
             response.raise_for_status()
             return response.json()
 
-        monkeypatch.setattr(lab, "request", request)
+        monkeypatch.setattr(lab, "engine_request", engine_request)
         report = {}
         lab._install_both(1, tmp_path / "install.json", report, manager.models_dir)
+        assert lab._TEST_SESSION not in (tmp_path / "install.json").read_text(encoding="utf-8")
         pro, ultra = report["packs"]
         assert pro["attempts"] == [{"requested": 14, "failed": []}]
         assert pro["new_bytes"] == 16 * len(payload)

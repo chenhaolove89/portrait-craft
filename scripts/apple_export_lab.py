@@ -8,6 +8,8 @@ import io
 import json
 import os
 import platform
+import plistlib
+import secrets
 import shutil
 import socket
 import subprocess
@@ -22,9 +24,19 @@ import numpy as np
 from PIL import Image
 from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, photo_sample
 from portrait_craft.ai_runtime.mlx_provider import MLX
-from verify_mac_preview import launched, request, run
+from verify_mac_preview import exercise_desktop, launched, run
+from verify_mac_preview import request as engine_request
 
 LAB = Path(__file__).resolve().parents[1] / "backend/build/apple-lab"
+
+
+# A synthetic, process-local session for the isolated sidecar only. Mirror the
+# desktop's authenticated requests without touching a running user's session.
+_TEST_SESSION = secrets.token_hex(32)
+
+
+def request(port, route, payload=None, *, timeout=90):
+    return engine_request(port, route, payload, timeout=timeout, headers={"X-Review-Admin-Token": _TEST_SESSION})
 
 
 def _sha(path: Path) -> str:
@@ -118,7 +130,9 @@ def _preview(port: int, route: str, payload: dict, webkit: Path | None) -> dict:
     if webkit is None:
         return request(port, route, payload, timeout=1500)
     proc = subprocess.run(
-        [webkit], input=json.dumps({"port": port, "route": route, "payload": payload}),
+        [webkit], input=json.dumps({
+            "port": port, "route": route, "payload": payload, "sessionHeader": _TEST_SESSION,
+        }),
         stdout=subprocess.PIPE, text=True, check=True, timeout=1500,
     )
     response = json.loads(proc.stdout)
@@ -339,6 +353,7 @@ def main() -> None:
     command = parser.add_mutually_exclusive_group(required=True)
     command.add_argument("--tier", choices=("pro", "ultra"))
     command.add_argument("--install", action="store_true", help="Use the frozen engine to download both tiers into a fresh lab")
+    parser.add_argument("--desktop", action="store_true", help="Also check the packaged app and WebKit IPC after export")
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--engine-sha256", required=True)
     parser.add_argument("--webkit", type=Path, help="Compiled apple_webview_preview.swift probe")
@@ -370,20 +385,29 @@ def main() -> None:
                 os.link(source, target)
             except OSError:
                 shutil.copyfile(source, target)
-        env = {**os.environ, "PORTRAIT_CRAFT_MODELS_DIR": str(models), "PORTRAIT_CRAFT_DATA_DIR": str(work / "data")}
+        env = {
+            **os.environ, "PORTRAIT_CRAFT_MODELS_DIR": str(models), "PORTRAIT_CRAFT_DATA_DIR": str(work / "data"),
+            "PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN": "1", "PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN": _TEST_SESSION,
+        }
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         with launched(
             [engine, "--port", str(port), "--data-dir", work / "data"], port, work / "engine.log",
-            env=env, show_log=not args.install,
-        ):
+            env=env, show_log=False,
+        ) as health:
             if args.install:
                 _install_both(port, output, report, models)
                 report["completed"] = True
                 _write_report(output, report)
                 return
             exercise(port, work, output, report, photo_sample(), webkit=args.webkit, project_portrait=True)
+        if args.desktop:
+            plist = plistlib.loads((contents / "Info.plist").read_bytes())
+            desktop = contents / "MacOS" / plist["CFBundleExecutable"]
+            desktop_env = {**os.environ, "PORTRAIT_CRAFT_MODELS_DIR": str(models), "PORTRAIT_CRAFT_PREVIEW_SMOKE": "1"}
+            exercise_desktop(desktop, work, health["version"], env=desktop_env)
+            report["desktop"] = {"ipc": True, "version": health["version"]}
     observed = report["steps"][-1]["observed_during_export"]
     if any(observed.get(model) != MLX for model in report["selected"].values()):
         raise ValueError("Did not observe both selected MLX models during full-resolution export")

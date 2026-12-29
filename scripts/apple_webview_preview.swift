@@ -48,7 +48,9 @@ final class PreviewProbe: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
         const start = performance.now();
         const base = "http://127.0.0.1:" + port;
         const url = base + route;
-        const init = {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)};
+        const headers = {"Content-Type": "application/json"};
+        if (typeof sessionHeader === "string") headers["X-Review-Admin-Token"] = sessionHeader;
+        const init = {method: "POST", headers, body: JSON.stringify(payload)};
         if (!exports.usesMacPreviewTransport(url, init)) throw Error("Desktop transport was not selected");
         if (typeof compareIdle !== "undefined" && compareIdle) {
           const run = async fn => {
