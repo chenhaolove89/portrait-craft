@@ -19,10 +19,17 @@ from portrait_craft.ai_runtime.mlx_provider import _METAL_MICRO_MODELS, MLX
 RAM = {"pro": 16384, "ultra": 32768}
 
 
+def _finite(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("报告中存在非有限数值")
+    return number
+
+
 def _read(path: Path) -> dict:
     if path.stat().st_size > 8 * 1024 * 1024:
         raise ValueError(f"报告过大 {path.name}")
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = json.loads(path.read_text(encoding="utf-8"), parse_float=_finite, parse_constant=_finite)
     if not isinstance(value, dict):
         raise TypeError(f"报告格式错误 {path.name}")
     return value
@@ -40,13 +47,72 @@ def _expected(tier: str) -> dict[str, tuple[str, set[str]]]:
         return expected
 
 
+def _count(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+def _valid_memory(reading: object) -> bool:
+    # Reclaimable RAM, current footprint, lifetime peak, all measured in MiB.
+    return (
+        isinstance(reading, list) and len(reading) == 3
+        and all(type(n) is int for n in reading)
+        and reading[0] >= 0 and 0 < reading[1] <= reading[2]
+    )
+
+
+def _measured(row: dict, provider: str) -> bool:
+    return (
+        row.get("within_review_tolerance") is True
+        and _count(row.get("ort_kernel_calls", {}).get(provider))
+        and row.get("median_ms", 0) > 0
+    )
+
+
+def _parity_measured(item: dict) -> bool:
+    comparison = item.get("comparison", {})
+    # The summaries do not contain tensors. Check the reported errors and
+    # consistency here, leaving element-wise tolerance checks to the engine.
+    peak = comparison.get("max_abs", -1)
+    if not (
+        comparison.get("passed") is True and item.get("cpu_ms", 0) > 0
+        and 0 <= comparison.get("mean_abs", -1) <= peak
+        and 0 <= comparison.get("p99_abs", -1) <= peak
+    ):
+        return False
+    slot = item["slot"]
+    if slot in {"culling_iq", "face_embed"}:
+        return 0.9999 <= comparison.get("cosine", 0) <= 1.00001 and peak < 0.002
+    if slot in {"face_parsing", "scene_parsing", "interactive_seg"}:
+        return (
+            0.995 <= comparison.get("iou", 0) <= 1
+            and comparison["mean_abs"] <= 0.002 and comparison["p99_abs"] <= 0.01
+        )
+    if slot == "relight":
+        return (
+            0 <= comparison.get("mean_degrees", -1) < 0.05
+            and 0 <= comparison.get("p99_degrees", -1) <= 0.25
+            and 0 <= comparison.get("max_degrees", -1) <= 2
+        )
+    if slot in {"matte", "depth"}:
+        return (
+            peak <= 4 / 255 and comparison["p99_abs"] <= 1 / 255 and comparison["mean_abs"] < 0.001
+            and (slot == "depth" or 0 <= comparison.get("edge_mean_abs", -1) <= 1 / 255)
+        )
+    if slot == "restore":
+        quality = item.get("quality", {})
+        return (
+            quality.get("passed") is True and 0 < quality.get("input_psnr_db", 0) < quality.get("output_psnr_db", 0)
+            and math.isclose(quality["output_psnr_db"] - quality["input_psnr_db"], quality.get("gain_db", 0))
+            and peak <= 8 / 255 and comparison["p99_abs"] <= 2 / 255 and comparison["mean_abs"] <= 0.5 / 255
+        )
+    return True
+
+
 def _fixed_crop_passed(model: dict) -> bool:
     row = model.get(f"{MLX}_fixed", {})
     return bool(
         row.get("input_shapes") == {"input": [1, 4, 512, 512]}
-        and row.get("within_review_tolerance")
-        and row.get("ort_kernel_calls", {}).get(MLX, 0) > 0
-        and row.get("median_ms", 0) > 0
+        and _measured(row, MLX)
     )
 
 
@@ -68,19 +134,32 @@ def _check_resolution(tier: str, ram_mb: int, photo: dict) -> bool:
     return photo.get("input_shapes") == [[1, 3, edge, edge]]
 
 
-def assess(tier: str, report: dict, builtin: dict, revision: str) -> dict:
+def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256: str | None = None) -> dict:
     if report["tier"] != tier:
         raise ValueError(f"档位不一致 {tier}")
-    if not 1 <= report["cycles"] <= 20:
+    if not _count(report["cycles"]) or report["cycles"] > 20:
         raise ValueError("测试轮数无效")
     summary = summarize(report)
     reasons = list(summary["limitations"])
     build = report.get("build") or {}
     if build.get("revision") != revision or build != builtin.get("build") or not builtin.get("packaged"):
         reasons.append("package_mismatch")
-    if builtin.get("chip") != report["chip"] or builtin.get("unified_memory_mb") != report["ram_mb"]:
+    if engine_sha256 is not None and build.get("engine_sha256") != engine_sha256:
+        reasons.append("unexpected_engine")
+    if (
+        builtin.get("chip") != report["chip"] or builtin.get("unified_memory_mb") != report["ram_mb"]
+        or builtin.get("platform") != report.get("platform") or "arm64" not in report.get("platform", "")
+    ):
         reasons.append("hardware_mismatch")
-    if report.get("sample_edge") != 768:
+    measurements = [*report["results"], *report.get("photo_24mp", [])]
+    unloaded = report.get("after_unload_mb")
+    if not _valid_memory(unloaded) or not all(_valid_memory(i.get("memory_mb")) for i in measurements):
+        reasons.append("invalid_memory_measurement")
+    else:
+        summary["peak_footprint_mb"] = max(unloaded[2], summary["peak_footprint_mb"])
+        if summary["peak_footprint_mb"] > report["ram_mb"] * 0.65:
+            reasons.append("insufficient_memory_headroom")
+    if report.get("sample_edge") != 768 or report.get("noise_sigma") != 0:
         reasons.append("unexpected_sample_size")
     names = {Path(m["filename"]).stem for m in _read(MODELS / "builtin_micro_models.json").values()}
     models = builtin.get("models", {})
@@ -89,8 +168,7 @@ def assess(tier: str, report: dict, builtin: dict, revision: str) -> dict:
         or not 0 <= builtin.get("lut", {}).get("metal", {}).get("max_abs", -1) <= 2e-6
         or any(not _fixed_crop_passed(models.get(Path(name).stem, {})) for name in _METAL_MICRO_MODELS)
         or any(
-            not m.get(MLX, {}).get("within_review_tolerance")
-            or not m.get(MLX, {}).get("ort_kernel_calls", {}).get(MLX, 0)
+            not _measured(m.get("cpu", {}), CPU) or not _measured(m.get(MLX, {}), MLX)
             for m in models.values()
         )
     ):
@@ -109,9 +187,19 @@ def assess(tier: str, report: dict, builtin: dict, revision: str) -> dict:
             or any(call["provider"] != provider for call in item["calls"])
         ):
             reasons.append(f"unexpected_model_{slot}")
+        if provider == MLX:
+            if any(not _count((call.get("first_kernel_calls") or {}).get(MLX)) for call in item["calls"]):
+                reasons.append("invalid_mlx_calls")
+            if item["cycle"] == 1 and not _parity_measured(item):
+                reasons.append(f"invalid_comparison_{slot}")
     for item in report.get("photo_24mp", []):
         if item["graph"] not in expected[item["slot"]][1]:
             reasons.append("unexpected_photo_model")
+        if (
+            not _count(item["calls"]) or not _count((item.get("first_kernel_calls") or {}).get(MLX))
+            or item.get("cache_equal") is not True or item["total_ms"] <= 0 or item.get("cache_ms", -1) < 0
+        ):
+            reasons.append("invalid_photo_measurement")
         if not _check_resolution(tier, report["ram_mb"], item):
             reasons.append("unexpected_photo_resolution")
     return {
@@ -129,15 +217,21 @@ def main(argv: list[str] | None = None) -> int:
     for tier in RAM:
         parser.add_argument(f"--{tier}", type=Path, required=True)
     parser.add_argument("--revision", required=True, help="Full Git revision for the candidate build")
+    parser.add_argument("--engine-sha256", help="Expected SHA-256 of the bundled backend executable")
     args = parser.parse_args(argv)
+    if args.engine_sha256 is not None and not re.fullmatch("[a-f0-9]{64}", args.engine_sha256):
+        parser.error("请提供安装包中引擎的完整 64 位小写 SHA-256")
     if not re.fullmatch("[a-f0-9]{40}", args.revision):
         parser.error("请提供安装包的完整 40 位 Git 提交号")
     try:
         results = []
         for tier in RAM:
             directory = getattr(args, tier)
-            results.append(assess(tier, _read(directory / "models.json"), _read(directory / "builtin.json"), args.revision))
-    except (OSError, AttributeError, KeyError, IndexError, ValueError, TypeError) as exc:
+            results.append(assess(
+                tier, _read(directory / "models.json"), _read(directory / "builtin.json"),
+                args.revision, args.engine_sha256,
+            ))
+    except (OSError, AttributeError, KeyError, IndexError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         print(f"报告不完整或无法读取，无法验收。{exc}", file=sys.stderr)
         return 2
     same = bool(results[0]["engine_sha256"]) and results[0]["engine_sha256"] == results[1]["engine_sha256"]

@@ -102,11 +102,17 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         directory.mkdir()
         args.extend([f"--{tier}", str(directory)])
         report = _report()
-        report.update(tier=tier, ram_mb=ram, sample_edge=768)
+        report.update(tier=tier, ram_mb=ram, sample_edge=768, noise_sigma=0, platform="macOS-15.0-arm64-arm-64bit")
         catalog = review._expected(tier)
         for item in report["results"]:
             slot = item["slot"]
             item["model"], graphs = catalog[slot]
+            item["cpu_ms"] = 1000
+            item["quality"].update(input_psnr_db=20, output_psnr_db=28)
+            item["comparison"].update(
+                max_abs=0, mean_abs=0, p99_abs=0, cosine=1, iou=1, edge_mean_abs=0,
+                mean_degrees=0, max_degrees=0, p99_degrees=0,
+            )
             item["expected"] = CPU if slot in apple_check.CPU_ALLOWED else MLX
             item["calls"] = [
                 {**item["calls"][0], "graph": graph, "provider": item["expected"]} for graph in sorted(graphs)
@@ -115,6 +121,7 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         for item in report["photo_24mp"]:
             item["graph"] = next(iter(catalog[item["slot"]][1]))
             item["total_ms"] = 1000
+            item["cache_ms"] = 1
             edges = {"depth": 728, "matte": 1024 if tier == "pro" else 2048, "restore": 384 if tier == "pro" else 512}
             item["input_shapes"] = [[1, 3, edges[item["slot"]], edges[item["slot"]]]]
             if item["slot"] == "restore":
@@ -122,7 +129,11 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         builtin = {
             "packaged": True, "build": report["build"], "issues": [], "runs": 3,
             "lut": {"metal": {"max_abs": 0}}, "unified_memory_mb": ram, "chip": report["chip"],
-            "models": {n: {MLX: {"within_review_tolerance": True, "ort_kernel_calls": {MLX: 1}}} for n in builtin_names},
+            "platform": report["platform"],
+            "models": {n: {
+                MLX: {"within_review_tolerance": True, "ort_kernel_calls": {MLX: 1}, "median_ms": 2},
+                "cpu": {"within_review_tolerance": True, "ort_kernel_calls": {CPU: 1}, "median_ms": 4},
+            } for n in builtin_names},
         }
         for filename in mlx_provider._METAL_MICRO_MODELS:
             builtin["models"][Path(filename).stem][f"{MLX}_fixed"] = {
@@ -132,6 +143,33 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         (directory / "models.json").write_text(json.dumps(report))
         (directory / "builtin.json").write_text(json.dumps(builtin))
     assert review.main(args) == 0
+    assert review.main([*args, "--engine-sha256", "a" * 64]) == 0
+    assert review.main([*args, "--engine-sha256", "f" * 64]) == 1
+    with pytest.raises(SystemExit) as exc:
+        review.main([*args, "--engine-sha256", "abc"])
+    assert exc.value.code == 2
+    for token in ("NaN", "Infinity", "-Infinity", "1e999"):
+        invalid = tmp_path / "invalid.json"
+        invalid.write_text('{"number": ' + token + "}")
+        with pytest.raises(ValueError):
+            review._read(invalid)
+    depth = next(r for r in report["results"] if r["slot"] == "depth" and r["cycle"] == 1)
+    restore = next(r for r in report["results"] if r["slot"] == "restore" and r["cycle"] == 1)
+    for field, key, invalid_value, reason in (
+        (report, "after_unload_mb", [0, -1, 2], "invalid_memory_measurement"),
+        (report, "after_unload_mb", [103, 87, 24000], "insufficient_memory_headroom"),
+        (depth, "memory_mb", [0, 1500, 1], "invalid_memory_measurement"),
+        (depth["calls"][0]["first_kernel_calls"], MLX, -1, "invalid_mlx_calls"),
+        (depth["comparison"], "max_abs", 0.2, "invalid_comparison_depth"),
+        (depth["comparison"], "passed", "false", "invalid_comparison_depth"),
+        (restore["quality"], "output_psnr_db", 15, "invalid_comparison_restore"),
+        (report["photo_24mp"][0], "cache_ms", -60, "invalid_photo_measurement"),
+        (builtin, "platform", "macOS-15.0-x86_64", "hardware_mismatch"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(field, key, invalid_value)
+            assert reason in review.assess("ultra", report, builtin, args[1])["limitations"]
+    assert review.assess("ultra", report, builtin, args[1])["limitations"] == []
     assert review.main(["--revision", "c" * 40, *args[2:]]) == 1
     fixed = builtin["models"]["pc_skin_unet_v2"][f"{MLX}_fixed"]
     fixed["input_shapes"]["input"] = [1, 4, 256, 256]

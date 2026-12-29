@@ -51,13 +51,13 @@ bash "/Volumes/Portrait Craft Preview/Check AI Models.command" ultra
 
 ### 在 Windows 复核两个报告目录
 
-在对应代码版本的仓库根目录运行。两个目录各包含同一次测试的两份 JSON。将最后一个参数替换成制作该 DMG 的完整 Git 提交号。
+在包含此版复核工具的仓库根目录运行。两个目录各包含同一次测试的两份 JSON。用打包提交和包内引擎的 SHA-256 替换示例参数。引擎摘要与整个 DMG 的摘要不同，取自同一构建的 `packaged-builtin.json` 中的 `build.engine_sha256`。
 
 ```powershell
-uv run --project backend --frozen python scripts/assess_mac_reports.py --pro "D:\验证\Pro" --ultra "D:\验证\Ultra" --revision "<40位提交号>"
+uv run --project backend --frozen python scripts/assess_mac_reports.py --pro "D:\验证\Pro" --ultra "D:\验证\Ultra" --revision "<40位提交号>" --engine-sha256 "<64位小写引擎摘要>"
 ```
 
-工具重新核对模型、文件、实际运行设备、关键输入尺寸及两组引擎身份。退出码 0 表示两组自动检查通过，1 表示存在不通过项，2 表示参数或报告不完整。`tested_at_target_memory` 表示两档都恰好在目标内存容量上通过。这里只审核报告的一致性，不对文件来源做远程认证。发布前仍要复核实拍照片和完整的安装流程。
+工具重新核对模型、文件、实际运行设备、关键输入尺寸、内存读数及两组引擎身份。若省略可选的 `--engine-sha256`，只校验两个设备的报告是否来自相同引擎和指定提交。同一提交重新打包可能生成不同的引擎。退出码 0 表示两组自动检查通过，1 表示存在不通过项，2 表示参数或报告不完整。`tested_at_target_memory` 表示两档都恰好在目标内存容量上通过。这里只审核报告的一致性，不对文件来源做远程认证。发布前仍要复核实拍照片和完整的安装流程。
 
 ## 开发与复测
 
@@ -103,6 +103,9 @@ uv run --python 3.12 scripts/audit_coreml_graphs.py --installed "$env:LOCALAPPDA
 ```
 
 ### 已有测量的范围
+
+- [macOS 15.8.3 安装包验证](https://github.com/chenhaolove89/portrait-craft/actions/runs/52392377556/attempts/2)使用 `40aa13ef` 的临时签名 DMG。Pro 和 Ultra 各跑 14 项、两轮，12 项通过同机 CPU 对照，0 次意外回退，0 次报告的内存溢出。两档的 2400 万像素深度、原生尺寸抠图、256 像素分块降噪和缓存复读均通过。初次人像预览分别为 48.36 和 140.08 秒，二次曝光调整为 0.16 和 0.43 秒。整图降噪分别用时 617 和 574 秒。机器为 7 GiB 的 M1 虚拟机，分块尺寸和耗时均不能代替实机结果。
+- [macOS 26.7.3 源码验证](https://github.com/chenhaolove89/portrait-craft/actions/runs/52387420239/attempts/2)覆盖三档各 14 项、两轮及首轮 CPU 对照。Pro、Ultra 另跑完整大图，Pro Max 未单独跑大图。单独测试了目标尺寸的 384 像素 SCUNet 和 512 像素 NAFNet 输入。两者均记录了 MLX 算子，预热后三轮中位数分别为同机 CPU 的 1.30 倍和 1.69 倍速度。这两组数值仅反映虚拟机的单块推理。
 
 - [完整推荐包首轮](https://github.com/chenhaolove89/portrait-craft/actions/runs/52364215973)在 GitHub 的 Apple M1 虚拟机上完成。Pro 用自动路径，Ultra 在实验中指定 MLX。各 14 项、每项两轮，12 项加速结果与本机 CPU 对照通过。该版本早于暗部降噪修复。
 - [原生 2048 抠图对照](https://github.com/chenhaolove89/portrait-craft/actions/runs/52371919523)使用相同的紧凑图和项目样片。预热后单次 CPU 451 秒、MLX 81 秒，最大绝对误差约 0.000014。这一次测量不能外推到实体机。
