@@ -842,6 +842,13 @@ class ModelManager:
         2. Active tier recommended model (honoring commercial_only policy)
         3. Lower tiers descending (`T6 -> ... -> T0`) any installed model in the slot
         """
+        return [
+            (spec, path) for spec in self._slot_specs(slot, runtime)
+            if (path := self.installed_path(spec.id)) is not None
+        ]
+
+    def _slot_specs(self, slot: CapabilitySlot, runtime: ModelRuntime | None) -> list[ModelSpec]:
+        """Share preference and licensing order between inference and model status."""
         snap = self.snapshot
         enforce_commercial = self._config.commercial_only
         ordered_ids: list[str] = []
@@ -863,7 +870,7 @@ class ModelManager:
             if spec.id not in ordered_ids:
                 ordered_ids.append(spec.id)
 
-        candidates: list[tuple[ModelSpec, Path]] = []
+        candidates: list[ModelSpec] = []
         for mid in ordered_ids:
             spec = self.catalog.get(mid)
             if spec is None or spec.slot != slot:
@@ -876,12 +883,12 @@ class ModelManager:
             # over from a Windows installation. Keep them visible for file management.
             if snap.gpu.vendor == "apple" and spec.preprocess.get("pipeline_style") == "seedvr2_gguf":
                 continue
-            path = self.installed_path(mid)
-            if path is not None:
-                candidates.append((spec, path))
+            candidates.append(spec)
         return candidates
 
-    def active_slot_states(self, *, pool_stats: PoolStats | None = None) -> dict[CapabilitySlot, dict[str, Any]]:
+    def active_slot_states(
+        self, *, pool_stats: PoolStats | None = None, installed_ids: set[str] | None = None,
+    ) -> dict[CapabilitySlot, dict[str, Any]]:
         snap = self.snapshot
         recommended_map = self.recommended_models_for_tier(snap.effective_tier)
         if pool_stats is None:
@@ -918,11 +925,11 @@ class ModelManager:
             "generative_retouch": "pc_skin_unet_v2",
         }
         states: dict[CapabilitySlot, dict[str, Any]] = {}
+        available = self.is_installed if installed_ids is None else installed_ids.__contains__
         for slot in ALL_CAPABILITY_SLOTS:
             override_id = self._config.slot_overrides.get(slot)
             target_id = override_id or recommended_map.get(slot)
-            candidates = self.resolve_slot_candidates(slot, runtime=None)
-            active_spec = candidates[0][0] if candidates else None
+            active_spec = next((spec for spec in self._slot_specs(slot, None) if available(spec.id)), None)
             states[slot] = {
                 "slot": slot,
                 "target_model_id": target_id,
@@ -1899,13 +1906,19 @@ class ModelManager:
         recommended_map = self.recommended_models_for_tier(snap.effective_tier)
         pool_stats = self.pool.status()
         loaded_ids = {item["model_id"] for item in pool_stats.loaded_models}
-        active_slots = self.active_slot_states(pool_stats=pool_stats)
-        out: list[dict[str, Any]] = []
+        # The async downloader publishes "completed" after the files are ready.
+        # Read progress first, then resolve activation and installation from the
+        # same file snapshot. Never hold the download lock across disk access.
         with self._download_lock:
             dl_copy = {k: v.model_dump(mode="json") for k, v in self._downloads.items()}
-        for spec in self.catalog.models:
-            path = self.resolve_model_path(spec)
-            installed = self.is_installed(spec.id)
+        models = self.catalog.models
+        paths = {spec.id: self.installed_path(spec.id) for spec in models}
+        installed_ids = {key for key, path in paths.items() if path is not None}
+        active_slots = self.active_slot_states(pool_stats=pool_stats, installed_ids=installed_ids)
+        out: list[dict[str, Any]] = []
+        for spec in models:
+            path = paths[spec.id]
+            installed = path is not None
             disk_bytes = 0
             for weight, _ in self._weights(spec):
                 try:
