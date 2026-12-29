@@ -67,12 +67,13 @@ _REWRITE = _PROMOTE | _PRESERVE_CASTS | _COMPACT_MATTE
 _CPU_MODELS = frozenset({
     "yunet-face-detector", "schp-atr-18-int8",
 })
-# The editor always supplies a single 512 px crop. Resolving these symbolic
-# dimensions before partitioning avoids hundreds of CPU/MLX transfers per face.
+# The editor supplies one fixed-size input per request. Binding known dimensions
+# before partitioning avoids hundreds of CPU/MLX transfers per face or selection.
 _FIXED_INPUTS = {
     "segformer_b5_face_parsing_fp16.onnx": {"batch_size": 1, "num_channels": 3, "height": 512, "width": 512},
     "siglip2_large_384_vision_fp16.onnx": {"batch_size": 1, "num_channels": 3, "height": 384, "width": 384},
     "siglip2_so400m_384_vision_fp16.onnx": {"batch_size": 1, "num_channels": 3, "height": 384, "width": 384},
+    "lama_fp32.onnx": {"batch": 1},
     "codeformer_fp16.onnx": {"batch": 1},
     "codeformer_fp32.onnx": {"batch": 1},
     "metric3d_v2_vits_fp16.onnx": {"batch_size": 1, "height": 518, "width": 518},

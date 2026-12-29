@@ -49,6 +49,13 @@ def test_unknown_contraction_rejects_before_changing_any_node(lab, kind):
     assert all(node.op_type == "Einsum" for node in g.node)
 
 
+def test_batch_binding_targets_both_inputs_of_the_original_weight(lab):
+    assert lab.mlx_provider._FIXED_INPUTS["lama_fp32.onnx"] == {"batch": 1}
+    assert "lama_fp32.onnx" not in lab.mlx_provider._REWRITE
+    assert lab.ORDER[1:] == ("original-1", "bound-1", "fixed-1", "matrix-1",
+                            "matrix-2", "fixed-2", "bound-2", "original-2")
+
+
 def test_mask_cases_exercise_non_square_and_boundary(lab):
     cases = {k: (rgb, mask) for k, rgb, mask in lab._samples()}
     assert tuple(cases) == lab.INPUTS
@@ -71,7 +78,8 @@ def test_trials_verify_dispatch_repeatability_and_selected_pixels(lab):
         } for k in lab.INPUTS],
     } for name in lab.ORDER]
     assert lab._compare(trials)["matrix"]["passed"]
-    changed = trials[3]["samples"][1]
+    assert lab._compare(trials)["bound"]["passed"]
+    changed = trials[lab.ORDER.index("matrix-1")]["samples"][1]
     changed["original"]["passed"] = False
     assert not lab._compare(trials)["matrix"]["passed"]
     changed["output"] = "drift"

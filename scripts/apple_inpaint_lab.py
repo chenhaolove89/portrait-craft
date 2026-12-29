@@ -18,7 +18,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 from apple_vision_smoke import LAB
-from portrait_craft.ai_runtime import apple_benchmark, apple_check
+from portrait_craft.ai_runtime import apple_benchmark, apple_check, mlx_provider
 from portrait_craft.ai_runtime.apple_metrics import compare_output
 from portrait_craft.ai_runtime.coreml import CPU, is_apple_silicon
 from portrait_craft.ai_runtime.manager import ModelManager, RuntimeConfig
@@ -26,7 +26,7 @@ from portrait_craft.ai_runtime.mlx_provider import MLX, _verify_weight
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 from portrait_craft.core.metal_lut import device_info, memory_info
 
-ORDER = ("cpu", "original-1", "fixed-1", "matrix-1", "matrix-2", "fixed-2", "original-2")
+ORDER = ("cpu", "original-1", "bound-1", "fixed-1", "matrix-1", "matrix-2", "fixed-2", "bound-2", "original-2")
 INPUTS = ("cheek", "hair", "knit", "rim")
 OUT = LAB / "reports/inpaint"
 
@@ -104,6 +104,10 @@ def _run(name: str, folder: Path) -> None:
         raise ValueError("Expected verified LaMa weights shared by Pro and Ultra")
     source = manager.resolve_model_path(spec)
     mode = name.split("-")[0]
+    # Each trial owns a fresh process. Only the old-graph control opts out
+    # of the normal session's batch binding. The original weight never changes.
+    if mode == "original" and mlx_provider._FIXED_INPUTS.pop("lama_fp32.onnx", None) != {"batch": 1}:
+        raise ValueError("Missing LaMa batch binding")
     provider = CPU if mode == "cpu" else MLX
     report = {
         "scope": "source_lama_comparison", "trial": name, "revision": os.environ.get("GITHUB_SHA"),
@@ -190,7 +194,7 @@ def _compare(trials):
                 if not kernels.get(MLX) or kernels.get(CPU, 0) != sum(t["cpu_ops"].values()):
                     raise ValueError("Missing or inconsistent kernel evidence")
     outcome = {}
-    for i in (1, 2, 3):
+    for i in range(1, len(ORDER) // 2 + 1):
         first, second = trials[i], trials[-i]
         pair = (first, second)
         if [x["output"] for x in first["samples"]] != [x["output"] for x in second["samples"]]:
