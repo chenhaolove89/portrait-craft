@@ -597,8 +597,13 @@ def test_apple_tile_binding_preserves_real_dimensions(
             return [feeds["input"].copy()]
 
     monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=Fake, SessionOptions=Options))
-    monkeypatch.setattr(mlx_provider, "configure_mlx", lambda opts: None)
+    limits = []
+    trimmed = []
+    monkeypatch.setattr(mlx_provider, "configure_mlx", lambda opts, cache_mb: limits.append(cache_mb))
+    monkeypatch.setattr(mlx_provider, "_trim_tile_cache", lambda: trimmed.append(True))
     monkeypatch.setattr(mlx_provider, "_verify_weight", lambda p: None)
+    monkeypatch.setattr("portrait_craft.core.metal_lut.memory_info", lambda: (6500, 300, 900))
+    monkeypatch.setattr("portrait_craft.core.metal_lut.device_info", lambda: (8000, 300, False))
     session = mlx_provider.AppleSession(tmp_path / name)
     try:
         for h, w in [(256, 256), (256, 256), (192, 128), (256, 256)]:
@@ -606,5 +611,23 @@ def test_apple_tile_binding_preserves_real_dimensions(
             assert session.get_inputs()[0].shape == dims
             assert session.run(None, {"input": image})[0].shape == image.shape
         assert opened == [(1, 3, 256, 256), (1, 3, 192, 128), (1, 3, 256, 256)]
+        assert limits == [128, 128, 128] and not trimmed
+        edge = 384 if name == "scunet_psnr.onnx" else 512
+        for size in (edge, edge, 256, edge):
+            session.run(None, {"input": np.zeros((1, 3, size, size), np.float32)})
+        assert limits[-3:] == [512, 128, 512] and len(trimmed) == 1
     finally:
         session.close()
+    assert len(trimmed) == 2
+
+
+@pytest.mark.parametrize("ram,gpu", [
+    (None, (8192, 128, False)), ((6000, 256, 512), None),
+    ((3000, 256, 512), (8192, 128, False)), ((6000, 256, 512), (4600, 1450, False)),
+])
+def test_use_small_cache_when_memory_is_tight_or_unknown(monkeypatch, ram, gpu):
+    monkeypatch.setattr("portrait_craft.core.metal_lut.memory_info", lambda: ram)
+    monkeypatch.setattr("portrait_craft.core.metal_lut.device_info", lambda: gpu)
+    assert mlx_provider._tile_cache_mb("scunet_psnr.onnx", (1, 3, 384, 384)) == 128
+    assert mlx_provider._tile_cache_mb("nafnet_sidd_width64.onnx", (1, 3, 512, 512)) == 128
+    assert mlx_provider._tile_cache_mb("other.onnx", (1, 3, 512, 512)) == 128

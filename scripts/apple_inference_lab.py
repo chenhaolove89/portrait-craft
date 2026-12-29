@@ -119,25 +119,37 @@ def run_trial(tier: str, task: str, trial: str, folder: Path) -> dict:
     }
     configure = mlx_provider.configure_mlx
 
-    def settings(opts):
-        configure(opts)
+    def settings(opts, **kwargs):
+        configure(opts, **kwargs)
         if trial.startswith("eager-"):
             opts.add_session_config_entry("ep.mlx.enable_compile", "0")
-        if trial.startswith("cache-"):
-            # Free buffer cache only. Leave the device working set and wired memory unchanged.
-            opts.add_session_config_entry("ep.mlx.cache_limit_bytes", str(512 << 20))
         report["mlx_cache_bytes"] = int(opts.get_session_config_entry("ep.mlx.cache_limit_bytes"))
         report["compile_disabled"] = trial.startswith("eager-")
 
-    try:
-        if task == "tiles":
-            report["photo"] = target_photo(suite, tier, spec.filename, events)
-        else:
-            size = target_size(suite, TILES[tier][0], []) if task == "throughput" else nullcontext()
-            with patch.object(mlx_provider, "configure_mlx", settings), size:
-                report["results"] = measure_images(suite, tier, spec.filename, events, trial, folder, slot)
-    finally:
-        manager.pool.unload_all()
+    trim = mlx_provider._trim_tile_cache
+
+    def release():
+        trim()
+        report["cache_reset"] = True
+
+    # Only the isolated comparison pins an allocator size. The 24 MP test
+    # exercises the production choice, including its real memory readings.
+    cache = nullcontext()
+    if task == "throughput":
+        fixed_mb = 512 if trial.startswith("cache-") else 128
+        cache = patch.object(mlx_provider, "_tile_cache_mb", return_value=fixed_mb)
+    with patch.object(mlx_provider, "configure_mlx", settings), patch.object(mlx_provider, "_trim_tile_cache", release), cache:
+        try:
+            if task == "tiles":
+                report["photo"] = target_photo(suite, tier, spec.filename, events)
+            else:
+                size = target_size(suite, TILES[tier][0], []) if task == "throughput" else nullcontext()
+                with size:
+                    report["results"] = measure_images(suite, tier, spec.filename, events, trial, folder, slot)
+        finally:
+            manager.pool.unload_all()
+    if report.get("mlx_cache_bytes") == 512 << 20 and not report.get("cache_reset"):
+        raise RuntimeError("The larger MLX cache was not released")
     report["after_unload_mb"] = memory_info()
     return report
 

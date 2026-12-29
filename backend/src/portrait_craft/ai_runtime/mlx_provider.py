@@ -168,7 +168,45 @@ def _bind_embedded_metal(plugin: Path) -> Any:
     return lib
 
 
-def configure_mlx(opts: Any) -> None:
+_BASE_CACHE_MB = 128
+_LARGE_CACHE_MB = 512
+_CACHE_TILES = {"scunet_psnr.onnx": 384, "nafnet_sidd_width64.onnx": 512}
+
+
+def _tile_cache_mb(filename: str, shape: tuple[int, ...]) -> int:
+    """Expand the free-buffer cache only for measured workloads with live headroom."""
+    edge = _CACHE_TILES.get(filename)
+    if not edge or shape != (1, 3, edge, edge):
+        return _BASE_CACHE_MB
+    from portrait_craft.core.metal_lut import device_info, memory_info
+
+    ram, gpu = memory_info(), device_info()
+    # A 512 px tile peaked at about 3 GiB in isolation. Keep at least
+    # another 512 MiB free and use the small cache if either probe fails.
+    if not ram or not gpu or min(ram[0], gpu[0] - gpu[1]) < 3584:
+        return _BASE_CACHE_MB
+    return _LARGE_CACHE_MB
+
+
+def _trim_tile_cache() -> None:
+    """MLX's allocator is process-wide. Drop unused blocks on the original inference thread."""
+    import onnxruntime_ep_mlx
+
+    with _lock:
+        folder = Path(onnxruntime_ep_mlx.library_path()).resolve(strict=True).parent
+        lib = ctypes.CDLL(str(folder / "libmlxc.dylib"))
+        reset = lib.mlx_set_cache_limit
+        reset.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t]
+        reset.restype = ctypes.c_int
+        discard = lib.mlx_clear_cache
+        discard.argtypes = []
+        discard.restype = ctypes.c_int
+        previous = ctypes.c_size_t()
+        if reset(ctypes.byref(previous), _BASE_CACHE_MB << 20) != 0 or discard() != 0:
+            raise RuntimeError("Unable to release the MLX tile cache")
+
+
+def configure_mlx(opts: Any, *, cache_mb: int = _BASE_CACHE_MB) -> None:
     global _registered
     if not is_apple_silicon():
         raise RuntimeError("MLX inference requires Apple Silicon")
@@ -181,7 +219,7 @@ def configure_mlx(opts: Any) -> None:
             onnxruntime_ep_mlx.register_execution_provider_library()
             _registered = True
     # This allocator setting is process-wide. Do not pin unified memory for a model.
-    opts.add_session_config_entry("ep.mlx.cache_limit_bytes", str(128 << 20))
+    opts.add_session_config_entry("ep.mlx.cache_limit_bytes", str(cache_mb << 20))
     opts.enable_cpu_mem_arena = False
     opts.enable_mem_pattern = False
 
@@ -196,6 +234,7 @@ class AppleSession:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pc-metal")
         self._lock = threading.Lock()
         self._closed = False
+        self._expanded_cache = False
         self._session: Any = None
         self._work: tempfile.TemporaryDirectory[str] | None = None
         self._path = path
@@ -227,7 +266,12 @@ class AppleSession:
         opts.log_severity_level = 3
         if path.name in _REWRITE or path.name in _FIXED_INPUTS or self._dynamic:
             _verify_weight(path)
-        configure_mlx(opts)
+        if path.name in _DENOISE_DIMS:
+            cache_mb = _tile_cache_mb(path.name, shape)
+            configure_mlx(opts, cache_mb=cache_mb)
+            self._expanded_cache = cache_mb > _BASE_CACHE_MB
+        else:
+            configure_mlx(opts)
         for name, value in _FIXED_INPUTS.get(path.name, {}).items():
             opts.add_free_dimension_override_by_name(name, value)
         if self._specialize_crop and shape:
@@ -334,6 +378,9 @@ class AppleSession:
 
     def _release(self) -> None:
         self._session = None
+        if self._expanded_cache:
+            self._expanded_cache = False
+            _trim_tile_cache()
         if self._work is not None:
             with contextlib.suppress(OSError):
                 self._work.cleanup()
