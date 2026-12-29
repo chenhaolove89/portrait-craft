@@ -7,7 +7,6 @@ import json
 import os
 import platform
 import re
-import resource
 import subprocess
 import time
 from pathlib import Path
@@ -19,8 +18,9 @@ from portrait_craft.ai_runtime.apple_check import sample_image
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.hardware import HardwareProfiler
 from portrait_craft.ai_runtime.personal_catalog import load_personal_catalog
-from portrait_craft.ai_runtime.sdcpp_runner import SdCppRunner
+from portrait_craft.ai_runtime.sdcpp_runner import SdCppRunner, compute_aspect_aligned_dimensions
 
+TARGET = 288
 LAB = Path(__file__).resolve().parents[1] / "backend/build/apple-lab"
 RUNTIME = LAB / "gguf"
 WEIGHTS = LAB / "seedvr-weights"
@@ -36,6 +36,20 @@ FILES = (
         "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1",
     ),
 )
+
+
+def portrait_pair() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Match the editor's aspect bucket without stretching or padding the reference."""
+    full = sample_image(0, 704)
+    width, height = compute_aspect_aligned_dimensions(256, 320, TARGET)
+    assert (width, height) == (256, 320)
+    y, x = full.shape[0] // 2 - height, full.shape[1] // 2 - width
+    assert x >= 0 and y >= 0
+    reference = full[y : y + height * 2, x : x + width * 2].copy()
+    image = cv2.resize(reference, (width, height), interpolation=cv2.INTER_AREA)
+    bicubic = cv2.resize(image, (width * 2, height * 2), interpolation=cv2.INTER_CUBIC)
+    assert bicubic.shape == reference.shape == (640, 512, 3)
+    return image, reference, bicubic
 
 
 def download_models() -> None:
@@ -119,7 +133,7 @@ class ObservedRunner(SdCppRunner):
         return result
 
 
-def measure(spec, image, snapshot, mode, reference):
+def measure(spec, image, snapshot, mode, reference, reference_rgb):
     runner = ObservedRunner(RUNTIME, WEIGHTS, gpu=snapshot.gpu, tier="pro")
     runner.mode = mode
     if mode == "serial":
@@ -127,11 +141,14 @@ def measure(spec, image, snapshot, mode, reference):
                        "GGML_METAL_CONCURRENCY_DISABLE": "1", "GGML_METAL_FUSION_DISABLE": "1"}
     sample = LAB / "人像 sample.png"
     Image.fromarray(image).save(sample)
-    command, plan = runner.build_command(spec, ref_images=[sample], output_path=LAB / "upscaled.png", size=256)
+    command, plan = runner.build_command(
+        spec, ref_images=[sample], output_path=LAB / "upscaled.png", size=TARGET,
+        width=image.shape[1], height=image.shape[0],
+    )
     assert plan.backend == "metal" and "dgl" in command
     subprocess.run([*command, "--check"], check=True, timeout=45)
     print("Starting", mode, flush=True)
-    result = runner.run(spec, image.copy(), size=256, timeout_seconds=1150)
+    result = runner.run(spec, image.copy(), size=TARGET, timeout_seconds=1150)
     row = runner.evidence
     row["max_ram_gib"] = float(command[command.index("--max-ram") + 1])
     row["mode"] = mode
@@ -140,7 +157,7 @@ def measure(spec, image, snapshot, mode, reference):
         print("Run failed", mode, str(runner.last_error)[:320], flush=True)
         return row, None
     assert result.image.shape == image.shape and result.image.dtype == np.uint8
-    assert runner.full.shape == (512, 512, 3) and runner.full.dtype == np.uint8
+    assert runner.full.shape == reference_rgb.shape and runner.full.dtype == np.uint8
     change = float(np.abs(result.image.astype(np.float32) - image).mean())
     assert 0.01 < change < 80 and result.image.std() > 10
     row.update(
@@ -149,7 +166,7 @@ def measure(spec, image, snapshot, mode, reference):
         cpu_buffer=any("CPU" in line for line in row["workspaces"]),
     )
     row["edit_sha256"] = hashlib.sha256(np.ascontiguousarray(result.image)).hexdigest()
-    row["project_mae"] = float(cv2.absdiff(runner.full, sample_image(0, 512)).mean())
+    row["project_mae"] = float(cv2.absdiff(runner.full, reference_rgb).mean())
     if reference is not None:
         for key, candidate, base in (("native", runner.full, reference[0]), ("edit", result.image, reference[1])):
             diff = np.abs(candidate.astype(np.float32) - base)
@@ -163,6 +180,9 @@ def measure(spec, image, snapshot, mode, reference):
 def main():
     if not is_apple_silicon() or os.getenv("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Use the isolated Apple Silicon lab")
+    import resource
+
+    image, reference_rgb, bicubic = portrait_pair()
     download_models()
     base = load_personal_catalog().get("seedvr2-3b-q4")
     assert base and base.sdcpp_recipe
@@ -173,20 +193,19 @@ def main():
         weight.relative_path = f"seedvr2/{name}"
         weight.sha256 = digest
     snapshot = HardwareProfiler().profile(tier_override="pro")
-    image = cv2.resize(sample_image(0, 512), (256, 256), interpolation=cv2.INTER_AREA)
     report = {
         "chip": snapshot.gpu.name, "ram_mb": snapshot.ram_total_mb, "platform": platform.platform(),
         "runtime": json.loads((RUNTIME / "runtime/metal/runtime_manifest.json").read_text(encoding="utf8")),
         "weights": {name: sha for _, _, name, _, sha in FILES}, "recipe": spec.id,
-        "fixture_sha256": hashlib.sha256(image).hexdigest(), "input": [256, 256], "raw_output": [512, 512],
+        "fixture_sha256": hashlib.sha256(image).hexdigest(), "input": [256, 320], "raw_output": [512, 640],
+        "reference_sha256": hashlib.sha256(reference_rgb).hexdigest(),
         "scope": "seedvr_experiment", "device_check_passed": False, "results": [],
     }
     reference = None
     reproduced = False
-    reference_rgb = sample_image(0, 512)
-    report["bicubic_mae"] = float(cv2.absdiff(cv2.resize(image, (512, 512), interpolation=cv2.INTER_CUBIC), reference_rgb).mean())
+    report["bicubic_mae"] = float(cv2.absdiff(bicubic, reference_rgb).mean())
     for mode in ("cpu", "default", "mixed", "serial"):
-        row, frames = measure(spec, image, snapshot, mode, reference)
+        row, frames = measure(spec, image, snapshot, mode, reference, reference_rgb)
         if mode == "cpu":
             reference = frames
             if reference is None:
@@ -199,10 +218,10 @@ def main():
             row["repeat"] = False
             report["results"].append(row)
             Image.fromarray(np.concatenate([
-                np.concatenate([reference_rgb, cv2.resize(image, (512, 512), interpolation=cv2.INTER_CUBIC)], axis=1),
+                np.concatenate([reference_rgb, bicubic], axis=1),
                 np.concatenate([reference[0], frames[0]], axis=1),
             ], axis=0)).save(LAB / "seedvr-compare.png")
-            repeat, again = measure(spec, image, snapshot, mode, reference)
+            repeat, again = measure(spec, image, snapshot, mode, reference, reference_rgb)
             repeat["repeat"] = True
             reproduced = (
                 again is not None and repeat["metal_buffer"] and row["sampling_started"] and repeat["sampling_started"]
