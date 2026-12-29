@@ -32,7 +32,7 @@ def test_lab_target_tiles_preserve_the_host_and_restore_defaults(monkeypatch, la
     manager = SimpleNamespace(pool=pool, snapshot=SimpleNamespace(ram_total_mb=7168))
     suite = SimpleNamespace(manager=manager)
 
-    filename, precision = ("scunet_psnr.onnx", "fp16") if tier == "pro" else ("nafnet_sidd_width64.onnx", "conv")
+    filename, precision = ("scunet_psnr.onnx", "fp16") if tier == "pro" else ("nafnet_sidd_width64.onnx", "block")
 
     def photo(wrapper, image, slot, events, name):
         assert wrapper is suite and slot == "restore"

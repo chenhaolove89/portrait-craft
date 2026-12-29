@@ -86,12 +86,12 @@ def test_reject_wrong_graph_or_unknown_size(tmp_path: Path) -> None:
         compact_matte(graph, 512)
 
 
-@pytest.mark.parametrize(("filename", "mode"), [("scunet_psnr.onnx", "fp16"), ("nafnet_sidd_width64.onnx", "conv")])
+@pytest.mark.parametrize(("filename", "mode"), [("scunet_psnr.onnx", "fp16"), ("nafnet_sidd_width64.onnx", "block")])
 def test_compact_denoiser_preserves_external_types_and_original_weights(tmp_path, filename, mode):
     source = tmp_path / filename
     work = tmp_path / "working.onnx"
     graph = helper.make_graph(
-        [helper.make_node("Conv", ["input", "weight"], ["output"])],
+        [helper.make_node("Conv", ["input", "weight"], ["output"], name="/block/conv1/Conv")],
         "compact",
         [helper.make_tensor_value_info("input", tensor.FLOAT, [1, 3, "height", "width"])],
         [helper.make_tensor_value_info("output", tensor.FLOAT, [1, 3, "height", "width"])],
@@ -121,9 +121,11 @@ def test_sidd_normalization_does_not_square_in_fp16(tmp_path):
     identity = np.eye(3, dtype=np.float32)[:, :, None, None]
     graph = helper.make_graph(
         [
-            helper.make_node("Conv", ["input", "weights"], ["features"]),
+            helper.make_node("Conv", ["input", "weights"], ["features"], name="/block/conv1/Conv"),
             helper.make_node("Pow", ["features", "two"], ["squared"]),
-            helper.make_node("ReduceMean", ["squared"], ["output"], axes=[1], keepdims=1),
+            helper.make_node("Conv", ["squared", "high"], ["large"], name="/block/conv3/Conv"),
+            helper.make_node("Conv", ["large", "up"], ["upscaled"], name="/ups.0/ups.0.0/Conv"),
+            helper.make_node("ReduceMean", ["upscaled"], ["output"], axes=[1], keepdims=1),
         ],
         "variance",
         [helper.make_tensor_value_info("input", tensor.FLOAT, [1, 3, 1, 1])],
@@ -131,6 +133,8 @@ def test_sidd_normalization_does_not_square_in_fp16(tmp_path):
         initializer=[
             numpy_helper.from_array(identity, "weights"),
             numpy_helper.from_array(np.array(2, np.float32), "two"),
+            numpy_helper.from_array(identity, "high"),
+            numpy_helper.from_array(identity, "up"),
         ],
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 14)])
@@ -139,12 +143,12 @@ def test_sidd_normalization_does_not_square_in_fp16(tmp_path):
     before = source.read_bytes()
     with pytest.raises(ValueError, match="Unsupported denoiser precision"):
         apple_precision.prepare_denoiser(source, target, "fp16")
-    apple_precision.prepare_denoiser(source, target, "conv")
+    apple_precision.prepare_denoiser(source, target, "block")
     assert before == source.read_bytes()
     onnx.checker.check_model(str(target))
     compact = onnx.load(str(target)).graph
-    assert [w.data_type for w in compact.initializer] == [tensor.FLOAT16, tensor.FLOAT]
-    assert [n.op_type for n in compact.node] == ["Cast", "Conv", "Cast", "Pow", "ReduceMean"]
+    assert [w.data_type for w in compact.initializer] == [tensor.FLOAT16, tensor.FLOAT, tensor.FLOAT, tensor.FLOAT]
+    assert [n.op_type for n in compact.node] == ["Cast", "Conv", "Cast", "Pow", "Conv", "Conv", "ReduceMean"]
     session = ort.InferenceSession(str(target), providers=["CPUExecutionProvider"])
     sample = np.full((1, 3, 1, 1), 1096, dtype=np.float32)
     actual = session.run(None, {"input": sample})[0]

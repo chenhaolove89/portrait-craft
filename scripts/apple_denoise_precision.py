@@ -42,7 +42,7 @@ from portrait_craft.core.metal_lut import memory_info
 NAMES = {"pro": "scunet_psnr.onnx", "ultra": "nafnet_sidd_width64.onnx"}
 TRIALS = {
     "pro": ("cpu", "fp32-a", "fp16-a", "fp16-b", "fp32-b"),
-    "ultra": ("cpu", "fp32-a", "mixed-a", "conv-a", "conv-b", "mixed-b", "fp32-b"),
+    "ultra": ("cpu", "fp32-a", "block-a", "block-b", "fp32-b"),
 }
 
 
@@ -56,6 +56,9 @@ def samples(edge: int) -> dict[str, np.ndarray]:
     photo = photo_sample()
     for x, y in ((2784, 5104), (3248, 4640), (3248, 5104)):
         tiles[f"knit-{x}-{y}"] = photo[y:y + edge, x:x + edge].copy()
+    # At 512 these two crops reach six-digit activations in the unconditioned SIDD upsampler.
+    for x, y in ((464, 1856), (464, 4176)):
+        tiles[f"shadow-{x}-{y}"] = photo[y:y + edge, x:x + edge].copy()
     # Include backlit faces, pale backgrounds and clipped shadows in the precision guard.
     center = tiles["portrait-0-sigma-0"].astype(np.float32)
     grain = np.random.default_rng(324).standard_normal(center.shape, dtype=np.float32)
@@ -66,57 +69,10 @@ def samples(edge: int) -> dict[str, np.ndarray]:
     return tiles
 
 
-def _protect_sidd_reductions(model) -> None:
-    """Keep the variance sum in fp32. A measured centered value of 1096 squares to over 1.2e6."""
-    from onnx import TensorProto, helper, numpy_helper
-
-    graph = model.graph
-    initial = {w.name: w for w in graph.initializer}
-    squares = {n.output[0] for n in graph.node if n.op_type == "Pow"}
-    consumers = [n for n in graph.node if squares.intersection(n.input)]
-    if (
-        len(squares) != 72 or len(consumers) != 72 or {n.input[0] for n in consumers} != squares
-        or any(n.op_type != "ReduceMean" for n in consumers)
-    ):
-        raise ValueError("Unexpected NAFNet normalization graph")
-    nodes = []
-    for n in graph.node:
-        if n.op_type == "Pow":
-            if numpy_helper.to_array(initial[n.input[1]]).item() != 2.0:
-                raise ValueError("Expected a variance square")
-            name = n.output[0] + "_input_f32"
-            nodes.append(helper.make_node("Cast", [n.input[0]], [name], to=TensorProto.FLOAT))
-            nodes.append(helper.make_node("Mul", [name, name], [n.output[0]]))
-        elif n.op_type == "GlobalAveragePool" or (n.op_type == "ReduceMean" and n.input[0] in squares):
-            # An image-wide reduction can also accumulate beyond half precision.
-            if n.op_type == "GlobalAveragePool":
-                name = n.output[0] + "_input_f32"
-                nodes.append(helper.make_node("Cast", [n.input[0]], [name], to=TensorProto.FLOAT))
-                n.input[0] = name
-            original = n.output[0]
-            n.output[0] = original + "_f32"
-            nodes.extend([n, helper.make_node("Cast", [n.output[0]], [original], to=TensorProto.FLOAT16)])
-        else:
-            nodes.append(n)
-    for value in graph.value_info:
-        if value.name in squares:
-            value.type.tensor_type.elem_type = TensorProto.FLOAT
-    del graph.node[:]
-    graph.node.extend(nodes)
-
-
 def _cast(source: Path, directory: Path, mode: str) -> Path:
-    import onnx
-    from onnxruntime.transformers.float16 import convert_float_to_float16
-
     _verify_weight(source)
     target = directory / "working.onnx"
-    if mode == "mixed":
-        model = convert_float_to_float16(onnx.load(str(source)), keep_io_types=True)
-        _protect_sidd_reductions(model)
-        onnx.save(model, str(target))
-    else:
-        prepare_denoiser(source, target, mode)
+    prepare_denoiser(source, target, mode)
     return target
 
 

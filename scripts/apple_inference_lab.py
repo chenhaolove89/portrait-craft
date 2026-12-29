@@ -49,7 +49,13 @@ def target_photo(suite: HeavyAIVisionSuite, tier: str, filename: str, events: li
     edge, required = TILES[tier]
     sizes = []
     with target_size(suite, edge, sizes):
-        result = apple_check._photo_result(suite, apple_check.photo_sample(), "restore", events, filename)
+        try:
+            result = apple_check._photo_result(suite, apple_check.photo_sample(), "restore", events, filename)
+        except Exception:
+            # Keep sufficient context for a failed CI step, without retaining any image data.
+            retry = next(((i, e["precision_fallback"]) for i, e in enumerate(events, 1) if e.get("precision_fallback")), None)
+            print("Tile calls", len(events), "first precision retry", retry, flush=True)
+            raise
     if len(sizes) != 1 or result["calls"] < required or result["input_shapes"] != [[1, 3, edge, edge]]:
         raise ValueError("The target workload was not executed")
     if filename in mlx_provider._DENOISE_DIMS and result.get("tile_precision") != mlx_provider.denoiser_precision(

@@ -177,7 +177,7 @@ def denoiser_precision(filename: str, shape: tuple[int, ...]) -> str:
     if filename == "scunet_psnr.onnx" and shape in ((1, 3, 256, 256), (1, 3, 384, 384)):
         return "fp16"
     if filename == "nafnet_sidd_width64.onnx" and shape in ((1, 3, 256, 256), (1, 3, 512, 512)):
-        return "conv"
+        return "block"
     return "fp32"
 
 

@@ -652,7 +652,7 @@ def test_use_small_cache_when_memory_is_tight_or_unknown(monkeypatch, ram, gpu):
     assert mlx_provider._tile_cache_mb("other.onnx", (1, 3, 512, 512)) == 128
 
 
-@pytest.mark.parametrize(("filename", "precision"), [("scunet_psnr.onnx", "fp16"), ("nafnet_sidd_width64.onnx", "conv")])
+@pytest.mark.parametrize(("filename", "precision"), [("scunet_psnr.onnx", "fp16"), ("nafnet_sidd_width64.onnx", "block")])
 @pytest.mark.parametrize("failure", ["none", "convert", "inference", "nan", "dimensions", "range_or_dtype", "both", "oom", "unknown_weight"])
 def test_compact_tile_can_retry_the_original_on_the_same_thread(tmp_path, monkeypatch, failure, filename, precision):
     import threading
@@ -767,6 +767,6 @@ def test_only_validated_denoiser_shapes_can_run_reduced_precision():
     for shape in ((), (1, 3, 256, 320), (1, 3, 128, 128), (2, 3, 384, 384), (1, 3, 512, 512)):
         assert select("scunet_psnr.onnx", shape) == "fp32"
     assert select("other.onnx", (1, 3, 384, 384)) == "fp32"
-    assert select("nafnet_sidd_width64.onnx", (1, 3, 256, 256)) == "conv"
-    assert select("nafnet_sidd_width64.onnx", (1, 3, 512, 512)) == "conv"
+    assert select("nafnet_sidd_width64.onnx", (1, 3, 256, 256)) == "block"
+    assert select("nafnet_sidd_width64.onnx", (1, 3, 512, 512)) == "block"
     assert select("nafnet_sidd_width64.onnx", (1, 3, 384, 384)) == "fp32"

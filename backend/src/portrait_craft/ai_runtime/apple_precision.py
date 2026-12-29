@@ -17,7 +17,12 @@ def _compact_sidd_convolutions(model) -> None:
     changed = set()
     nodes = []
     for n in graph.node:
-        if n.op_type != "Conv":
+        # On dark crops, the attention output, down/up projections and
+        # their residual inputs can reach 311,213, beyond half's 65,504.
+        # Reduce only the measured convolutions inside normalized blocks.
+        if n.op_type != "Conv" or not n.name.endswith((
+            "/conv1/Conv", "/conv2/Conv", "/conv4/Conv", "/conv5/Conv", "/sca/sca.1/Conv",
+        )):
             nodes.append(n)
             continue
         for key in n.input[1:]:
@@ -49,7 +54,7 @@ def prepare_denoiser(source: Path, target: Path, precision: str) -> None:
         from onnxruntime.transformers.float16 import convert_float_to_float16
 
         model = convert_float_to_float16(onnx.load(str(source)), keep_io_types=True)
-    elif (source.name, precision) == ("nafnet_sidd_width64.onnx", "conv"):
+    elif (source.name, precision) == ("nafnet_sidd_width64.onnx", "block"):
         model = onnx.load(str(source))
         _compact_sidd_convolutions(model)
     else:
