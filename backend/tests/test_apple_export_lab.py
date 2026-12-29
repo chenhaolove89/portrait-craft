@@ -15,6 +15,75 @@ def lab(monkeypatch):
     return apple_export_lab
 
 
+@pytest.mark.parametrize("fault", [
+    "ok", "evicted", "new_mtime", "wrong_key", "wrong_type", "wrong_size", "nan", "constant", "out_of_range",
+    "stale", "cpu_preview", "late_cpu", "rewritten", "changed", "no_native", "wrong_native", "direct", "no_direct",
+])
+def test_matte_evidence_requires_a_fresh_model_specific_grid_and_native_map(lab, monkeypatch, tmp_path, fault):
+    model = "birefnet-hr-matting"
+    monkeypatch.setitem(lab.MODEL_SIDES, model, 12)
+    direct = fault in {"direct", "no_direct"}
+    w, h = (9, 12) if direct else (18, 24)
+    digest = "7" * 64
+    key = lab.AssetMapCache.make_key(digest, "matte", model, lab.grid_key(h, w))
+    alpha = np.linspace(0, 1, 144, dtype=np.float32).reshape(12, 12)
+    target = tmp_path / (key + ".npz")
+    if fault == "stale":
+        np.savez(target, alpha=alpha)
+    if fault == "wrong_size":
+        alpha = alpha[:10]
+    if fault == "wrong_type":
+        alpha = alpha.astype(np.float16)
+    if fault == "nan":
+        alpha[0, 0] = np.nan
+    if fault == "constant":
+        alpha[:] = 0
+    if fault == "out_of_range":
+        alpha[0, 0] = -1
+
+    def preview(port, route, payload, webkit):
+        if not direct:
+            np.savez(tmp_path / "wrong.npz" if fault == "wrong_key" else target, alpha=alpha)
+        return {"faces": 1}
+
+    provider = "CPUExecutionProvider" if fault == "cpu_preview" else lab.MLX
+    providers = {} if fault in {"evicted", "no_direct"} else {model: provider}
+    monkeypatch.setattr(lab, "_preview", preview)
+    monkeypatch.setattr(lab, "_inspect_pool", lambda port, tier: {"providers": providers})
+
+    def exercise():
+        response, info = lab._preview_with_matte(
+            1, "/edit/preview", {}, None, cache=tmp_path, tier="ultra", model=model, original=digest, size=[w, h],
+        )
+        assert response["faces"] and info["preview_provider"] == providers.get(model)
+        if fault == "new_mtime":
+            target.touch()
+        if fault == "rewritten":
+            np.savez(tmp_path / "replacement.npz", alpha=alpha)
+            (tmp_path / "replacement.npz").replace(target)
+        lab._verify_matte(tmp_path, info, "exposure")
+        if fault == "changed":
+            np.savez(target, alpha=1 - alpha)
+        if fault == "late_cpu":
+            lab._observe_matte({model: lab.MLX}, {model: "CPUExecutionProvider"}, model)
+        if fault != "no_native":
+            native = lab.AssetMapCache.make_key(digest, "matte", model, f"source-v2_{h}x{w}")
+            matte = np.zeros((h, w), np.float32)
+            np.savez(tmp_path / (native + ".npz"), matte=matte.T if fault == "wrong_native" else matte)
+        lab._verify_matte(tmp_path, info, "export")
+        assert info["native_matte_verified"]
+        if direct:
+            assert info["alpha"] is None and "alpha_unchanged_after_export" not in info
+        else:
+            assert info["alpha_unchanged_after_exposure"] and info["alpha_unchanged_after_export"]
+
+    if fault in {"ok", "evicted", "new_mtime", "direct"}:
+        exercise()
+    else:
+        with pytest.raises(ValueError):
+            exercise()
+
+
 def test_headers_only(lab, tmp_path, monkeypatch):
     np.savez(tmp_path / "alpha.npz", matte=np.zeros((15, 21), dtype=np.float32))
     np.savez(tmp_path / "photo.npz", restored_rgb=np.zeros((15, 21, 3), dtype=np.float32))
@@ -279,7 +348,7 @@ def test_fresh_and_incremental_installs_use_the_real_download_routes(lab, tmp_pa
 
 @pytest.mark.parametrize("issue", [
     "ok", "retry", "partial", "mixed", "input", "pixels", "batch", "models", "missing",
-    "engine_id", "tier", "fallback", "precision", "incomplete",
+    "engine_id", "tier", "fallback", "precision", "incomplete", "preview", "grid", "provider", "unverified",
 ])
 def test_compare_actual_pixels_across_mac_versions_and_retries(issue, tmp_path, monkeypatch):
     import json
@@ -302,7 +371,18 @@ def test_compare_actual_pixels_across_mac_versions_and_retries(issue, tmp_path, 
             precision = {"pro": "fp16", "ultra": "block"}[tier]
             row = {
                 **meta, "tier": "pro" if issue == "tier" else tier, "source_sha256": source,
-                "steps": [{"name": "export", "size": [4000, 6000], "source_unchanged": True,
+                "matte_evidence": {
+                    "model": "birefnet-portrait-fp16" if tier == "pro" else "birefnet-hr-matting",
+                    "preview_provider": "CPUExecutionProvider" if issue == "provider" else None,
+                    "original_size": [4000, 6000], "native_matte_key": "d" * 64,
+                    "alpha": {"key": "2" * 64, "shape": [1024 if tier == "pro" else 2048] * 2,
+                              "sha256": "8" * 64 if issue == "grid" and suffix else "7" * 64},
+                    "alpha_unchanged_after_exposure": True, "alpha_unchanged_after_export": True,
+                    "native_matte_verified": issue != "unverified",
+                },
+                "steps": [{"name": "preview", "decoded_rgb_sha256": "9" * 64 if issue == "preview" and suffix else "6" * 64},
+                          {"name": "exposure", "decoded_rgb_sha256": "a" * 64},
+                          {"name": "export", "size": [4000, 6000], "source_unchanged": True,
                            "warning_count": 0, "decoded_rgb_sha256": rgb, "sha256": platform * 32,
                            "oom": 0, "fallback": "cpu" if issue == "fallback" else None,
                            "denoise_export": {"max_observed_calls": 1 if issue == "incomplete" else 5,
@@ -324,13 +404,13 @@ def test_compare_actual_pixels_across_mac_versions_and_retries(issue, tmp_path, 
 
     if issue in {"retry", "partial"}:
         (tmp_path / f"editor-pro-{1 if issue == 'retry' else 3}").mkdir()
-    if issue not in {"ok", "retry", "pixels", "batch"}:
+    if issue not in {"ok", "retry", "pixels", "batch", "preview", "grid"}:
         with pytest.raises(ValueError):
             compare_mac_exports.compare(tmp_path)
         return
     review = compare_mac_exports.compare(tmp_path)
     assert review["attempts"] == {"15": 2, "26": 1}
-    assert review["all_pixels_equal"] is (issue not in {"pixels", "batch"})
+    assert review["all_pixels_equal"] is (issue not in {"pixels", "batch", "preview", "grid"})
 
 
 def test_new_workspace_recipe_keeps_restoration_off(lab, tmp_path):

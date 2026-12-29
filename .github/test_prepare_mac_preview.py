@@ -24,14 +24,20 @@ def artifacts(expired=False):
 
 
 class TestSelection(unittest.TestCase):
-    def select(self, runs, reports=None):
+    def select(self, runs, reports=None, branch=BRANCH):
         with (
             patch.object(Path, "read_text", return_value=REV),
             patch.object(preview, "output", side_effect=[json.dumps(runs), reports]),
             patch.object(preview.os, "environ", {"GITHUB_REPOSITORY": "user/project"}),
             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 0)),
         ):
-            return preview.candidate(BRANCH, allow_source=True)
+            return preview.candidate(branch, allow_source=True)
+
+    def test_verification_branch_reuses_only_the_pinned_interactive_build(self):
+        branch = "codex/mac-mlx-verify"
+        self.assertEqual(self.select([RUN], artifacts(), branch), (REV, 123, 2))
+        with self.assertRaisesRegex(ValueError, "No verified package"):
+            self.select([{**RUN, "headBranch": branch}], artifacts(), branch)
 
     def test_exact_successful_attempt(self):
         self.assertEqual(self.select([RUN], artifacts()), (REV, 123, 2))

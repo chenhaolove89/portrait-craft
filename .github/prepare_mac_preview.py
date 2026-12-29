@@ -37,6 +37,9 @@ def digest(path: Path) -> str:
 
 
 def candidate(ref: str, *, allow_source: bool) -> tuple[str, int, int] | None:
+    # Verification-only commits exercise the unchanged interactive DMG.
+    if ref == "codex/mac-mlx-verify":
+        ref = "codex/mac-mlx-interactive"
     pinned = ref in PINNED
     optional = allow_source and not pinned
     branch = ref if pinned else "codex/mac-mlx-preview"

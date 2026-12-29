@@ -2,12 +2,13 @@ name: Mac HEIC, DNG and Display P3 batch
 
 on:
   push:
-    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive]
+    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive, codex/mac-mlx-verify]
     paths:
       - '.github/mac-preview-revision'
       - '.github/prepare_mac_preview.py'
       - '.github/workflows/mac-camera-lab.yml'
       - 'scripts/apple_camera_lab.py'
+      - 'scripts/apple_export_lab.py'
   workflow_dispatch:
 
 permissions:
@@ -58,6 +59,8 @@ jobs:
           sysctl hw.memsize machdep.cpu.brand_string
           uv python install 3.12
           uv sync --directory backend --frozen --dev
+          backend/.venv/bin/python .github/test_prepare_mac_preview.py
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_export_lab.py -k 'matte_evidence or compare_actual_pixels'
           bash native/apple-metal/build.sh
           backend/.venv/bin/python -m pytest -q backend/tests/test_apple_camera_lab.py
           for tier in pro ultra; do

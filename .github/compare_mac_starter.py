@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from compare_mac_exports import _latest
+from compare_mac_exports import _latest, _preview_data
 
 STEPS = ("preview", "exposure", "export")
 NAVIGATION = ("nose", "knit", "switch", "return")
@@ -28,6 +28,7 @@ def frames(data: dict, tier: str, installation: dict) -> tuple[dict, dict]:
         raise ValueError("Unexpected export or denoising")
     inputs = {k: data[k] for k in ("source_sha256", "recipe_sha256", "selected")}
     inputs["switch"] = rows["switch"]["source_sha256"]
+    inputs["alpha"] = _preview_data(data)["alpha"]
     if not all(re.fullmatch("[0-9a-f]{64}", inputs[k]) for k in ("source_sha256", "recipe_sha256", "switch")):
         raise ValueError("Missing source or recipe digest")
     for name in ("nose", "knit"):

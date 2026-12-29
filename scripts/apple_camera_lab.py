@@ -24,9 +24,11 @@ from apple_export_lab import (
     _cache_shapes,
     _frame,
     _inspect_pool,
-    _preview,
+    _observe_matte,
+    _preview_with_matte,
     _sha,
     _starter_recipe,
+    _verify_matte,
     launched,
     request,
     run,
@@ -36,9 +38,9 @@ from apple_preview_profile import _foundation_hashes
 from PIL import Image, ImageCms
 from portrait_craft.adapters.rawpy_decoder import RawpyAdapter
 from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, sample_image
+from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.manager import ModelManager
-from portrait_craft.ai_runtime.mlx_provider import MLX
 from portrait_craft.core.precision import DISPLAY_P3_ICC, _srgb_to_display_p3, read_working_srgb
 
 OUT = LAB / "reports/camera"
@@ -130,7 +132,9 @@ def _fixture(path: Path, *, edge: int | None = None) -> tuple[dict, np.ndarray]:
         raise ValueError("Could not read the synthetic camera fixture")
     green = np.rint(image.rgb[::4, ::4, 1] * 65535).astype(np.uint16)
     item["decoded_levels"] = int(np.unique(green).size)
-    item["source_mae"] = float(np.mean(cv2.absdiff(np.asarray(image.to_image()), rgb)))
+    original = np.asarray(image.to_image())
+    item["decoded_rgb_sha256"] = compute_array_sha256(original)
+    item["source_mae"] = float(np.mean(cv2.absdiff(original, rgb)))
     if item["source_mae"] > 5 or item["decoded_levels"] <= 256:
         raise ValueError("Camera fixture lost orientation, dynamic range or color")
     return item, np.asarray(image.resized(1440).to_image())
@@ -173,6 +177,8 @@ def _batch(port: int, work: Path, tier: str, recipe: dict, report: dict, path: P
     source.mkdir()
     frames = {}
     measurements = report["photos"] = {}
+    cache = work / "cache/maps"
+    model = report["models"]["matte"]
     for name in CASES:
         original = source / name
         item, expected = _fixture(original)
@@ -180,7 +186,10 @@ def _batch(port: int, work: Path, tier: str, recipe: dict, report: dict, path: P
         measurements[key] = item
         _write_report(path, report)
         started = time.monotonic()
-        response = _preview(port, "/edit/preview?delivery=url", {"input_path": str(original), **recipe}, None)
+        response, item["matte_evidence"] = _preview_with_matte(
+            port, "/edit/preview?delivery=url", {"input_path": str(original), **recipe}, None,
+            cache=cache, tier=tier, model=model, original=item["decoded_rgb_sha256"], size=item["size"],
+        )
         before = np.asarray(_frame(port, response["before"]))
         after = np.asarray(_frame(port, response["after"]))
         elapsed = time.monotonic() - started
@@ -204,7 +213,7 @@ def _batch(port: int, work: Path, tier: str, recipe: dict, report: dict, path: P
             break
         if status["status"] not in {"queued", "running"}:
             raise RuntimeError(f"Mixed export ended with status {status['status']}")
-        observed.update(_inspect_pool(port, tier)["providers"])
+        _observe_matte(observed, _inspect_pool(port, tier)["providers"], model)
         time.sleep(4)
     else:
         raise TimeoutError("Mixed export took over 75 minutes")
@@ -222,6 +231,7 @@ def _batch(port: int, work: Path, tier: str, recipe: dict, report: dict, path: P
                 or row["status"] != "succeeded" or row["warnings"]):
             raise ValueError(f"Unexpected export, changed input or warning for {key}")
         seen.add(target)
+        _verify_matte(cache, item["matte_evidence"], "export")
         details, rendered = _inspect_tiff(target, item["size"], after)
         item.update(export=details, export_ms=row.get("duration_ms"), source_unchanged=True, warnings=0)
         _write_report(path, report)
@@ -230,8 +240,8 @@ def _batch(port: int, work: Path, tier: str, recipe: dict, report: dict, path: P
         image.save(path.with_name(f"{tier}-{key}.png"))
         if item["size"][::-1] not in report["maps"]["matte"] or not details["passed"]:
             raise ValueError(f"Review the native matte and exported color for {key}")
-    if observed.get(report["models"]["matte"]) != MLX or report["maps"]["restored_rgb"]:
-        raise ValueError("Expected the native MLX matte and no denoising")
+    if report["maps"]["restored_rgb"]:
+        raise ValueError("Unexpected denoising in the camera batch")
 
 
 def main():

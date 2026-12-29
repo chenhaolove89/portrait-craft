@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
 from pathlib import Path
 from urllib.request import urlopen
@@ -29,6 +30,8 @@ from portrait_craft.ai_runtime.apple_check import (
     photo_sample,
     sample_image,
 )
+from portrait_craft.ai_runtime.cache import AssetMapCache, compute_array_sha256
+from portrait_craft.ai_runtime.matte_source import MODEL_SIDES, grid_key, valid_grid
 from portrait_craft.ai_runtime.mlx_provider import MLX
 from verify_mac_preview import exercise_desktop, launched, run
 from verify_mac_preview import request as engine_request
@@ -230,6 +233,79 @@ def _preview(port: int, route: str, payload: dict, webkit: Path | None) -> dict:
     return response
 
 
+def _alpha_snapshot(cache: Path, key: str, side: int) -> dict:
+    path = cache / f"{key}.npz"
+    if not path.is_file():
+        raise ValueError("Missing native MLX alpha for the selected model and original pixels")
+    with np.load(path, allow_pickle=False) as data:
+        grid = valid_grid(data, side)
+        if grid is None or grid.min() == grid.max():
+            raise ValueError("Invalid native MLX alpha")
+        return {"key": key, "inode": path.stat().st_ino, "shape": list(grid.shape),
+                "sha256": hashlib.sha256(np.ascontiguousarray(grid)).hexdigest()}
+
+
+def _observe_matte(observed: dict, providers: dict, model: str) -> None:
+    if model in providers and providers[model] != MLX:
+        raise ValueError("Unexpected matte provider")
+    observed.update(providers)
+
+
+def _preview_with_matte(
+    port: int, route: str, payload: dict, webkit: Path | None, *, cache: Path,
+    tier: str, model: str, original: str, size: list[int],
+) -> tuple[dict, dict]:
+    """Connect inference to this photo, even if the session is evicted before the response."""
+    w, h = size
+    side = MODEL_SIDES[model]
+    shared = max(w, h) > side
+    alpha = AssetMapCache.make_key(original, "matte", model, grid_key(h, w))
+    native = AssetMapCache.make_key(original, "matte", model, f"source-v2_{h}x{w}")
+    if any((cache / f"{key}.npz").exists() for key in (alpha, native)):
+        raise ValueError("Expected a fresh matte for this photo")
+    observed = {}
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(_preview, port, route, payload, webkit)
+        while not wait([pending], timeout=1.5).done:
+            _observe_matte(observed, _inspect_pool(port, tier)["providers"], model)
+        response = pending.result()
+    _observe_matte(observed, _inspect_pool(port, tier)["providers"], model)
+    # Only predict_matte's MLX path writes this key, using the original image
+    # digest. The grid is stronger evidence than a loaded session alone.
+    snapshot = _alpha_snapshot(cache, alpha, side) if shared else None
+    if not shared and (model not in observed or (cache / f"{alpha}.npz").exists()):
+        raise ValueError("Missing direct MLX matte inference for a non-shared input")
+    return response, {
+        "model": model, "preview_provider": observed.get(model), "alpha": snapshot,
+        "native_matte_key": native, "original_size": size,
+    }
+
+
+def _verify_matte(cache: Path, evidence: dict, phase: str) -> None:
+    """A memory hit may leave mtime unchanged. Rewriting a disk entry changes its inode."""
+    model = evidence["model"]
+    w, h = evidence["original_size"]
+    side = MODEL_SIDES[model]
+    if max(w, h) > side:
+        snapshot = evidence["alpha"]
+        if not snapshot or _alpha_snapshot(cache, snapshot["key"], side) != snapshot:
+            raise ValueError("Native MLX alpha changed after preview")
+        evidence[f"alpha_unchanged_after_{phase}"] = True
+    elif evidence["preview_provider"] != MLX or evidence["alpha"] is not None:
+        raise ValueError("Missing direct MLX matte evidence")
+    if phase == "export":
+        target = cache / (evidence["native_matte_key"] + ".npz")
+        if not target.is_file():
+            raise ValueError("Missing native matte for this photo and model")
+        with zipfile.ZipFile(target) as archive, archive.open("matte.npy") as item:
+            if np.lib.format.read_magic(item) != (1, 0):
+                raise ValueError("Unexpected native matte format")
+            shape, _, dtype = np.lib.format.read_array_header_1_0(item)
+            if shape != (h, w) or dtype != np.float32:
+                raise ValueError("Incorrect native matte dimensions or precision")
+            evidence["native_matte_verified"] = True
+
+
 def _starter_recipe(path: Path) -> dict:
     """Use the editor's new-workspace recipe, without enabling expensive optional restoration."""
     recipe = json.loads(path.read_text(encoding="utf8"))
@@ -336,6 +412,9 @@ def exercise(
     h, w = sample.shape[:2]
     Image.fromarray(sample).save(image, **({"quality": 95, "subsampling": 0} if starter else {}))
     original = _sha(image)
+    if project_portrait:
+        with Image.open(image) as decoded_input:
+            original_rgb = compute_array_sha256(np.asarray(decoded_input.convert("RGB")))
     del sample
     state = request(port, "/system/acceleration", {"tier_override": tier, "execution_mode": "serial", "model_preference": "quality"})
     report.update(
@@ -364,7 +443,16 @@ def exercise(
             recipe["adjustments"]["color"]["exposure"] = exposure
         route = "/edit/preview?delivery=url" + ("&include_semantic_mask=false" if previews else "")
         started = time.monotonic()
-        response = _preview(port, route, {"input_path": str(image), **recipe}, webkit)
+        payload = {"input_path": str(image), **recipe}
+        if project_portrait and not previews:
+            response, report["matte_evidence"] = _preview_with_matte(
+                port, route, payload, webkit, cache=cache, tier=tier, model=report["selected"]["matte"],
+                original=original_rgb, size=[w, h],
+            )
+        else:
+            response = _preview(port, route, payload, webkit)
+            if project_portrait:
+                _verify_matte(cache, report["matte_evidence"], "exposure")
         after = _frame(port, response["after"])
         if response["source_size"] != [w, h] or response["faces"] < 1:
             raise ValueError("Preview lost native size or face detection")
@@ -408,7 +496,7 @@ def exercise(
             raise RuntimeError(f"Export failed with status {status['status']}")
         if last_check is None or time.monotonic() - last_check >= 8:
             running = _inspect_pool(port, tier)
-            observed.update(running["providers"])
+            _observe_matte(observed, running["providers"], report["selected"]["matte"])
             if tile := running["denoise"].get(report["selected"]["restore"]):
                 tiles.append(tile)
             last_check = time.monotonic()
@@ -438,6 +526,7 @@ def exercise(
         "maps": _cache_shapes(cache), **_inspect_pool(port, tier),
     }
     if project_portrait:
+        _verify_matte(cache, report["matte_evidence"], "export")
         step["knit"] = _knit_check(after, smaller)
         if not starter:
             step["denoise_export"] = _verify_export_tiles(report, tiles)
@@ -621,8 +710,8 @@ def main() -> None:
     if args.starter:
         if report["selected"]["restore"] in observed:
             raise ValueError("Unexpected denoiser during default export")
-    elif any(observed.get(model) != MLX for model in report["selected"].values()):
-        raise ValueError("Did not observe both selected MLX models during full-resolution export")
+    elif observed.get(report["selected"]["restore"]) != MLX:
+        raise ValueError("Did not observe the selected MLX denoiser during full-resolution export")
     report["completed"] = True
     _write_report(output, report)
     print(json.dumps(report, indent=2))

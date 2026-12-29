@@ -35,6 +35,30 @@ def _latest(folder: Path, suffix: str) -> dict:
     return {**reports, "attempt": latest}
 
 
+def _preview_data(item: dict) -> dict:
+    evidence = item.get("matte_evidence") or {}
+    grid = evidence.get("alpha") or {}
+    model, edge = {"pro": ("birefnet-portrait-fp16", 1024), "ultra": ("birefnet-hr-matting", 2048)}[item["tier"]]
+    if (
+        evidence.get("model") != model or evidence.get("original_size") != [4000, 6000]
+        or evidence.get("preview_provider") not in (None, "MLXExecutionProvider")
+        or grid.get("shape") != [edge, edge]
+        or not all(evidence.get(key) is True for key in (
+            "alpha_unchanged_after_exposure", "alpha_unchanged_after_export", "native_matte_verified",
+        ))
+        or [r["name"] for r in item["steps"]] != ["preview", "exposure", "export"]
+    ):
+        raise ValueError("Missing native matte evidence or preview frames")
+    frames = {r["name"]: r["decoded_rgb_sha256"] for r in item["steps"][:2]}
+    if frames["preview"] == frames["exposure"]:
+        raise ValueError("Exposure did not change the preview")
+    result = {**frames, "alpha": grid.get("sha256"), "alpha_key": grid.get("key"),
+              "native_key": evidence.get("native_matte_key")}
+    if not all(re.fullmatch("[0-9a-f]{64}", digest or "") for digest in result.values()):
+        raise ValueError("Missing pixel or cache digest")
+    return result
+
+
 def _pixels(item: dict) -> dict:
     export = item["steps"][-1]
     batch = item["followup_batch"]
@@ -79,8 +103,10 @@ def compare(folder: Path) -> dict:
         if any(left[k][0] != right[k][0] for k in left):
             raise ValueError("Different input samples")
         matches = {k: left[k][1] == right[k][1] for k in left}
-        result["tiers"][tier] = {"decoded_rgb_equal": matches}
-        identical &= all(matches.values())
+        first, second = _preview_data(a[tier]), _preview_data(b[tier])
+        previews = {k: first[k] == second[k] for k in first}
+        result["tiers"][tier] = {"decoded_rgb_equal": matches, "preview_equal": previews}
+        identical &= all(matches.values()) and all(previews.values())
     result["all_pixels_equal"] = identical
     return result
 
