@@ -175,7 +175,10 @@ def _check_trial(row: dict) -> None:
         raise ValueError("Exposure not applied or changed on return")
     expected = CPU if row["trial"].startswith("cpu") else MLX
     matte = row["matte"]
-    for stage in (steps[0], steps[2], steps[4]):
+    reuse = row["trial"].startswith("auto-reuse-")
+    if reuse and any(c["model"] == matte for c in steps[2]["calls"]):
+        raise ValueError("Native view did not reuse the prediction")
+    for stage in ([steps[0], steps[4]] if reuse else [steps[0], steps[2], steps[4]]):
         if not any(c["action"] == "run" and c["model"] == matte and c["provider"] == expected for c in stage["calls"]):
             raise ValueError(f"Missing {expected} matte call at {stage['stage']}")
     if expected == CPU and any(c["provider"] != CPU for s in steps for c in s["calls"]):

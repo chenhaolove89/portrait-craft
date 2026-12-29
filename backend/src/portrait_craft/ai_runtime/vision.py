@@ -29,6 +29,7 @@ from portrait_craft.ai_runtime.heavy_perception import (
 )
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import ModelSpec
+from portrait_craft.ai_runtime.matte_source import MODEL_SIDES, MatteSource, grid_key, valid_grid
 from portrait_craft.ai_runtime.mlx_provider import MLX, apple_providers, denoiser_precision
 from portrait_craft.ai_runtime.pool import LoadedSession, NonFiniteOutputError
 from portrait_craft.ai_runtime.tiled import (
@@ -521,6 +522,7 @@ class HeavyAIVisionSuite:
         image: RGBImage,
         *,
         source_sha256: str | None = None,
+        matte_source: MatteSource | None = None,
     ) -> tuple[FloatMap, str] | None:
         h, w = image.shape[:2]
         sha = source_sha256 or compute_array_sha256(image)
@@ -547,6 +549,17 @@ class HeavyAIVisionSuite:
             return None
 
         primary_id = candidates[0][0].id
+        side = MODEL_SIDES.get(primary_id)
+        share = (
+            side is not None and self.manager.snapshot.gpu.vendor == "apple"
+            and apple_providers(primary_id, self._providers())[0] == MLX
+        )
+        if not share or (matte_source is not None and matte_source.model_id != primary_id):
+            matte_source = None
+        if matte_source is not None:
+            # Different originals can round to the same fit image. Keep their
+            # native-model results separate, and do not reuse the old fit grid.
+            variant = f"fit-native-v1_{h}x{w}_{matte_source.digest}"
         # Older previews could cache edited pixels under the original image hash; also discard any
         # stale non-finite matte entries written by an older GPU FP16 run.
         cached = self.manager.map_cache.get(sha, "matte", primary_id, variant)
@@ -556,6 +569,23 @@ class HeavyAIVisionSuite:
                 return cached_arr, primary_id
 
         snap = self.manager.snapshot
+        grid_digest, key = sha, grid_key(h, w)
+        if matte_source is not None:
+            grid_digest = matte_source.digest
+            key = grid_key(matte_source.height, matte_source.width)
+
+        def _refine(raw: FloatMap, model_id: str, provider: str) -> FloatMap:
+            resized = cv2.resize(np.clip(raw, 0.0, 1.0), (w, h), interpolation=cv2.INTER_LINEAR)
+            refined = _edge_refine_matte(image, resized)
+            _ensure_finite_output(refined, label="matte", model_id=model_id, provider=provider)
+            return refined
+
+        if share and side is not None and (matte_source is not None or max(h, w) > side):
+            grid = valid_grid(self.manager.map_cache.get(grid_digest, "matte", primary_id, key), side)
+            if grid is not None:
+                refined = _refine(grid, primary_id, MLX)
+                self.manager.map_cache.put(sha, "matte", primary_id, {"matte": refined}, variant)
+                return refined, primary_id
 
         def _run_matte(loaded: LoadedSession, tile_size: int) -> FloatMap:
             spec = self.manager.catalog.get(loaded.model_id)
@@ -566,7 +596,12 @@ class HeavyAIVisionSuite:
             th, tw = _resolve_hw(input_meta, min(spec.input_size, tile_size if tile_size < spec.input_size else spec.input_size))
             mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
             std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
-            tensor = _prepare_imagenet_nchw(image, (th, tw), dtype, mean=mean, std=std)
+            use_source = (
+                matte_source is not None and loaded.model_id == primary_id
+                and (th, tw) == matte_source.pixels.shape[:2] and loaded.provider == MLX
+            )
+            pixels = matte_source.pixels if use_source and matte_source is not None else image
+            tensor = _prepare_imagenet_nchw(pixels, (th, tw), dtype, mean=mean, std=std)
             outputs = loaded.session.run(None, {input_meta.name: tensor})
             # Multi-scale BiRefNet exports may emit auxiliary coarse maps alongside the final high-res head.
             # Pick the last output that attains the maximum 2D spatial resolution.
@@ -588,9 +623,9 @@ class HeavyAIVisionSuite:
             _ensure_finite_output(raw, label="matte", model_id=loaded.model_id, provider=loaded.provider)
             if float(raw.min()) < 0.0 or float(raw.max()) > 1.0:
                 raw = 1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
-            resized = cv2.resize(np.clip(raw, 0.0, 1.0), (w, h), interpolation=cv2.INTER_LINEAR)
-            refined = _edge_refine_matte(image, resized)
-            _ensure_finite_output(refined, label="matte", model_id=loaded.model_id, provider=loaded.provider)
+            refined = _refine(raw, loaded.model_id, loaded.provider)
+            if use_source and raw.shape == (th, tw):
+                self.manager.map_cache.put(grid_digest, "matte", primary_id, {"alpha": raw}, key)
             return refined
 
         res = self.manager.pool.run_with_oom_guard(

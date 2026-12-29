@@ -25,6 +25,7 @@ from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.adapters.rawpy_decoder import RawpyAdapter
 from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.matte_source import make_source
 from portrait_craft.compute.base import (
     ComputeProvider,
     ComputeRegistry,
@@ -350,6 +351,10 @@ class RetouchPipeline:
             before=before,
             view=view,
             native_size=native_size,
+            matte_source=(
+                make_source(getattr(self.local_compute, "model_manager", None), decoded.rgb)
+                if native_size != before.size else None
+            ),
             face_summary=face_summary,
             analyzed_faces=analyzed_faces,
             base_face_metrics=base_face_metrics,
@@ -785,6 +790,7 @@ class RetouchPipeline:
                             self.local_compute.subject_masker,
                             image if geometry_active else view_arr,
                             source_sha256=source_sha,
+                            matte_source=None if geometry_active else entry.matte_source,
                         )
                         if not geometry_active:
                             entry.pre_subject_matte = entry.subject_matte
@@ -883,6 +889,7 @@ class RetouchPipeline:
                         self.local_compute.subject_masker,
                         view_arr,
                         source_sha256=entry.source_sha256,
+                        matte_source=entry.matte_source,
                     )
                 pre_subject = entry.pre_subject_matte
         else:
@@ -1423,6 +1430,7 @@ class RetouchPipeline:
                         self.local_compute.subject_masker,
                         view_arr,
                         source_sha256=entry.source_sha256,
+                        matte_source=entry.matte_source,
                     )
                     entry.pre_subject_matte = matte
             return compute_autopilot(
@@ -1453,6 +1461,7 @@ class RetouchPipeline:
                         self.local_compute.subject_masker,
                         view_arr,
                         source_sha256=entry.source_sha256,
+                        matte_source=entry.matte_source,
                     )
                     entry.pre_subject_matte = matte
             return estimate_auto_upright(entry.before.rgb, subject_matte=matte)

@@ -19,6 +19,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
+from portrait_craft.ai_runtime.matte_source import MatteSource
 from portrait_craft.core.edit_settings import Framing, FreqSepSoloView
 from portrait_craft.core.framing import Frame
 from portrait_craft.core.models import (
@@ -92,6 +93,7 @@ class _PreviewCacheEntry:
     analyzed_faces: list[AnalyzedFace]
     base_face_metrics: list[SkinToneMetrics]
     original_view: Image.Image | None = None
+    matte_source: MatteSource | None = None
     subject_matte: NDArray[np.float32] | None = None
     subject_geometry_key: tuple[Any, ...] | None = None
     clothing_matte: SemanticMatte | None = None
@@ -396,8 +398,11 @@ def _invoke_subject_matte(
     image: RGBImage,
     *,
     source_sha256: str | None = None,
+    matte_source: MatteSource | None = None,
 ) -> NDArray[np.float32]:
     """Pass `source_sha256` only when the injected masker accepts that keyword argument."""
+    if matte_source is not None and "matte_source" in inspect.signature(masker.matte).parameters:
+        return masker.matte(image, source_sha256=source_sha256, matte_source=matte_source)
     if source_sha256 is not None:
         with contextlib.suppress(TypeError, ValueError):
             params = inspect.signature(masker.matte).parameters

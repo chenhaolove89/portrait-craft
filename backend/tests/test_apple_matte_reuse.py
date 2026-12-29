@@ -1,0 +1,196 @@
+"""Exercise native-grid reuse with real resampling, cache I/O and final edge refinement."""
+
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+
+from portrait_craft.ai_runtime import matte_source
+from portrait_craft.ai_runtime.cache import AssetMapCache, compute_array_sha256
+from portrait_craft.ai_runtime.coreml import COREML, CPU
+from portrait_craft.ai_runtime.mlx_provider import MLX
+from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+from portrait_craft.core.precision import WorkingImage
+from portrait_craft.core.preview_cache import _invoke_subject_matte
+from portrait_craft.retouch.subject import MediaPipeSubjectMasker
+
+PORTRAIT = "birefnet-portrait-fp16"
+HR = "birefnet-hr-matting"
+
+
+@pytest.fixture(autouse=True)
+def environment(monkeypatch):
+    monkeypatch.setenv("PORTRAIT_CRAFT_APPLE_BACKEND", "auto")
+    monkeypatch.setattr(matte_source, "is_apple_silicon", lambda: True)
+    monkeypatch.setitem(matte_source.MODEL_SIDES, PORTRAIT, 96)
+    monkeypatch.setitem(matte_source.MODEL_SIDES, HR, 160)
+
+
+def _create(root, model_id=PORTRAIT):
+    side = matte_source.MODEL_SIDES[model_id]
+    meta = SimpleNamespace(name="image", shape=[1, 3, side, side], type="tensor(float)")
+    spec = SimpleNamespace(id=model_id, input_size=side, preprocess={})
+    calls = []
+
+    def run(_, feeds):
+        x = feeds["image"]
+        assert x.shape == (1, 3, side, side)
+        calls.append(x.copy())
+        return [x[:, 0:1]]
+
+    session = SimpleNamespace(get_inputs=lambda: [meta], run=run)
+    loaded = SimpleNamespace(session=session, provider=MLX, model_id=model_id)
+
+    def guarded(candidates, callback, **kw):
+        return SimpleNamespace(model_id=model_id, value=callback(loaded, kw["initial_tile_size"]))
+
+    return HeavyAIVisionSuite(SimpleNamespace(
+        snapshot=SimpleNamespace(
+            selected_provider=COREML, available_providers=(COREML, CPU),
+            active_profile=SimpleNamespace(tile_size=side), gpu=SimpleNamespace(vendor="apple"),
+        ),
+        resolve_slot_candidates=lambda slot: [(spec, None)] if slot == "matte" else [],
+        catalog={model_id: spec}, calls=calls, pool=SimpleNamespace(run_with_oom_guard=guarded),
+        map_cache=AssetMapCache(root),
+    ))
+
+
+def _images(shape):
+    work = WorkingImage(np.random.default_rng(1234).random((*shape, 3), np.float32))
+    full = np.asarray(work.to_image())
+    fit = np.asarray(work.resized(125).to_image())
+    return work, full, fit
+
+
+@pytest.mark.parametrize("model_id", [PORTRAIT, HR])
+@pytest.mark.parametrize("shape", [(681, 413), (493, 779), (177, 182), (189, 108)])
+def test_fit_and_original_use_identical_network_input_and_original_result(tmp_path, model_id, shape):
+    work, full, fit = _images(shape)
+    control = _create(tmp_path / "control", model_id)
+    before = control.predict_matte(full)[0]
+    tested = _create(tmp_path / "trial", model_id)
+    source = matte_source.make_source(tested.manager, work.rgb)
+    assert source.digest == compute_array_sha256(full)
+    assert source.pixels.nbytes == 3 * matte_source.MODEL_SIDES[model_id] ** 2
+    assert not source.pixels.flags.writeable
+    view = _invoke_subject_matte(
+        MediaPipeSubjectMasker(vision_suite=tested), fit,
+        source_sha256=compute_array_sha256(fit), matte_source=source,
+    )
+    assert view.shape == fit.shape[:2] and np.ptp(view) > 0
+    np.testing.assert_array_equal(control.manager.calls[0], tested.manager.calls[0])
+    assert len(tested.manager.calls) == 1
+    reopened = _create(tmp_path / "trial", model_id)
+    after = reopened.predict_matte(full)[0]
+    np.testing.assert_array_equal(before, after)
+    assert not reopened.manager.calls
+    np.testing.assert_array_equal(after, reopened.predict_matte(full)[0])
+    assert not reopened.manager.calls
+
+
+def test_original_grid_does_not_leak_to_another_fit_or_tier(tmp_path):
+    work, full, fit = _images((300, 400))
+    suite = _create(tmp_path)
+    source = matte_source.make_source(suite.manager, work.rgb)
+    suite.predict_matte(fit, matte_source=source)
+    modified = work.rgb[::-1].copy()
+    other = matte_source.make_source(suite.manager, modified)
+    suite.predict_matte(fit, matte_source=other)
+    assert len(suite.manager.calls) == 2
+    assert not np.array_equal(*suite.manager.calls)
+    warped = np.roll(full, 2, axis=0)
+    suite.predict_matte(warped)
+    assert len(suite.manager.calls) == 3
+    higher = _create(tmp_path, HR)
+    higher.predict_matte(fit, matte_source=source)
+    higher.predict_matte(full)
+    assert len(higher.manager.calls) == 2
+    control = _create(tmp_path / "ref", HR)
+    control.predict_matte(fit)
+    np.testing.assert_array_equal(higher.manager.calls[0], control.manager.calls[0])
+
+
+@pytest.mark.parametrize("defect", ["nan", "bounds", "shape", "missing", "precision"])
+def test_invalid_native_alpha_falls_back_to_real_inference(tmp_path, defect):
+    work, full, _ = _images((319, 243))
+    suite = _create(tmp_path)
+    source = matte_source.make_source(suite.manager, work.rgb)
+    alpha = np.zeros((96, 96), np.float32)
+    if defect in ("nan", "bounds"):
+        alpha[7, 7] = np.nan if defect == "nan" else 1.01
+    if defect == "shape":
+        alpha = alpha[:, :-1]
+    if defect == "precision":
+        alpha = alpha.astype(np.float16)
+    suite.manager.map_cache.put(
+        source.digest, "matte", PORTRAIT, {"other" if defect == "missing" else "alpha": alpha},
+        matte_source.grid_key(*full.shape[:2]),
+    )
+    result = suite.predict_matte(full)[0]
+    assert np.ptp(result) > 0 and len(suite.manager.calls) == 1
+    np.testing.assert_array_equal(result, _create(tmp_path / "ref").predict_matte(full)[0])
+
+
+def test_no_op_on_another_platform_small_view_or_missing_weights(tmp_path, monkeypatch):
+    work, full, _ = _images((240, 320))
+    suite = _create(tmp_path)
+    assert matte_source.make_source(None, work.rgb) is None
+    assert matte_source.make_source(suite.manager, work.rgb[:60, :50]) is None
+    monkeypatch.setattr(matte_source, "is_apple_silicon", lambda: False)
+    assert matte_source.make_source(suite.manager, work.rgb) is None
+    monkeypatch.setattr(matte_source, "is_apple_silicon", lambda: True)
+    saved = full.copy()
+    monkeypatch.setattr(cv2, "resize", lambda *a, **k: (_ for _ in ()).throw(MemoryError()))
+    assert matte_source.make_source(suite.manager, work.rgb) is None
+    np.testing.assert_array_equal(saved, full)
+    suite.manager.resolve_slot_candidates = lambda slot: []
+    assert matte_source.make_source(suite.manager, work.rgb) is None
+
+
+def test_native_comparison_requires_equal_inputs_and_export(monkeypatch):
+    import importlib
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    lab = importlib.import_module("apple_matte_reuse_lab")
+    rows = []
+    for trial in lab.ORDER:
+        reuse = "reuse" in trial
+        stages = []
+        for i, stage in enumerate(lab.profile.STAGES):
+            calls = [{"action": "run", "model": "matte", "provider": MLX}] if i in (0, 4) or (
+                i == 2 and not reuse
+            ) else []
+            stages.append({
+                "stage": stage, "ms": 10, "calls": calls, "decoded_rgb_sha256": "same",
+                "cpu_mae": 0, "mean_rgb": 11 if i else 9,
+            })
+        rows.append({
+            "trial": trial, "tier": "pro", "platform": "test", "revision": "test", "recipe_sha256": "recipe",
+            "chip": "test", "ram_mb": 7168, "models": {"matte": PORTRAIT}, "matte": "matte",
+            "inputs": [], "foundation": {}, "completed": True, "steps": stages,
+            "masks": [
+                {"shape": [1440, 960], "model": PORTRAIT, "native_input": reuse,
+                 "inputs": ["original" if reuse else "fit"]},
+                {"shape": [6000, 4000], "model": PORTRAIT, "inputs": [] if reuse else ["original"],
+                 "output": "mask", "boundary": 1, "fit_mae": 0.01, "edge_mae": 0.1},
+            ],
+            "export": {"decoded_rgb_sha256": "export", "seconds": 30, "peak_mb": 3400, "fit_mae": 1, "fit_p99": 2},
+        })
+    assert lab._compare(rows)["native_mask"] == "mask"
+    rows[1]["masks"][0]["inputs"] = ["fit"]
+    with pytest.raises(ValueError, match="tensor"):
+        lab._compare(rows)
+    rows[1]["masks"][0]["inputs"] = ["original"]
+    rows[1]["export"]["decoded_rgb_sha256"] = "another file"
+    with pytest.raises(ValueError, match="export"):
+        lab._compare(rows)
+    rows[1]["export"]["decoded_rgb_sha256"] = "export"
+    rows[2]["masks"][1]["output"] = "changed"
+    with pytest.raises(ValueError, match="mask"):
+        lab._compare(rows)
+    rows[2]["masks"][1]["output"] = "mask"
+    rows[1]["steps"][2]["calls"] = rows[0]["steps"][2]["calls"]
+    with pytest.raises(ValueError, match="reuse"):
+        lab._compare(rows)

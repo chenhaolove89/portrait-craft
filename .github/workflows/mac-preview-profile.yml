@@ -1,11 +1,14 @@
-name: Mac editor CPU and MLX timing
+name: Mac native matte reuse and 24 MP export
 
 on:
   push:
-    branches: [codex/mac-model-lab]
+    branches: [codex/mac-matte-reuse]
     paths:
       - '.github/workflows/mac-preview-profile.yml'
+      - 'scripts/apple_matte_reuse_lab.py'
+      - 'backend/src/portrait_craft/**'
       - 'scripts/apple_preview_profile.py'
+      - 'backend/tests/test_apple_matte_reuse.py'
   workflow_dispatch:
 
 permissions:
@@ -14,7 +17,7 @@ permissions:
 jobs:
   compare:
     runs-on: macos-15
-    timeout-minutes: 335
+    timeout-minutes: 345
     env:
       UV_PYTHON: "3.12"
       MACOSX_DEPLOYMENT_TARGET: "14.5"
@@ -63,31 +66,32 @@ jobs:
           from portrait_craft.retouch.foundation_models import install_foundation_models
           asyncio.run(install_foundation_models(target_dir=Path("backend/src/portrait_craft/models")))
           PY
-          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_profile.py
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_profile.py backend/tests/test_apple_matte_reuse.py
           for tier in pro ultra; do
             backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
           done
-      - name: Measure pro preview, zoom, pan and photo switches in CPU, auto, auto, CPU order
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        timeout-minutes: 110
-        run: backend/.venv/bin/python scripts/apple_preview_profile.py --tier pro --recipe "$RUNNER_TEMP/starter.json"
-      - name: Save pro timings without images
+      - name: Check pro fit, zoom, switch and 24 MP export
+        timeout-minutes: 153
+        run: |
+          backend/.venv/bin/python scripts/apple_matte_reuse_lab.py --recipe "$RUNNER_TEMP/starter.json" --tier pro
+      - name: Save pro timings and digests
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: preview-profile-pro-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/preview-profile/pro-*.json
+          name: matte-reuse-pro-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/matte-reuse/pro-*
           if-no-files-found: warn
           retention-days: 14
-      - name: Measure ultra preview, zoom, pan and photo switches in CPU, auto, auto, CPU order
+      - name: Check ultra fit, zoom, switch and 24 MP export
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        timeout-minutes: 210
-        run: backend/.venv/bin/python scripts/apple_preview_profile.py --tier ultra --recipe "$RUNNER_TEMP/starter.json"
-      - name: Save ultra timings without images
+        timeout-minutes: 153
+        run: |
+          backend/.venv/bin/python scripts/apple_matte_reuse_lab.py --recipe "$RUNNER_TEMP/starter.json" --tier ultra
+      - name: Save ultra timings and digests
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: preview-profile-ultra-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/preview-profile/ultra-*.json
+          name: matte-reuse-ultra-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/matte-reuse/ultra-*
           if-no-files-found: warn
           retention-days: 14
