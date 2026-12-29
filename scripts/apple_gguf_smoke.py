@@ -1,4 +1,4 @@
-"""Exercise the optional SeedVR2 recipe on a runner, without uploading weights or images."""
+"""Exercise the optional SeedVR2 recipe on a runner using only the project portrait."""
 
 from __future__ import annotations
 
@@ -85,6 +85,10 @@ class ObservedRunner(SdCppRunner):
         program.write_text(source, encoding="utf8")
         cmd[cmd.index("--script") + 1] = str(program)
         cmd[cmd.index("--backend") + 1] = "cpu"
+        if self.mode == "cpu":
+            # The CPU reference loads all DiT weights as one host segment (3.22 GiB).
+            # Do not inherit the Metal plan's smaller host staging budget.
+            cmd[cmd.index("--max-ram") + 1] = "4.00"
         return [*cmd, "--verbose"], plan
 
     def _execute_command(self, command, **kwargs):
@@ -129,6 +133,7 @@ def measure(spec, image, snapshot, mode, reference):
     print("Starting", mode, flush=True)
     result = runner.run(spec, image.copy(), size=256, timeout_seconds=1150)
     row = runner.evidence
+    row["max_ram_gib"] = float(command[command.index("--max-ram") + 1])
     row["mode"] = mode
     row["completed"] = False
     if result is None:
@@ -143,10 +148,15 @@ def measure(spec, image, snapshot, mode, reference):
         metal_buffer=any("MTL0" in line for line in row["workspaces"]),
         cpu_buffer=any("CPU" in line for line in row["workspaces"]),
     )
+    row["edit_sha256"] = hashlib.sha256(np.ascontiguousarray(result.image)).hexdigest()
+    row["project_mae"] = float(cv2.absdiff(runner.full, sample_image(0, 512)).mean())
     if reference is not None:
         for key, candidate, base in (("native", runner.full, reference[0]), ("edit", result.image, reference[1])):
             diff = np.abs(candidate.astype(np.float32) - base)
-            row[key] = {"mae": float(diff.mean()), "p99": float(np.percentile(diff, 99)), "max": int(diff.max())}
+            row[key] = {
+                "mae": float(diff.mean()), "p99": float(np.percentile(diff, 99)), "max": int(diff.max()),
+                "max_15px_mean": float(cv2.blur(diff, (15, 15)).max()),
+            }
     return row, (runner.full, result.image)
 
 
@@ -173,20 +183,30 @@ def main():
     }
     reference = None
     reproduced = False
+    reference_rgb = sample_image(0, 512)
+    report["bicubic_mae"] = float(cv2.absdiff(cv2.resize(image, (512, 512), interpolation=cv2.INTER_CUBIC), reference_rgb).mean())
     for mode in ("cpu", "default", "mixed", "serial"):
         row, frames = measure(spec, image, snapshot, mode, reference)
         if mode == "cpu":
             reference = frames
-            if reference is not None and row["metal_buffer"]:
+            if reference is None:
+                report["results"].append(row)
+                (LAB / "seedvr-smoke.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+                raise RuntimeError("The CPU reference must be available before testing Metal")
+            if row["metal_buffer"] or not row["cpu_buffer"] or not row["sampling_started"]:
                 raise RuntimeError("Invalid CPU control")
         if frames is not None and mode != "cpu" and row["metal_buffer"] and reference is not None:
             row["repeat"] = False
             report["results"].append(row)
-            Image.fromarray(np.concatenate([reference[0], frames[0]], axis=1)).save(LAB / "seedvr-compare.png")
+            Image.fromarray(np.concatenate([
+                np.concatenate([reference_rgb, cv2.resize(image, (512, 512), interpolation=cv2.INTER_CUBIC)], axis=1),
+                np.concatenate([reference[0], frames[0]], axis=1),
+            ], axis=0)).save(LAB / "seedvr-compare.png")
             repeat, again = measure(spec, image, snapshot, mode, reference)
             repeat["repeat"] = True
             reproduced = (
-                again is not None and repeat["metal_buffer"] and np.array_equal(again[0], frames[0])
+                again is not None and repeat["metal_buffer"] and row["sampling_started"] and repeat["sampling_started"]
+                and np.array_equal(again[0], frames[0])
                 and np.array_equal(again[1], frames[1])
             )
             row = repeat
