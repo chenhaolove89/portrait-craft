@@ -116,6 +116,7 @@ import {
   resolveRemoteAssetForPath,
 } from "./remoteMediaBridge";
 import { isNativeLocalMediaAvailable } from "./localMedia";
+import { fetchEngineResponse } from "./macPreviewTransport";
 
 const DEFAULT_API_BASE = "http://127.0.0.1:8765";
 const REMOTE_BACKEND_STORAGE_KEY = "portrait-craft.backend-connection.v1";
@@ -550,7 +551,7 @@ function buildRequestHeaders(init?: RequestInit): Record<string, string> {
 }
 
 async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
-  let response = await fetch(`${getApiBaseUrl()}${path}`, {
+  let response = await fetchEngineResponse(`${getApiBaseUrl()}${path}`, {
     ...init,
     headers: buildRequestHeaders(init),
   });
@@ -561,7 +562,7 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
     const prevBase = nativeApiBase;
     await getNativeBackendStatus();
     if (nativeSessionToken !== prevToken || nativeApiBase !== prevBase) {
-      response = await fetch(`${getApiBaseUrl()}${path}`, {
+      response = await fetchEngineResponse(`${getApiBaseUrl()}${path}`, {
         ...init,
         headers: buildRequestHeaders(init),
       });

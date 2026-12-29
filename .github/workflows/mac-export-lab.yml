@@ -7,6 +7,8 @@ on:
       - '.github/workflows/mac-export-lab.yml'
       - 'scripts/apple_export_lab.py'
       - 'scripts/apple_webview_preview.swift'
+      - 'scripts/apple_webview_delay.py'
+      - 'apps/desktop/src/services/macPreviewTransport.ts'
   workflow_dispatch:
 
 permissions:
@@ -29,8 +31,27 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
-      - name: Compile the WebKit preview probe
-        run: swiftc -swift-version 5 scripts/apple_webview_preview.swift -o "$RUNNER_TEMP/webkit-preview"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Compile the WebKit preview probe and desktop transport
+        run: |
+          swiftc -swift-version 5 scripts/apple_webview_preview.swift -o "$RUNNER_TEMP/webkit-preview"
+          cd apps/desktop
+          npm ci --ignore-scripts
+          node_modules/.bin/tsc src/services/macPreviewTransport.ts --target ES2022 --module commonjs --skipLibCheck --outDir "$RUNNER_TEMP"
+      - name: Compare WebKit transport on a 75 second loopback response
+        run: python3 scripts/apple_webview_delay.py "$RUNNER_TEMP/webkit-preview" "$RUNNER_TEMP/webkit-delay.json"
+      - name: Save WebKit transport results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webkit-delay-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/webkit-delay.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Locate the verified package at the preview branch tip
         env:
           GH_TOKEN: ${{ github.token }}

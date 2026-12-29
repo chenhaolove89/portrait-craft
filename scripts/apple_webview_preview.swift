@@ -36,12 +36,33 @@ final class PreviewProbe: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
         guard let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             fail("Invalid preview request")
         }
+        // Use the same TypeScript module that the desktop client imports.
+        let file = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+            .appendingPathComponent("macPreviewTransport.js")
+        guard let transport = try? String(contentsOf: file, encoding: .utf8) else {
+            fail("Missing compiled desktop transport")
+        }
         let script = """
+        const exports = {};
+        \(transport)
         const start = performance.now();
         const base = "http://127.0.0.1:" + port;
-        const response = await fetch(base + route, {
-          method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
-        });
+        const url = base + route;
+        const init = {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)};
+        if (!exports.usesMacPreviewTransport(url, init)) throw Error("Desktop transport was not selected");
+        if (typeof compareIdle !== "undefined" && compareIdle) {
+          const run = async fn => {
+            try {
+              const data = await (await fn(url, init)).json();
+              return {completed: data.ok === true, milliseconds: performance.now() - start};
+            } catch (error) {
+              return {completed: false, error: String(error), milliseconds: performance.now() - start};
+            }
+          };
+          const [control, candidate] = await Promise.all([run(fetch), run(exports.fetchEngineResponse)]);
+          return {control, candidate};
+        }
+        const response = await exports.fetchEngineResponse(url, init);
         if (!response.ok) throw Error("Preview HTTP " + response.status);
         const {source_size, before, after, faces} = await response.json();
         const sizes = await Promise.all([before, after].map(async path => {
@@ -53,7 +74,7 @@ final class PreviewProbe: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
           return [img.naturalWidth, img.naturalHeight];
         }));
         return {source_size, before, after, faces,
-          webkit: {page: location.href, sizes, milliseconds: performance.now() - start}};
+          webkit: {page: location.href, sizes, milliseconds: performance.now() - start, transport: "desktop"}};
         """
         webView.callAsyncJavaScript(script, arguments: args, in: nil, in: .page) { result in
             do {
@@ -61,7 +82,8 @@ final class PreviewProbe: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
                 FileHandle.standardOutput.write(data)
                 exit(0)
             } catch {
-                fail("WebKit preview failed: " + error.localizedDescription)
+                let reason = (error as NSError).userInfo["WKJavaScriptExceptionMessage"] as? String
+                fail("WebKit preview failed: " + (reason ?? error.localizedDescription))
             }
         }
     }
