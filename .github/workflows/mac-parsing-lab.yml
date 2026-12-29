@@ -7,6 +7,7 @@ on:
       - '.github/workflows/mac-parsing-lab.yml'
       - 'scripts/apple_parsing_lab.py'
       - 'scripts/apple_schp_lab.py'
+      - 'scripts/apple_schp_grid_lab.py'
       - 'scripts/apple_schp_probe.py'
       - 'scripts/apple_yunet_lab.py'
       - 'backend/tests/test_apple_parsing_lab.py'
@@ -16,7 +17,7 @@ on:
       model:
         type: choice
         description: Model under test
-        default: face_detector
+        default: human_parsing
         options: [face_detector, human_parsing]
 
 permissions:
@@ -27,7 +28,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 85
     env:
-      SLOT: ${{ inputs.model || 'face_detector' }}
+      SLOT: ${{ inputs.model || 'human_parsing' }}
       UV_PYTHON: "3.12"
       MACOSX_DEPLOYMENT_TARGET: "14.5"
       PYTHONUNBUFFERED: "1"
@@ -67,7 +68,7 @@ jobs:
       - name: Locate the first quantized activation that differs from the CPU
         if: ${{ !cancelled() && env.SLOT == 'human_parsing' && steps.prepare.outcome == 'success' }}
         timeout-minutes: 12
-        run: backend/.venv/bin/python scripts/apple_schp_probe.py
+        run: backend/.venv/bin/python scripts/apple_schp_probe.py --sampling
       - name: Store only numerical differences and execution counts
         if: always() && env.SLOT == 'human_parsing'
         uses: actions/upload-artifact@v4
@@ -76,15 +77,15 @@ jobs:
           path: backend/build/apple-lab/reports/face-and-body/taps.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Compare MLX resizing with two and eight CPU resizes on all seven SCHP masks
+      - name: Compare eight CPU resizes with fixed sampling grids and 16x16 quantized pooling
         if: ${{ !cancelled() && env.SLOT == 'human_parsing' && steps.prepare.outcome == 'success' }}
         timeout-minutes: 50
-        run: backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-resize
+        run: backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-sampling
       - name: Save SCHP timings, kernel counts and mask errors
         if: always() && env.SLOT == 'human_parsing'
         uses: actions/upload-artifact@v4
         with:
-          name: schp-resize-${{ github.run_attempt }}
+          name: schp-sampling-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/face-and-body/human_parsing.json
           if-no-files-found: warn
           retention-days: 14

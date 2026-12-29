@@ -352,7 +352,7 @@ def _resize_axes(model, mode: str) -> None:
 
 def centered_graph(
     path: Path, folder: Path, dims: tuple[int, ...], *, table_adds: bool = False, direct: bool = False,
-    pooling: str | None = None, cpu_resize: str | None = None,
+    pooling: str | None = None, cpu_resize: str | None = None, sampling: str | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Use ORT's portable extended CPU fusions as the reference rounding boundaries."""
     import onnx
@@ -380,6 +380,12 @@ def centered_graph(
         if pooling not in ("serial", "thresholds"):
             raise ValueError("Missing mean control for Resize")
         _resize_axes(model, cpu_resize)
+    if sampling is not None:
+        if sampling not in {"grid", "gridpool"} or pooling != "serial" or cpu_resize is not None:
+            raise ValueError("Use the ordered pool and native axes for fixed resampling")
+        from apple_schp_grid_lab import replace_sampling
+
+        replace_sampling(model, ordered=True, pool=sampling == "gridpool")
     changes = _expand(model, table_adds=table_adds, direct=direct)
     if not changes.get("QLinearConv") or not changes.get("QLinearAdd"):
         raise ValueError("The CPU reference did not use the expected quantized operations")

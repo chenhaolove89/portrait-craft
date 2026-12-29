@@ -268,6 +268,116 @@ def test_schp_resize_axes_match_original_bilinear_outputs(lab, mode, expected):
             lab._resize_axes(bad, mode)
 
 
+def _sampling_model():
+    import onnx
+    from apple_schp_grid_lab import GRIDS
+
+    h = onnx.helper
+    inputs, outputs, sizes, nodes = [], [], [], []
+    for s, (channels, edge, size) in GRIDS.items():
+        inputs.append(h.make_tensor_value_info(f"x{s}", 1, [1, channels, edge, edge]))
+        outputs.append(h.make_tensor_value_info(f"y{s}", 1, [1, channels, size, size]))
+        sizes.append(onnx.numpy_helper.from_array(np.array([1, channels, size, size], np.int64), f"size{s}"))
+        nodes.append(h.make_node(
+            "Resize", [f"x{s}", "", "", f"size{s}"], [f"y{s}"], name="node_upsample_bilinear2d" + s,
+            mode="linear", coordinate_transformation_mode="align_corners",
+        ))
+    return h.make_model(
+        h.make_graph(nodes, "sampling", inputs, outputs, sizes),
+        opset_imports=[h.make_opsetid("", 21)], ir_version=10,
+    )
+
+
+def _cpu_sampling(model, feeds):
+    import onnx
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    onnx.checker.check_model(model)
+    runtime = ort.InferenceSession(model.SerializeToString(), sess_options=opts, providers=["CPUExecutionProvider"])
+    return runtime.run(None, feeds)
+
+
+def test_align_corners_sampling_matches_all_schp_scales(lab):
+    from apple_schp_grid_lab import GRIDS, corners, replace_sampling
+
+    original = _sampling_model()
+    replacement = deepcopy(original)
+    rng = np.random.default_rng(342)
+    inputs = {
+        f"x{s}": rng.uniform(-2, 2, (1, channels, edge, edge)).astype(np.float32)
+        for s, (channels, edge, size) in GRIDS.items()
+    }
+    assert replace_sampling(replacement, ordered=True, pool=False) == {"ordered": 8}
+    assert not any(n.op_type == "Resize" for n in replacement.graph.node)
+    for _, edge, size in GRIDS.values():
+        grid = list(corners(edge, size))
+        assert all(w.dtype == np.float32 and w[-1, -1] == 0.25 and idx[-1, -1] == edge**2-1 for idx, w in grid)
+        np.testing.assert_allclose(sum(w for idx, w in grid), 1, atol=2e-7)
+    raw, resized = _cpu_sampling(original, inputs), _cpu_sampling(replacement, inputs)
+    for left, right in zip(raw, resized, strict=True):
+        # A fused multiply-add in a platform's optimized CPU kernel can round once.
+        np.testing.assert_allclose(left, right, atol=5e-7, rtol=0)
+    with pytest.raises(ValueError, match="Conflicting"):
+        replace_sampling(replacement, ordered=True, pool=False)
+
+
+def test_schp_grid_only_for_exact_sampling_contract(lab):
+    from apple_schp_grid_lab import replace_sampling
+
+    for fault in ("nearest", "names", "removed", "axes", "opset"):
+        model = _sampling_model()
+        if fault == "nearest":
+            next(a for a in model.graph.node[0].attribute if a.name == "mode").s = b"nearest"
+        elif fault == "names":
+            model.graph.node[3].name = model.graph.node[4].name
+        elif fault == "removed":
+            del model.graph.node[-1]
+        elif fault == "axes":
+            lab._resize_axes(model, "decoder")
+        else:
+            model.opset_import[0].version = 18
+        with pytest.raises(ValueError):
+            replace_sampling(model, ordered=True, pool=False)
+
+
+def _sampling_pool(dtype, scale1, scale2):
+    import onnx
+
+    h = onnx.helper
+    params = (np.float32(scale1), dtype(np.iinfo(dtype).min+5), np.float32(scale2), dtype(np.iinfo(dtype).min+7))
+    weights = [onnx.numpy_helper.from_array(np.asarray(x), f"c{i}") for i, x in enumerate(params)]
+    node = h.make_node(
+        "QLinearAveragePool", ["x", *(v.name for v in weights)], ["y"], domain="com.microsoft",
+        count_include_pad=1, strides=[16, 16], kernel_shape=[16, 16], pads=[0]*4, channels_last=0,
+    )
+    kind = h.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    return h.make_model(
+        h.make_graph([node], "pool", [h.make_tensor_value_info("x", kind, [1, 64, 32, 32])],
+                     [h.make_tensor_value_info("y", kind, [1, 64, 2, 2])], weights),
+        opset_imports=[h.make_opsetid("", 21), h.make_opsetid("com.microsoft", 1)], ir_version=10,
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8])
+def test_schp_pool_mapping_handles_mixed_values_and_extremes(lab, dtype):
+    from apple_schp_grid_lab import replace_sampling
+
+    source = _sampling_pool(dtype, 0.01123, 0.0129)
+    target = deepcopy(source)
+    low, high = np.iinfo(dtype).min, np.iinfo(dtype).max
+    x = np.random.default_rng(122).integers(low, high+1, (1, 64, 32, 32), dtype=dtype)
+    x[:, 0, :, :16], x[:, 0, :, 16:] = low, high
+    assert replace_sampling(target, ordered=False, pool=True) == {"pool": 1}
+    assert not any(n.op_type == "QLinearAveragePool" for n in target.graph.node)
+    np.testing.assert_array_equal(_cpu_sampling(source, {"x": x}), _cpu_sampling(target, {"x": x}))
+    next(a for a in source.graph.node[0].attribute if a.name == "strides").ints[1] = 1
+    with pytest.raises(ValueError, match="average pooling"):
+        replace_sampling(source, ordered=False, pool=True)
+
+
 def test_direct_transform_keeps_original_channels_and_requires_known_filters(lab):
     rng = np.random.default_rng(7)
     w = rng.integers(-127, 128, (128, 128, 3, 3), dtype=np.int8)

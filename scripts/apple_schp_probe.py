@@ -91,7 +91,7 @@ def _run(path: Path, folder: Path, x: np.ndarray, provider: str, layers, mode="r
     return values, stats
 
 
-def probe(folder: Path, cpu_only: bool) -> dict:
+def probe(folder: Path, cpu_only: bool, *, sampling: bool = False) -> dict:
     import onnx
     import onnxruntime as ort
 
@@ -114,12 +114,19 @@ def probe(folder: Path, cpu_only: bool) -> dict:
         "weights": spec.sha256, "input": hashlib.sha256(x).hexdigest(), "changes": updates,
         "baseline": trace, "layers": len(layers), "trials": [],
     }
-    for mode in ("serial", "decoder", "resizes"):
+    modes = ("serial", "grid", "gridpool") if sampling else ("serial", "decoder", "resizes")
+    if cpu_only and sampling and not any(n.op_type == "QLinearAveragePool" for n in onnx.load(reference).graph.node):
+        # Some Windows CPU optimizers retain a floating-point AveragePool.
+        # Keep that native graph intact. The table has a separate operator test.
+        modes = ("serial", "grid")
+        report["skipped"] = {"gridpool": "no_quantized_average_pool_on_host"}
+    for mode in modes:
         if mode != "serial":
             other = folder / mode
             other.mkdir()
             graph, changes = centered_graph(
-                path, other, x.shape, table_adds=True, direct=True, pooling="serial", cpu_resize=mode,
+                path, other, x.shape, table_adds=True, direct=True, pooling="serial",
+                cpu_resize=mode if not sampling else None, sampling=mode if sampling else None,
             )
             if changes != updates or _boundaries(onnx.load(other / "extended.onnx")) != layers:
                 raise ValueError("Reference graph changed")
@@ -144,10 +151,11 @@ def probe(folder: Path, cpu_only: bool) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--sampling", action="store_true")
     args = parser.parse_args()
     if not args.cpu_only and (not is_apple_silicon() or not device_info()):
         raise RuntimeError("Native Apple Silicon required")
     with tempfile.TemporaryDirectory(prefix="pc-schp-probe-") as temp:
-        result = probe(Path(temp), args.cpu_only)
+        result = probe(Path(temp), args.cpu_only, sampling=args.sampling)
     OUT.mkdir(exist_ok=True, parents=True)
     apple_check._write_report(OUT / ("cpu-resize.json" if args.cpu_only else "taps.json"), result)
