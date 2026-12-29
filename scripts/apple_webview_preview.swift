@@ -66,7 +66,7 @@ final class PreviewProbe: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
         }
         const response = await exports.fetchEngineResponse(url, init);
         if (!response.ok) throw Error("Preview HTTP " + response.status);
-        const {source_size, before, after, faces} = await response.json();
+        const {source_size, before, after, faces, roi_box, framed_size, full_resolution_roi} = await response.json();
         const sizes = await Promise.all([before, after].map(async path => {
           if (!path.startsWith("/api/preview/frame/")) throw Error("Invalid preview URL");
           const img = new Image();
@@ -75,7 +75,7 @@ final class PreviewProbe: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
           await img.decode();
           return [img.naturalWidth, img.naturalHeight];
         }));
-        return {source_size, before, after, faces,
+        return {source_size, before, after, faces, roi_box, framed_size, full_resolution_roi,
           webkit: {page: location.href, sizes, milliseconds: performance.now() - start, transport: "desktop"}};
         """
         webView.callAsyncJavaScript(script, arguments: args, in: nil, in: .page) { result in

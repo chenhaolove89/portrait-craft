@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from copy import deepcopy
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -229,17 +230,111 @@ def _preview(port: int, route: str, payload: dict, webkit: Path | None) -> dict:
     return response
 
 
+def _starter_recipe(path: Path) -> dict:
+    """Use the editor's new-workspace recipe, without enabling expensive optional restoration."""
+    recipe = json.loads(path.read_text(encoding="utf8"))
+    edits = recipe["adjustments"]
+    if (
+        set(recipe) != {"preset", "strength_overrides", "adjustments", "face_edits"}
+        or recipe["preset"] != "natural_family" or not recipe["strength_overrides"] or recipe["face_edits"]
+        or edits["restore"]["mode"] != "off" or edits["restore"]["strength"] != 0
+        or edits["restore"]["face_restore_enabled"] or edits["color"]["exposure"] != 0
+    ):
+        raise ValueError("Expected the initial desktop preset with restoration off")
+    return recipe
+
+
+def _check_zoom(response: dict, crop: dict, size: tuple[int, int]) -> tuple[int, int, int, int]:
+    """Allow the editor's padded 1:1 view but require all requested native pixels."""
+    x, y, w, h = response.get("roi_box") or (0, 0, 0, 0)
+    if (
+        response.get("full_resolution_roi") is not True
+        or response["source_size"] != [4000, 6000] or response["framed_size"] != [4000, 6000]
+        or any(type(i) is not int for i in (x, y, w, h)) or size != (w, h)
+        or response["webkit"]["sizes"] != [[w, h]] * 2
+        or not 0 <= x <= crop["x"] * 4000 < round((crop["x"] + crop["width"]) * 4000) <= x + w <= 4000
+        or not 0 <= y <= crop["y"] * 6000 < round((crop["y"] + crop["height"]) * 6000) <= y + h <= 6000
+    ):
+        raise ValueError("Incorrect native preview region")
+    return x, y, x + w, y + h
+
+
+def _navigate(
+    port: int, work: Path, image: Path, recipe: dict, after: Image.Image, webkit: Path,
+    output: Path, report: dict,
+) -> dict:
+    """Use two 1:1 positions, a different JPEG and the original again in the same process."""
+    tier = report["tier"]
+    regions = {}
+    steps = report["navigation"] = []
+    route = "/edit/preview?delivery=url"
+    second = work / "切换 编辑.jpg"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "apps/mobile/public/assets/sample-portrait.jpg", second)
+    original = _sha(second)
+    for name, path, origin in (
+        ("nose", image, (0.35, 0.35)), ("knit", image, (0.78, 0.76)),
+        ("switch", second, None), ("return", image, None),
+    ):
+        payload = {**recipe, "input_path": str(path)}
+        if origin:
+            crop = {"x": origin[0], "y": origin[1], "width": 0.125, "height": 0.10}
+            payload.update(full_resolution_roi=True, crop_rect=crop)
+        response = _preview(port, route, payload, webkit)
+        view = _frame(port, response["after"])
+        if response["faces"] < 1 or response["webkit"]["sizes"] != [list(view.size)] * 2:
+            raise ValueError(f"Missing face or mismatched frames at {name}")
+        step = {
+            "name": name, "size": list(view.size), "source_size": response["source_size"],
+            "decoded_rgb_sha256": _rgb_sha(view), "milliseconds": response["webkit"]["milliseconds"],
+            **_inspect_pool(port, tier),
+        }
+        if origin:
+            box = _check_zoom(response, crop, view.size)
+            step["box"] = list(box)
+            regions[name] = (view, box)
+            view.save(output.with_name(f"{tier}-zoom-{name}.png"))
+        else:
+            expected = [720, 960] if name == "switch" else [4000, 6000]
+            if response["source_size"] != expected or response["full_resolution_roi"] or response["roi_box"] is not None:
+                raise ValueError(f"Incorrect active photo at {name}")
+            if name == "switch":
+                if view.size != (720, 960) or _sha(second) != original:
+                    raise ValueError("Second JPEG changed or has incorrect preview size")
+                step["source_sha256"] = original
+            elif view.size != after.size or _rgb_sha(after) != step["decoded_rgb_sha256"]:
+                raise ValueError("Returning to the original photo changed its preview")
+        steps.append(step)
+        _write_report(output, report)
+        print(step, flush=True)
+    return regions
+
+
+def _zoom_deltas(frame: Image.Image, regions: dict, output: Path, tier: str) -> dict:
+    results = {}
+    for name, (view, box) in regions.items():
+        native = frame.crop(box).convert("RGB")
+        native.save(output.with_name(f"{tier}-export-{name}.png"))
+        delta = np.abs(np.asarray(view, np.float32) - np.asarray(native, np.float32))
+        results[name] = {
+            "mae": float(delta.mean()), "p99": float(np.percentile(delta, 99)),
+            "max": float(delta.max()), "decoded_rgb_sha256": _rgb_sha(native),
+        }
+    return results
+
+
 def exercise(
     port: int, work: Path, output: Path, report: dict, sample: np.ndarray, *, webkit: Path | None = None,
-    project_portrait: bool = False,
+    project_portrait: bool = False, starter: dict | None = None,
 ) -> None:
     tier = report["tier"]
     source = work / "人像 原片"
     source.mkdir()
-    image = source / "样片.png"
+    if starter and (not project_portrait or webkit is None):
+        raise ValueError("The default editor check requires WebKit and the 24 MP sample")
+    image = source / ("样片.jpg" if starter else "样片.png")
     export = work / "交付 输出"
     h, w = sample.shape[:2]
-    Image.fromarray(sample).save(image)
+    Image.fromarray(sample).save(image, **({"quality": 95, "subsampling": 0} if starter else {}))
     original = _sha(image)
     del sample
     state = request(port, "/system/acceleration", {"tier_override": tier, "execution_mode": "serial", "model_preference": "quality"})
@@ -258,13 +353,15 @@ def exercise(
     previews = []
     previous_maps = None
     for exposure in (0.0, 0.25):
-        recipe = {
+        recipe = deepcopy(starter) if starter else {
             "preset": "vivid_portrait",
             "adjustments": {
                 "color": {"exposure": exposure},
                 "restore": {"mode": "denoise", "strength": 70, "detail_preserve": 40},
             },
         }
+        if starter:
+            recipe["adjustments"]["color"]["exposure"] = exposure
         route = "/edit/preview?delivery=url" + ("&include_semantic_mask=false" if previews else "")
         started = time.monotonic()
         response = _preview(port, route, {"input_path": str(image), **recipe}, webkit)
@@ -283,7 +380,7 @@ def exercise(
         step = {
             "name": "exposure" if previews else "preview", "seconds": round(time.monotonic() - started, 3),
             "size": list(after.size), "faces": response["faces"], "maps": maps,
-            "webkit": response.get("webkit"),
+            "webkit": response.get("webkit"), "decoded_rgb_sha256": _rgb_sha(after),
             **_inspect_pool(port, tier),
         }
         previews.append(after)
@@ -292,6 +389,7 @@ def exercise(
         print(step, flush=True)
     if float(np.mean(previews[1])) - float(np.mean(previews[0])) < 1.0:
         raise ValueError("The exposure update was not visible")
+    regions = _navigate(port, work, image, recipe, after, webkit, output, report) if starter else {}
     started = time.monotonic()
     job = request(port, "/jobs", {
         "input_dir": str(source), "output_dir": str(export), "create_psd": False, "create_proof": False,
@@ -326,7 +424,9 @@ def exercise(
         if frame.size != (w, h) or frame.format != "JPEG":
             raise ValueError("Export did not preserve native JPEG dimensions")
         decoded = _rgb_sha(frame)
-        if project_portrait:
+        if starter:
+            report["zoom_vs_export"] = _zoom_deltas(frame, regions, output, tier)
+        elif project_portrait:
             _native_details(frame, output, tier)
         smaller = frame.convert("RGB").resize(after.size, Image.Resampling.LANCZOS)
     delta = np.abs(np.asarray(smaller, np.float32) - np.asarray(after, np.float32))
@@ -339,7 +439,8 @@ def exercise(
     }
     if project_portrait:
         step["knit"] = _knit_check(after, smaller)
-        step["denoise_export"] = _verify_export_tiles(report, tiles)
+        if not starter:
+            step["denoise_export"] = _verify_export_tiles(report, tiles)
     report["steps"].append(step)
     _write_report(output, report)
     print(step, flush=True)
@@ -347,7 +448,11 @@ def exercise(
     smaller.save(output.with_name(tier + "-export.png"))
     for phase in report["steps"]:
         width, height = phase["size"]
-        if [height, width] not in phase["maps"]["matte"] or [height, width, 3] not in phase["maps"]["restored_rgb"]:
+        if starter and phase["maps"]["restored_rgb"]:
+            raise ValueError("Unexpected restoration with default settings")
+        if [height, width] not in phase["maps"]["matte"] or (
+            not starter and [height, width, 3] not in phase["maps"]["restored_rgb"]
+        ):
             raise ValueError(f"Missing full-sized restoration or matte cache at {phase['name']}")
     if report["steps"][0]["maps"] != report["steps"][1]["maps"]:
         raise ValueError("Exposure changed the cached maps")
@@ -355,7 +460,10 @@ def exercise(
         raise ValueError("Inspect the project sample for local color artifacts in dark knitwear")
     if step["preview_mae"] > 5 or step["warning_count"]:
         raise ValueError("Review export warnings or preview difference")
-    if project_portrait:
+    if starter:
+        if any(v["mae"] > 5 for v in report["zoom_vs_export"].values()):
+            raise ValueError("Review the 1:1 image against the native export")
+    elif project_portrait:
         report["followup_batch"] = _followup_batch(port, work, tier, recipe)
         _write_report(output, report)
 
@@ -448,6 +556,7 @@ def main() -> None:
     command = parser.add_mutually_exclusive_group(required=True)
     command.add_argument("--tier", choices=("pro", "ultra"))
     command.add_argument("--install", action="store_true", help="Use the frozen engine to download both tiers into a fresh lab")
+    parser.add_argument("--starter", type=Path, help="Compiled default desktop recipe for the 1:1 and switching check")
     parser.add_argument("--desktop", action="store_true", help="Also check the packaged app and WebKit IPC after export")
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--engine-sha256", required=True)
@@ -462,7 +571,9 @@ def main() -> None:
     revision = (contents / "Resources/portrait-craft-revision.txt").read_text().strip()
     if _sha(engine) != args.engine_sha256 or revision != args.revision:
         raise ValueError("Unexpected candidate engine")
-    output = LAB / "reports/export" / f"{args.tier or 'install'}.json"
+    if args.starter and (args.install or not args.webkit):
+        parser.error("--starter requires --tier and --webkit")
+    output = LAB / ("reports/starter" if args.starter else "reports/export") / f"{args.tier or 'install'}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     report = {
         "revision": revision, "engine_sha256": args.engine_sha256, "platform": platform.platform(),
@@ -496,7 +607,10 @@ def main() -> None:
                 report["completed"] = True
                 _write_report(output, report)
                 return
-            exercise(port, work, output, report, photo_sample(), webkit=args.webkit, project_portrait=True)
+            starter = _starter_recipe(args.starter) if args.starter else None
+            if starter:
+                report.update(recipe_sha256=_sha(args.starter), preset=starter["preset"], denoise=False)
+            exercise(port, work, output, report, photo_sample(), webkit=args.webkit, project_portrait=True, starter=starter)
         if args.desktop:
             plist = plistlib.loads((contents / "Info.plist").read_bytes())
             desktop = contents / "MacOS" / plist["CFBundleExecutable"]
@@ -504,7 +618,10 @@ def main() -> None:
             exercise_desktop(desktop, work, health["version"], env=desktop_env)
             report["desktop"] = {"ipc": True, "version": health["version"]}
     observed = report["steps"][-1]["observed_during_export"]
-    if any(observed.get(model) != MLX for model in report["selected"].values()):
+    if args.starter:
+        if report["selected"]["restore"] in observed:
+            raise ValueError("Unexpected denoiser during default export")
+    elif any(observed.get(model) != MLX for model in report["selected"].values()):
         raise ValueError("Did not observe both selected MLX models during full-resolution export")
     report["completed"] = True
     _write_report(output, report)

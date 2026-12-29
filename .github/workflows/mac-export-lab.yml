@@ -36,6 +36,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
@@ -51,6 +52,15 @@ jobs:
           cd apps/desktop
           npm ci --ignore-scripts
           node_modules/.bin/tsc src/services/macPreviewTransport.ts --target ES2022 --module commonjs --skipLibCheck --outDir "$RUNNER_TEMP"
+          node_modules/.bin/esbuild --bundle --platform=node --loader=ts --outfile="$RUNNER_TEMP/starter.cjs" <<'TS'
+          import { FALLBACK_PRESETS } from "./src/services/fallbackPresets";
+          import { fromPreset } from "./src/services/recipes";
+          const family = FALLBACK_PRESETS.find(p => p.name === "natural_family");
+          if (!family) throw Error("Missing new workspace preset");
+          const {preset, strength_overrides, adjustments, face_edits} = fromPreset(family);
+          console.log(JSON.stringify({preset, strength_overrides, adjustments, face_edits}));
+          TS
+          node "$RUNNER_TEMP/starter.cjs" > "$RUNNER_TEMP/starter.json"
       - name: Compare WebKit transport on a 75 second loopback response
         run: python3 scripts/apple_webview_delay.py "$RUNNER_TEMP/webkit-preview" "$RUNNER_TEMP/webkit-delay.json"
       - name: Save WebKit transport results
@@ -75,9 +85,7 @@ jobs:
           id=$(jq -er '.databaseId' <<< "$info")
           attempt=$(jq -er '.attempt' <<< "$info")
           echo "Candidate run $id attempt $attempt at $revision"
-          for file in apps/desktop/src/services/{client,macPreviewTransport}.ts; do
-            test "$(git rev-parse "HEAD:$file")" = "$(gh api "repos/$GITHUB_REPOSITORY/contents/$file?ref=$revision" --jq .sha)"
-          done
+          git diff --exit-code --quiet "$revision" HEAD -- apps/desktop/src apps/desktop/package-lock.json apps/mobile/public/assets/sample-portrait.jpg
           gh run download "$id" -n portrait-craft-mac-preview -D "$RUNNER_TEMP/preview"
           gh run download "$id" -n "apple-packaged-models-$attempt" -D "$RUNNER_TEMP/checks"
           cd "$RUNNER_TEMP/preview"
@@ -98,6 +106,7 @@ jobs:
           uv python install 3.12
           uv sync --directory backend --frozen --dev
       - name: Install Pro into an empty model directory and upgrade to Ultra from the packaged engine
+        id: install
         timeout-minutes: 45
         run: |
           backend/.venv/bin/python scripts/apple_export_lab.py --install --app "$RUNNER_TEMP/preview.app" \
@@ -110,7 +119,42 @@ jobs:
           path: backend/build/apple-lab/reports/export/install.json
           if-no-files-found: warn
           retention-days: 14
+      - name: Inspect the default pro workflow at 1 to 1, switch photos and export
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 60
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA" --webkit "$RUNNER_TEMP/webkit-preview" \
+            --starter "$RUNNER_TEMP/starter.json"
+      - name: Save default pro timings, zooms and matching export regions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starter-pro${{ matrix.suffix }}-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/starter/pro.json
+            backend/build/apple-lab/reports/starter/pro-*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Inspect the default ultra workflow at 1 to 1, switch photos and export
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 60
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA" --webkit "$RUNNER_TEMP/webkit-preview" \
+            --starter "$RUNNER_TEMP/starter.json"
+      - name: Save default ultra timings, zooms and matching export regions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starter-ultra${{ matrix.suffix }}-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/starter/ultra.json
+            backend/build/apple-lab/reports/starter/ultra-*.png
+          if-no-files-found: warn
+          retention-days: 14
       - name: Preview, adjust exposure and export a 24 MP pro portrait
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         id: pro
         timeout-minutes: 90
         run: |

@@ -331,3 +331,102 @@ def test_compare_actual_pixels_across_mac_versions_and_retries(issue, tmp_path, 
     review = compare_mac_exports.compare(tmp_path)
     assert review["attempts"] == {"15": 2, "26": 1}
     assert review["all_pixels_equal"] is (issue not in {"pixels", "batch"})
+
+
+def test_new_workspace_recipe_keeps_restoration_off(lab, tmp_path):
+    import json
+
+    edits = {"restore": {"mode": "off", "strength": 0, "face_restore_enabled": False}, "color": {"exposure": 0}}
+    recipe = {
+        "preset": "natural_family", "strength_overrides": {"skin_smoothing": 0.22},
+        "adjustments": edits, "face_edits": [],
+    }
+    path = tmp_path / "recipe.json"
+    path.write_text(json.dumps(recipe))
+    assert lab._starter_recipe(path) == recipe
+    for mutated in (
+        {"preset": "vivid_portrait"}, {"face_edits": [{}]}, {"strength_overrides": {}}, {"input_path": "other.jpg"},
+        {"adjustments": {**edits, "color": {"exposure": 0.25}}},
+        {"adjustments": {**edits, "restore": {"mode": "denoise"}}},
+    ):
+        path.write_text(json.dumps({**recipe, **mutated}))
+        with pytest.raises(ValueError, match="initial"):
+            lab._starter_recipe(path)
+
+
+def test_native_preview_must_cover_the_view_and_match_the_reported_size(lab):
+    response = {
+        "roi_box": [1275, 1950, 750, 900], "source_size": [4000, 6000], "framed_size": [4000, 6000],
+        "full_resolution_roi": True, "webkit": {"sizes": [[750, 900]] * 2},
+    }
+    crop = {"x": 0.35, "y": 0.35, "width": 0.125, "height": 0.10}
+    assert lab._check_zoom(response, crop, (750, 900)) == (1275, 1950, 2025, 2850)
+    for changed in (
+        {"roi_box": None}, {"roi_box": [1275, 1950, 749, 900]}, {"roi_box": [1410, 1950, 750, 900]},
+        {"roi_box": [1275, 1770, 750, 900]}, {"source_size": [960, 1440]}, {"framed_size": [400, 600]},
+        {"full_resolution_roi": False}, {"webkit": {"sizes": [[750, 900], [750, 800]]}},
+    ):
+        with pytest.raises(ValueError, match="native"):
+            lab._check_zoom({**response, **changed}, crop, (750, 900))
+
+
+def test_zoom_comparison_reads_only_the_matching_export_pixels(lab, tmp_path):
+    frame = Image.new("RGB", (10, 15), "white")
+    view = Image.new("RGB", (3, 5), "black")
+    box = (7, 8, 10, 13)
+    frame.paste(view, box)
+    regions = {"left": (view, box)}
+    result = lab._zoom_deltas(frame, regions, tmp_path / "pro.json", "pro")
+    assert result["left"]["max"] == 0 and result["left"]["decoded_rgb_sha256"] == lab._rgb_sha(view)
+    frame.putpixel((9, 12), (255, 0, 0))
+    changed = lab._zoom_deltas(frame, regions, tmp_path / "pro.json", "pro")
+    assert changed["left"]["max"] == 255 and changed["left"]["mae"] > 5
+
+
+@pytest.mark.parametrize("issue", ["ok", "stale", "changed", "wrong_source", "wrong_box", "missing_face"])
+def test_editor_navigates_two_views_and_back_to_the_same_edit(lab, monkeypatch, tmp_path, issue):
+    photo = tmp_path / "first.jpg"
+    after = Image.new("RGB", (960, 1440), "white")
+    recipe = {"preset": "natural_family", "adjustments": {"color": {"exposure": 0.25}}}
+    report = {"tier": "pro"}
+    calls = []
+    frames = {}
+
+    def preview(port, route, payload, webkit):
+        assert payload["adjustments"] == recipe["adjustments"] and webkit.name == "probe"
+        active = Path(payload["input_path"])
+        index = len(calls)
+        assert (active == photo) == (index != 2)
+        calls.append(index)
+        zoom = index < 2
+        if zoom:
+            assert payload["full_resolution_roi"] and payload["crop_rect"]
+            box = [1275, 1950, 750, 900] if index == 0 else [2995, 4410, 750, 900]
+            if issue == "wrong_box":
+                box[0] = 0
+            size = (750, 900)
+        else:
+            assert "crop_rect" not in payload
+            box = None
+            size = (720, 960) if index == 2 else after.size
+            if issue == "changed" and index == 2:
+                active.write_bytes(b"modified")
+        frames[index] = Image.new("RGB", size, "black" if issue == "stale" and index == 3 else "white")
+        return {
+            "source_size": [720, 960] if index == 2 and issue != "wrong_source" else [4000, 6000],
+            "framed_size": [4000, 6000], "after": index, "faces": int(issue != "missing_face"),
+            "full_resolution_roi": zoom, "roi_box": box, "webkit": {"sizes": [list(size)] * 2, "milliseconds": 25},
+        }
+
+    monkeypatch.setattr(lab, "_preview", preview)
+    monkeypatch.setattr(lab, "_frame", lambda port, route: frames[route])
+    monkeypatch.setattr(lab, "_inspect_pool", lambda port, tier: {"oom": 0})
+    args = (1234, tmp_path, photo, recipe, after, Path("probe"), tmp_path / "pro.json", report)
+    if issue == "ok":
+        regions = lab._navigate(*args)
+        assert set(regions) == {"nose", "knit"}
+        assert [s["name"] for s in report["navigation"]] == ["nose", "knit", "switch", "return"]
+        assert report["navigation"][-1]["decoded_rgb_sha256"] == lab._rgb_sha(after)
+    else:
+        with pytest.raises(ValueError):
+            lab._navigate(*args)
