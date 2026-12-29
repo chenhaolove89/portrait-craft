@@ -7,6 +7,23 @@ from pathlib import Path
 
 import numpy as np
 
+# Folding a per-channel scale into a convolution rescales the integer
+# weights before accumulation. Near half-integers this changes Round.
+AFFINE_FUSIONS = ("ConvAddFusion", "ConvMulFusion")
+
+
+def schp_session(graph, opts, providers, *, ordered: bool = False):
+    import onnxruntime as ort
+
+    engine = ort.InferenceSession(
+        graph, sess_options=opts, providers=providers,
+        disabled_optimizers=list(AFFINE_FUSIONS) if ordered else [],
+    )
+    engine.disable_fallback()
+    if engine.get_providers()[0] != providers[0]:
+        raise ValueError("Unexpected SCHP provider")
+    return engine
+
 
 def _add_table(node, arrays) -> np.ndarray:
     """Ask this CPU's ORT for all pairs of 8-bit inputs, without using an image."""

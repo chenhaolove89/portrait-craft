@@ -36,6 +36,10 @@ TABLE_ORDER = (
     "cpu-1", "cpu-table-centered-1", "centered-1", "table-centered-1",
     "table-centered-2", "centered-2", "cpu-table-centered-2", "cpu-2",
 )
+AFFINE_ORDER = (
+    "cpu-1", "table-centered-1", "ordered-table-centered-1", "eager-ordered-table-centered-1",
+    "eager-ordered-table-centered-2", "ordered-table-centered-2", "table-centered-2", "cpu-2",
+)
 PLANES = ("person", "hair", "clothing", "face_neck_skin", "body_skin", "footwear", "hands_skin")
 OUT = LAB / "reports/face-and-body"
 
@@ -185,7 +189,7 @@ class _Probe:
                         opts.add_free_dimension_override_by_name(axis, size)
             mode = self.trial.split("-")[0]
             if "centered" in self.trial:
-                from apple_schp_lab import centered_graph
+                from apple_schp_lab import centered_graph, schp_session
 
                 graph, self.updates = centered_graph(
                     self.path, self.folder, dims, table_adds="table" in self.trial,
@@ -193,10 +197,11 @@ class _Probe:
                 if provider == CPU:
                     # Compare the expanded graph as written, without letting ORT fuse it again.
                     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+                engine = schp_session(graph, opts, self.get_providers(), ordered="ordered" in self.trial)
             else:
                 graph = _grid_graph(self.path, dims, mode) if mode in {"gather", "broadcast"} else str(self.path)
-            engine = ort.InferenceSession(graph, sess_options=opts, providers=self.get_providers())
-            engine.disable_fallback()
+                engine = ort.InferenceSession(graph, sess_options=opts, providers=self.get_providers())
+                engine.disable_fallback()
             if engine.get_providers()[0] != provider:
                 raise ValueError("Provider silently changed")
             self.sessions[key] = engine
@@ -359,6 +364,7 @@ def main():
     modes.add_argument("--yunet-grid", action="store_true")
     modes.add_argument("--schp-centered", action="store_true")
     modes.add_argument("--schp-tables", action="store_true")
+    modes.add_argument("--schp-affine", action="store_true")
     args = parser.parse_args()
     slots, order, scope = ("face_detector", "human_parsing"), ORDER, "forced_cpu_slot_comparison"
     if args.yunet_grid:
@@ -367,6 +373,8 @@ def main():
         slots, order, scope = ("human_parsing",), SCHP_ORDER, "schp_centered_experiment"
     if args.schp_tables:
         slots, order, scope = ("human_parsing",), TABLE_ORDER, "schp_table_experiment"
+    if args.schp_affine:
+        slots, order, scope = ("human_parsing",), AFFINE_ORDER, "schp_affine_experiment"
     if not is_apple_silicon() or not device_info():
         raise RuntimeError("Use native Apple Silicon with Metal")
     OUT.mkdir(parents=True, exist_ok=True)

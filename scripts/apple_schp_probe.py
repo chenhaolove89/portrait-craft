@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 from apple_parsing_lab import LAB, OUT, _samples
-from apple_schp_lab import centered_graph
+from apple_schp_lab import AFFINE_FUSIONS, centered_graph, schp_session
 from portrait_craft.ai_runtime import apple_check, heavy_perception
 from portrait_craft.ai_runtime.apple_benchmark import _execution_counts
 from portrait_craft.ai_runtime.coreml import CPU, is_apple_silicon
@@ -60,7 +60,7 @@ def _delta(x, y):
     return {"count": int(np.count_nonzero(delta)), "size": int(delta.size), "max": int(delta.max())}
 
 
-def _run(path: Path, folder: Path, x: np.ndarray, provider: str, layers):
+def _run(path: Path, folder: Path, x: np.ndarray, provider: str, layers, mode="reference"):
     import onnx
     import onnxruntime as ort
 
@@ -73,16 +73,16 @@ def _run(path: Path, folder: Path, x: np.ndarray, provider: str, layers):
     if provider == MLX:
         configure_mlx(opts)
     else:
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        if mode == "reference":
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
         opts.intra_op_num_threads = 2
 
     model = onnx.load(path)
     _tap(model, layers)
     data = model.SerializeToString()
     del model
-    engine = ort.InferenceSession(data, sess_options=opts, providers=[MLX, CPU] if provider == MLX else [CPU])
+    engine = schp_session(data, opts, [MLX, CPU] if provider == MLX else [CPU], ordered=mode == "ordered")
     del data
-    engine.disable_fallback()
     inp, = engine.get_inputs()
     values = engine.run(None, {inp.name: x})
     stats = _execution_counts(json.loads(Path(engine.end_profiling()).read_text()))
@@ -104,7 +104,7 @@ def probe(folder: Path, cpu_only: bool) -> dict:
     )
     primary = folder / "base"
     primary.mkdir()
-    graph, updates = centered_graph(path, primary, x.shape)
+    graph, updates = centered_graph(path, primary, x.shape, table_adds=True)
     reference = primary / "extended.onnx"
     layers = _boundaries(onnx.load(reference))
     values, trace = _run(reference, primary, x, CPU, layers)
@@ -114,15 +114,9 @@ def probe(folder: Path, cpu_only: bool) -> dict:
         "weights": spec.sha256, "input": hashlib.sha256(x).hexdigest(), "changes": updates,
         "baseline": trace, "layers": len(layers), "trials": [],
     }
-    for use_table in (False, True):
-        if use_table:
-            trial_dir = folder / "table"
-            trial_dir.mkdir()
-            graph, ops = centered_graph(path, trial_dir, x.shape, table_adds=True)
-            if ops != updates or _boundaries(onnx.load(trial_dir / "extended.onnx")) != layers:
-                raise ValueError("Reference topology changed")
-        for provider in ([CPU] if cpu_only else [CPU, MLX]):
-            actual, counts = _run(Path(graph), folder, x, provider, layers)
+    for mode in ("reference", "default", "ordered"):
+        for provider in ([CPU] if cpu_only or mode == "reference" else [CPU, MLX]):
+            actual, counts = _run(Path(graph), folder, x, provider, layers, mode)
             delta = np.abs(actual[0] - values[0])
             changes = []
             for (index, kind, _, _), a, b in zip(layers, actual[1:], values[1:], strict=True):
@@ -130,10 +124,11 @@ def probe(folder: Path, cpu_only: bool) -> dict:
                 if metric["count"]:
                     changes.append({"index": index, "kind": kind, **metric})
             report["trials"].append({
-                "table": use_table, "provider": provider, "calls": counts,
+                "table": True, "provider": provider, "calls": counts, "mode": mode,
+                "disabled": list(AFFINE_FUSIONS) if mode == "ordered" else [],
                 "max": float(delta.max()), "mean": float(delta.mean()), "changed": changes,
             })
-            print(provider, use_table, len(changes), changes[:3], flush=True)
+            print(provider, mode, len(changes), changes[:3], flush=True)
             del actual
     return report
 
@@ -147,4 +142,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="pc-schp-probe-") as temp:
         result = probe(Path(temp), args.cpu_only)
     OUT.mkdir(exist_ok=True, parents=True)
-    apple_check._write_report(OUT / ("cpu-taps.json" if args.cpu_only else "taps.json"), result)
+    apple_check._write_report(OUT / ("cpu-affine.json" if args.cpu_only else "taps.json"), result)

@@ -174,3 +174,25 @@ def test_boundary_probe_compares_signed_extremes_without_wrap(lab):
     lab._expand(model, table_adds=True)
     with pytest.raises(ValueError, match="Missing original"):
         probe._tap(model, [(0, "QLinearConv", "unrelated", layers[0][-1])])
+
+
+def test_ordered_convolution_retains_rounding_boundaries(lab, tmp_path):
+    import onnx
+    import onnxruntime as ort
+
+    model = _chain(False)
+    lab._expand(model, table_adds=True)
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    path = tmp_path / "optimized.onnx"
+    options.optimized_model_filepath = str(path)
+    cpu = ["CPUExecutionProvider"]
+    guarded = lab.schp_session(model.SerializeToString(), options, cpu, ordered=True)
+    nodes = onnx.load(path).graph.node
+    start = next(i for i, n in enumerate(nodes) if n.op_type == "Conv")
+    assert [n.op_type for n in nodes[start:start + 4]] == ["Conv", "Add", "Mul", "Round"]
+    plain = ort.SessionOptions()
+    plain.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    reference = ort.InferenceSession(model.SerializeToString(), sess_options=plain, providers=cpu)
+    inputs = {"x": np.arange(256, dtype=np.uint8).reshape(1, 1, 16, 16)}
+    np.testing.assert_array_equal(guarded.run(None, inputs)[0], reference.run(None, inputs)[0])
