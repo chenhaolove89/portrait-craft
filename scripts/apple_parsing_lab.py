@@ -28,6 +28,10 @@ from portrait_craft.core.metal_lut import device_info, memory_info
 SAMPLES = ("portrait", "fit", "dark", "pair", "original")
 ORDER = ("cpu-1", "fixed-1", "eager-1", "eager-2", "fixed-2", "cpu-2")
 GRID_ORDER = ("cpu-1", "fixed-1", "gather-1", "broadcast-1", "broadcast-2", "gather-2", "fixed-2", "cpu-2")
+YUNET_ORDER = (
+    "cpu-1", "gather-1", "packed-1", "diagonal-1", "composed-1",
+    "composed-2", "diagonal-2", "packed-2", "gather-2", "cpu-2",
+)
 SCHP_ORDER = (
     "cpu-1", "cpu-centered-1", "centered-1", "eager-centered-1",
     "eager-centered-2", "centered-2", "cpu-centered-2", "cpu-2",
@@ -155,7 +159,13 @@ def _grid_graph(path: Path, dims: tuple[int, ...], mode: str) -> bytes:
     value, = model.graph.input
     for axis, dim in zip(value.type.tensor_type.shape.dim, dims, strict=True):
         axis.dim_value = dim
-    _double_nearest(model, mode)
+    if mode in ("packed", "diagonal", "composed"):
+        from apple_yunet_lab import pack_heads
+
+        _double_nearest(model, "gather")
+        pack_heads(model, mode)
+    else:
+        _double_nearest(model, mode)
     return model.SerializeToString()
 
 
@@ -217,7 +227,8 @@ class _Probe:
                     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
                 engine = schp_session(graph, opts, self.get_providers(), ordered="ordered" in self.trial)
             else:
-                graph = _grid_graph(self.path, dims, mode) if mode in {"gather", "broadcast"} else str(self.path)
+                variants = {"gather", "broadcast", "packed", "diagonal", "composed"}
+                graph = _grid_graph(self.path, dims, mode) if mode in variants else str(self.path)
                 engine = ort.InferenceSession(graph, sess_options=opts, providers=self.get_providers())
                 engine.disable_fallback()
             if engine.get_providers()[0] != provider:
@@ -383,6 +394,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--yunet-grid", action="store_true")
+    modes.add_argument("--yunet-heads", action="store_true")
     modes.add_argument("--schp-centered", action="store_true")
     modes.add_argument("--schp-tables", action="store_true")
     modes.add_argument("--schp-affine", action="store_true")
@@ -393,6 +405,8 @@ def main():
     slots, order, scope = ("face_detector", "human_parsing"), ORDER, "forced_cpu_slot_comparison"
     if args.yunet_grid:
         slots, order, scope = ("face_detector",), GRID_ORDER, "yunet_grid_experiment"
+    if args.yunet_heads:
+        slots, order, scope = ("face_detector",), YUNET_ORDER, "yunet_heads_experiment"
     if args.schp_centered:
         slots, order, scope = ("human_parsing",), SCHP_ORDER, "schp_centered_experiment"
     if args.schp_tables:

@@ -65,6 +65,33 @@ def test_grid_preserves_two_nearest_steps_and_rejects_other_modes(lab, mode):
     np.testing.assert_array_equal(got, np.repeat(np.repeat(x, 4, axis=2), 4, axis=3))
 
 
+@pytest.mark.parametrize("channels,size", [(1, (3, 3)), (16, (11, 17)), (64, (20, 13))])
+def test_composed_yunet_bias_covers_corner_edge_and_interior(lab, channels, size):
+    from apple_yunet_lab import _compose, _zones
+
+    rng = np.random.default_rng(122)
+    points = rng.normal(0, 0.1, (channels, 8, 1, 1)).astype(np.float32)
+    bias = rng.normal(0, 0.1, channels).astype(np.float32)
+    depth = rng.normal(0, 0.2, (channels, 1, 3, 3)).astype(np.float32)
+    offset = rng.normal(0, 0.1, channels).astype(np.float32)
+    x = rng.normal(0, 1, (8, *size)).astype(np.float32)
+
+    def windows(a):
+        return np.lib.stride_tricks.sliding_window_view(np.pad(a, ((0, 0), (1, 1), (1, 1))), (3, 3), (1, 2))
+
+    first = np.einsum("kc,chw->khw", points[:, :, 0, 0], x) + bias[:, None, None]
+    expected = np.einsum("khwij,kij->khw", windows(first), depth[:, 0]) + offset[:, None, None]
+    kernel, table = _compose(points, bias, depth, offset)
+    zones = _zones(*size)
+    assert set(zones.flat) == set(range(9))
+    actual = np.einsum("chwij,kcij->khw", windows(x), kernel) + table[:, zones]
+    np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-6)
+    with pytest.raises(ValueError, match="filters"):
+        _compose(points, bias, depth.astype(np.float16), offset)
+    with pytest.raises(ValueError, match="interior"):
+        _zones(2, 17)
+
+
 def test_incomplete_or_mixed_measurements_are_rejected(lab):
     items = [{
         "trial": name, "model": "model", "slot": "face_detector", "weights": "a" * 64,

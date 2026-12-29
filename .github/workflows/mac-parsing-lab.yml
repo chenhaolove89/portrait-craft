@@ -8,8 +8,16 @@ on:
       - 'scripts/apple_parsing_lab.py'
       - 'scripts/apple_schp_lab.py'
       - 'scripts/apple_schp_probe.py'
+      - 'scripts/apple_yunet_lab.py'
+      - 'backend/tests/test_apple_parsing_lab.py'
       - 'backend/tests/test_apple_schp_lab.py'
   workflow_dispatch:
+    inputs:
+      model:
+        type: choice
+        description: Model under test
+        default: face_detector
+        options: [face_detector, human_parsing]
 
 permissions:
   contents: read
@@ -19,6 +27,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 85
     env:
+      SLOT: ${{ inputs.model || 'face_detector' }}
       UV_PYTHON: "3.12"
       MACOSX_DEPLOYMENT_TARGET: "14.5"
       PYTHONUNBUFFERED: "1"
@@ -31,7 +40,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
-      - name: Prepare Apple and verify the SCHP model
+      - name: Prepare Apple and verify the selected portrait model
         id: prepare
         run: |
           test "$(uname -m)" = arm64
@@ -42,13 +51,25 @@ jobs:
           bash native/apple-metal/build.sh
           backend/.venv/bin/python -m pytest -q backend/tests/test_apple_parsing_lab.py backend/tests/test_apple_schp_lab.py
           backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only \
-            --tier pro --slot human_parsing
+            --tier pro --slot "$SLOT"
+      - name: Compare YuNet heads, face confidence and five landmarks
+        if: ${{ env.SLOT == 'face_detector' && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 25
+        run: backend/.venv/bin/python scripts/apple_parsing_lab.py --yunet-heads
+      - name: Save YuNet measurements on five samples
+        if: always() && env.SLOT == 'face_detector'
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunet-heads-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/face-and-body/face_detector.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Locate the first quantized activation that differs from the CPU
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && env.SLOT == 'human_parsing' && steps.prepare.outcome == 'success' }}
         timeout-minutes: 12
         run: backend/.venv/bin/python scripts/apple_schp_probe.py
       - name: Store only numerical differences and execution counts
-        if: always()
+        if: always() && env.SLOT == 'human_parsing'
         uses: actions/upload-artifact@v4
         with:
           name: schp-boundaries-${{ github.run_attempt }}
@@ -56,11 +77,11 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Compare MLX resizing with two and eight CPU resizes on all seven SCHP masks
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && env.SLOT == 'human_parsing' && steps.prepare.outcome == 'success' }}
         timeout-minutes: 50
         run: backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-resize
       - name: Save SCHP timings, kernel counts and mask errors
-        if: always()
+        if: always() && env.SLOT == 'human_parsing'
         uses: actions/upload-artifact@v4
         with:
           name: schp-resize-${{ github.run_attempt }}
