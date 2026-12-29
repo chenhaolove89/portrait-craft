@@ -12,16 +12,30 @@ FloatRGB = NDArray[np.float32]
 
 
 def preserve_scunet_texture(source: FloatRGB, denoised: FloatRGB) -> FloatRGB:
-    """Limit SCUNet when it mistakes coherent texture for stronger sensor noise.
-
-    Estimate local noise power from the diagonal Haar detail. Its 2x2 kernel
-    has unit noise gain and cancels horizontal and vertical gradients. A shared
-    RGB weight preserves hue. A small floor allows mild corrections even when
-    the high frequencies are nearly zero, as on an upscaled photo.
-    """
+    """Limit SCUNet when it mistakes coherent texture for stronger sensor noise."""
     if source.shape != denoised.shape or denoised.min() < -0.5 or denoised.max() > 1.5:
         raise ValueError("Invalid SCUNet unit RGB output")
+    return _limit_texture_change(source, denoised)
 
+
+def preserve_sidd_texture(source: FloatRGB, denoised: FloatRGB, mix: float) -> FloatRGB:
+    """Keep local tone stable when NAFNet sees different context in 256 and 512 px tiles."""
+    if mix >= 1.0:
+        # The high-noise path already restores tone from its median-filtered input.
+        return denoised
+    # Correct smooth channel shifts, keeping the model's genuine high-frequency
+    # denoising. Limit coherent texture loss before compositing at tile borders.
+    stable = denoised + cv2.GaussianBlur(source - denoised, (0, 0), 3.5, borderType=cv2.BORDER_REFLECT101)
+    limited = _limit_texture_change(source, stable)
+    return limited if mix <= 0.0 else cv2.addWeighted(denoised, mix, limited, 1.0 - mix, 0)
+
+
+def _limit_texture_change(source: FloatRGB, denoised: FloatRGB) -> FloatRGB:
+    """Estimate local noise power from diagonal Haar detail, sharing the gain across RGB.
+
+    The 2x2 kernel has unit noise gain and cancels horizontal and vertical gradients.
+    A small floor allows mild corrections on smooth or enlarged photos.
+    """
     def local_power(values: FloatRGB) -> FloatRGB:
         power = np.mean(values * values, axis=2)
         return cv2.boxFilter(power, -1, (15, 15), borderType=cv2.BORDER_REFLECT_101)

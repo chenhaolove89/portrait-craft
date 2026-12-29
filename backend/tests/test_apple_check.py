@@ -65,6 +65,13 @@ def test_even_a_complete_tile_experiment_is_not_device_acceptance() -> None:
     result = apple_check.summarize(report)
     assert not result["device_check_passed"]
     assert "target_tile_experiment" in result["limitations"]
+    report.pop("photo_24mp")
+    report["target_restore_24mp"] = {"memory_mb": [2000, 4300, 11000]}
+    result = apple_check.summarize(report)
+    assert result["peak_footprint_mb"] == 11000
+    assert not result["photo_24mp_passed"] and not result["device_check_passed"]
+    assert "insufficient_memory_headroom" in result["limitations"]
+    assert "missing_large_photo_check" in result["limitations"]
 
 
 def test_device_check_rejects_source_build_forced_backend_and_missing_identity() -> None:

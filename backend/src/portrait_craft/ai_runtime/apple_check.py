@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -391,6 +392,30 @@ def _check_target_tiles(tier: str, calls: list[dict]) -> None:
         raise ValueError("Target tile was missing, resized or used a different route or precision")
 
 
+def _check_target_photo(tier: str, result: dict) -> None:
+    """Independent counts for the full 4000 x 6000 workload, including dark-tile retries."""
+    edge = _TargetTileSuite._target_edge(tier)
+    graph, precision, tiles = (
+        ("scunet_psnr.onnx", "fp16", 204) if tier == "pro" else ("nafnet_sidd_width64.onnx", "block", 117)
+    )
+    memory = result.get("memory_mb")
+    kernels = result.get("first_kernel_calls")
+    metrics = ("total_ms", "cache_ms", "worst_patch_mae", "worst_channel_mae_15px")
+    if not (
+        result.get("slot") == "restore" and result.get("graph") == graph and result.get("shape") == [6000, 4000, 3]
+        and result.get("input_shapes") == [[1, 3, edge, edge]] and result.get("tile_precision") == precision
+        and type(result.get("calls")) is int and tiles <= result["calls"] <= tiles * (1 if tier == "pro" else 2)
+        and result.get("provider") == MLX and kernels == {MLX: 1} and type(kernels[MLX]) is int
+        and not result.get("precision_fallback") and result.get("cache_equal") is True
+        and isinstance(memory, (list, tuple)) and len(memory) == 3
+        and all(type(n) is int and n >= 0 for n in memory) and memory[2] >= memory[1] > 0
+        and all(type(result.get(k)) in (int, float) and math.isfinite(result[k]) for k in metrics)
+        and result["total_ms"] > 0 and result["cache_ms"] > 0
+        and 0 <= result["worst_patch_mae"] <= 0.04 and 0 <= result["worst_channel_mae_15px"] <= 0.06
+    ):
+        raise ValueError("Unexpected 24 MP MLX target tile result")
+
+
 def _hardware_model() -> str | None:
     if not is_apple_silicon():
         return None
@@ -421,10 +446,12 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
     }
     photo_rows = report.get("photo_24mp", [])
     readings = [item["memory_mb"] for item in [*results, *photo_rows]]
+    if target := report.get("target_restore_24mp"):
+        readings.append(target.get("memory_mb"))
     readings.append(report.get("after_unload_mb"))
     peak = max((row[2] for row in readings if row), default=0)
     failures = []
-    if report.get("target_tile_edge") is not None:
+    if report.get("target_tile_edge") is not None or "target_restore_24mp" in report:
         failures.append("target_tile_experiment")
     if report["cpu_only"]:
         failures.append("cpu_reference")
@@ -541,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--large-photo", action="store_true", help="Include the 24 MP workload on a lab Mac")
     parser.add_argument("--device-check", action="store_true", help="Require the complete on-device diagnostic")
     parser.add_argument("--target-tiles", action="store_true",
-                        help="Lab only: test this tier's target tiles without changing hardware readings")
+                        help="Lab only: test target tiles on a small portrait and a 24 MP photo without changing hardware readings")
     args = parser.parse_args(argv)
     if args.target_tiles:
         if (args.device_check or args.cpu_only or args.large_photo or args.slot or args.save_samples
@@ -751,6 +778,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _write_report(output, report)
         check_large = args.large_photo or (args.device_check and snap.ram_total_mb >= _required_ram(args.tier))
+        if args.target_tiles and not report["errors"]:
+            # Do not populate photo_24mp, which is reserved for the unmodified
+            # hardware policy running all three stages on the device.
+            manager.pool.unload_all()
+            print("4000 x 6000  target restore ...", flush=True)
+            try:
+                spec = manager.catalog.get(targets["restore"])
+                row = _photo_result(suite, photo_sample(), "restore", events, spec.filename)
+                report["target_restore_24mp"] = row
+                _check_target_photo(args.tier, row)
+                print("Target restore", row["total_ms"], "ms,", row["calls"], "calls", flush=True)
+            except Exception as exc:  # noqa: BLE001 - preserve the two short cycles on failure
+                report["errors"].append(f"24mp target restore: {_redact(str(exc), locations)}")
+            _write_report(output, report)
         if check_large and not report["errors"]:
             # Release the previous 768px test session. The large-photo sequence uses
             # the same pool as the app and must switch models without manual eviction.

@@ -318,6 +318,8 @@ def verify(path, work):
         }
     print("Checked package identity", identity, flush=True)
     if models := os.environ.get("PC_TEST_MODELS"):
+        from portrait_craft.ai_runtime.apple_check import _check_target_photo
+
         output = Path(os.environ.get("PC_TEST_REPORT", work / "packaged.json"))
         for tier in ("pro", "ultra"):
             report = output.with_name(f"packaged-{tier}-full.json")
@@ -381,7 +383,9 @@ def verify(path, work):
                     assert call["provider"] == "MLXExecutionProvider" and call["shapes"] == [[1, 3, edge, edge]]
                     assert call["first_kernel_calls"]["MLXExecutionProvider"] > 0
                     assert call["tile_precision"] == expected_precision and not call["precision_fallback"]
-            print(f"Packaged {tier}: {edge}px tiles passed; physical memory unconfirmed", flush=True)
+            assert "photo_24mp" not in target and not target["summary"]["photo_24mp_passed"]
+            _check_target_photo(tier, target["target_restore_24mp"])
+            print(f"Packaged {tier}: {edge}px tiles passed at 24 MP, physical memory unconfirmed", flush=True)
         # CodeFormer is optional. Measure its two precision variants separately
         # and keep them out of the default editor's 14-tool download packs.
         for tier, model in (("pro", "codeformer-fp16"), ("ultra", "codeformer-fp32")):
