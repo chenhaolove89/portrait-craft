@@ -683,6 +683,20 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
       />,
     );
 
+    // Older-tier models can keep every slot usable while the new pack is still downloading.
+    const upgraded = buildAcceleration();
+    upgraded.hardware.gpu.vendor = "apple";
+    for (const slot of Object.values(upgraded.slots)) {
+      if (slot.target_model_id) slot.installed = true;
+    }
+    const upgradeHtml = renderToStaticMarkup(
+      <AIModelCenterDialog open onClose={() => undefined} acceleration={upgraded} initialModels={models} />,
+    );
+    expect(upgradeHtml).toContain("推荐模型已安装 1 / 4");
+    expect(upgradeHtml).not.toContain("项核心 AI 能力已生效");
+    expect(upgradeHtml).not.toContain("推荐包已就绪");
+    expect(html).not.toContain("推荐模型已安装");
+
     // Default tab is capabilities; settings & generative panels are hidden by default.
     expect(html).toMatch(/id="ai-tab-capabilities"[^>]*aria-selected="true"/);
     expect(html).toMatch(/id="ai-tab-settings"[^>]*aria-selected="false"/);

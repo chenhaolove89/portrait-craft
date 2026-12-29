@@ -1145,7 +1145,11 @@ export function AIModelCenterDialog({
             <div className="ai-hardware-top">
               <div className="ai-gpu-name-row">
                 <span className="ai-readiness-headline">
-                  {readiness.totalCoreCount > 0 ? (
+                  {apple && missingRecommendedModels.length > 0 ? (
+                    <strong>
+                      推荐模型已安装 {downloadableRecommended.length - missingRecommendedModels.length} / {downloadableRecommended.length}
+                    </strong>
+                  ) : readiness.totalCoreCount > 0 ? (
                     readiness.appliedCount >= readiness.totalCoreCount ? (
                       <>
                         <CheckCircle2 size={15} className="ai-ok-icon" aria-hidden="true" />

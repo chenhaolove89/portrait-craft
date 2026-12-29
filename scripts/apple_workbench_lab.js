@@ -140,6 +140,8 @@ function installWorkbenchLab(trial) {
     const cta = () => find(".ai-hardware-cta button");
     await wait("pack", () => read(cta()).startsWith("一键下载 " + code));
     result.cta = read(cta());
+    result.before_pack = label(".ai-readiness-headline");
+    check(result.before_pack === (tier === "pro" ? "推荐模型已安装 0 / 14" : "推荐模型已安装 9 / 14"));
     const before = time();
     await click("download", cta);
     const deadline = time() + 1200000;

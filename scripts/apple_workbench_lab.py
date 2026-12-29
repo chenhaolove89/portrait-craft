@@ -47,6 +47,7 @@ def _check_ui(ui: dict, tier: str) -> None:
         or ui["steps"][-1]["name"] != "done"
         or not ui["initial"].startswith(previous) or not ui["selected"].startswith(code)
         or not ui["cta"].startswith(f"一键下载 {code} 推荐包 ({count} ·")
+        or ui["before_pack"] != f"推荐模型已安装 {14 - count} / 14"
         or ui["profiles"] != [f"建议 {gb} GB 统一内存" for gb in (8, 12, 16, 24, 32)]
         or ui["execution"] != "严格串行" or ui["rows"] != 14 or "全部 14 项" not in ui["ready"]
         or ui["imported"] != 3 or ui["size"] != [720, 960]
@@ -193,6 +194,8 @@ def _replay(root: Path, engine: Path, env: dict, report: dict, payload: dict, ou
         print(group, result["rgb"], result["vs_cold"], flush=True)
         report["replay"][group] = result
         _write_report(output, report)
+    if any(replayed["rgb"] != report["rgb"] for replayed in report["replay"].values()):
+        raise ValueError("Pro cache changed the rendered Ultra frame")
 
 
 def main() -> None:
