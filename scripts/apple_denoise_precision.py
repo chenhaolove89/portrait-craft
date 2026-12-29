@@ -56,6 +56,13 @@ def samples(edge: int) -> dict[str, np.ndarray]:
     photo = photo_sample()
     for x, y in ((2784, 5104), (3248, 4640), (3248, 5104)):
         tiles[f"knit-{x}-{y}"] = photo[y:y + edge, x:x + edge].copy()
+    # Include backlit faces, pale backgrounds and clipped shadows in the precision guard.
+    center = tiles["portrait-0-sigma-0"].astype(np.float32)
+    grain = np.random.default_rng(324).standard_normal(center.shape, dtype=np.float32)
+    for label, exposure, bias, sigma in (
+        ("shadow", 0.25, -4, 5), ("highlight", 1.6, 12, 4), ("dark-noisy", 0.5, 0, 36),
+    ):
+        tiles[label] = np.clip(np.rint(center * exposure + bias + grain * sigma), 0, 255).astype(np.uint8)
     return tiles
 
 
@@ -128,7 +135,7 @@ def trial(tier: str, name: str, work: Path, edge: int) -> dict:
     for key, value in zip(_DENOISE_DIMS[filename], (1, 3, edge, edge), strict=True):
         if isinstance(key, str):
             options.add_free_dimension_override_by_name(key, value)
-    cache = 128 if edge == 256 else 512
+    cache = 512 if edge == TILES[tier][0] else 128
     if provider == MLX:
         configure_mlx(options, cache_mb=cache)
     with tempfile.TemporaryDirectory(dir=work) as temp:
@@ -207,7 +214,10 @@ def main() -> None:
         report = trial(args.tier, args.trial, Path(os.environ["PC_TRIAL_DIR"]), args.edge)
         _write_report(LAB / "reports/precision" / f"{args.tier}-{args.edge}-{args.trial}.json", report)
         return
-    for edge in ([args.edge] if args.edge else [TILES[args.tier][0], 256]):
+    # Lower tiers on larger Macs and manual overrides use the third size.
+    other = 512 if args.tier == "pro" else 384
+    failed = []
+    for edge in ([args.edge] if args.edge else [other, TILES[args.tier][0], 256]):
         with tempfile.TemporaryDirectory(prefix="pc-precision-") as temp:
             for name in TRIALS[args.tier]:
                 result = subprocess.run(
@@ -218,11 +228,18 @@ def main() -> None:
                     if name == "cpu" or name.startswith("fp32"):
                         result.check_returncode()
                     # Explicitly reject failing experimental paths. Still measure the other precision choices.
+                    failed.append((edge, name))
                     path = LAB / "reports/precision" / f"{args.tier}-{edge}-{name}.json"
                     _write_report(path, {
                         "build": build_identity(), "scope": "source_precision_trial", "name": name, "tier": args.tier,
                         "edge": edge, "parity": False, "exit": result.returncode, "device_check_passed": False,
                     })
+                else:
+                    path = LAB / "reports/precision" / f"{args.tier}-{edge}-{name}.json"
+                    if not json.loads(path.read_text(encoding="utf8"))["parity"]:
+                        failed.append((edge, name))
+    if failed:
+        raise SystemExit(f"Precision comparison failed for {args.tier}: {failed}")
 
 
 if __name__ == "__main__":
