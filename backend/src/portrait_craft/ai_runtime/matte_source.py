@@ -11,6 +11,7 @@ from numpy.typing import NDArray
 
 from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
+from portrait_craft.ai_runtime.mlx_provider import MLX, apple_providers
 
 MODEL_SIDES = {"birefnet-portrait-fp16": 1024, "birefnet-hr-matting": 2048}
 
@@ -24,6 +25,15 @@ class MatteSource:
     pixels: NDArray[np.uint8]
 
 
+def can_share(snapshot: Any, model_id: str) -> bool:
+    """Never allocate or read the shared grid for CPU and Core ML requests."""
+    return (
+        model_id in MODEL_SIDES and is_apple_silicon()
+        and getattr(getattr(snapshot, "gpu", None), "vendor", None) == "apple"
+        and apple_providers(model_id, (snapshot.selected_provider,))[0] == MLX
+    )
+
+
 def make_source(manager: Any, rgb: NDArray[np.float32]) -> MatteSource | None:
     """Resize exactly the 8-bit original that will be used at 1:1. Retain at most 12 MiB."""
     if not is_apple_silicon() or manager is None:
@@ -34,7 +44,7 @@ def make_source(manager: Any, rgb: NDArray[np.float32]) -> MatteSource | None:
     spec = candidates[0][0]
     side = MODEL_SIDES.get(spec.id)
     h, w = rgb.shape[:2]
-    if side is None or spec.input_size != side or max(h, w) <= side:
+    if side is None or spec.input_size != side or max(h, w) <= side or not can_share(manager.snapshot, spec.id):
         return None
     try:
         # Keep the same rounding as WorkingImage.to_image without a second

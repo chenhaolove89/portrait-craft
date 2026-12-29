@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -29,7 +30,13 @@ from portrait_craft.ai_runtime.heavy_perception import (
 )
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import ModelSpec
-from portrait_craft.ai_runtime.matte_source import MODEL_SIDES, MatteSource, grid_key, valid_grid
+from portrait_craft.ai_runtime.matte_source import (
+    MODEL_SIDES,
+    MatteSource,
+    can_share,
+    grid_key,
+    valid_grid,
+)
 from portrait_craft.ai_runtime.mlx_provider import MLX, apple_providers, denoiser_precision
 from portrait_craft.ai_runtime.pool import LoadedSession, NonFiniteOutputError
 from portrait_craft.ai_runtime.tiled import (
@@ -550,10 +557,7 @@ class HeavyAIVisionSuite:
 
         primary_id = candidates[0][0].id
         side = MODEL_SIDES.get(primary_id)
-        share = (
-            side is not None and self.manager.snapshot.gpu.vendor == "apple"
-            and apple_providers(primary_id, self._providers())[0] == MLX
-        )
+        share = can_share(self.manager.snapshot, primary_id)
         if not share or (matte_source is not None and matte_source.model_id != primary_id):
             matte_source = None
         if matte_source is not None:
@@ -581,13 +585,18 @@ class HeavyAIVisionSuite:
             return refined
 
         if share and side is not None and (matte_source is not None or max(h, w) > side):
-            grid = valid_grid(self.manager.map_cache.get(grid_digest, "matte", primary_id, key), side)
+            grid = None
+            with suppress(MemoryError):
+                grid = valid_grid(self.manager.map_cache.get(grid_digest, "matte", primary_id, key), side)
             if grid is not None:
                 refined = _refine(grid, primary_id, MLX)
                 self.manager.map_cache.put(sha, "matte", primary_id, {"matte": refined}, variant)
                 return refined, primary_id
 
+        used_source = False
+
         def _run_matte(loaded: LoadedSession, tile_size: int) -> FloatMap:
+            nonlocal used_source
             spec = self.manager.catalog.get(loaded.model_id)
             assert spec is not None
             input_meta = loaded.session.get_inputs()[0]
@@ -624,8 +633,12 @@ class HeavyAIVisionSuite:
             if float(raw.min()) < 0.0 or float(raw.max()) > 1.0:
                 raw = 1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
             refined = _refine(raw, loaded.model_id, loaded.provider)
+            used_source = use_source
             if use_source and raw.shape == (th, tw):
-                self.manager.map_cache.put(grid_digest, "matte", primary_id, {"alpha": raw}, key)
+                # A cache snapshot is optional. Keep the completed MLX prediction
+                # if the extra allocation fails instead of restarting it on CPU.
+                with suppress(MemoryError, OSError):
+                    self.manager.map_cache.put(grid_digest, "matte", primary_id, {"alpha": raw}, key)
             return refined
 
         res = self.manager.pool.run_with_oom_guard(
@@ -637,6 +650,10 @@ class HeavyAIVisionSuite:
         if res is None:
             return None
         matte = res.value
+        if matte_source is not None and not used_source:
+            # A smaller tile, fallback model or CPU retry saw fit pixels only.
+            # Keep it out of the namespace for the full-resolution prediction.
+            variant = f"source-v2_{h}x{w}"
         self.manager.map_cache.put(sha, "matte", res.model_id, {"matte": matte}, variant)
         return matte, res.model_id
 

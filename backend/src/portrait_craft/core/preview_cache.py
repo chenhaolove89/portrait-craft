@@ -400,17 +400,18 @@ def _invoke_subject_matte(
     source_sha256: str | None = None,
     matte_source: MatteSource | None = None,
 ) -> NDArray[np.float32]:
-    """Pass `source_sha256` only when the injected masker accepts that keyword argument."""
-    if matte_source is not None and "matte_source" in inspect.signature(masker.matte).parameters:
-        return masker.matte(image, source_sha256=source_sha256, matte_source=matte_source)
-    if source_sha256 is not None:
+    """Only pass source information accepted by the configured masker."""
+    kwargs: dict[str, Any] = {}
+    if source_sha256 is not None or matte_source is not None:
         with contextlib.suppress(TypeError, ValueError):
             params = inspect.signature(masker.matte).parameters
-            if "source_sha256" in params or any(
+            if matte_source is not None and "matte_source" in params:
+                kwargs["matte_source"] = matte_source
+            if source_sha256 is not None and ("source_sha256" in params or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
-                return masker.matte(image, source_sha256=source_sha256)
-    return masker.matte(image)
+            )):
+                kwargs["source_sha256"] = source_sha256
+    return masker.matte(image, **kwargs)
 
 
 def _invoke_clothing_matte(

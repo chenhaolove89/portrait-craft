@@ -239,3 +239,88 @@ def test_skip_offscreen_parse_only_without_body_reference(monkeypatch, apple, to
     rendered, _ = local.LocalComputeProvider._skin_layers(provider, crop, src, [face], preset, roi_bounds=roi)
     np.testing.assert_array_equal(rendered.rgb, crop.rgb)
     assert len(calls) == expected
+
+
+@pytest.mark.parametrize(("provider", "backend"), [(CPU, "auto"), (COREML, "cpu"), (COREML, "coreml")])
+def test_explicit_provider_does_not_prepare_or_reuse_mlx_grid(tmp_path, monkeypatch, provider, backend):
+    work, full, fit = _images((320, 200))
+    original = _create(tmp_path)
+    source = matte_source.make_source(original.manager, work.rgb)
+    original.predict_matte(fit, matte_source=source)
+    other = _create(tmp_path)
+    other.manager.snapshot.selected_provider = provider
+    monkeypatch.setenv("PORTRAIT_CRAFT_APPLE_BACKEND", backend)
+    assert matte_source.make_source(other.manager, work.rgb) is None
+    other.predict_matte(full)
+    assert len(other.manager.calls) == 1
+
+
+def test_cpu_retry_does_not_poison_native_fit_cache(tmp_path):
+    work, full, fit = _images((330, 236))
+    suite = _create(tmp_path)
+    source = matte_source.make_source(suite.manager, work.rgb)
+    guarded = suite.manager.pool.run_with_oom_guard
+
+    def retry(candidates, callback, **options):
+        def cpu_attempt(loaded, tile):
+            loaded.provider = CPU
+            return callback(loaded, tile)
+
+        return guarded(candidates, cpu_attempt, **options)
+
+    suite.manager.pool.run_with_oom_guard = retry
+    cpu_mask = suite.predict_matte(fit, matte_source=source)[0]
+    assert len(suite.manager.calls) == 1
+    np.testing.assert_array_equal(cpu_mask, suite.predict_matte(fit)[0])
+    assert len(suite.manager.calls) == 1
+    restored = _create(tmp_path)
+    restored.predict_matte(fit, matte_source=source)
+    assert len(restored.manager.calls) == 1
+    assert not np.array_equal(restored.manager.calls[0], suite.manager.calls[0])
+    check = _create(tmp_path / "control")
+    expected = check.predict_matte(full)[0]
+    np.testing.assert_array_equal(restored.predict_matte(full)[0], expected)
+    np.testing.assert_array_equal(restored.manager.calls[0], check.manager.calls[0])
+    assert len(restored.manager.calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["get", "put", "disk"])
+def test_optional_grid_cache_pressure_preserves_successful_inference(tmp_path, failure, monkeypatch):
+    work, full, fit = _images((344, 245))
+    suite = _create(tmp_path / "trial")
+    reference = _create(tmp_path / "control")
+    source = matte_source.make_source(suite.manager, work.rgb)
+    method = "put" if failure == "disk" else failure
+    original = getattr(suite.manager.map_cache, method)
+    key = matte_source.grid_key(*full.shape[:2])
+    errors = []
+
+    def constrained(*args, **kwargs):
+        if args[-1] == key:
+            errors.append(key)
+            if failure == "disk":
+                raise OSError("No space for optional cache")
+            raise MemoryError
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(suite.manager.map_cache, method, constrained)
+    got = suite.predict_matte(fit, matte_source=source)[0]
+    np.testing.assert_array_equal(got, reference.predict_matte(fit, matte_source=source)[0])
+    assert len(suite.manager.calls) == 1 and errors == [key]
+    np.testing.assert_array_equal(suite.predict_matte(full)[0], reference.predict_matte(full)[0])
+    assert len(suite.manager.calls) == 2
+
+
+def test_masker_receives_only_supported_options(tmp_path):
+    work, _, fit = _images((340, 256))
+    suite = _create(tmp_path)
+    source = matte_source.make_source(suite.manager, work.rgb)
+    for fn, expected in [
+        (lambda rgb: rgb, fit),
+        (lambda rgb, *, matte_source: matte_source, source),
+        (lambda rgb, *, source_sha256: source_sha256, source.digest),
+    ]:
+        result = _invoke_subject_matte(
+            SimpleNamespace(matte=fn), fit, source_sha256=source.digest, matte_source=source,
+        )
+        assert result is expected
