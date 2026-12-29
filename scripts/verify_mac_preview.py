@@ -339,6 +339,20 @@ def verify(path, work):
                 "physical_m_series_unconfirmed", "below_target_memory", "insufficient_memory_headroom",
             }, summary
             print(f"Packaged {tier}: 14 tools, two cycles, 12 MLX and two CPU routes, 24 MP passed", flush=True)
+        # CodeFormer is optional. Measure its two precision variants separately
+        # and keep them out of the default editor's 14-tool download packs.
+        for tier, model in (("pro", "codeformer-fp16"), ("ultra", "codeformer-fp32")):
+            extra = output.with_name(f"packaged-{tier}-face-restore.json")
+            run(engine, "--apple-model-check", "--models-dir", models, "--tier", tier,
+                "--slot", "face_restore", "--cycles", "2", "--portrait", "--compare-cpu",
+                "--require-mlx", "--output", extra, timeout=720)
+            result = json.loads(extra.read_text())
+            assert result["packaged"] and result["build"] == identity and result["backend_mode"] == "auto"
+            assert result["complete"] and not result["errors"] and len(result["results"]) == 2
+            assert result["results"][0]["comparison"]["passed"]
+            assert all(row["model"] == model and not row["last_fallback"] and not row["oom"]
+                       for row in result["results"])
+            print(f"Optional {model} passed in the packaged engine", flush=True)
         # Pro Max has one graph not covered by either of the other two tiers.
         culling = output.with_name("packaged-pro-max-culling.json")
         run(engine, "--apple-model-check", "--models-dir", models, "--tier", "pro_max",
@@ -399,6 +413,8 @@ def verify(path, work):
         # overrides from the preparation, benchmark or individual route tests.
         combined = work / "combined-models"
         for source in Path(models).glob("*/*.onnx"):
+            if source.parent.name in {"codeformer-fp16", "codeformer-fp32"}:
+                continue
             target = combined / source.parent.name / source.name
             target.parent.mkdir(parents=True, exist_ok=True)
             try:

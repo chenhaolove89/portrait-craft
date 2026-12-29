@@ -155,10 +155,6 @@ def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256:
     unloaded = report.get("after_unload_mb")
     if not _valid_memory(unloaded) or not all(_valid_memory(i.get("memory_mb")) for i in measurements):
         reasons.append("invalid_memory_measurement")
-    else:
-        summary["peak_footprint_mb"] = max(unloaded[2], summary["peak_footprint_mb"])
-        if summary["peak_footprint_mb"] > report["ram_mb"] * 0.65:
-            reasons.append("insufficient_memory_headroom")
     if report.get("sample_edge") != 768 or report.get("noise_sigma") != 0:
         reasons.append("unexpected_sample_size")
     names = {Path(m["filename"]).stem for m in _read(MODELS / "builtin_micro_models.json").values()}

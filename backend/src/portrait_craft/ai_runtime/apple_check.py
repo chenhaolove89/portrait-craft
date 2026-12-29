@@ -365,7 +365,9 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
         if call["provider"] == MLX and (call.get("first_kernel_calls") or {}).get(MLX)
     }
     photo_rows = report.get("photo_24mp", [])
-    peak = max((item["memory_mb"][2] for item in [*results, *photo_rows] if item["memory_mb"]), default=0)
+    readings = [item["memory_mb"] for item in [*results, *photo_rows]]
+    readings.append(report.get("after_unload_mb"))
+    peak = max((row[2] for row in readings if row), default=0)
     failures = []
     if report["cpu_only"]:
         failures.append("cpu_reference")
@@ -378,6 +380,9 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
         failures.append("unidentified_package")
     if report.get("backend_mode") != "auto":
         failures.append("nondefault_backend")
+    os_version = re.match(r"macOS-(\d+)\.(\d+)(?:\.\d+)?-arm64(?:-|$)", report.get("platform", ""))
+    if not os_version or tuple(map(int, os_version.groups())) < (14, 5):
+        failures.append("unsupported_macos_or_architecture")
     hardware = report.get("hardware_model") or ""
     if (
         "virtual" in (report["chip"] + hardware).lower()

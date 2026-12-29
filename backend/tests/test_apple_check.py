@@ -17,7 +17,7 @@ from portrait_craft.ai_runtime.mlx_provider import MLX
 
 def _report() -> dict:
     return {
-        "packaged": True, "backend_mode": "auto",
+        "packaged": True, "backend_mode": "auto", "platform": "macOS-15.0-arm64-arm-64bit",
         "build": {"version": "0.4.2b2", "revision": "b" * 40, "engine_sha256": "a" * 64},
         "ram_mb": 16384, "chip": "Apple M2 Unified GPU", "cpu_only": False,
         "complete": True, "metal_device": [10000, 256, False], "hardware_model": "Mac14,2",
@@ -102,7 +102,7 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         directory.mkdir()
         args.extend([f"--{tier}", str(directory)])
         report = _report()
-        report.update(tier=tier, ram_mb=ram, sample_edge=768, noise_sigma=0, platform="macOS-15.0-arm64-arm-64bit")
+        report.update(tier=tier, ram_mb=ram, sample_edge=768, noise_sigma=0)
         catalog = review._expected(tier)
         for item in report["results"]:
             slot = item["slot"]
@@ -274,6 +274,19 @@ def test_photo_check_verifies_cache_model_and_input(
         return
     measured = apple_check._photo_result(suite, image, "restore", events, graph)
     assert measured["cache_equal"] and measured["calls"] == 2 and measured["shape"] == list(image.shape)
+
+
+@pytest.mark.parametrize("version", ["macOS-14.0-arm64-arm-64bit", "macOS-14.4.1-arm64", "macOS-15.3-x86_64", ""])
+def test_device_check_enforces_arm64_deployment_target_and_unload_peak(version):
+    report = _report()
+    report["platform"] = version
+    assert "unsupported_macos_or_architecture" in apple_check.summarize(report)["limitations"]
+    report["platform"] = "macOS-14.5-arm64-arm-64bit"
+    assert apple_check.summarize(report)["device_check_passed"]
+    report["after_unload_mb"] = [100, 900, 12345]
+    result = apple_check.summarize(report)
+    assert result["peak_footprint_mb"] == 12345
+    assert result["limitations"] == ["insufficient_memory_headroom"]
 
 
 def test_device_report_rejects_unknown_hardware_or_excess_memory() -> None:

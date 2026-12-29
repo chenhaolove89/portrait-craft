@@ -72,6 +72,7 @@ jobs:
           export PORTRAIT_CRAFT_DATA_DIR="$GITHUB_WORKSPACE/backend/build/apple-lab/preparation"
           for tier in pro ultra; do
             backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier" --slot face_restore
           done
           backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier pro_max --slot culling_iq
       - name: Verify both 24 MP workloads, CPU parity, preview, export and desktop startup from the DMG
