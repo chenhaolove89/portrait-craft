@@ -27,6 +27,16 @@ def state(tier):
     }
 
 
+def test_cache_groups_partition_real_map_names(lab):
+    entries = {"a": {"matte.npy": [100, 9]}, "b": {"logits_small.npy": [101, 11]}, "c": {"skin.npy": [1, 2]}}
+    assert lab._select_cache(entries, "cold") == set()
+    assert lab._select_cache(entries, "face-only") == {"b"}
+    assert lab._select_cache(entries, "except-face") == {"a", "c"}
+    assert lab._select_cache(entries, "all") == {"a", "b", "c"}
+    with pytest.raises(ValueError, match="cache"):
+        lab._select_cache({"a": entries["a"]}, "all")
+
+
 @pytest.mark.parametrize("tier", ["pro", "ultra"])
 def test_rendered_tiers_require_their_own_controls(lab, tier):
     lab._check_ui(state(tier), tier)

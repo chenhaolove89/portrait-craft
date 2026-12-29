@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -91,7 +92,7 @@ def _catalog(port: int, tier: str, previous: dict) -> dict:
     return {"models": models, "digests": digests, "files": files, "bytes": size, "reused": reused}
 
 
-def _render(exe: Path, work: Path, port: int, report: dict, output: Path) -> None:
+def _render(exe: Path, work: Path, port: int, report: dict, output: Path) -> dict:
     tier = report["tier"]
     folder = output.parent
     photos = _fixtures(work)
@@ -105,6 +106,7 @@ def _render(exe: Path, work: Path, port: int, report: dict, output: Path) -> Non
     )
     ui = json.loads(process.stdout)
     route = ui.pop("route", "")
+    payload = ui.pop("payload", None)
     report["ui"] = ui
     _write_report(output, report)
     print(tier, "last step", ui["steps"][-1]["name"] if ui["steps"] else "boot", "errors", ui["errors"])
@@ -116,10 +118,81 @@ def _render(exe: Path, work: Path, port: int, report: dict, output: Path) -> Non
     image = _frame(port, route)
     if list(image.size) != ui["size"] or np.asarray(image).std() < 20:
         raise ValueError("Incorrect preview frame")
+    if not isinstance(payload, dict) or payload.get("full_resolution_roi") is not False:
+        raise ValueError("Missing full-frame editor payload")
+    image.save(folder / "frame.png")
     report["rgb"] = _rgb_sha(image)
     report["pool"] = _inspect_pool(port, tier)
     if report["fixtures"] != [_sha(f) for f in photos]:
         raise ValueError("Source image changed")
+    return payload
+
+
+def _select_cache(entries: dict, group: str) -> set[str]:
+    face = {k for k, members in entries.items() if "logits_small.npy" in members}
+    if not face:
+        raise ValueError("No Pro face parsing cache")
+    return {
+        "cold": set(), "face-only": face, "except-face": set(entries) - face, "all": set(entries),
+    }[group]
+
+
+def _replay(root: Path, engine: Path, env: dict, report: dict, payload: dict, output: Path) -> None:
+    """Reopen the same Ultra photo with different subsets of the actual Pro maps."""
+    from apple_preview_parity import _difference, _maps
+
+    saved = root / "saved-pro"
+    entries = _maps(saved)
+    source = root / "ultra/智能选片 样片/01 原图.jpg"
+    if _sha(source) != report["fixtures"][0] or report["tier"] != "ultra":
+        raise ValueError("Missing fixture for Ultra cache comparison")
+    with Image.open(output.parent / "frame.png") as im:
+        displayed = np.asarray(im.convert("RGB"))
+    if _rgb_sha(Image.fromarray(displayed)) != report["rgb"]:
+        raise ValueError("Displayed WebKit frame changed")
+    report["pro_cache"] = entries
+    report["replay"] = {}
+    def use_verified_weights(source, destination):
+        if str(source).endswith(".onnx"):
+            try:
+                return os.link(source, destination)
+            except OSError:
+                pass
+        return shutil.copyfile(source, destination)
+
+    cold = None
+    for group in ("cold", "face-only", "except-face", "all"):
+        work = root / group
+        models = work / "models"
+        # Same original weights and configuration for every isolated sidecar.
+        shutil.copytree(LAB / "models", models, copy_function=use_verified_weights)
+        maps = work / "cache/maps"
+        maps.mkdir(parents=True)
+        for key in _select_cache(entries, group):
+            shutil.copyfile(saved / "cache/maps" / (key + ".npz"), maps / (key + ".npz"))
+        seed = _maps(work)
+        data = work / "data"
+        clean = {**env, "PORTRAIT_CRAFT_MODELS_DIR": str(models), "PORTRAIT_CRAFT_DATA_DIR": str(data)}
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with launched([engine, "--port", str(port), "--data-dir", data], port, work / "engine.log",
+                      env=clean, show_log=False):
+            reply = request(port, "/edit/preview?delivery=url", {**payload, "input_path": str(source)}, timeout=1300)
+            frame = _frame(port, reply["after"])
+            pool = _inspect_pool(port, "ultra")
+        rgb = np.asarray(frame)
+        if cold is None:
+            cold = rgb
+        frame.save(output.parent / f"{group}.png")
+        result = {
+            "seed": sorted(seed), "final": _maps(work), "rgb": _rgb_sha(frame),
+            "faces": reply["faces"], "pool": pool, "vs_cold": _difference(rgb, cold),
+            "vs_screen_frame": _difference(rgb, displayed),
+        }
+        print(group, result["rgb"], result["vs_cold"], flush=True)
+        report["replay"][group] = result
+        _write_report(output, report)
 
 
 def main() -> None:
@@ -174,9 +247,13 @@ def main() -> None:
                 report["foundation"] = _foundation_hashes(client)
                 hw = request(port, "/system/acceleration")["hardware"]
                 report.update(chip=hw["gpu"]["name"], ram_mb=hw["ram_total_mb"])
-                _render(args.client, work, port, report, output)
+                payload = _render(args.client, work, port, report, output)
                 report["catalog"] = _catalog(port, tier, previous)
                 previous = report["catalog"]["digests"]
+            if tier == "pro":
+                shutil.copytree(LAB / "cache/maps", root / "saved-pro/cache/maps")
+            else:
+                _replay(root, engine, env, report, payload, output)
             report["completed"] = True
             _write_report(output, report)
 

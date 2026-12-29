@@ -40,6 +40,26 @@ function installWorkbenchLab(trial) {
     unregisterListener(_event, id) { events.delete(id); callbacks.delete(id); },
   };
 
+  // Associate the displayed fixture URL with the editor's exact request. Keep
+  // the body in this trial only. Never copy headers or request URLs into logs.
+  const edits = new Map();
+  const send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function(body) {
+    if (typeof body === "string" && body.includes('"input_path"')) {
+      this.addEventListener("load", () => {
+        try {
+          const url = new URL(this.responseURL);
+          if (url.origin !== base || !/^\/(api\/)?edit\/preview$/.test(url.pathname)) return;
+          const payload = JSON.parse(body);
+          if (payload.input_path !== photos[0]) return;
+          delete payload.input_path;
+          const frame = new URL(JSON.parse(this.responseText).after, base);
+          if (frame.origin === base) edits.set(frame.pathname, payload);
+        } catch { /* Ignore non-preview responses. */ }
+      });
+    }
+    return send.call(this, body);
+  };
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const read = el => (el?.textContent ?? "").replace(/\s+/g, " ").trim();
   const find = sel => document.querySelector(sel);
@@ -163,6 +183,9 @@ function installWorkbenchLab(trial) {
     result.preview_ms = time() - opened;
     result.size = [image.naturalWidth, image.naturalHeight];
     result.route = image.src.slice(base.length);
+    result.payload = edits.get(new URL(image.src).pathname);
+    check(result.payload);
+    await delay(2600);
     await shot("preview");
     step("done");
   }
