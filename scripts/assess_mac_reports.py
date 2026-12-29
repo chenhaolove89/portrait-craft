@@ -8,6 +8,8 @@ import math
 import re
 import sys
 import tempfile
+import zipfile
+import zlib
 from pathlib import Path
 
 from portrait_craft.ai_runtime.apple_benchmark import MODELS
@@ -26,13 +28,43 @@ def _finite(value: str) -> float:
     return number
 
 
-def _read(path: Path) -> dict:
-    if path.stat().st_size > 8 * 1024 * 1024:
-        raise ValueError(f"报告过大 {path.name}")
-    value = json.loads(path.read_text(encoding="utf-8"), parse_float=_finite, parse_constant=_finite)
+_MAX_REPORT_BYTES = 8 * 1024 * 1024
+
+
+def _parse(data: bytes, name: str) -> dict:
+    value = json.loads(data.decode("utf8"), parse_float=_finite, parse_constant=_finite)
     if not isinstance(value, dict):
-        raise TypeError(f"报告格式错误 {path.name}")
+        raise TypeError(f"报告格式错误 {name}")
     return value
+
+
+def _read(path: Path) -> dict:
+    if path.stat().st_size > _MAX_REPORT_BYTES:
+        raise ValueError(f"报告过大 {path.name}")
+    return _parse(path.read_bytes(), path.name)
+
+
+def _report_pair(path: Path) -> tuple[dict, dict]:
+    if path.is_dir():
+        return _read(path / "models.json"), _read(path / "builtin.json")
+    # Read only the two named reports in memory. Never extract submissions or accept
+    # duplicate members, large compressed archives or unexpected file types.
+    if path.stat().st_size > 2 * _MAX_REPORT_BYTES + 65536:
+        raise ValueError("检测报告包过大")
+    with zipfile.ZipFile(path) as archive:
+        if sorted(archive.namelist()) != ["builtin.json", "models.json"]:
+            raise ValueError("检测报告包须仅包含 builtin.json 和 models.json")
+
+        def read_member(name: str) -> dict:
+            info = archive.getinfo(name)
+            if (
+                info.file_size > _MAX_REPORT_BYTES or info.flag_bits & 1
+                or info.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+            ):
+                raise ValueError(f"无法读取检测报告 {name}")
+            return _parse(archive.read(info), name)
+
+        return read_member("models.json"), read_member("builtin.json")
 
 
 def _expected(tier: str) -> dict[str, tuple[str, set[str]]]:
@@ -211,7 +243,7 @@ def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     for tier in RAM:
-        parser.add_argument(f"--{tier}", type=Path, required=True)
+        parser.add_argument(f"--{tier}", type=Path, required=True, help="检测工具生成的报告目录或 ZIP 文件")
     parser.add_argument("--revision", required=True, help="Full Git revision for the candidate build")
     parser.add_argument("--engine-sha256", help="Expected SHA-256 of the bundled backend executable")
     args = parser.parse_args(argv)
@@ -222,12 +254,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         results = []
         for tier in RAM:
-            directory = getattr(args, tier)
-            results.append(assess(
-                tier, _read(directory / "models.json"), _read(directory / "builtin.json"),
-                args.revision, args.engine_sha256,
-            ))
-    except (OSError, AttributeError, KeyError, IndexError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            models, builtin = _report_pair(getattr(args, tier))
+            results.append(assess(tier, models, builtin, args.revision, args.engine_sha256))
+    except (
+        OSError, AttributeError, KeyError, IndexError, ValueError, TypeError, OverflowError, RecursionError,
+        zipfile.BadZipFile, zlib.error, NotImplementedError, EOFError,
+    ) as exc:
         print(f"报告不完整或无法读取，无法验收。{exc}", file=sys.stderr)
         return 2
     same = bool(results[0]["engine_sha256"]) and results[0]["engine_sha256"] == results[1]["engine_sha256"]

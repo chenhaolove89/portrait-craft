@@ -75,7 +75,10 @@ def test_launcher_checks_system_and_unified_memory(tmp_path, os_version, arch, g
     (tmp_path / "Desktop").mkdir()
     binary = tmp_path / "已安装 应用.app/Contents/MacOS/portrait-craft-backend"
     binary.parent.mkdir(parents=True)
-    binary.write_text('#!/bin/bash\necho "$@" >> "$HOME/calls"\n', encoding="utf-8", newline="\n")
+    binary.write_text(
+        '#!/bin/bash\necho "$@" >> "$HOME/calls"\necho "{}" > "${!#}"\ntouch "$(dirname "${!#}")/private.png"\n',
+        encoding="utf-8", newline="\n",
+    )
     binary.chmod(0o755)
     wrapper = """
 export HOME="$PWD" PC_TEST_APP="$PWD/已安装 应用.app"
@@ -83,6 +86,11 @@ uname() { if [ "$1" = "-s" ]; then echo Darwin; else echo "$HOST_ARCH"; fi; }
 sw_vers() { echo "$OS_VERSION"; }
 sysctl() { echo "$((MEM_GB * 1073741824))"; }
 open() { test -d "$1"; }
+if ! command -v zip >/dev/null; then
+  zip() {
+    test "$1 $2 $4 $5" = "-q -X builtin.json models.json" && test "$#" = 5 && touch "$3"
+  }
+fi
 source "./Check AI Models.command" "$ARG"
 """
     run = subprocess.run(
@@ -95,5 +103,11 @@ source "./Check AI Models.command" "$ARG"
     else:
         assert run.returncode == 0, (run.stdout, run.stderr)
         benchmark, check = capture.read_text(encoding="utf-8").splitlines()
+        archive, = (tmp_path / "Desktop").rglob(f"Portrait-Craft-{expected}.zip")
+        if os.name != "nt" and shutil.which("zip"):
+            import zipfile
+
+            with zipfile.ZipFile(archive) as result:
+                assert sorted(result.namelist()) == ["builtin.json", "models.json"]
         assert benchmark.startswith("--apple-benchmark --mlx --fixed-crops")
         assert check.startswith(f"--apple-model-check --tier {expected} --cycles 2 --device-check --save-samples")

@@ -144,6 +144,22 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         (directory / "models.json").write_text(json.dumps(report))
         (directory / "builtin.json").write_text(json.dumps(builtin))
     assert review.main(args) == 0
+    import zipfile
+
+    packed = args[:2]
+    for tier in review.RAM:
+        path = tmp_path / f"{tier}.zip"
+        with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_DEFLATED) as zip_out:
+            for name in ("models.json", "builtin.json"):
+                zip_out.write(tmp_path / tier / name, name)
+        packed.extend([f"--{tier}", str(path)])
+    assert review.main(packed) == 0
+    assert review.main([*packed, "--engine-sha256", "f" * 64]) == 1
+    with zipfile.ZipFile(path, "a") as zip_out:
+        zip_out.writestr("other.jpg", b"unexpected")
+    assert review.main(packed) == 2
+    path.write_bytes(b"broken")
+    assert review.main(packed) == 2
     assert review.main([*args, "--engine-sha256", "a" * 64]) == 0
     assert review.main([*args, "--engine-sha256", "f" * 64]) == 1
     with pytest.raises(SystemExit) as exc:

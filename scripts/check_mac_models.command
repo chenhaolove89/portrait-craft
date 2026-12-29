@@ -58,6 +58,17 @@ unset PORTRAIT_CRAFT_APPLE_BACKEND PORTRAIT_CRAFT_METAL_LUT
 ok=1
 "$engine" --apple-benchmark --mlx --fixed-crops --edge 512 --runs 3 --output "$out/builtin.json" || ok=0
 "$engine" --apple-model-check --tier "$tier" --cycles 2 --device-check --save-samples --output "$out/models.json" || ok=0
+if [ -s "$out/builtin.json" ] && [ -s "$out/models.json" ]; then
+  archive="$out/Portrait-Craft-$tier.zip"
+  if (unset ZIPOPT ZIP && cd "$out" && zip -q -X "$archive" builtin.json models.json); then
+    echo "可回传 Portrait-Craft-$tier.zip。仅含两份检测报告，分享前请核对设备信息和错误摘要。"
+  else
+    echo "报告未压缩，请保留 builtin.json 和 models.json。"
+  fi
+else
+  echo "检测报告不完整，请保留已生成的文件。"
+  ok=0
+fi
 if [ "$ok" -eq 1 ]; then
   echo "设备检测通过。仍需检查实际照片的画质和导出结果。"
 else
