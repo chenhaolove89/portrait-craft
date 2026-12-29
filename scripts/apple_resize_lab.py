@@ -36,6 +36,7 @@ ORDER = ("cpu", "original-1", "optional-1", "optional-2", "original-2")
 INPUTS = ("portrait", "dim", "noisy")
 FACE_INPUTS = (*INPUTS, "mirror", "close")
 FACE_ORDER = ("cpu", "original-1", "optional-1", "folded-1", "folded-2", "optional-2", "original-2")
+COLD_FACE_ORDER = ("cpu", "folded-cold", *FACE_ORDER[1:])
 OUT = LAB / "reports/resize"
 
 
@@ -239,7 +240,9 @@ def _run(case: str, trial: str, folder: Path, *, decoder=False) -> None:
                     with (control if trial == "cpu" else reference).open("xb") as f:
                         np.save(f, out, allow_pickle=False)
                 cpu = compare_output(slot, out, np.load(control, allow_pickle=False))
-                standard = compare_output(slot, out, np.load(reference, allow_pickle=False)) if trial != "cpu" else None
+                standard = None
+                if trial not in ("cpu", "folded-cold"):
+                    standard = compare_output(slot, out, np.load(reference, allow_pickle=False))
                 report["samples"].append({
                     "label": label, "image": before, "input": inputs[0], "call": events[0],
                     "output": hashlib.sha256(np.ascontiguousarray(out)).hexdigest(), "total_ms": ms,
@@ -253,8 +256,11 @@ def _run(case: str, trial: str, folder: Path, *, decoder=False) -> None:
     apple_check._write_report(output, report)
 
 
-def _compare(rows, *, decoder=False):
-    if [r["trial"] for r in rows] != list(FACE_ORDER if decoder else ORDER):
+def _compare(rows, *, decoder=False, cold=False):
+    order = COLD_FACE_ORDER if cold else FACE_ORDER if decoder else ORDER
+    if cold and not decoder:
+        raise ValueError("Cold-start measurement needs the face decoder")
+    if [r["trial"] for r in rows] != list(order):
         raise ValueError("Unexpected run order")
     case = rows[0]["case"]
     _, slot, graph = CASES[case]
@@ -283,7 +289,7 @@ def _compare(rows, *, decoder=False):
             if decoder:
                 from apple_segformer_lab import MASKS
 
-                required = {"cpu"} if provider == CPU else {"cpu", "original"}
+                required = {"cpu"} if r["trial"] in ("cpu", "folded-cold") else {"cpu", "original"}
                 if (set(s["face"]) != required or any(set(v["masks"]) != set(MASKS) for v in s["face"].values())
                         or len(s["face_sha256"]) != 64):
                     raise ValueError("Missing face measurement")
@@ -296,6 +302,23 @@ def _compare(rows, *, decoder=False):
             elif not s["cpu"]["passed"]:
                 raise ValueError("Invalid CPU reference")
     results = {}
+    if cold:
+        # This trial precedes the first MLX reference. Compare all score maps,
+        # classes and masks to both later folded runs by their exact digest.
+        first = rows[1]
+        rows = [rows[0], *rows[2:]]
+        warm = next(r for r in rows if r["trial"] == "folded-1")
+        if (first["updates"] != warm["updates"] or first["cpu_ops"] != warm["cpu_ops"]
+                or any(a["face_sha256"] != b["face_sha256"] or a["output"] != b["output"]
+                       for a, b in zip(first["samples"], warm["samples"], strict=True))):
+            raise ValueError("Unstable cold decoder result")
+        results["folded-cold"] = {
+            "passed": all(s["cpu"]["passed"] and s["face"]["cpu"]["passed"] for s in first["samples"]),
+            "calls": first["samples"][0]["call"]["first_kernel_calls"], "cpu_ops": first["cpu_ops"],
+            "total_ms": round(sum(s["total_ms"] for s in first["samples"]), 3),
+            "first_ms": first["samples"][0]["total_ms"],
+            "peak_mb": max(s["memory_mb"][2] for s in first["samples"]),
+        }
     for i in range(1, (len(rows)+1)//2):
         a, b = rows[i], rows[-i]
         if ([s["output"] for s in a["samples"]] != [s["output"] for s in b["samples"]]
@@ -312,16 +335,21 @@ def _compare(rows, *, decoder=False):
             "first_ms": [r["samples"][0]["total_ms"] for r in (a, b)],
             "peak_mb": [max(s["memory_mb"][2] for s in r["samples"]) for r in (a, b)],
         }
+    if cold:
+        results["folded-cold"]["passed"] &= results["folded"]["passed"]
     return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=CASES, required=True)
-    parser.add_argument("--trial", choices=FACE_ORDER)
+    parser.add_argument("--trial", choices=COLD_FACE_ORDER)
+    parser.add_argument("--cold", action="store_true", help="Run folded SegFormer before all other MLX graphs")
     parser.add_argument("--decoder", action="store_true", help="Also compare the four face projections")
     args = parser.parse_args()
-    order = FACE_ORDER if args.decoder else ORDER
+    if args.cold and not args.decoder:
+        parser.error("Use --cold with --decoder")
+    order = COLD_FACE_ORDER if args.cold else FACE_ORDER if args.decoder else ORDER
     if (args.decoder and args.case != "face") or (args.trial and args.trial not in order):
         parser.error("Use --decoder with --case face only")
     if not is_apple_silicon() or not device_info():
@@ -336,9 +364,11 @@ def main():
             env = {**os.environ, "PC_RESIZE_CONTROL": folder, "PORTRAIT_CRAFT_APPLE_BACKEND": "auto"}
             subprocess.run([sys.executable, __file__, *sys.argv[1:], "--trial", trial], env=env, check=True)
             rows.append(json.loads((OUT / f"{args.case}-{trial}.json").read_text(encoding="utf8")))
-        result = _compare(rows, decoder=args.decoder)
+        result = _compare(rows, decoder=args.decoder, cold=args.cold)
         apple_check._write_report(OUT / f"{args.case}-comparison.json", result)
         print(json.dumps(result, indent=2))
+        if args.cold and not all(t["passed"] for t in result.values()):
+            raise ValueError("Face decoder quality checks failed")
 
 
 if __name__ == "__main__":

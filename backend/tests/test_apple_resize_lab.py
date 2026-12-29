@@ -233,6 +233,23 @@ def test_decoder_masks_and_logits_are_individually_checked(lab):
         assert not compare_face_output(bad, ref)["passed"]
 
 
+def test_cold_projection_compares_to_cpu_before_original_trial(lab, monkeypatch, tmp_path):
+    import apple_segformer_lab as probe
+
+    data = {
+        "masks": np.zeros((len(probe.MASKS), 16, 16), np.float32),
+        "classes": np.zeros((16, 16), np.uint8), "logits": np.zeros((19, 4, 4), np.float32),
+    }
+    monkeypatch.setattr(probe, "full_result", lambda *args: data)
+    records = {}
+    for trial in ("cpu", "folded-cold", "original-1", "folded-1"):
+        _, records[trial] = probe.face_measurement(tmp_path, trial, "example", None, None)
+        expected = {"cpu"} if trial in ("cpu", "folded-cold") else {"cpu", "original"}
+        assert set(records[trial]["face"]) == expected
+        assert all(x["passed"] for x in records[trial]["face"].values())
+    assert records["folded-1"]["face_sha256"] == records["folded-cold"]["face_sha256"]
+
+
 def test_apple_projection_requires_complete_repeated_measurements(lab):
     from apple_segformer_lab import MASKS
 
@@ -261,6 +278,26 @@ def test_apple_projection_requires_complete_repeated_measurements(lab):
             } for k in lab.FACE_INPUTS],
         })
     assert lab._compare(trials, decoder=True)["folded"]["passed"]
+    import copy
+
+    cold = copy.deepcopy(trials[3])
+    cold["trial"] = "folded-cold"
+    for scene in cold["samples"]:
+        del scene["face"]["original"]
+        scene["original"] = None
+    extended = [trials[0], cold, *trials[1:]]
+    summary = lab._compare(extended, decoder=True, cold=True)
+    assert summary["folded-cold"]["passed"] and summary["folded-cold"]["total_ms"] == 10
+    assert summary["folded-cold"]["first_ms"] == 2.0 and summary["folded-cold"]["peak_mb"] == 3
+    with pytest.raises(ValueError, match="Unexpected run order"):
+        lab._compare(trials, decoder=True, cold=True)
+    cold["samples"][0]["face_sha256"] = "2" * 64
+    with pytest.raises(ValueError, match="Unstable cold"):
+        lab._compare(extended, decoder=True, cold=True)
+    cold["samples"][0]["face_sha256"] = "1" * 64
+    cold["samples"][0]["face"]["cpu"]["passed"] = False
+    assert not lab._compare(extended, decoder=True, cold=True)["folded-cold"]["passed"]
+    cold["samples"][0]["face"]["cpu"]["passed"] = True
     sample = trials[3]["samples"][2]
     sample["face"]["cpu"]["passed"] = False
     assert not lab._compare(trials, decoder=True)["folded"]["passed"]

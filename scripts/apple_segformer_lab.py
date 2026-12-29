@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -76,7 +77,7 @@ def fold_face_projection(graph, directory: Path, *, width: int = 768, channels=(
         attrs = {a.name: helper.get_attribute_value(a) for a in scale.attribute}
         chain = (bias, transpose, reshape, cast, scale, result)
         if (len(bias.input) != 2 or len(matmul.input) != 2 or matmul.output[0] != bias.input[1]
-                or any(a.output[0] != b.input[0] for a, b in zip(chain, chain[1:]))
+                or any(a.output[0] != b.input[0] for a, b in pairwise(chain))
                 or list(transpose.attribute[0].ints) != [0, 2, 1]
                 or any(n.attribute[0].i != TensorProto.FLOAT for n in (cast, result))
                 or len(scale.input) != 4 or list(scale.input[1:3]) != ["", ""]
@@ -177,7 +178,7 @@ def face_measurement(folder, trial, label, maps, logits):
             np.savez(stream, **result)
     report = {}
     for source in ("cpu", "original"):
-        if source == "original" and trial == "cpu":
+        if source == "original" and trial in ("cpu", "folded-cold"):
             continue
         with np.load(folder / f"{label}-{source}.npz", allow_pickle=False) as ref:
             report[source] = compare_face_output(result, dict(ref))
