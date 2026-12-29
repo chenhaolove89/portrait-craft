@@ -311,7 +311,7 @@ def verify_runtime_directory(runtime_root: Path, cli_path: Path) -> None:
 
 
 _SEEDVR_METAL_GRAPH = "seedvr2-3b-image-upscale.dgl"
-_SEEDVR_METAL_SHA256 = "c176cfce7c3bbd954f16d33df1a160459c21e9efc2a6b243d2898f656781ae8d"
+_SEEDVR_METAL_SHA256 = "e5c185bbd16d3d53ece732ac0f39144bc89d8237c70564df47ac2ae8aaf911cd"
 
 
 def _metal_seedvr_graph(cli: Path, recipe: SdCppRecipeSpec) -> Path | None:

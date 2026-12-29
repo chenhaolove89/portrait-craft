@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import platform
 import re
 import resource
 import subprocess
@@ -59,54 +61,99 @@ def download_models() -> None:
 
 
 class ObservedRunner(SdCppRunner):
+    mode = "default"
+    output: Path
+    evidence: dict
+
     def build_command(self, *args, **kwargs):
         cmd, plan = super().build_command(*args, **kwargs)
-        # DGL loaders in this pinned revision do not honor CLI component mappings.
-        # Only edit a lab copy of the already verified upstream graph.
-        source = Path(cmd[cmd.index("--script") + 1]).read_text(encoding="utf-8")
-        for op, backend, params in (("vae", "cpu", "cpu"), ("dit", "metal", "metal")):
+        self.output = kwargs["output_path"]
+        if self.mode == "default":
+            return [*cmd, "--verbose"], plan
+        # Keep this experiment local to its disposable copy of a verified program.
+        # Assign DiT and VAE explicitly so their device choices can be measured separately.
+        source = Path(cmd[cmd.index("--script") + 1]).read_text(encoding="utf8")
+        for op in ("vae", "dit"):
+            device = "cpu" if self.mode == "cpu" or op == "vae" else "metal"
+            params = "cpu" if op == "vae" else "disk"
             original = f"load_{op}({op}_path)"
             assert source.count(original) == 1
             source = source.replace(
-                original, f'load_{op}({op}_path, backend = "{backend}", params_backend = "{params}")',
+                original, f'load_{op}({op}_path, backend = "{device}", params_backend = "{params}")',
             )
-        program = LAB / "seedvr-metal-lab.dgl"
-        program.write_text(source, encoding="utf-8")
+        program = LAB / f"seedvr-{self.mode}.dgl"
+        program.write_text(source, encoding="utf8")
         cmd[cmd.index("--script") + 1] = str(program)
-        # Leave the input tensor graph on CPU. Only the diffusion component uses Metal.
         cmd[cmd.index("--backend") + 1] = "cpu"
-        cmd.remove("--mmap")
         return [*cmd, "--verbose"], plan
 
     def _execute_command(self, command, **kwargs):
+        start = time.monotonic()
         result = super()._execute_command(command, **kwargs)
+        self.evidence = {"elapsed_s": round(time.monotonic() - start, 2)}
         if result is None:
-            return result
-        code, output = result
-        lines = output.decode(errors="replace").splitlines()
-        self.workspaces = [
-            line[:220] for line in lines if re.search(r"compute buffer.*(?:MTL[0-9]+|CPU)", line, re.IGNORECASE)
-        ]
-        print("\n".join(self.workspaces[:12]), flush=True)
-        self.evidence = [
+            self.evidence.update(completed=False, timeout=True)
+            return None
+        code, raw = result
+        lines = raw.decode(errors="replace").splitlines()
+        workspaces = list(dict.fromkeys(
             line[:220] for line in lines
-            if re.search(r"metal|backend|compute buffer|params buffer|[Vv][Aa][Ee] (en|de)code|sampl.* s|MTL0",
-                         line, re.IGNORECASE) and "[E]" not in line
-        ]
-        self.evidence = list(dict.fromkeys(self.evidence))[-65:]
+            if re.search(r"compute buffer.*(?:MTL[0-9]+|CPU)", line, re.I) and "/" not in line
+        ))
+        self.evidence.update(
+            exit=code, workspaces=workspaces[:24],
+            sampling_started=any("sampling started" in line.lower() for line in lines),
+            nil_view=any("buffer is nil" in line.lower() for line in lines),
+            gpu_timeout=any("gpu timeout" in line.lower() for line in lines),
+            vae_failed=any("vae encode failed" in line.lower() for line in lines),
+        )
         if code:
-            print("\n".join([s for s in lines if "pipeline:" not in s][-50:])[-6500:])
-            print("\n".join([line for line in lines if "[E]" in line][:8] + lines[-25:])[-5000:])
-        print("\n".join(self.evidence), flush=True)
+            print("\n".join([s for s in lines if "[E]" in s or "sampling started" in s][-8:])[-2000:])
+        elif self.output.is_file():
+            with Image.open(self.output) as picture:
+                self.full = np.asarray(picture.convert("RGB"))
         return result
 
 
-def main() -> None:
-    if not is_apple_silicon():
+def measure(spec, image, snapshot, mode, reference):
+    runner = ObservedRunner(RUNTIME, WEIGHTS, gpu=snapshot.gpu, tier="pro")
+    runner.mode = mode
+    if mode == "serial":
+        runner._env = {**os.environ, "GGML_METAL_GRAPH_OPTIMIZE_DISABLE": "1",
+                       "GGML_METAL_CONCURRENCY_DISABLE": "1", "GGML_METAL_FUSION_DISABLE": "1"}
+    sample = LAB / "人像 sample.png"
+    Image.fromarray(image).save(sample)
+    command, plan = runner.build_command(spec, ref_images=[sample], output_path=LAB / "upscaled.png", size=256)
+    assert plan.backend == "metal" and "dgl" in command
+    subprocess.run([*command, "--check"], check=True, timeout=45)
+    print("Starting", mode, flush=True)
+    result = runner.run(spec, image.copy(), size=256, timeout_seconds=1150)
+    row = runner.evidence
+    row["mode"] = mode
+    row["completed"] = False
+    if result is None:
+        print("Run failed", mode, str(runner.last_error)[:320], flush=True)
+        return row, None
+    assert result.image.shape == image.shape and result.image.dtype == np.uint8
+    assert runner.full.shape == (512, 512, 3) and runner.full.dtype == np.uint8
+    change = float(np.abs(result.image.astype(np.float32) - image).mean())
+    assert 0.01 < change < 80 and result.image.std() > 10
+    row.update(
+        completed=True, mean_change=change, output_sha256=hashlib.sha256(runner.full).hexdigest(),
+        metal_buffer=any("MTL0" in line for line in row["workspaces"]),
+        cpu_buffer=any("CPU" in line for line in row["workspaces"]),
+    )
+    if reference is not None:
+        for key, candidate, base in (("native", runner.full, reference[0]), ("edit", result.image, reference[1])):
+            diff = np.abs(candidate.astype(np.float32) - base)
+            row[key] = {"mae": float(diff.mean()), "p99": float(np.percentile(diff, 99)), "max": int(diff.max())}
+    return row, (runner.full, result.image)
+
+
+def main():
+    if not is_apple_silicon() or os.getenv("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Use the isolated Apple Silicon lab")
     download_models()
-    # Check the upstream DGL format before offering it through the Mac model center.
-    # The old GGUF lacks positive_conditioning and cannot be loaded as SeedVR2.
     base = load_personal_catalog().get("seedvr2-3b-q4")
     assert base and base.sdcpp_recipe
     spec = base.model_copy(deep=True)
@@ -116,32 +163,42 @@ def main() -> None:
         weight.relative_path = f"seedvr2/{name}"
         weight.sha256 = digest
     snapshot = HardwareProfiler().profile(tier_override="pro")
-    runner = ObservedRunner(RUNTIME, WEIGHTS, gpu=snapshot.gpu, tier="pro")
     image = cv2.resize(sample_image(0, 512), (256, 256), interpolation=cv2.INTER_AREA)
-    sample = LAB / "人像 sample.png"
-    Image.fromarray(image).save(sample)
-    command, plan = runner.build_command(spec, ref_images=[sample], output_path=LAB / "upscaled.png", size=256)
-    assert plan.backend == "metal" and "dgl" in command
-    subprocess.run([*command, "--check"], check=True, timeout=45)
-    start = time.monotonic()
-    result = runner.run(spec, image.copy(), size=256, timeout_seconds=2200)
-    if result is None:
-        raise RuntimeError(runner.last_error or "SeedVR2 failed")
-    assert result.image.shape == image.shape and result.image.dtype == np.uint8
-    difference = float(np.abs(result.image.astype(np.float32) - image).mean())
-    assert 0.01 < difference < 80 and result.image.std() > 10
-    if not all(any(device in line for line in runner.workspaces) for device in ("MTL0", "CPU")):
-        raise ValueError("Missing Metal or CPU workspace evidence in the inference log")
     report = {
-        "chip": snapshot.gpu.name, "ram_mb": snapshot.ram_total_mb,
-        "backend": plan.backend, "vae": "cpu", "runtime": "sd-cli", "recipe": spec.id,
-        "input": [256, 256], "raw_output": [512, 512], "restored": list(result.image.shape),
-        "mean_change_8bit": difference, "elapsed_s": round(time.monotonic() - start, 2),
-        "peak_child_rss_mb": round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20),
-        "workspace_evidence": runner.workspaces[:16],
+        "chip": snapshot.gpu.name, "ram_mb": snapshot.ram_total_mb, "platform": platform.platform(),
+        "runtime": json.loads((RUNTIME / "runtime/metal/runtime_manifest.json").read_text(encoding="utf8")),
+        "weights": {name: sha for _, _, name, _, sha in FILES}, "recipe": spec.id,
+        "fixture_sha256": hashlib.sha256(image).hexdigest(), "input": [256, 256], "raw_output": [512, 512],
+        "scope": "seedvr_experiment", "device_check_passed": False, "results": [],
     }
-    print(json.dumps(report, indent=2))
-    (LAB / "seedvr-smoke.json").write_text(json.dumps(report, indent=2) + "\n")
+    reference = None
+    reproduced = False
+    for mode in ("cpu", "default", "mixed", "serial"):
+        row, frames = measure(spec, image, snapshot, mode, reference)
+        if mode == "cpu":
+            reference = frames
+            if reference is not None and row["metal_buffer"]:
+                raise RuntimeError("Invalid CPU control")
+        if frames is not None and mode != "cpu" and row["metal_buffer"] and reference is not None:
+            row["repeat"] = False
+            report["results"].append(row)
+            Image.fromarray(np.concatenate([reference[0], frames[0]], axis=1)).save(LAB / "seedvr-compare.png")
+            repeat, again = measure(spec, image, snapshot, mode, reference)
+            repeat["repeat"] = True
+            reproduced = (
+                again is not None and repeat["metal_buffer"] and np.array_equal(again[0], frames[0])
+                and np.array_equal(again[1], frames[1])
+            )
+            row = repeat
+        report["results"].append(row)
+        report["repeat_equal"] = reproduced
+        report["max_child_rss_mb"] = round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20)
+        (LAB / "seedvr-smoke.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        print(json.dumps(row, indent=2), flush=True)
+        if reproduced:
+            break
+    if not reproduced:
+        raise SystemExit("No repeatable Metal output with a valid CPU control. Keep this recipe disabled.")
 
 
 if __name__ == "__main__":
