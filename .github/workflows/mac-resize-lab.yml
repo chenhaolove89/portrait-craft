@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/mac-resize-lab.yml'
       - 'scripts/apple_resize_lab.py'
+      - 'scripts/apple_segformer_lab.py'
       - 'backend/tests/test_apple_resize_lab.py'
   workflow_dispatch:
 
@@ -14,7 +15,8 @@ permissions:
 
 jobs:
   compare:
-    runs-on: macos-latest
+    # Verify decoder and normal-map changes on the older editor test platform as well.
+    runs-on: macos-15
     timeout-minutes: 95
     env:
       UV_PYTHON: "3.12"
@@ -43,10 +45,10 @@ jobs:
             backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier pro --slot "$slot"
           done
           backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier ultra --slot relight
-      - name: Compare SegFormer on three editor inputs
+      - name: Compare SegFormer on five face crops, including the projection before resizing
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         timeout-minutes: 27
-        run: backend/.venv/bin/python scripts/apple_resize_lab.py --case face
+        run: backend/.venv/bin/python scripts/apple_resize_lab.py --case face --decoder
       - name: Save face timings and numeric comparisons
         if: always()
         uses: actions/upload-artifact@v4

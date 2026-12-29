@@ -34,6 +34,8 @@ CASES = {
 RESIZES = {"face": 4, "small": 24, "large": 44}
 ORDER = ("cpu", "original-1", "optional-1", "optional-2", "original-2")
 INPUTS = ("portrait", "dim", "noisy")
+FACE_INPUTS = (*INPUTS, "mirror", "close")
+FACE_ORDER = ("cpu", "original-1", "optional-1", "folded-1", "folded-2", "optional-2", "original-2")
 OUT = LAB / "reports/resize"
 
 
@@ -114,7 +116,7 @@ def _upgrade(model, case: str) -> dict[str, int]:
     return dict(count)
 
 
-def _convert(source, target, case):
+def _convert(source, target, case, *, fold=False):
     import onnx
 
     if source.name != CASES[case][2] or source.resolve() == target.resolve() or not target.is_file():
@@ -124,6 +126,12 @@ def _convert(source, target, case):
     # external weight descriptors when it imports the intermediate graph.
     model = onnx.load(target, load_external_data=False)
     result = _upgrade(model, case)
+    if fold:
+        if case != "face":
+            raise ValueError("Expected the face decoder")
+        from apple_segformer_lab import fold_face_projection
+
+        result.update(fold_face_projection(model.graph, target.parent))
     onnx.save_model(model, target)
     onnx.checker.check_model(str(target))
     return result
@@ -135,7 +143,7 @@ def _sample(label):
     return cv2.convertScaleAbs(image, alpha=0.68) if label == "dim" else image
 
 
-def _run(case: str, trial: str, folder: Path) -> None:
+def _run(case: str, trial: str, folder: Path, *, decoder=False) -> None:
     tier, slot, filename = CASES[case]
 
     class Manager(ModelManager):
@@ -150,9 +158,11 @@ def _run(case: str, trial: str, folder: Path) -> None:
         raise ValueError("Expected verified original model")
     source = manager.resolve_model_path(spec)
     provider = CPU if trial == "cpu" else MLX
-    change = trial.startswith("optional")
+    change = trial.startswith(("optional", "folded"))
+    raw = []
     report = {
-        "scope": "resize_experiment", "case": case, "trial": trial, "revision": os.environ.get("GITHUB_SHA"),
+        "scope": "decoder_experiment" if decoder else "resize_experiment",
+        "case": case, "trial": trial, "revision": os.environ.get("GITHUB_SHA"),
         "model": spec.id, "weights": spec.sha256, "platform": platform.platform(), "chip": manager.snapshot.gpu.name,
         "ram_mb": manager.snapshot.ram_total_mb, "completed": False, "device_check_passed": False,
         "samples": [], "updates": {}, "cpu_ops": {}, "prepare_ms": 0.0,
@@ -167,7 +177,7 @@ def _run(case: str, trial: str, folder: Path) -> None:
         start = time.perf_counter()
         original(path, target)
         if change:
-            report["updates"] = _convert(path, target, case)
+            report["updates"] = _convert(path, target, case, fold=trial.startswith("folded"))
         report["prepare_ms"] = round((time.perf_counter() - start) * 1000, 3)
 
     def capture(trace):
@@ -181,7 +191,11 @@ def _run(case: str, trial: str, folder: Path) -> None:
         def run(self, outputs, feeds):
             tensor, = feeds.values()
             inputs.append(hashlib.sha256(np.ascontiguousarray(tensor)).hexdigest())
-            return super().run(outputs, feeds)
+            values = super().run(outputs, feeds)
+            if decoder:
+                scores, = values
+                raw.append(scores)
+            return values
 
     def factory(path, requested):
         if path != source or (provider == MLX and requested[0] != MLX):
@@ -194,14 +208,25 @@ def _run(case: str, trial: str, folder: Path) -> None:
         with patch.object(apple_precision, "promote_fp16", prepare), patch.object(
             apple_benchmark, "_execution_counts", capture,
         ):
-            for label in INPUTS:
+            if decoder:
+                from apple_segformer_lab import face_measurement, parse_faces
+            for label in (FACE_INPUTS if decoder else INPUTS):
                 events.clear()
                 inputs.clear()
-                rgb = _sample(label)
+                raw.clear()
+                rgb = _sample(label if label in INPUTS else "portrait")
                 before = hashlib.sha256(rgb).hexdigest()
                 start = time.perf_counter()
-                out = apple_check.exercise(suite, rgb, slot, portrait=True)
+                if decoder:
+                    maps = parse_faces(suite, rgb, label)
+                else:
+                    out = apple_check.exercise(suite, rgb, slot, portrait=True)
                 ms = round((time.perf_counter() - start) * 1000, 3)
+                details = {}
+                if decoder:
+                    scores, = raw
+                    out, details = face_measurement(folder, trial, label, maps, scores)
+                    del scores, maps
                 state = manager.pool.status()
                 if (state.oom_events or state.last_fallback_reason or len(events) != 1 or len(inputs) != 1
                         or before != hashlib.sha256(rgb).hexdigest() or events[0]["provider"] != provider
@@ -218,7 +243,7 @@ def _run(case: str, trial: str, folder: Path) -> None:
                 report["samples"].append({
                     "label": label, "image": before, "input": inputs[0], "call": events[0],
                     "output": hashlib.sha256(np.ascontiguousarray(out)).hexdigest(), "total_ms": ms,
-                    "cpu": cpu, "original": standard, "memory_mb": memory_info(),
+                    "cpu": cpu, "original": standard, "memory_mb": memory_info(), **details,
                 })
                 print(case, trial, label, ms, events[0]["first_kernel_calls"], cpu, flush=True)
                 apple_check._write_report(output, report)
@@ -228,8 +253,8 @@ def _run(case: str, trial: str, folder: Path) -> None:
     apple_check._write_report(output, report)
 
 
-def _compare(rows):
-    if [r["trial"] for r in rows] != list(ORDER):
+def _compare(rows, *, decoder=False):
+    if [r["trial"] for r in rows] != list(FACE_ORDER if decoder else ORDER):
         raise ValueError("Unexpected run order")
     case = rows[0]["case"]
     _, slot, graph = CASES[case]
@@ -237,10 +262,17 @@ def _compare(rows):
     for r in rows:
         if (not r["completed"] or any(
             r[k] != rows[0][k] for k in ("case", "model", "weights", "revision", "platform", "chip", "ram_mb")
-        ) or [s["label"] for s in r["samples"]] != list(INPUTS)):
+        ) or [s["label"] for s in r["samples"]] != list(FACE_INPUTS if decoder else INPUTS)):
             raise ValueError("Model, machine or samples changed")
         provider = CPU if r["trial"] == "cpu" else MLX
-        expected = RESIZES[case] if r["trial"].startswith("optional") else 0
+        expected = RESIZES[case] if r["trial"].startswith(("optional", "folded")) else 0
+        if decoder:
+            if case != "face" or r["scope"] != "decoder_experiment":
+                raise ValueError("Wrong decoder or scope")
+            metrics = ("projections", "removed_concat_channels", "branch_sums")
+            expected_shape = (4, 3072, 3) if r["trial"].startswith("folded") else (0, 0, 0)
+            if tuple(r["updates"].get(k, 0) for k in metrics) != expected_shape:
+                raise ValueError("Unexpected decoder shape")
         if r["updates"].get("Resize", 0) != expected:
             raise ValueError("Unexpected resize path")
         for s, ref in zip(r["samples"], rows[0]["samples"], strict=True):
@@ -248,20 +280,33 @@ def _compare(rows):
             if (s["image"] != ref["image"] or s["input"] != ref["input"] or c["graph"] != graph
                     or c["provider"] != provider or c["shapes"] != [[1, 3, side, side]] or s["total_ms"] <= 0):
                 raise ValueError("Input, graph or provider changed")
+            if decoder:
+                from apple_segformer_lab import MASKS
+
+                required = {"cpu"} if provider == CPU else {"cpu", "original"}
+                if (set(s["face"]) != required or any(set(v["masks"]) != set(MASKS) for v in s["face"].values())
+                        or len(s["face_sha256"]) != 64):
+                    raise ValueError("Missing face measurement")
             if provider == MLX:
                 counts = c["first_kernel_calls"] or {}
+                if decoder and expected and counts != {MLX: 1}:
+                    raise ValueError("Incomplete face projection on MLX")
                 if not counts.get(MLX) or counts.get(CPU, 0) != sum(r["cpu_ops"].values()):
                     raise ValueError("Missing or inconsistent dispatch proof")
             elif not s["cpu"]["passed"]:
                 raise ValueError("Invalid CPU reference")
     results = {}
-    for i in (1, 2):
+    for i in range(1, (len(rows)+1)//2):
         a, b = rows[i], rows[-i]
         if ([s["output"] for s in a["samples"]] != [s["output"] for s in b["samples"]]
-                or a["cpu_ops"] != b["cpu_ops"] or a["updates"] != b["updates"]):
+                or a["cpu_ops"] != b["cpu_ops"] or a["updates"] != b["updates"]
+                or (decoder and [s["face_sha256"] for s in a["samples"]] != [s["face_sha256"] for s in b["samples"]])):
             raise ValueError("Unstable output or partitioning")
         results[a["trial"].split("-")[0]] = {
-            "passed": all(s["cpu"]["passed"] and s["original"]["passed"] for r in (a, b) for s in r["samples"]),
+            "passed": all(
+                s["cpu"]["passed"] and s["original"]["passed"]
+                and all(v["passed"] for v in s.get("face", {}).values()) for r in (a, b) for s in r["samples"]
+            ),
             "calls": a["samples"][0]["call"]["first_kernel_calls"], "cpu_ops": a["cpu_ops"],
             "total_ms": [round(sum(s["total_ms"] for s in r["samples"]), 3) for r in (a, b)],
             "first_ms": [r["samples"][0]["total_ms"] for r in (a, b)],
@@ -273,21 +318,25 @@ def _compare(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=CASES, required=True)
-    parser.add_argument("--trial", choices=ORDER)
+    parser.add_argument("--trial", choices=FACE_ORDER)
+    parser.add_argument("--decoder", action="store_true", help="Also compare the four face projections")
     args = parser.parse_args()
+    order = FACE_ORDER if args.decoder else ORDER
+    if (args.decoder and args.case != "face") or (args.trial and args.trial not in order):
+        parser.error("Use --decoder with --case face only")
     if not is_apple_silicon() or not device_info():
         parser.error("Apple Silicon and Metal required")
     OUT.mkdir(exist_ok=True, parents=True)
     if args.trial:
-        _run(args.case, args.trial, Path(os.environ["PC_RESIZE_CONTROL"]))
+        _run(args.case, args.trial, Path(os.environ["PC_RESIZE_CONTROL"]), decoder=args.decoder)
         return
     with tempfile.TemporaryDirectory(prefix="pc-scaling-") as folder:
         rows = []
-        for trial in ORDER:
+        for trial in order:
             env = {**os.environ, "PC_RESIZE_CONTROL": folder, "PORTRAIT_CRAFT_APPLE_BACKEND": "auto"}
             subprocess.run([sys.executable, __file__, *sys.argv[1:], "--trial", trial], env=env, check=True)
             rows.append(json.loads((OUT / f"{args.case}-{trial}.json").read_text(encoding="utf8")))
-        result = _compare(rows)
+        result = _compare(rows, decoder=args.decoder)
         apple_check._write_report(OUT / f"{args.case}-comparison.json", result)
         print(json.dumps(result, indent=2))
 

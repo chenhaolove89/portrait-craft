@@ -123,3 +123,156 @@ def test_unequal_work_or_inconsistent_dispatch_cannot_pass(lab):
     rows[2]["samples"][0]["output"] = "different"
     with pytest.raises(ValueError, match="Unstable"):
         lab._compare(rows)
+
+
+def _decoder(width=8, channels=(3, 5, 7, 9)):
+    onnx = pytest.importorskip("onnx")
+    make = onnx.helper
+    rng = np.random.default_rng(45)
+    inputs, weights, branches, operations = [], [], [], []
+    feeds = {}
+
+    def values(key, *shape):
+        weights.append(onnx.numpy_helper.from_array(rng.normal(size=shape).astype(np.float32) * 0.1, key))
+        return key
+
+    def node(op, name, args, **attrs):
+        output = f"layer_{len(operations)}"
+        operations.append(make.make_node(op, args, [output], name="/decode_head/" + name, **attrs))
+        return output
+
+    for i, c in enumerate(channels):
+        side = 16 >> i
+        key = f"in_{i}"
+        shape = [1, side**2, c]
+        inputs.append(make.make_tensor_value_info(key, onnx.TensorProto.FLOAT, shape))
+        feeds[key] = rng.normal(size=shape).astype(np.float32)
+        path = f"linear_c.{i}/proj/"
+        suffix = f"_{i}" if i else ""
+        x = node("MatMul", path+"MatMul", [key, values(key+"_weight", c, width)])
+        x = node("Add", path+"Add", [values(key+"_bias", width), x])
+        x = node("Transpose", "Transpose"+suffix, [x], perm=[0, 2, 1])
+        dims = key+"_dims"
+        weights.append(onnx.numpy_helper.from_array(np.array([1, width, side, side], np.int64), dims))
+        x = node("Reshape", "Reshape"+suffix, [x, dims])
+        x = node("Cast", "Resize"+suffix+"_input_cast0", [x], to=onnx.TensorProto.FLOAT)
+        x = node("Resize", "Resize"+suffix, [x, "", "", "in_0_dims"],
+                 mode="linear", coordinate_transformation_mode="half_pixel")
+        x = node("Cast", "Resize"+suffix+"_output_cast0", [x], to=onnx.TensorProto.FLOAT)
+        branches.append(x)
+    x = node("Concat", "Concat_12", branches[::-1], axis=1)
+    x = node("Conv", "linear_fuse/Conv", [x, values("weight", width, width * 4, 1, 1), values("bias", width)],
+             group=1, pads=[0] * 4, strides=[1, 1], dilations=[1, 1], kernel_shape=[1, 1])
+    x = node("Relu", "activation/Relu", [x])
+    output = make.make_tensor_value_info(x, onnx.TensorProto.FLOAT, [1, width, 16, 16])
+    model = make.make_model(
+        make.make_graph(operations, "decoder", inputs, [output], weights),
+        ir_version=8, opset_imports=[make.make_opsetid("", 13)],
+    )
+    return model, feeds
+
+
+def test_segformer_fused_decoder_matches_all_channels_with_external_weights(lab, tmp_path):
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    from apple_segformer_lab import fold_face_projection
+
+    model, feeds = _decoder()
+    source, target = tmp_path/"source.onnx", tmp_path/"result.onnx"
+    onnx.save_model(model, str(source), save_as_external_data=True, all_tensors_to_one_file=True,
+                    location="source.weights", size_threshold=128)
+    original = [f.read_bytes() for f in [source, tmp_path/"source.weights"]]
+    graph = onnx.load(str(source), load_external_data=False)
+    stats = fold_face_projection(graph.graph, tmp_path, width=8, channels=(3, 5, 7, 9))
+    assert stats == {"projections": 4, "removed_concat_channels": 32, "branch_sums": 3}
+    assert not {n.op_type for n in graph.graph.node} & {"Conv", "Concat"}
+    onnx.save_model(graph, str(target))
+    onnx.checker.check_model(str(target))
+
+    def run(file):
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        return ort.InferenceSession(str(file), sess_options=opts, providers=[lab.CPU]).run(None, feeds)[0]
+
+    np.testing.assert_allclose(run(source), run(target), atol=2e-7, rtol=1e-6)
+    assert [f.read_bytes() for f in [source, tmp_path/"source.weights"]] == original
+
+
+def test_segformer_decoder_rejects_reordered_features_wrong_interpolation_or_convolution(lab, tmp_path):
+    from apple_segformer_lab import fold_face_projection
+
+    for change in ("order", "interpolation", "conv", "shared"):
+        model, _ = _decoder()
+        nodes = {n.name.removeprefix("/decode_head/"): n for n in model.graph.node}
+        if change == "order":
+            args = nodes["Concat_12"].input
+            args[0], args[1] = args[1], args[0]
+        elif change == "interpolation":
+            next(a for a in nodes["Resize_1"].attribute if a.name == "mode").s = b"nearest"
+        elif change == "conv":
+            next(a for a in nodes["linear_fuse/Conv"].attribute if a.name == "group").i = 2
+        else:
+            nodes["linear_c.1/proj/Add"].input[0] = nodes["linear_c.2/proj/Add"].input[0]
+        with pytest.raises(ValueError):
+            fold_face_projection(model.graph, tmp_path, width=8, channels=(3, 5, 7, 9))
+
+
+def test_decoder_masks_and_logits_are_individually_checked(lab):
+    from apple_segformer_lab import MASKS, compare_face_output
+
+    ref = {
+        "masks": np.zeros((len(MASKS), 16, 16), np.float32),
+        "classes": np.zeros((16, 16), np.uint8), "logits": np.zeros((19, 4, 4), np.float32),
+    }
+    assert compare_face_output(ref, ref)["passed"]
+    for key in ref:
+        bad = {k: v.copy() for k, v in ref.items()}
+        bad[key][0] = 1
+        if key == "classes":
+            bad[key][1] = 1
+        assert not compare_face_output(bad, ref)["passed"]
+
+
+def test_apple_projection_requires_complete_repeated_measurements(lab):
+    from apple_segformer_lab import MASKS
+
+    trials = []
+    for trial in lab.FACE_ORDER:
+        cpu, base = trial == "cpu", trial.startswith("original")
+        update = {} if cpu or base else {"Resize": 4}
+        if trial.startswith("folded"):
+            update.update(projections=4, removed_concat_channels=3072, branch_sums=3)
+        trials.append({
+            "trial": trial, "scope": "decoder_experiment", "case": "face", "model": "test",
+            "revision": "test", "platform": "mac", "chip": "test", "ram_mb": 7, "weights": "test",
+            "completed": True, "cpu_ops": {"Resize": 4} if base else {}, "updates": update,
+            "samples": [{
+                "label": k, "input": k, "image": k, "output": k, "total_ms": 2.0,
+                "memory_mb": [1, 2, 3], "cpu": {"passed": True}, "original": {"passed": True},
+                "face_sha256": "1" * 64, "face": {
+                    key: {"passed": True, "masks": dict.fromkeys(MASKS)}
+                    for key in (["cpu"] if cpu else ["cpu", "original"])
+                },
+                "call": {
+                    "graph": lab.CASES["face"][2], "provider": lab.CPU if cpu else lab.MLX,
+                    "shapes": [[1, 3, 512, 512]],
+                    "first_kernel_calls": {lab.MLX: 2, lab.CPU: 4} if base else {lab.MLX: 1},
+                },
+            } for k in lab.FACE_INPUTS],
+        })
+    assert lab._compare(trials, decoder=True)["folded"]["passed"]
+    sample = trials[3]["samples"][2]
+    sample["face"]["cpu"]["passed"] = False
+    assert not lab._compare(trials, decoder=True)["folded"]["passed"]
+    sample["face"]["cpu"]["passed"] = True
+    sample["face_sha256"] = "2" * 64
+    with pytest.raises(ValueError, match="Unstable"):
+        lab._compare(trials, decoder=True)
+    sample["face_sha256"] = "1" * 64
+    sample["call"]["first_kernel_calls"] = {lab.MLX: 2, lab.CPU: 1}
+    with pytest.raises(ValueError, match="Incomplete face"):
+        lab._compare(trials, decoder=True)
+    sample["call"]["first_kernel_calls"] = {lab.MLX: 1}
+    del sample["face"]["cpu"]["masks"]["skin"]
+    with pytest.raises(ValueError, match="Missing face"):
+        lab._compare(trials, decoder=True)
