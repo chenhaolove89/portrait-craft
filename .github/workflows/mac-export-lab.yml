@@ -2,8 +2,11 @@ name: Mac full-resolution editor check
 
 on:
   push:
-    branches: [codex/mac-model-lab, codex/mac-mlx-rc]
+    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive]
     paths:
+      - '.github/mac-preview-revision'
+      - '.github/prepare_mac_preview.py'
+      - '.github/compare_mac_starter.py'
       - '.github/workflows/mac-export-lab.yml'
       - 'scripts/apple_export_lab.py'
       - 'scripts/compare_mac_exports.py'
@@ -71,44 +74,12 @@ jobs:
           path: ${{ runner.temp }}/webkit-delay.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Locate the verified package with matching product sources
+      - name: Select and verify the exact preview package
         env:
           GH_TOKEN: ${{ github.token }}
+        run: python3 .github/prepare_mac_preview.py
+      - name: Prepare the editor checks
         run: |
-          set -euo pipefail
-          test "$(uname -m)" = arm64
-          if [[ "$GITHUB_REF_NAME" == codex/mac-mlx-rc ]]; then
-            branch=codex/mac-mlx-rc
-            revision=$(cat .github/mac-preview-revision)
-          else
-            branch=codex/mac-mlx-preview
-            revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch" --jq .sha)
-          fi
-          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
-          if [[ "$branch" == codex/mac-mlx-rc ]]; then git merge-base --is-ancestor "$revision" HEAD; fi
-          info=$(gh run list --branch "$branch" --commit "$revision" --status success --json databaseId,name,attempt \
-            --jq 'map(select(.name=="Apple Silicon Preview")) | first')
-          id=$(jq -er '.databaseId' <<< "$info")
-          attempt=$(jq -er '.attempt' <<< "$info")
-          echo "Candidate run $id attempt $attempt at $revision"
-          git diff --exit-code --quiet "$revision" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native apps/desktop apps/mobile/public/assets/sample-portrait.jpg
-          gh run download "$id" -n portrait-craft-mac-preview -D "$RUNNER_TEMP/preview"
-          gh run download "$id" -n "apple-packaged-models-$attempt" -D "$RUNNER_TEMP/checks"
-          cd "$RUNNER_TEMP/preview"
-          shasum -a 256 -c SHA256SUMS.txt
-          report="$RUNNER_TEMP/checks/packaged-builtin.json"
-          test "$(jq -r .build.revision "$report")" = "$revision"
-          engine=$(jq -r .build.engine_sha256 "$report")
-          [[ "$engine" =~ ^[a-f0-9]{64}$ ]]
-          echo "PREVIEW_REV=$revision" >> "$GITHUB_ENV"
-          echo "ENGINE_SHA=$engine" >> "$GITHUB_ENV"
-      - name: Mount the candidate read-only and prepare isolated model data
-        run: |
-          cd "$RUNNER_TEMP/preview"
-          hdiutil attach *.dmg -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted"
-          ditto "$RUNNER_TEMP/mounted/Portrait Craft Preview.app" "$RUNNER_TEMP/preview.app"
-          hdiutil detach "$RUNNER_TEMP/mounted"
-          cd "$GITHUB_WORKSPACE"
           uv python install 3.12
           uv sync --directory backend --frozen --dev
       - name: Install Pro into an empty model directory and upgrade to Ultra from the packaged engine
@@ -206,14 +177,25 @@ jobs:
         with:
           pattern: editor-*
           path: ${{ runner.temp }}/measurements
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: starter-*
+          path: ${{ runner.temp }}/measurements
       - name: Compare decoded 24 MP pixels and two subsequent exports per tier
         run: python3 scripts/compare_mac_exports.py "$RUNNER_TEMP/measurements" | tee "$RUNNER_TEMP/pixel-check.json"
         shell: bash
+      - name: Check the seven default edit frames for both tiers on both systems
+        shell: bash
+        run: |
+          PYTHONPATH=scripts python3 .github/compare_mac_starter.py "$RUNNER_TEMP/measurements" \
+            "$RUNNER_TEMP/pixel-check.json" | tee "$RUNNER_TEMP/starter-check.json"
       - name: Retain cross-version results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: editor-pixels-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/pixel-check.json
+          path: |
+            ${{ runner.temp }}/pixel-check.json
+            ${{ runner.temp }}/starter-check.json
           if-no-files-found: warn
           retention-days: 14
