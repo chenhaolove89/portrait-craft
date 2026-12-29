@@ -121,6 +121,43 @@ def test_apple_status_samples_memory_without_reconfiguring(tmp_path: Path, monke
     assert manager.acceleration_status()["hardware"] == before.model_dump(mode="json")
 
 
+def test_model_poll_does_not_pair_a_completed_download_with_stale_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.ai_runtime.manager import DownloadProgress
+
+    manager = _mac_manager(tmp_path, 16384)
+    key = manager.recommended_models_for_tier()["matte"]
+    state = DownloadProgress(model_id=key, status="verifying")
+    manager._downloads[key] = state
+    original = manager.active_slot_states
+    ready = False
+
+    def installed(model_id):
+        return tmp_path / "matte.onnx" if ready and model_id == key else None
+
+    def finish_after_slot_scan(**kwargs):
+        nonlocal ready
+        slots = original(**kwargs)
+        assert not manager._download_lock.locked()
+        ready = True
+        with manager._download_lock:
+            manager._downloads[key] = state.model_copy(update={"status": "completed"})
+        return slots
+
+    monkeypatch.setattr(manager, "installed_path", installed)
+    monkeypatch.setattr(manager, "active_slot_states", finish_after_slot_scan)
+
+    def current():
+        return next(item for item in manager.list_models_status() if item["id"] == key)
+
+    during = current()
+    assert during["download"]["status"] == "verifying"
+    assert not during["installed"] and not during["active_for_slot"]
+    after = current()
+    assert after["download"]["status"] == "completed" and after["installed"] and after["active_for_slot"]
+
+
 @pytest.mark.parametrize("route", ["/api/system/acceleration", "/models"])
 def test_mac_status_keeps_event_loop_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str,
