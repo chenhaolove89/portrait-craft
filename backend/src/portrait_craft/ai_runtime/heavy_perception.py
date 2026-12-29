@@ -149,6 +149,13 @@ def _softmax_logits(logits: NDArray[np.float32]) -> NDArray[np.float32]:
     return (exp / np.maximum(np.sum(exp, axis=0, keepdims=True), 1e-6)).astype(np.float32)
 
 
+def _fit_grid(h: int, w: int, th: int, tw: int) -> tuple[float, int, int]:
+    scale = min(tw / max(1, w), th / max(1, h))
+    nw = max(1, min(tw, int(round(w * scale))))
+    nh = max(1, min(th, int(round(h * scale))))
+    return scale, nh, nw
+
+
 def _letterbox_rgb(
     image: RGBImage,
     target_hw: tuple[int, int],
@@ -158,9 +165,7 @@ def _letterbox_rgb(
     """Aspect-preserving top-left letterbox resize into `(target_h, target_w)`."""
     h, w = image.shape[:2]
     th, tw = target_hw
-    scale = min(tw / max(1, w), th / max(1, h))
-    nw = max(1, min(tw, int(round(w * scale))))
-    nh = max(1, min(th, int(round(h * scale))))
+    scale, nh, nw = _fit_grid(h, w, th, tw)
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
     resized = cv2.resize(image, (nw, nh), interpolation=interp)
     canvas = np.empty((th, tw, 3), dtype=np.uint8)
@@ -236,6 +241,66 @@ def _sum_channels(probs: NDArray[np.float32], indices: Sequence[int]) -> FloatMa
 # ---------------------------------------------------------------------------
 
 
+_SCHP_GRID = (512, 512)
+_BODY_CHANNELS = ("clothing", "body_skin", "hands_skin", "face_neck_skin", "hair", "footwear", "person")
+
+
+def _finish_human_maps(
+    image: RGBImage, model_id: str, planes: dict[str, FloatMap], dimensions: tuple[int, int, int, int],
+) -> HumanParsingMaps:
+    """Apply the same unpadding, guide and skin exclusions on a cold run and a grid cache hit."""
+    h, w = orig_hw = image.shape[:2]
+    th, tw, nh, nw = dimensions
+    target_hw = (th, tw)
+    clothing = _unletterbox_mask(planes["clothing"], orig_hw, target_hw, nh, nw)
+    footwear = _unletterbox_mask(planes["footwear"], orig_hw, target_hw, nh, nw)
+    hands_skin = _unletterbox_mask(planes["hands_skin"], orig_hw, target_hw, nh, nw)
+    body_skin = _unletterbox_mask(planes["body_skin"], orig_hw, target_hw, nh, nw)
+    face_neck_skin = _unletterbox_mask(planes["face_neck_skin"], orig_hw, target_hw, nh, nw)
+    hair = _unletterbox_mask(planes["hair"], orig_hw, target_hw, nh, nw)
+    person = _unletterbox_mask(planes["person"], orig_hw, target_hw, nh, nw)
+
+    guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    radius = max(2, min(10, round(min(h, w) / 240)))
+    clothing = _guided_snap(guide, clothing, radius=radius, eps=1e-3)
+    body_skin = _guided_snap(guide, body_skin, radius=radius, eps=1e-3)
+    hands_skin = _guided_snap(guide, hands_skin, radius=max(2, radius - 1), eps=8e-4)
+    hair = _guided_snap(guide, hair, radius=radius, eps=1e-3)
+    person = _guided_snap(guide, person, radius=radius + 1, eps=1.5e-3)
+    body_skin = np.clip(body_skin * np.clip(1.0 - (clothing + footwear) * 0.9, 0.0, 1.0), 0.0, 1.0).astype(
+        np.float32
+    )
+
+    return HumanParsingMaps(
+        clothing=clothing,
+        body_skin=body_skin,
+        hands_skin=hands_skin,
+        face_neck_skin=face_neck_skin,
+        hair=hair,
+        footwear=footwear,
+        person=person,
+        model_id=model_id,
+    )
+
+
+def _read_schp_maps(
+    image: RGBImage, model_id: str, cached: dict[str, NDArray[Any]],
+) -> HumanParsingMaps | None:
+    h, w = image.shape[:2]
+    th, tw = _SCHP_GRID
+    large = h * w > th * tw
+    shape = _SCHP_GRID if large else (h, w)
+    if any(
+        name not in cached or cached[name].shape != shape or cached[name].dtype != np.float32
+        or not np.all(np.isfinite(cached[name])) for name in _BODY_CHANNELS
+    ):
+        return None
+    if large:
+        _, nh, nw = _fit_grid(h, w, th, tw)
+        return _finish_human_maps(image, model_id, cached, (th, tw, nh, nw))
+    return HumanParsingMaps(model_id=model_id, **{name: cached[name] for name in _BODY_CHANNELS})
+
+
 def predict_human_parsing(
     manager: ModelManager,
     providers: tuple[str, ...],
@@ -243,7 +308,7 @@ def predict_human_parsing(
     *,
     source_sha256: str | None = None,
 ) -> HumanParsingMaps | None:
-    """Run Sapiens-Seg 28-class parsing (`1024x768`) with aspect-safe letterbox & cache."""
+    """Run SCHP or Sapiens human parsing with aspect-safe letterbox and caching."""
     candidates = manager.resolve_slot_candidates("human_parsing")
     if not candidates or image.size == 0:
         return None
@@ -251,21 +316,18 @@ def predict_human_parsing(
     h, w = image.shape[:2]
     sha = source_sha256 or compute_array_sha256(image)
     primary_id = candidates[0][0].id
-    variant = f"{h}x{w}"
-    cached = manager.map_cache.get(sha, "human_parsing", primary_id, variant)
-    if cached is not None and {"clothing", "body_skin", "hands_skin", "person"}.issubset(cached):
-        return HumanParsingMaps(
-            clothing=_dequantize_u8(cached["clothing"]),
-            body_skin=_dequantize_u8(cached["body_skin"]),
-            hands_skin=_dequantize_u8(cached["hands_skin"]),
-            face_neck_skin=_dequantize_u8(cached["face_neck_skin"]),
-            hair=_dequantize_u8(cached["hair"]),
-            footwear=_dequantize_u8(cached["footwear"]),
-            person=_dequantize_u8(cached["person"]),
-            model_id=primary_id,
-        )
-
     snap = manager.snapshot
+    exact = snap.gpu.vendor == "apple" and primary_id == "schp-atr-18-int8"
+    variant = f"fp32_{h}x{w}" if exact else f"{h}x{w}"
+    cached = manager.map_cache.get(sha, "human_parsing", primary_id, variant)
+    if cached is not None and exact:
+        hit = _read_schp_maps(image, primary_id, cached)
+        if hit is not None:
+            return hit
+    elif cached is not None and all(k in cached for k in _BODY_CHANNELS):
+        return HumanParsingMaps(model_id=primary_id, **{k: _dequantize_u8(cached[k]) for k in _BODY_CHANNELS})
+
+    reusable: dict[str, NDArray[Any]] = {}
 
     def _run_human_parser(loaded: LoadedSession, _tile: int) -> HumanParsingMaps:
         spec = manager.catalog.get(loaded.model_id)
@@ -316,37 +378,20 @@ def predict_human_parsing(
             hair_s = np.clip(probs[_SAPIENS_HAIR_ID], 0.0, 1.0).astype(np.float32)
             person_s = np.clip(1.0 - probs[0], 0.0, 1.0).astype(np.float32)
 
-        orig_hw = (h, w)
-        target_hw = (th, tw)
-        clothing = _unletterbox_mask(clothing_s, orig_hw, target_hw, nh, nw)
-        footwear = _unletterbox_mask(footwear_s, orig_hw, target_hw, nh, nw)
-        hands_skin = _unletterbox_mask(hands_s, orig_hw, target_hw, nh, nw)
-        body_skin = _unletterbox_mask(body_s, orig_hw, target_hw, nh, nw)
-        face_neck_skin = _unletterbox_mask(face_neck_s, orig_hw, target_hw, nh, nw)
-        hair = _unletterbox_mask(hair_s, orig_hw, target_hw, nh, nw)
-        person = _unletterbox_mask(person_s, orig_hw, target_hw, nh, nw)
-
-        guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-        radius = max(2, min(10, round(min(h, w) / 240)))
-        clothing = _guided_snap(guide, clothing, radius=radius, eps=1e-3)
-        body_skin = _guided_snap(guide, body_skin, radius=radius, eps=1e-3)
-        hands_skin = _guided_snap(guide, hands_skin, radius=max(2, radius - 1), eps=8e-4)
-        hair = _guided_snap(guide, hair, radius=radius, eps=1e-3)
-        person = _guided_snap(guide, person, radius=radius + 1, eps=1.5e-3)
-        body_skin = np.clip(body_skin * np.clip(1.0 - (clothing + footwear) * 0.9, 0.0, 1.0), 0.0, 1.0).astype(
-            np.float32
-        )
-
-        return HumanParsingMaps(
-            clothing=clothing,
-            body_skin=body_skin,
-            hands_skin=hands_skin,
-            face_neck_skin=face_neck_skin,
-            hair=hair,
-            footwear=footwear,
-            person=person,
-            model_id=loaded.model_id,
-        )
+        planes = {
+            "clothing": clothing_s, "body_skin": body_s, "hands_skin": hands_s, "face_neck_skin": face_neck_s,
+            "hair": hair_s, "footwear": footwear_s, "person": person_s,
+        }
+        dimensions = (th, tw, nh, nw)
+        maps = _finish_human_maps(image, loaded.model_id, planes, dimensions)
+        # A full 24 MP set would consume 641 MiB in FP32. Keep the smaller of
+        # the seven final channels and the model grid (7 MiB) at original precision.
+        if exact and loaded.model_id == primary_id and (th, tw) == _SCHP_GRID:
+            if h * w <= th * tw:
+                reusable.update({k: getattr(maps, k) for k in _BODY_CHANNELS})
+            elif all(plane.shape == _SCHP_GRID for plane in planes.values()):
+                reusable.update(planes)
+        return maps
 
     res = manager.pool.run_with_oom_guard(
         candidates,
@@ -357,21 +402,10 @@ def predict_human_parsing(
     if res is None:
         return None
     maps = res.value
-    manager.map_cache.put(
-        sha,
-        "human_parsing",
-        res.model_id,
-        {
-            "clothing": _quantize_u8(maps.clothing),
-            "body_skin": _quantize_u8(maps.body_skin),
-            "hands_skin": _quantize_u8(maps.hands_skin),
-            "face_neck_skin": _quantize_u8(maps.face_neck_skin),
-            "hair": _quantize_u8(maps.hair),
-            "footwear": _quantize_u8(maps.footwear),
-            "person": _quantize_u8(maps.person),
-        },
-        variant,
-    )
+    if not exact:
+        reusable = {k: _quantize_u8(getattr(maps, k)) for k in _BODY_CHANNELS}
+    if reusable and (not exact or res.model_id == primary_id):
+        manager.map_cache.put(sha, "human_parsing", res.model_id, reusable, variant)
     return maps
 
 

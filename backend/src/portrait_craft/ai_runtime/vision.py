@@ -736,14 +736,23 @@ class HeavyAIVisionSuite:
         sha = crop_sha256 or compute_array_sha256(crop_rgb)
         primary_id = candidates[0][0].id
         ch, cw = crop_rgb.shape[:2]
-        cached = self.manager.map_cache.get(sha, "face_parsing", primary_id, f"{ch}x{cw}")
-        if cached is not None and "logits_small" in cached and np.all(np.isfinite(cached["logits_small"])):
+        # MLX returns FP32 logits. Rounding them on disk can flip the winning
+        # face class near a boundary when opening the same image after a tier switch.
+        snap = self.manager.snapshot
+        exact = snap.gpu.vendor == "apple"
+        variant = f"fp32_{ch}x{cw}" if exact else f"{ch}x{cw}"
+        cached = self.manager.map_cache.get(sha, "face_parsing", primary_id, variant)
+        stored = cached.get("logits_small") if cached else None
+        if (
+            stored is not None and stored.ndim == 3 and stored.shape[0] == 19
+            and min(stored.shape[1:]) > 1
+            and (stored.dtype == np.float32 or (not exact and stored.dtype == np.float16))
+            and np.all(np.isfinite(stored))
+        ):
             scheme = candidates[0][0].preprocess.get("label_scheme", "celeba_segformer")
             return _build_face_parsing_maps(
-                crop_rgb, cached["logits_small"], scheme=scheme, model_id=primary_id,
+                crop_rgb, stored, scheme=scheme, model_id=primary_id,
             )
-
-        snap = self.manager.snapshot
 
         def _run_parse(loaded: LoadedSession, _tile: int) -> tuple[NDArray[np.float32], ModelSpec]:
             spec = self.manager.catalog.get(loaded.model_id)
@@ -772,7 +781,7 @@ class HeavyAIVisionSuite:
         logits, used_spec = res.value
         scheme = str(used_spec.preprocess.get("label_scheme", "celeba_segformer"))
         self.manager.map_cache.put(
-            sha, "face_parsing", used_spec.id, {"logits_small": logits.astype(np.float16)}, f"{ch}x{cw}",
+            sha, "face_parsing", used_spec.id, {"logits_small": logits if exact else logits.astype(np.float16)}, variant,
         )
         return _build_face_parsing_maps(crop_rgb, logits, scheme=scheme, model_id=used_spec.id)
 
