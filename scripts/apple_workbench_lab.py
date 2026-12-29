@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -28,7 +29,7 @@ from apple_export_lab import (
 )
 from apple_preview_profile import _foundation_hashes
 from PIL import Image
-from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report
+from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, photo_sample
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
 
 SITE = LAB.parents[2] / "apps/desktop/dist"
@@ -37,7 +38,7 @@ SIZES = {"pro": 2789457019, "ultra": 5365910441}
 TIERS = {"pro": ("T0", "T2", 14), "ultra": ("T2", "T4", 5)}
 
 
-def _check_ui(ui: dict, tier: str) -> None:
+def _check_ui(ui: dict, tier: str, *, large: bool = False) -> None:
     previous, code, count = TIERS[tier]
     required = ["settings", "ready", "gallery", "source", "preview"]
     if tier == "pro":
@@ -50,8 +51,10 @@ def _check_ui(ui: dict, tier: str) -> None:
         or ui["before_pack"] != f"推荐模型已安装 {14 - count} / 14"
         or ui["profiles"] != [f"建议 {gb} GB 统一内存" for gb in (8, 12, 16, 24, 32)]
         or ui["execution"] != "严格串行" or ui["rows"] != 14 or "全部 14 项" not in ui["ready"]
-        or ui["imported"] != 3 or ui["size"] != [720, 960]
-        or ui.get("source_size") != [720, 960] or not 0 < ui.get("source_ms", 0) < ui["preview_ms"]
+        or ui["imported"] != 3 or ui["size"] != ([960, 1440] if large else [720, 960])
+        or ui.get("source_size") != ([800, 1200] if large else [720, 960])
+        or not 0 < ui.get("source_ms", 0) < ui["preview_ms"]
+        or (large and (ui.get("original_size") != [4000, 6000] or ui.get("faces", 0) < 1))
         or ui["download_ms"] <= 0
     ):
         raise ValueError("The production workbench did not reach the expected state")
@@ -94,10 +97,18 @@ def _catalog(port: int, tier: str, previous: dict) -> dict:
     return {"models": models, "digests": digests, "files": files, "bytes": size, "reused": reused}
 
 
-def _render(exe: Path, work: Path, port: int, report: dict, output: Path) -> dict:
+def _project_photos(work: Path, large: bool) -> list[Path]:
+    photos = _fixtures(work)
+    if large:
+        # Match the exact 24 MP source in the packaged editor's starter check.
+        Image.fromarray(photo_sample()).save(photos[0], quality=95, subsampling=0)
+    return photos
+
+
+def _render(exe: Path, work: Path, port: int, report: dict, output: Path, *, large: bool = False) -> dict:
     tier = report["tier"]
     folder = output.parent
-    photos = _fixtures(work)
+    photos = _project_photos(work, large)
     args = {"port": port, "tier": tier, "key": _TEST_SESSION, "photos": [str(f) for f in photos]}
     report["fixtures"] = [_sha(f) for f in photos]
     _write_report(output, report)
@@ -112,7 +123,7 @@ def _render(exe: Path, work: Path, port: int, report: dict, output: Path) -> dic
     report["ui"] = ui
     _write_report(output, report)
     print(tier, "last step", ui["steps"][-1]["name"] if ui["steps"] else "boot", "errors", ui["errors"])
-    _check_ui(ui, tier)
+    _check_ui(ui, tier, large=large)
     for shot in ui["snapshots"]:
         with Image.open(folder / f"{shot}.png") as image:
             if image.size not in ((1440, 900), (2880, 1800)) or np.asarray(image.convert("RGB")).std() < 8:
@@ -122,6 +133,12 @@ def _render(exe: Path, work: Path, port: int, report: dict, output: Path) -> dic
         raise ValueError("Incorrect preview frame")
     if not isinstance(payload, dict) or payload.get("full_resolution_roi") is not False:
         raise ValueError("Missing full-frame editor payload")
+    if large:
+        if payload["adjustments"]["restore"]["mode"] != "off" or payload["adjustments"]["color"]["exposure"] != 0:
+            raise ValueError("Unexpected initial editor recipe")
+        normalized = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        report["request_sha256"] = hashlib.sha256(normalized).hexdigest()
+        report["preset"] = payload["preset"]
     image.save(folder / "frame.png")
     report["rgb"] = _rgb_sha(image)
     report["pool"] = _inspect_pool(port, tier)
@@ -201,6 +218,7 @@ def _replay(root: Path, engine: Path, env: dict, report: dict, payload: dict, ou
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--large-photo", action="store_true", help="Open the same 24 MP JPEG as the zoom and export test")
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--revision", required=True)
@@ -233,7 +251,8 @@ def main() -> None:
             work.mkdir()
             output = folder / f"{tier}.json"
             report = {
-                "scope": "webkit_production_workbench", "revision": args.revision,
+                "scope": "webkit_workbench_24mp" if args.large_photo else "webkit_production_workbench",
+                "revision": args.revision,
                 "engine_sha256": args.engine_sha256, "scenario_revision": os.environ["GITHUB_SHA"],
                 "platform": platform.platform(), "tier": tier, "completed": False, "tested_at_target_memory": False,
                 "dist_index_sha256": _sha(SITE / "index.html"),
@@ -251,13 +270,14 @@ def main() -> None:
                 report["foundation"] = _foundation_hashes(client)
                 hw = request(port, "/system/acceleration")["hardware"]
                 report.update(chip=hw["gpu"]["name"], ram_mb=hw["ram_total_mb"])
-                payload = _render(args.client, work, port, report, output)
+                payload = _render(args.client, work, port, report, output, large=args.large_photo)
                 report["catalog"] = _catalog(port, tier, previous)
                 previous = report["catalog"]["digests"]
-            if tier == "pro":
-                shutil.copytree(LAB / "cache/maps", root / "saved-pro/cache/maps")
-            else:
-                _replay(root, engine, env, report, payload, output)
+            if not args.large_photo:
+                if tier == "pro":
+                    shutil.copytree(LAB / "cache/maps", root / "saved-pro/cache/maps")
+                else:
+                    _replay(root, engine, env, report, payload, output)
             report["completed"] = True
             _write_report(output, report)
 

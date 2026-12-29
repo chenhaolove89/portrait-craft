@@ -2,7 +2,7 @@ name: Mac desktop model center, culling and preview
 
 on:
   push:
-    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive]
+    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive, codex/mac-mlx-verify]
     paths:
       - '.github/mac-preview-revision'
       - '.github/prepare_mac_preview.py'
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   compare:
-    runs-on: macos-latest
+    runs-on: ${{ github.ref_name == 'codex/mac-mlx-verify' && 'macos-15' || 'macos-latest' }}
     timeout-minutes: 150
     env:
       UV_PYTHON: "3.12"
@@ -71,25 +71,28 @@ jobs:
       - name: Download both packs in the production UI, open a project and check the rendered frame
         timeout-minutes: 100
         run: |
-          backend/.venv/bin/python scripts/apple_workbench_lab.py --app "$RUNNER_TEMP/preview.app" \
+          extra=()
+          if [[ "$GITHUB_REF_NAME" == codex/mac-mlx-verify ]]; then extra+=(--large-photo); fi
+          backend/.venv/bin/python scripts/apple_workbench_lab.py "${extra[@]}" --app "$RUNNER_TEMP/preview.app" \
             --client "$RUNNER_TEMP/webkit-workbench" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
       - name: Save only UI observations and WebView snapshots of the project fixtures
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-workbench-${{ github.run_attempt }}
+          name: desktop-workbench${{ github.ref_name == 'codex/mac-mlx-verify' && '-24mp' || '' }}-${{ github.run_attempt }}
           path: |
             backend/build/apple-lab/reports/workbench/*/*.json
             backend/build/apple-lab/reports/workbench/*/*.png
           if-no-files-found: warn
           retention-days: 14
       - name: Run the pro client scenario in WebKit
+        if: ${{ github.ref_name != 'codex/mac-mlx-verify' }}
         timeout-minutes: 60
         run: |
           backend/.venv/bin/python scripts/apple_client_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
             --client "$RUNNER_TEMP/webkit-client" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
       - name: Save pro counts, scores and pixel digests
-        if: always()
+        if: ${{ always() && github.ref_name != 'codex/mac-mlx-verify' }}
         uses: actions/upload-artifact@v4
         with:
           name: desktop-client-pro-${{ github.run_attempt }}
@@ -97,12 +100,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Run the ultra client scenario in WebKit
+        if: ${{ github.ref_name != 'codex/mac-mlx-verify' }}
         timeout-minutes: 60
         run: |
           backend/.venv/bin/python scripts/apple_client_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \
             --client "$RUNNER_TEMP/webkit-client" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
       - name: Save ultra counts, scores and pixel digests
-        if: always()
+        if: ${{ always() && github.ref_name != 'codex/mac-mlx-verify' }}
         uses: actions/upload-artifact@v4
         with:
           name: desktop-client-ultra-${{ github.run_attempt }}

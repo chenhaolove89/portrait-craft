@@ -29,6 +29,36 @@ def state(tier):
     }
 
 
+@pytest.mark.parametrize("tier", ["pro", "ultra"])
+def test_large_editor_source_and_render_must_match_the_selected_full_photo(lab, tier):
+    large = {**state(tier), "size": [960, 1440], "source_size": [800, 1200],
+             "original_size": [4000, 6000], "faces": 1}
+    lab._check_ui(large, tier, large=True)
+    for wrong in ({"size": [800, 1200]}, {"source_size": [720, 960]}, {"original_size": [960, 1440]},
+                  {"faces": 0}, {"source_ms": 20001}, {"errors": 1}):
+        with pytest.raises(ValueError):
+            lab._check_ui({**large, **wrong}, tier, large=True)
+    with pytest.raises(ValueError):
+        lab._check_ui(large, tier)
+
+
+def test_large_workbench_opens_the_editor_fixture_and_preserves_the_remaining_photos(lab, tmp_path):
+    from PIL import Image
+
+    from portrait_craft.core.thumbnail_cache import decode_raster_thumbnail
+
+    normal, large = tmp_path / "small", tmp_path / "large"
+    normal.mkdir()
+    large.mkdir()
+    first, *others = lab._project_photos(normal, False)
+    photo, *rest = lab._project_photos(large, True)
+    assert first.name == photo.name and lab._sha(first) != lab._sha(photo)
+    assert [lab._sha(p) for p in rest] == [lab._sha(p) for p in others]
+    with Image.open(photo) as image:
+        assert image.format == "JPEG" and image.size == (4000, 6000)
+    assert decode_raster_thumbnail(photo, 1200).size == (800, 1200)
+
+
 def test_cache_groups_partition_real_map_names(lab):
     entries = {"a": {"matte.npy": [100, 9]}, "b": {"logits_small.npy": [101, 11]}, "c": {"skin.npy": [1, 2]}}
     assert lab._select_cache(entries, "cold") == set()

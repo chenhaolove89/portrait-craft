@@ -53,8 +53,11 @@ function installWorkbenchLab(trial) {
           const payload = JSON.parse(body);
           if (payload.input_path !== photos[0]) return;
           delete payload.input_path;
-          const frame = new URL(JSON.parse(this.responseText).after, base);
-          if (frame.origin === base) edits.set(frame.pathname, payload);
+          const response = JSON.parse(this.responseText);
+          const frame = new URL(response.after, base);
+          if (frame.origin === base) {
+            edits.set(frame.pathname, {payload, size: response.source_size, faces: response.faces});
+          }
         } catch { /* Ignore non-preview responses. */ }
       });
     }
@@ -197,8 +200,11 @@ function installWorkbenchLab(trial) {
     result.preview_ms = time() - opened;
     result.size = [image.naturalWidth, image.naturalHeight];
     result.route = image.src.slice(base.length);
-    result.payload = edits.get(new URL(image.src).pathname);
-    check(result.payload);
+    const render = edits.get(new URL(image.src).pathname);
+    check(render?.payload);
+    result.payload = render.payload;
+    result.original_size = render.size;
+    result.faces = render.faces;
     await delay(2600);
     await shot("preview");
     step("done");
