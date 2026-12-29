@@ -2,8 +2,11 @@ name: Apple Silicon model validation
 
 on:
   push:
-    branches: [codex/mac-model-lab, codex/mac-mlx-rc]
+    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom]
     paths:
+      - '.github/mac-preview-revision'
+      - '.github/prepare_mac_preview.py'
+      - '.github/test_prepare_mac_preview.py'
       - '.github/workflows/mac-model-lab.yml'
       - 'scripts/apple_model_probe.py'
       - 'scripts/apple_vision_smoke.py'
@@ -40,58 +43,16 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
-      - name: Use the verified preview when its product sources match this run
+          backend/.venv/bin/python .github/test_prepare_mac_preview.py
+      - name: Select and verify the exact preview package
         id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
+        run: python3 .github/prepare_mac_preview.py --allow-source
+      - name: Check the packaged engine and built-in models
+        if: env.PREVIEW_ENGINE != ''
         run: |
-          set -euo pipefail
-          branch=codex/mac-mlx-preview
-          if [[ "$GITHUB_REF_NAME" == codex/mac-mlx-rc ]]; then
-            branch=codex/mac-mlx-rc
-            rev=$(cat .github/mac-preview-revision)
-            [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
-            git merge-base --is-ancestor "$rev" HEAD
-            git diff --quiet "$rev" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native apps/desktop apps/mobile/public/assets/sample-portrait.jpg
-          elif ! rev=$(git rev-parse --verify --quiet "refs/remotes/origin/$branch") ||
-            ! git diff --quiet "$rev" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native apps/desktop; then
-            echo "No identical preview source tree. Running the source checks only."
-            exit 0
-          fi
-          info=$(gh run list --branch "$branch" --commit "$rev" --status success --json databaseId,name,attempt \
-            --jq 'map(select(.name=="Apple Silicon Preview")) | first // empty')
-          if [[ -z "$info" ]]; then
-            if [[ "$branch" == codex/mac-mlx-rc ]]; then exit 1; fi
-            echo "No verified package available for $rev. Running the source checks only."
-            exit 0
-          fi
-          id=$(jq -er '.databaseId' <<< "$info")
-          attempt=$(jq -er '.attempt' <<< "$info")
-          available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" \
-            --jq '[.artifacts[]|select(.name=="portrait-craft-mac-preview" and .expired==false)] | length')
-          if [[ "$available" == 0 ]]; then
-            if [[ "$branch" == codex/mac-mlx-rc ]]; then exit 1; fi
-            echo "Package expired. Running the source checks only."
-            exit 0
-          fi
-          echo "Checking DMG from build $id attempt $attempt at $rev"
-          gh run download "$id" -n portrait-craft-mac-preview -D "$RUNNER_TEMP/package"
-          gh run download "$id" -n "apple-packaged-models-$attempt" -D "$RUNNER_TEMP/reference"
-          cd "$RUNNER_TEMP/package"
-          shasum -a 256 -c SHA256SUMS.txt
-          reference="$RUNNER_TEMP/reference/packaged-builtin.json"
-          test "$(jq -r .build.revision "$reference")" = "$rev"
-          hdiutil attach *.dmg -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted"
-          app="$RUNNER_TEMP/preview.app"
-          ditto "$RUNNER_TEMP/mounted/Portrait Craft Preview.app" "$app"
-          hdiutil detach "$RUNNER_TEMP/mounted"
-          codesign --verify --strict --deep "$app"
-          binary="$app/Contents/MacOS/portrait-craft-backend"
-          test "$(cat "$app/Contents/Resources/portrait-craft-revision.txt")" = "$rev"
-          test "$(shasum -a 256 "$binary" | awk '{print $1}')" = "$(jq -r .build.engine_sha256 "$reference")"
-          echo "PREVIEW_ENGINE=$binary" >> "$GITHUB_ENV"
-          cd "$GITHUB_WORKSPACE"
-          "$binary" --apple-benchmark --mlx --fixed-crops --edge 512 --runs 3 \
+          "$PREVIEW_ENGINE" --apple-benchmark --mlx --fixed-crops --edge 512 --runs 3 \
             --output backend/build/apple-lab/reports/builtin.json
       - name: Retain packaged built-in results
         if: ${{ always() && env.PREVIEW_ENGINE != '' }}
@@ -161,10 +122,18 @@ jobs:
               print(tier, result)
               if set(result["limitations"]) - allowed or result["mlx_slots"] != 12:
                   raise ValueError("Packaged model check failed")
-              if os.environ["GITHUB_REF_NAME"] == "codex/mac-mlx-rc":
+              if os.environ["GITHUB_REF_NAME"] in ("codex/mac-mlx-rc", "codex/mac-mlx-zoom"):
                   repairs = [c for r in report["results"] if r["slot"] == "inpaint" for c in r["calls"]]
                   if len(repairs) != 2 or any(c["first_kernel_calls"] != {"MLXExecutionProvider": 1} for c in repairs):
                       raise ValueError("Unexpected LaMa execution on the packaged engine")
+              if os.environ["GITHUB_REF_NAME"] == "codex/mac-mlx-zoom":
+                  normals = [c for r in report["results"] if r["slot"] == "relight" for c in r["calls"]]
+                  backbone = "vits" if tier == "pro" else "vitl"
+                  if len(normals) != 2 or any(
+                      c["graph"] != f"metric3d_v2_{backbone}_fp16.onnx" or
+                      c["first_kernel_calls"] != {"MLXExecutionProvider": 1} for c in normals
+                  ):
+                      raise ValueError("Metric3D used an unexpected model or CPU partition")
           PY
       - name: Measure pro-tile-384
         if: ${{ !cancelled() }}
