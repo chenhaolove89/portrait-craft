@@ -9,6 +9,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_RIGHT_EYE,
 )
 
+from portrait_craft.retouch import mask_ops
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.tonal_math import smoothstep
 
@@ -57,7 +58,7 @@ def _polyline_field(shape: tuple[int, int], pts: np.ndarray, sigma: float) -> np
     rounded = np.rint(pts).astype(np.int32).reshape((-1, 1, 2))
     thickness = max(1, int(round(sigma * 0.6)))
     cv2.polylines(canvas, [rounded], False, 1.0, thickness, lineType=cv2.LINE_AA)
-    blurred = cv2.GaussianBlur(canvas, (0, 0), max(0.8, sigma))
+    blurred = mask_ops.blur(canvas, max(0.8, sigma))
     peak = float(blurred.max())
     if peak > 1e-5:
         blurred /= peak
