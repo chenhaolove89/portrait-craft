@@ -8,6 +8,8 @@ on:
       - 'scripts/apple_client_lab.py'
       - 'scripts/apple_client_lab.ts'
       - 'scripts/apple_client_lab.swift'
+      - 'scripts/apple_workbench_lab.*'
+      - 'backend/tests/test_apple_workbench_lab.py'
   workflow_dispatch:
 
 permissions:
@@ -40,6 +42,9 @@ jobs:
       - name: Build the desktop client for a disposable WKWebView
         run: |
           npm ci --ignore-scripts --prefix apps/desktop
+          npm run build --prefix apps/desktop
+          node --check scripts/apple_workbench_lab.js
+          swiftc -swift-version 5 scripts/apple_workbench_lab.swift -o "$RUNNER_TEMP/webkit-workbench"
           apps/desktop/node_modules/.bin/tsc --noEmit --target es2022 --lib es2022,dom,dom.iterable \
             --module esnext --moduleResolution bundler --strict --skipLibCheck --jsx react-jsx \
             apps/desktop/node_modules/vite/client.d.ts scripts/apple_client_lab.ts
@@ -56,10 +61,7 @@ jobs:
           uv python install 3.12
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
-          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_client_lab.py
-          for tier in pro ultra; do
-            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
-          done
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_client_lab.py backend/tests/test_apple_workbench_lab.py
       - name: Locate the verified package at the preview branch tip
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,7 +76,7 @@ jobs:
           id=$(jq -er '.databaseId' <<< "$info")
           attempt=$(jq -er '.attempt' <<< "$info")
           echo "Candidate run $id attempt $attempt at $revision"
-          git diff --exit-code --quiet "$revision" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native/apple-metal apps/desktop/src apps/desktop/package-lock.json apps/mobile/public/assets/sample-portrait.jpg
+          git diff --exit-code --quiet "$revision" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native/apple-metal apps/desktop apps/mobile/public/assets/sample-portrait.jpg
           gh run download "$id" -n portrait-craft-mac-preview -D "$RUNNER_TEMP/preview"
           gh run download "$id" -n "apple-packaged-models-$attempt" -D "$RUNNER_TEMP/checks"
           cd "$RUNNER_TEMP/preview"
@@ -91,6 +93,21 @@ jobs:
           hdiutil attach *.dmg -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted"
           ditto "$RUNNER_TEMP/mounted/Portrait Craft Preview.app" "$RUNNER_TEMP/preview.app"
           hdiutil detach "$RUNNER_TEMP/mounted"
+      - name: Download both packs in the production UI, open a project and check the rendered frame
+        timeout-minutes: 100
+        run: |
+          backend/.venv/bin/python scripts/apple_workbench_lab.py --app "$RUNNER_TEMP/preview.app" \
+            --client "$RUNNER_TEMP/webkit-workbench" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save only UI observations and WebView snapshots of the project fixtures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-workbench-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/workbench/*/*.json
+            backend/build/apple-lab/reports/workbench/*/*.png
+          if-no-files-found: warn
+          retention-days: 14
       - name: Run the pro client scenario in WebKit
         timeout-minutes: 60
         run: |
