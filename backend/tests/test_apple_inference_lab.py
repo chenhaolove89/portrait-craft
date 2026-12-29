@@ -50,29 +50,33 @@ def test_lab_target_tiles_preserve_the_host_and_restore_defaults(monkeypatch, la
 
 
 @pytest.mark.parametrize("tier", ["pro", "ultra"])
-def test_matte_lab_matches_cpu_inputs_and_requires_kernel_evidence(lab, tier, tmp_path, monkeypatch):
+@pytest.mark.parametrize("slot", ["matte", "restore"])
+def test_lab_matches_cpu_inputs_and_requires_kernel_evidence(lab, tier, slot, tmp_path, monkeypatch):
     stats = SimpleNamespace(oom_events=0, last_fallback_reason=None)
     suite = SimpleNamespace(manager=SimpleNamespace(pool=SimpleNamespace(status=lambda: stats)))
     events = []
     provider = CPU
     kernels = {}
-    edge = 1024 if tier == "pro" else 2048
+    edge = lab.TILES[tier][0] if slot == "restore" else (1024 if tier == "pro" else 2048)
+    expected = slot
 
     def exercise(s, image, slot, *, portrait):
-        assert s is suite and slot == "matte" and portrait
+        assert s is suite and slot == expected and portrait
+        if slot == "restore":
+            assert image.shape == (edge, edge, 3)
         events.append({"graph": "test", "provider": provider, "shapes": [[1, 3, edge, edge]], "first_kernel_calls": kernels})
         return image[:, :, 0].astype(np.float32) / 255
 
     monkeypatch.setattr(apple_check, "exercise", exercise)
-    first = lab.matte_pair(suite, tier, "test", events, "cpu", tmp_path)
-    assert first[0]["input_sha256"] != first[1]["input_sha256"]
+    first = lab.measure_images(suite, tier, "test", events, "cpu", tmp_path, slot)
+    assert len({row["input_sha256"] for row in first}) == (6 if slot == "restore" else 2)
     provider = MLX
     with pytest.raises(ValueError, match="provider"):
-        lab.matte_pair(suite, tier, "test", events, "default-1", tmp_path)
+        lab.measure_images(suite, tier, "test", events, "default-1", tmp_path, slot)
     kernels = {MLX: 1}
-    second = lab.matte_pair(suite, tier, "test", events, "eager-1", tmp_path)
+    second = lab.measure_images(suite, tier, "test", events, "eager-1", tmp_path, slot)
     assert all(row["comparison"]["passed"] for row in second)
     assert [row["input_sha256"] for row in first] == [row["input_sha256"] for row in second]
     stats.oom_events = 1
     with pytest.raises(ValueError, match="memory"):
-        lab.matte_pair(suite, tier, "test", events, "eager-2", tmp_path)
+        lab.measure_images(suite, tier, "test", events, "eager-2", tmp_path, slot)

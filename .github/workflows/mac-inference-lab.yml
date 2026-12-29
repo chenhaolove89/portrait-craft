@@ -14,9 +14,9 @@ permissions:
 jobs:
   measure:
     runs-on: macos-15
-    timeout-minutes: 240
+    timeout-minutes: 275
     env:
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
       UV_PYTHON: "3.12"
       PYTHONUNBUFFERED: "1"
       PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
@@ -40,6 +40,20 @@ jobs:
           for tier in pro ultra; do
             backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier" --slot restore --slot matte
           done
+      - name: Compare compiled, eager and larger free-buffer caches at both target tile sizes
+        timeout-minutes: 30
+        run: |
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_inference_lab.py --tier "$tier" --task throughput
+          done
+      - name: Save both denoiser comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-denoise-throughput-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/performance/throughput/*.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Measure pro tiles
         if: ${{ !cancelled() }}
         timeout-minutes: 55

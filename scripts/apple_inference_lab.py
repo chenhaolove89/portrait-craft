@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,14 +28,13 @@ from portrait_craft.core.metal_lut import device_info, memory_info
 LAB = Path(__file__).resolve().parents[1] / "backend/build/apple-lab"
 TILES = {"pro": (384, 204), "ultra": (512, 117)}
 TRIALS = ("cpu", "default-1", "eager-1", "eager-2", "default-2")
+TILE_TRIALS = ("cpu", "default-1", "cache-1", "eager-1", "eager-2", "cache-2", "default-2")
 
 
-def target_photo(suite: HeavyAIVisionSuite, tier: str, filename: str, events: list) -> dict:
+def target_size(suite: HeavyAIVisionSuite, edge: int, sizes: list):
     """Request only a tile size. Keep the host memory, GPU budget and retry logic unchanged."""
     pool = suite.manager.pool
     run = pool.run_with_oom_guard
-    edge, required = TILES[tier]
-    sizes = []
 
     def at_target(candidates, runner, *, providers, initial_tile_size):
         sizes.append(initial_tile_size)
@@ -42,7 +42,13 @@ def target_photo(suite: HeavyAIVisionSuite, tier: str, filename: str, events: li
             raise ValueError("Unexpected workload")
         return run(candidates, runner, providers=providers, initial_tile_size=edge)
 
-    with patch.object(pool, "run_with_oom_guard", at_target):
+    return patch.object(pool, "run_with_oom_guard", at_target)
+
+
+def target_photo(suite: HeavyAIVisionSuite, tier: str, filename: str, events: list) -> dict:
+    edge, required = TILES[tier]
+    sizes = []
+    with target_size(suite, edge, sizes):
         result = apple_check._photo_result(suite, apple_check.photo_sample(), "restore", events, filename)
     if len(sizes) != 1 or result["calls"] < required or result["input_shapes"] != [[1, 3, edge, edge]]:
         raise ValueError("The target workload was not executed")
@@ -50,17 +56,22 @@ def target_photo(suite: HeavyAIVisionSuite, tier: str, filename: str, events: li
     return result
 
 
-def matte_pair(suite: HeavyAIVisionSuite, tier: str, filename: str, events: list, trial: str, folder: Path) -> list:
-    """Run two different exposures in one session, using a fresh process per A/B trial."""
+def measure_images(
+    suite: HeavyAIVisionSuite, tier: str, filename: str, events: list, trial: str, folder: Path, slot: str,
+) -> list:
+    """Use the same sequence of unique images in each isolated process. Keep the first call separate."""
     provider = CPU if trial == "cpu" else MLX
-    size = 1024 if tier == "pro" else 2048
+    size = TILES[tier][0] if slot == "restore" else (1024 if tier == "pro" else 2048)
     rows = []
-    for i in range(2):
+    for i in range(6 if slot == "restore" else 2):
         image = apple_check.sample_image(i, 768)
+        if slot == "restore":
+            y, x = ((dim - size) // 2 for dim in image.shape[:2])
+            image = image[y:y + size, x:x + size].copy()
         digest = hashlib.sha256(image).hexdigest()
         events.clear()
         start = time.perf_counter()
-        alpha = apple_check.exercise(suite, image, "matte", portrait=True)
+        result = apple_check.exercise(suite, image, slot, portrait=True)
         elapsed = 1000 * (time.perf_counter() - start)
         stats = suite.manager.pool.status()
         if (
@@ -68,14 +79,14 @@ def matte_pair(suite: HeavyAIVisionSuite, tier: str, filename: str, events: list
             or events[0]["provider"] != provider or events[0]["graph"] != filename
             or events[0]["shapes"] != [[1, 3, size, size]]
             or (provider == MLX and not (events[0]["first_kernel_calls"] or {}).get(MLX))
-            or np.ptp(alpha) < 0.1 or hashlib.sha256(image).hexdigest() != digest
+            or np.ptp(result) < 0.1 or hashlib.sha256(image).hexdigest() != digest
         ):
-            raise ValueError("Matte result, provider, input or memory check failed")
+            raise ValueError(f"{slot} result, provider, input or memory check failed")
         reference = folder / f"{tier}-{digest}.npy"
         if provider == CPU:
             with reference.open("xb") as f:
-                np.save(f, alpha, allow_pickle=False)
-        metrics = compare_output("matte", alpha, np.load(reference, allow_pickle=False))
+                np.save(f, result, allow_pickle=False)
+        metrics = compare_output(slot, result, np.load(reference, allow_pickle=False))
         rows.append({
             "exposure": i, "input_sha256": digest, "total_ms": round(elapsed, 2),
             "call": events[0], "comparison": metrics, "memory_mb": memory_info(),
@@ -84,7 +95,7 @@ def matte_pair(suite: HeavyAIVisionSuite, tier: str, filename: str, events: list
     return rows
 
 
-def run_trial(tier: str, trial: str, folder: Path) -> dict:
+def run_trial(tier: str, task: str, trial: str, folder: Path) -> dict:
     class LabManager(ModelManager):
         _write_receipts = False
 
@@ -92,7 +103,7 @@ def run_trial(tier: str, trial: str, folder: Path) -> dict:
             return RuntimeConfig(tier_override=tier, execution_mode="serial")
 
     manager = LabManager(models_dir=LAB / "models", cache_dir=folder / f"{tier}-{trial}", strict_commercial_edition=False)
-    slot = "restore" if trial == "tiles" else "matte"
+    slot = "matte" if task == "matte" else "restore"
     spec = manager.catalog.get(manager.recommended_models_for_tier()[slot])
     if not spec or not manager.verify_model(spec.id)["verified"]:
         raise ValueError(f"Prepare {tier} {slot} in the isolated lab first")
@@ -103,21 +114,28 @@ def run_trial(tier: str, trial: str, folder: Path) -> dict:
         "scope": "source_experiment", "build": build_identity(), "platform": platform.platform(),
         "chip": manager.snapshot.gpu.name, "hardware_model": apple_check._hardware_model(),
         "ram_mb": manager.snapshot.ram_total_mb, "budget_mb": manager.pool.vram_budget_mb,
-        "metal_device": device_info(), "tier": tier, "model": spec.id, "trial": trial,
+        "metal_device": device_info(), "tier": tier, "model": spec.id, "trial": trial, "task": task,
         "device_check_passed": False,
     }
     configure = mlx_provider.configure_mlx
 
-    def eager(opts):
+    def settings(opts):
         configure(opts)
-        opts.add_session_config_entry("ep.mlx.enable_compile", "0")
+        if trial.startswith("eager-"):
+            opts.add_session_config_entry("ep.mlx.enable_compile", "0")
+        if trial.startswith("cache-"):
+            # Free buffer cache only. Leave the device working set and wired memory unchanged.
+            opts.add_session_config_entry("ep.mlx.cache_limit_bytes", str(512 << 20))
+        report["mlx_cache_bytes"] = int(opts.get_session_config_entry("ep.mlx.cache_limit_bytes"))
+        report["compile_disabled"] = trial.startswith("eager-")
 
     try:
-        if trial == "tiles":
+        if task == "tiles":
             report["photo"] = target_photo(suite, tier, spec.filename, events)
         else:
-            with patch.object(mlx_provider, "configure_mlx", eager if trial.startswith("eager-") else configure):
-                report["results"] = matte_pair(suite, tier, spec.filename, events, trial, folder)
+            size = target_size(suite, TILES[tier][0], []) if task == "throughput" else nullcontext()
+            with patch.object(mlx_provider, "configure_mlx", settings), size:
+                report["results"] = measure_images(suite, tier, spec.filename, events, trial, folder, slot)
     finally:
         manager.pool.unload_all()
     report["after_unload_mb"] = memory_info()
@@ -127,28 +145,30 @@ def run_trial(tier: str, trial: str, folder: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tier", required=True, choices=TILES)
-    parser.add_argument("--task", choices=("tiles", "matte"), required=True)
-    parser.add_argument("--trial", choices=TRIALS, help=argparse.SUPPRESS)
+    parser.add_argument("--task", choices=("tiles", "matte", "throughput"), required=True)
+    parser.add_argument("--trial", choices=TILE_TRIALS, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not is_apple_silicon() or not device_info() or os.environ.get("PORTRAIT_CRAFT_APPLE_BACKEND", "auto") != "auto":
         parser.error("Use a native Apple Silicon host with Metal and automatic providers")
     reports = LAB / "reports/performance"
+    if args.task == "throughput":
+        reports = reports / "throughput"
     reports.mkdir(parents=True, exist_ok=True)
     if args.trial:
         # A unique parent-owned directory prevents reusing stale CPU references.
         folder = Path(os.environ["PC_TRIAL_DIR"]).resolve(strict=True)
-        report = run_trial(args.tier, args.trial, folder)
+        report = run_trial(args.tier, args.task, args.trial, folder)
         apple_check._write_report(reports / f"{args.tier}-{args.trial}.json", report)
         return int(not all(row["comparison"]["passed"] for row in report["results"]))
     with tempfile.TemporaryDirectory(prefix="pc-trials-") as temp:
         if args.task == "tiles":
-            report = run_trial(args.tier, "tiles", Path(temp))
+            report = run_trial(args.tier, args.task, "tiles", Path(temp))
             apple_check._write_report(reports / f"{args.tier}-tiles.json", report)
             print(json.dumps(report, indent=2))
         else:
-            for trial in TRIALS:
+            for trial in (TRIALS if args.task == "matte" else TILE_TRIALS):
                 subprocess.run(
-                    [sys.executable, __file__, "--tier", args.tier, "--task", "matte", "--trial", trial],
+                    [sys.executable, __file__, "--tier", args.tier, "--task", args.task, "--trial", trial],
                     env={**os.environ, "PC_TRIAL_DIR": temp}, timeout=2100, check=True,
                 )
     return 0
