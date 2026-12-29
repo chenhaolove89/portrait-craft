@@ -105,6 +105,8 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         report = _report()
         report.update(tier=tier, ram_mb=ram, sample_edge=768, noise_sigma=0)
         catalog = review._expected(tier)
+        precision = "fp16" if tier == "pro" else "block"
+        edge = 384 if tier == "pro" else 512
         for item in report["results"]:
             slot = item["slot"]
             item["model"], graphs = catalog[slot]
@@ -118,6 +120,8 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
             item["calls"] = [
                 {**item["calls"][0], "graph": graph, "provider": item["expected"]} for graph in sorted(graphs)
             ]
+            if slot == "restore":
+                item["calls"][0].update(shapes=[[1, 3, edge, edge]], tile_precision=precision)
             item["cpu_calls"] = [{**c, "provider": CPU} for c in item["calls"]]
         for item in report["photo_24mp"]:
             item["graph"] = next(iter(catalog[item["slot"]][1]))
@@ -126,6 +130,7 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
             edges = {"depth": 728, "matte": 1024 if tier == "pro" else 2048, "restore": 384 if tier == "pro" else 512}
             item["input_shapes"] = [[1, 3, edges[item["slot"]], edges[item["slot"]]]]
             if item["slot"] == "restore":
+                item["tile_precision"] = precision
                 item["calls"] = 204 if tier == "pro" else 117
         builtin = {
             "packaged": True, "build": report["build"], "issues": [], "runs": 3,
@@ -180,6 +185,9 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
         (depth["comparison"], "max_abs", 0.2, "invalid_comparison_depth"),
         (depth["comparison"], "passed", "false", "invalid_comparison_depth"),
         (restore["quality"], "output_psnr_db", 15, "invalid_comparison_restore"),
+        (restore["calls"][0], "tile_precision", "fp32", "unexpected_denoise_tile"),
+        (restore["calls"][0], "shapes", [[1, 3, 256, 256]], "unexpected_denoise_tile"),
+        (report["photo_24mp"][-1], "tile_precision", None, "unexpected_denoise_precision"),
         (report["photo_24mp"][0], "cache_ms", -60, "invalid_photo_measurement"),
         (builtin, "platform", "macOS-15.0-x86_64", "hardware_mismatch"),
     ):
@@ -187,6 +195,20 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
             patch.setitem(field, key, invalid_value)
             assert reason in review.assess("ultra", report, builtin, args[1])["limitations"]
     assert review.assess("ultra", report, builtin, args[1])["limitations"] == []
+    with monkeypatch.context() as patch:
+        patch.setitem(report, "ram_mb", 7168)
+        patch.setitem(builtin, "unified_memory_mb", 7168)
+        patch.setitem(report["photo_24mp"][-1], "input_shapes", [[1, 3, 256, 256]])
+        patch.setitem(report["photo_24mp"][-1], "calls", 486)
+        for row in report["results"]:
+            if row["slot"] == "restore":
+                for call in row["calls"] + row["cpu_calls"]:
+                    patch.setitem(call, "shapes", [[1, 3, 256, 256]])
+        checked = review.assess("ultra", report, builtin, args[1])
+        assert checked["denoise"] == {"calls": 486, "input_shapes": [[1, 3, 256, 256]], "tile_precision": "block"}
+        assert set(checked["limitations"]) == {"below_target_memory", "insufficient_memory_headroom"}
+        patch.setitem(report["photo_24mp"][-1], "calls", 485)
+        assert "unexpected_photo_resolution" in review.assess("ultra", report, builtin, args[1])["limitations"]
     assert review.main(["--revision", "c" * 40, *args[2:]]) == 1
     fixed = builtin["models"]["pc_skin_unet_v2"][f"{MLX}_fixed"]
     fixed["input_shapes"]["input"] = [1, 4, 256, 256]

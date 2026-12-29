@@ -148,6 +148,12 @@ def _fixed_crop_passed(model: dict) -> bool:
     )
 
 
+def _tile_edge(ram_mb: int) -> int:
+    # Validate what the installed engine actually chooses. Device eligibility is
+    # a separate check, so a 7 GiB VM can verify the image but not a 16 GiB Mac.
+    return 256 if ram_mb < 16384 else (384 if ram_mb < 24576 else 512)
+
+
 def _check_resolution(tier: str, ram_mb: int, photo: dict) -> bool:
     slot = photo["slot"]
     if slot == "matte":
@@ -155,8 +161,8 @@ def _check_resolution(tier: str, ram_mb: int, photo: dict) -> bool:
     elif slot == "depth":
         edge = 728
     elif slot == "restore":
-        edge = 384 if ram_mb < 24576 else 512
-        overlap = 32 if edge == 384 else 48
+        edge = _tile_edge(ram_mb)
+        overlap = 48 if edge == 512 else 32
         # Additional invocations are possible for the dark-background retry.
         required = math.prod(math.ceil((axis - overlap) / (edge - overlap)) for axis in (4000, 6000))
         if photo["calls"] < required:
@@ -202,6 +208,8 @@ def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256:
     ):
         reasons.append("builtin_or_lut_issue")
     expected = _expected(tier)
+    tile_edge = _tile_edge(report["ram_mb"])
+    precision = {"pro": "fp16", "ultra": "block"}[tier]
     for item in report["results"]:
         slot = item["slot"]
         if slot not in expected:
@@ -215,6 +223,11 @@ def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256:
             or any(call["provider"] != provider for call in item["calls"])
         ):
             reasons.append(f"unexpected_model_{slot}")
+        if slot == "restore" and any(
+            call.get("tile_precision") != precision or call.get("shapes") != [[1, 3, tile_edge, tile_edge]]
+            for call in item["calls"]
+        ):
+            reasons.append("unexpected_denoise_tile")
         if provider == MLX:
             if any(not _count((call.get("first_kernel_calls") or {}).get(MLX)) for call in item["calls"]):
                 reasons.append("invalid_mlx_calls")
@@ -228,6 +241,8 @@ def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256:
             or item.get("cache_equal") is not True or item["total_ms"] <= 0 or item.get("cache_ms", -1) < 0
         ):
             reasons.append("invalid_photo_measurement")
+        if item["slot"] == "restore" and item.get("tile_precision") != precision:
+            reasons.append("unexpected_denoise_precision")
         if not _check_resolution(tier, report["ram_mb"], item):
             reasons.append("unexpected_photo_resolution")
     return {
@@ -236,6 +251,10 @@ def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256:
         "at_target_memory": report["ram_mb"] == RAM[tier],
         "mlx_slots": len(summary["mlx_slots"]), "cpu_slots": summary["cpu_slots"],
         "large_photo_seconds": {i["slot"]: round(i["total_ms"] / 1000, 2) for i in report.get("photo_24mp", [])},
+        "denoise": next((
+            {k: i.get(k) for k in ("input_shapes", "tile_precision", "calls")}
+            for i in report.get("photo_24mp", []) if i["slot"] == "restore"
+        ), None),
         "limitations": sorted(set(reasons)),
     }
 
