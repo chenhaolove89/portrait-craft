@@ -13,6 +13,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
 )
 from numpy.typing import NDArray
 
+from portrait_craft.retouch import mask_ops
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.skin_guard_accessories import (
     _LEFT_EYE_INDICES,
@@ -189,8 +190,6 @@ def _exclude_boundary_hair_and_nostrils(
     compact_excl = np.zeros((height, width), dtype=np.float32)
     outer_border = skin_mask == 0
     edge_dist_r = max(4, round(face_width * 0.085))
-    edge_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_dist_r * 2 + 1, edge_dist_r * 2 + 1))
-    near_outer = cv2.dilate(outer_border.astype(np.uint8), edge_k) > 0
     chroma_dist = np.hypot(red - skin_a_med, yellow - skin_b_med)
     # Exclude only true dark hair/collar intrusions touching outer boundary, leaving backlit & deep skin intact.
     dark_cut = min(26.0, skin_l_med * 0.38)
@@ -216,7 +215,8 @@ def _exclude_boundary_hair_and_nostrils(
             )
             non_skin_dark &= ~inner_orbit
     # Keep only components touching near_outer so interior eyeglass frames remain for separate handling.
-    if np.any(non_skin_dark & near_outer):
+    near_outer = mask_ops.touches_border(outer_border, non_skin_dark, edge_dist_r)
+    if near_outer.any():
         count, labels, stats, _ = cv2.connectedComponentsWithStats(non_skin_dark.astype(np.uint8), connectivity=8)
         hair_mask = np.zeros((height, width), dtype=np.uint8)
         for label in range(1, count):
@@ -306,7 +306,7 @@ def _exclude_boundary_hair_and_nostrils(
         cv2.fillConvexPoly(hull_mask, eye_hull, 255)
         hull_pad = max(1, round(face_width * 0.008))
         hull_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hull_pad * 2 + 1, hull_pad * 2 + 1))
-        orbital_hard = np.maximum(orbital_hard, cv2.dilate(hull_mask, hull_k))
+        orbital_hard = np.maximum(orbital_hard, mask_ops.dilate(hull_mask, hull_k))
 
         # Protect the entire upper eyelid & hooded eye socket spanning from eyelashes up to the eyebrow,
         # so double eyelids, outer hooded folds, and inner-socket contours never flatten during sculpting.
@@ -428,7 +428,7 @@ def _exclude_boundary_hair_and_nostrils(
         cv2.fillConvexPoly(lash_roi, eye_hull, 255)
     lash_pad = max(3, round(face_width * 0.025))
     lash_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lash_pad * 2 + 1, lash_pad * 2 + 1))
-    lash_band = cv2.dilate(lash_roi, lash_k) > 0
+    lash_band = mask_ops.dilate(lash_roi, lash_k) > 0
     dark_lashes = lash_band & (light < min(48.0, skin_l_med - 11.0))
 
     orbital_soft = cv2.GaussianBlur(orbital_hard, (0, 0), max(0.8, face_width * 0.003)).astype(np.float32) / 255.0
@@ -477,7 +477,7 @@ def _exclude_boundary_hair_and_nostrils(
     )
     lip_search_r = max(2, round(face_width * 0.012))
     lip_sk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lip_search_r * 2 + 1, lip_search_r * 2 + 1))
-    lip_band = cv2.dilate(lip_roi_raw, lip_sk) > 0
+    lip_band = mask_ops.dilate(lip_roi_raw, lip_sk) > 0
     # Strict vermilion chroma gate outside the contour; interior dark mouth slits stay strictly inside lip_roi_raw.
     vermilion_raw = (
         (lip_band & (red > skin_a_med + 7.5) & ((red - yellow * 0.35) > skin_a_med + 3.5))
@@ -525,7 +525,7 @@ def _exclude_boundary_hair_and_nostrils(
         cv2.fillConvexPoly(brow_single, brow_hull, 255)
         b_pad = max(2, round(face_width * 0.016))
         b_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (b_pad * 2 + 1, b_pad * 2 + 1))
-        brow_single = cv2.dilate(brow_single, b_k)
+        brow_single = mask_ops.dilate(brow_single, b_k)
 
         outer_pt = brow_pts[int(np.argmin(brow_proj))] if out_sign < 0.0 else brow_pts[int(np.argmax(brow_proj))]
         tail_end = (
@@ -915,7 +915,7 @@ def detect_dimple_mask(
     cv2.fillConvexPoly(lip_excl, lip_hull, 255)
     lip_pad = max(2, round(face_width * 0.025))
     lip_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lip_pad * 2 + 1, lip_pad * 2 + 1))
-    roi_valid = (roi_raw > 0) & (cv2.dilate(lip_excl, lip_k) == 0) & (clean_weight > 0.25)
+    roi_valid = (roi_raw > 0) & (mask_ops.dilate(lip_excl, lip_k) == 0) & (clean_weight > 0.25)
     if not np.any(roi_valid):
         return empty
 
@@ -1004,7 +1004,7 @@ def detect_dimple_mask(
 
     pad_r = max(2, round(face_width * 0.012))
     dk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_r * 2 + 1, pad_r * 2 + 1))
-    dimple_dilated = cv2.dilate(dimple_raw, dk)
+    dimple_dilated = mask_ops.dilate(dimple_raw, dk)
     feather = max(1.5, face_width * 0.016)
     dimple_soft = cv2.GaussianBlur(dimple_dilated, (0, 0), feather).astype(np.float32) / 255.0
     return np.clip(dimple_soft * clean_weight * 1.15, 0.0, 0.96).astype(np.float32)
