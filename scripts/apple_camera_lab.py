@@ -7,6 +7,7 @@ import hashlib
 import io
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -195,7 +196,30 @@ def _stack_counts(text: str) -> dict:
     return {key: calls.count(key) for key in (
         "libraw", "rawpy", "libomp", "libheif", "opencv", "mlx", "metal", "mtlcommand",
         "onnxruntime", "accelerate", "semaphore_wait", "psynch", "ulock_wait", "pyeval", "kevent",
+        "libdispatch", "libsystem_malloc", "libsystem_kernel", "libsystem_pthread", "dyld", "wait_for",
+        "fork_exec", "pythread", "_framework_bindings", "mediapipe", "cv2.", "cvtcolor", "multiarray",
+        "vimage", "cblas", "tflite", "objc_msgsend", "pthread_mutex", "pthread_cond", "sched_yield",
     )}
+
+
+def _top_sites(sample: str) -> list[list]:
+    """Keep counts at named native sites in the test engine. Exclude paths, addresses and unknown images."""
+    top = sample.partition("Sort by top of stack")[2].partition("Binary Images:")[0]
+    known = re.compile(
+        r"(?:Python|libsystem_\w+|libc\+\+|libdispatch|dyld|Metal\w*|AGX\w*|Accelerate|"
+        r"Core\w+|Foundation|libobjc|libswift\w+|libBLAS|libLAPACK|vImage|libpng\w*|"
+        r"libraw\w*|_rawpy|cv2|_framework_bindings|_multiarray_umath|_imaging\w*|"
+        r"onnxruntime\w*|libonnxruntime\w*|libmlx\w*|libPortraitCraftMetal)(?:[.-][\w.+-]+)?"
+    )
+    items = []
+    for row in top.splitlines():
+        match = re.fullmatch(r"\s*(.{1,300}?)\s+\(in ([\w.+-]+)\)\s+(\d+)\s*", row)
+        if not match or not known.fullmatch(match[2]):
+            continue
+        name = match[1].split("(", 1)[0].strip()
+        if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_:.]{0,120}", name):
+            items.append([match[2], name, int(match[3])])
+    return items[:24]
 
 
 def _progress(work: Path, engine: Path, capture: bool, alpha: str | None) -> dict:
@@ -213,7 +237,9 @@ def _progress(work: Path, engine: Path, capture: bool, alpha: str | None) -> dic
         try:
             subprocess.run(["/usr/bin/sample", str(pid), "1", "5", "-file", str(sample)], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            owned[pid]["frames"] = _stack_counts(sample.read_text(errors="replace"))
+            contents = sample.read_text(errors="replace")
+            owned[pid]["frames"] = _stack_counts(contents)
+            owned[pid]["sites"] = _top_sites(contents)
         except (subprocess.SubprocessError, OSError):
             owned[pid]["sample_unavailable"] = True
         finally:
@@ -238,7 +264,7 @@ def _watch(work: Path, engine: Path, stage: str, alpha: str | None = None):
         while not done.wait(60):
             count += 1
             try:
-                stats = _progress(work, engine, count in (4, 10), alpha)
+                stats = _progress(work, engine, count in (3, 4, 10), alpha)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 stats = {"unavailable": type(exc).__name__}
             print(stage, "elapsed", round(time.monotonic() - started), stats, flush=True)

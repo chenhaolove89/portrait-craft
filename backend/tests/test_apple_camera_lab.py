@@ -62,6 +62,26 @@ def test_dng_rejects_a_partial_bayer_cell(camera, tmp_path):
         camera._write_dng(tmp_path / "incomplete.dng", np.zeros((255, 512, 3), np.uint8))
 
 
+def test_samples_allow_only_known_images_and_named_sites(camera):
+    text = """
+    private path
+    Sort by top of stack, same collapsed (when >= 5):
+           __psynch_cvwait (in libsystem_kernel.dylib) 1830
+           _PyEval_EvalFrameDefault  (in Python) 34
+           cv::blur(float* input)  (in cv2.abi3.so) 32
+           0x0ef15a (in Python) 84
+           foo (in private) 99
+           /private/path (in Python) 32
+    Binary Images:
+           0x1ab (in Python) 183
+    """
+    assert camera._top_sites(text) == [
+        ["libsystem_kernel.dylib", "__psynch_cvwait", 1830], ["Python", "_PyEval_EvalFrameDefault", 34],
+        ["cv2.abi3.so", "cv::blur", 32],
+    ]
+    assert camera._top_sites("private") == []
+
+
 def test_watch_redacts_unrelated_processes_and_stack_text(camera, tmp_path, monkeypatch):
     engine = tmp_path / "Sensitive Name" / "portrait-craft-backend"
     table = f"""
