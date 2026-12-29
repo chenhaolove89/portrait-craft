@@ -104,7 +104,7 @@ def probe(folder: Path, cpu_only: bool) -> dict:
     )
     primary = folder / "base"
     primary.mkdir()
-    graph, updates = centered_graph(path, primary, x.shape, table_adds=True, direct=True)
+    graph, updates = centered_graph(path, primary, x.shape, table_adds=True, direct=True, pooling="serial")
     reference = primary / "extended.onnx"
     layers = _boundaries(onnx.load(reference))
     values, trace = _run(reference, primary, x, CPU, layers)
@@ -114,21 +114,23 @@ def probe(folder: Path, cpu_only: bool) -> dict:
         "weights": spec.sha256, "input": hashlib.sha256(x).hexdigest(), "changes": updates,
         "baseline": trace, "layers": len(layers), "trials": [],
     }
-    for mode in ("direct", "serial", "thresholds"):
-        if mode != "direct":
+    for mode in ("serial", "decoder", "resizes"):
+        if mode != "serial":
             other = folder / mode
             other.mkdir()
-            graph, changes = centered_graph(path, other, x.shape, table_adds=True, direct=True, pooling=mode)
+            graph, changes = centered_graph(
+                path, other, x.shape, table_adds=True, direct=True, pooling="serial", cpu_resize=mode,
+            )
             if changes != updates or _boundaries(onnx.load(other / "extended.onnx")) != layers:
                 raise ValueError("Reference graph changed")
         for provider in ([CPU] if cpu_only else [CPU, MLX]):
             actual, counts = _run(Path(graph), folder, x, provider, layers, mode)
             delta = np.abs(actual[0] - values[0])
             changes = []
-            for (index, kind, _, _), a, b in zip(layers, actual[1:], values[1:], strict=True):
+            for (index, kind, name, _), a, b in zip(layers, actual[1:], values[1:], strict=True):
                 metric = _delta(a, b)
                 if metric["count"]:
-                    changes.append({"index": index, "kind": kind, **metric})
+                    changes.append({"index": index, "kind": kind, "tensor": name, **metric})
             report["trials"].append({
                 "table": True, "provider": provider, "calls": counts, "mode": mode,
                 "disabled": list(AFFINE_FUSIONS) if mode != "reference" else [],
@@ -148,4 +150,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="pc-schp-probe-") as temp:
         result = probe(Path(temp), args.cpu_only)
     OUT.mkdir(exist_ok=True, parents=True)
-    apple_check._write_report(OUT / ("cpu-mean.json" if args.cpu_only else "taps.json"), result)
+    apple_check._write_report(OUT / ("cpu-resize.json" if args.cpu_only else "taps.json"), result)

@@ -49,6 +49,11 @@ POOL_ORDER = (
     "thresholds-direct-ordered-table-centered-1", "thresholds-direct-ordered-table-centered-2",
     "serial-direct-ordered-table-centered-2", "direct-ordered-table-centered-2", "cpu-2",
 )
+RESIZE_ORDER = (
+    "cpu-1", "serial-direct-ordered-table-centered-1", "decoder-direct-ordered-table-centered-1",
+    "resizes-direct-ordered-table-centered-1", "resizes-direct-ordered-table-centered-2",
+    "decoder-direct-ordered-table-centered-2", "serial-direct-ordered-table-centered-2", "cpu-2",
+)
 PLANES = ("person", "hair", "clothing", "face_neck_skin", "body_skin", "footwear", "hands_skin")
 OUT = LAB / "reports/face-and-body"
 
@@ -202,7 +207,10 @@ class _Probe:
 
                 graph, self.updates = centered_graph(
                     self.path, self.folder, dims, table_adds="table" in self.trial, direct="direct" in self.trial,
-                    pooling=mode if mode in ("serial", "thresholds") else None,
+                    pooling="serial" if mode in ("serial", "decoder", "resizes") else (
+                        "thresholds" if mode == "thresholds" else None
+                    ),
+                    cpu_resize=mode if mode in ("decoder", "resizes") else None,
                 )
                 if provider == CPU:
                     # Compare the expanded graph as written, without letting ORT fuse it again.
@@ -230,6 +238,9 @@ class _Probe:
                 e["args"].get("op_name", "?") for e in events
                 if e.get("cat") == "Node" and e.get("args", {}).get("provider") == CPU
             ))
+            resize_count = {"decoder": 2, "resizes": 8}.get(self.trial.partition("-")[0])
+            if resize_count is not None and cpu_ops.get("Resize") != resize_count:
+                raise ValueError("The expected CPU Resize operations were not observed")
             if sum(cpu_ops.values()) != kernels.get(CPU, 0):
                 raise ValueError("Inconsistent CPU dispatch evidence")
             if not kernels.get(provider):
@@ -377,6 +388,7 @@ def main():
     modes.add_argument("--schp-affine", action="store_true")
     modes.add_argument("--schp-direct", action="store_true")
     modes.add_argument("--schp-pool", action="store_true")
+    modes.add_argument("--schp-resize", action="store_true")
     args = parser.parse_args()
     slots, order, scope = ("face_detector", "human_parsing"), ORDER, "forced_cpu_slot_comparison"
     if args.yunet_grid:
@@ -391,6 +403,8 @@ def main():
         slots, order, scope = ("human_parsing",), DIRECT_ORDER, "schp_direct_experiment"
     if args.schp_pool:
         slots, order, scope = ("human_parsing",), POOL_ORDER, "schp_pool_experiment"
+    if args.schp_resize:
+        slots, order, scope = ("human_parsing",), RESIZE_ORDER, "schp_resize_experiment"
     if not is_apple_silicon() or not device_info():
         raise RuntimeError("Use native Apple Silicon with Metal")
     OUT.mkdir(parents=True, exist_ok=True)

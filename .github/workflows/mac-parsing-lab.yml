@@ -55,15 +55,15 @@ jobs:
           path: backend/build/apple-lab/reports/face-and-body/taps.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Compare the three pooling methods on all seven SCHP masks
+      - name: Compare MLX resizing with two and eight CPU resizes on all seven SCHP masks
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         timeout-minutes: 50
-        run: backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-pool
+        run: backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-resize
       - name: Save SCHP timings, kernel counts and mask errors
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: schp-pool-${{ github.run_attempt }}
+          name: schp-resize-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/face-and-body/human_parsing.json
           if-no-files-found: warn
           retention-days: 14

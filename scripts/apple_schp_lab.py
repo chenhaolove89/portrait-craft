@@ -320,9 +320,39 @@ def _mean_graph(graph, *, thresholds: bool) -> None:
     graph.node.extend(updated)
 
 
+def _resize_axes(model, mode: str) -> None:
+    """Send two decoder or all eight bilinear resizes to the CPU.
+
+    In opset 21 all axes in the original order are the default. Spelling that
+    out leaves the numerical contract unchanged. MLX EP currently declines
+    this form, so also check the actual provider counts in the untapped graph.
+    """
+    import onnx
+
+    expected = {"node_upsample_bilinear2d" + suf for suf in ("", "_1", "_2", "_3", "_4", "_7", "_8", "_9")}
+    decoder = {"node_upsample_bilinear2d_4", "node_upsample_bilinear2d_9"}
+    nodes = [node for node in model.graph.node if node.op_type == "Resize"]
+    if (
+        mode not in ("decoder", "resizes") or [o.version for o in model.opset_import if not o.domain] != [21]
+        or len(nodes) != len(expected) or {n.name for n in nodes} != expected
+    ):
+        raise ValueError("Unexpected SCHP Resize layout")
+    for node in nodes:
+        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+        if (
+            node.domain or "axes" in attrs or attrs.get("mode") != b"linear"
+            or attrs.get("coordinate_transformation_mode") != b"align_corners"
+            or len(node.input) != 4 or any(node.input[1:3]) or not node.input[3]
+        ):
+            raise ValueError("Expected a full-rank bilinear Resize")
+    for node in nodes:
+        if mode == "resizes" or node.name in decoder:
+            node.attribute.append(onnx.helper.make_attribute("axes", [0, 1, 2, 3]))
+
+
 def centered_graph(
     path: Path, folder: Path, dims: tuple[int, ...], *, table_adds: bool = False, direct: bool = False,
-    pooling: str | None = None,
+    pooling: str | None = None, cpu_resize: str | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Use ORT's portable extended CPU fusions as the reference rounding boundaries."""
     import onnx
@@ -346,6 +376,10 @@ def centered_graph(
         if pooling not in ("serial", "thresholds") or not direct or not table_adds:
             raise ValueError("Unexpected pooling mode")
         _mean_graph(model.graph, thresholds=pooling == "thresholds")
+    if cpu_resize is not None:
+        if pooling not in ("serial", "thresholds"):
+            raise ValueError("Missing mean control for Resize")
+        _resize_axes(model, cpu_resize)
     changes = _expand(model, table_adds=table_adds, direct=direct)
     if not changes.get("QLinearConv") or not changes.get("QLinearAdd"):
         raise ValueError("The CPU reference did not use the expected quantized operations")

@@ -224,6 +224,50 @@ def test_mean_preserves_all_quantization_boundaries_and_neighbouring_values(lab,
         np.testing.assert_array_equal(run(variant), expected)
 
 
+@pytest.mark.parametrize("mode, expected", [("decoder", {"_4", "_9"}), ("resizes", None)])
+def test_schp_resize_axes_match_original_bilinear_outputs(lab, mode, expected):
+    import onnx
+    import onnxruntime as ort
+
+    h, nh = onnx.helper, onnx.numpy_helper
+    suffixes = ("", "_1", "_2", "_3", "_4", "_7", "_8", "_9")
+    graph = h.make_graph(
+        [h.make_node("Resize", ["data", "", "", "size"], ["out" + s], name="node_upsample_bilinear2d" + s,
+                     mode="linear", coordinate_transformation_mode="align_corners") for s in suffixes],
+        "bilinear", [h.make_tensor_value_info("data", 1, [1, 3, 17, 32])],
+        [h.make_tensor_value_info("out" + s, 1, [1, 3, 64, 128]) for s in suffixes],
+        [nh.from_array(np.array([1, 3, 64, 128], np.int64), "size")],
+    )
+    original = h.make_model(graph, opset_imports=[h.make_opsetid("", 21)], ir_version=10)
+    transformed = deepcopy(original)
+    lab._resize_axes(transformed, mode)
+    changed = {s for s, node in zip(suffixes, transformed.graph.node, strict=True)
+               if any(a.name == "axes" and list(a.ints) == [0, 1, 2, 3] for a in node.attribute)}
+    assert changed == (expected or set(suffixes))
+    data = np.random.default_rng(222).standard_normal((1, 3, 17, 32), dtype=np.float32)
+
+    def run(model):
+        onnx.checker.check_model(model, full_check=True)
+        engine = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+        return engine.run(None, {"data": data})
+
+    np.testing.assert_array_equal(run(original), run(transformed))
+    with pytest.raises(ValueError, match="full-rank"):
+        lab._resize_axes(transformed, mode)
+    for fault in ("opset", "name", "inputs", "nearest"):
+        bad = deepcopy(original)
+        if fault == "opset":
+            bad.opset_import[0].version = 16
+        elif fault == "name":
+            bad.graph.node[1].name = bad.graph.node[2].name
+        elif fault == "inputs":
+            bad.graph.node[1].input[1] = "extra"
+        else:
+            next(a for a in bad.graph.node[1].attribute if a.name == "mode").s = b"nearest"
+        with pytest.raises(ValueError, match="Resize"):
+            lab._resize_axes(bad, mode)
+
+
 def test_direct_transform_keeps_original_channels_and_requires_known_filters(lab):
     rng = np.random.default_rng(7)
     w = rng.integers(-127, 128, (128, 128, 3, 3), dtype=np.int8)
