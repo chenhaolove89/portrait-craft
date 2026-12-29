@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import fields
 from pathlib import Path
 from unittest.mock import patch
 
@@ -62,6 +63,11 @@ def _measure_views(timings):
             row = {"ms": round((time.perf_counter() - start) * 1000, 3)}
             if name == "_build_face_parsing_maps":
                 row["shape"] = list(args[0].shape[:2])
+                row["peak_mb"] = memory_info()[2]
+                row["masks"] = {
+                    key.name: hashlib.sha256(np.ascontiguousarray(getattr(value, key.name))).hexdigest()
+                    for key in fields(value) if isinstance(getattr(value, key.name), np.ndarray)
+                }
             record.setdefault(name, []).append(row)
             return value
 
@@ -182,6 +188,7 @@ def _run(tier, trial, recipe, reference):
         patch.object(AppleSession, "run", inference), patch.object(HeavyAIVisionSuite, "predict_matte", capture),
         nullcontext() if reuse else patch("portrait_craft.core.pipeline.make_source", return_value=None),
         nullcontext() if reuse else patch("portrait_craft.compute.local_provider.is_apple_silicon", return_value=False),
+        nullcontext() if reuse else patch("portrait_craft.ai_runtime.vision.is_apple_silicon", return_value=False),
     ):
         profile._run(tier, trial, recipe, reference, Path(tmp))
 
@@ -192,6 +199,19 @@ def _compare(rows):
     for idx in (2, 3, 4):
         if len({r["steps"][idx]["decoded_rgb_sha256"] for r in rows}) != 1:
             raise ValueError("Native or unrelated frame changed")
+    if any("timings" in r for r in rows):
+        if not all("timings" in r for r in rows):
+            raise ValueError("Incomplete timing data")
+        faces = [r["timings"]["nose"]["_build_face_parsing_maps"] for r in rows]
+        if any(len(group) != 1 or len(group[0]["masks"]) != 16 for group in faces):
+            raise ValueError("Missing original-size face masks")
+        first = faces[0][0]
+        if (np.prod(first["shape"]) < 1024 * 1024 or any(
+            row[0]["shape"] != first["shape"] or row[0]["masks"] != first["masks"] for row in faces
+        )):
+            raise ValueError("Full-resolution face masks changed")
+        if any(bool(r["timings"]["knit"].get("_build_face_parsing_maps")) == ("reuse" in r["trial"]) for r in rows):
+            raise ValueError("Unexpected face reconstruction while panning")
     if len({r["export"]["decoded_rgb_sha256"] for r in rows}) != 1:
         raise ValueError("Native export changed")
     masks = []

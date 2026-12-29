@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
 
 from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.heavy_perception import (
     DemographicsPrediction,
     DetectedFaceBox,
@@ -211,6 +212,32 @@ def _softmax_logits(logits: NDArray[np.float32]) -> NDArray[np.float32]:
     return (exp / np.maximum(np.sum(exp, axis=0, keepdims=True), 1e-6)).astype(np.float32)
 
 
+def _face_planes(
+    probabilities: FloatMap, mapping: dict[str, int], size: tuple[int, int], classes: NDArray[np.uint8],
+) -> Iterator[FloatMap]:
+    """Yield foreground channels in canonical order and retain the first maximum on ties."""
+    w, h = size
+    if w * h < 1024 * 1024 or not is_apple_silicon():
+        planes = np.empty((19, h, w), dtype=np.float32)
+        for i, name in enumerate(_CANONICAL_CLASS_ORDER):
+            planes[i] = cv2.resize(probabilities[mapping[name]], size, interpolation=cv2.INTER_LINEAR)
+        classes[:] = np.argmax(planes, axis=0)
+        yield from planes[1:]
+        return
+
+    # A full (19,H,W) array plus argmax's transposed copy can exceed a GiB for
+    # one face. Retain the running maximum only. Interpolate before comparing.
+    best = cv2.resize(probabilities[mapping["background"]], size, interpolation=cv2.INTER_LINEAR)
+    classes.fill(0)
+    higher = np.empty((h, w), dtype=bool)
+    for index, name in enumerate(_CANONICAL_CLASS_ORDER[1:], 1):
+        plane = cv2.resize(probabilities[mapping[name]], size, interpolation=cv2.INTER_LINEAR)
+        np.greater(plane, best, out=higher)
+        np.copyto(classes, np.uint8(index), where=higher)
+        np.maximum(plane, best, out=best)
+        yield plane
+
+
 def _build_face_parsing_maps(
     crop_rgb: RGBImage,
     raw_logits: NDArray[np.float32],
@@ -231,25 +258,17 @@ def _build_face_parsing_maps(
     probs_small = _softmax_logits(logits)
     src_map = _BISENET_IDS if scheme == "celeba_bisenet" else _SEGFORMER_IDS
 
-    canonical_probs = np.empty((19, h, w), dtype=np.float32)
-    for out_idx, cname in enumerate(_CANONICAL_CLASS_ORDER):
-        src_idx = src_map[cname]
-        canonical_probs[out_idx] = cv2.resize(
-            probs_small[src_idx],
-            (w, h),
-            interpolation=cv2.INTER_LINEAR,
-        )
-
-    classes_19 = np.argmax(canonical_probs, axis=0).astype(np.uint8)
-    skin = np.clip(canonical_probs[1] + canonical_probs[2] * 0.96, 0.0, 1.0).astype(np.float32)
-    eye_g = np.clip(canonical_probs[3], 0.0, 1.0).astype(np.float32)
-    eyes = np.clip(canonical_probs[4] + canonical_probs[5], 0.0, 1.0).astype(np.float32)
-    brows = np.clip(canonical_probs[6] + canonical_probs[7], 0.0, 1.0).astype(np.float32)
-    ears = np.clip(canonical_probs[8] + canonical_probs[9], 0.0, 1.0).astype(np.float32)
-    mouth_lips = np.clip(
-        canonical_probs[10] + canonical_probs[11] + canonical_probs[12], 0.0, 1.0,
-    ).astype(np.float32)
-    lips_only = np.clip(canonical_probs[11] + canonical_probs[12], 0.0, 1.0).astype(np.float32)
+    classes_19 = np.empty((h, w), dtype=np.uint8)
+    planes = _face_planes(probs_small, src_map, (w, h), classes_19)
+    skin = np.clip(next(planes) + next(planes) * 0.96, 0.0, 1.0)
+    eye_g = np.clip(next(planes), 0.0, 1.0)
+    eyes = np.clip(next(planes) + next(planes), 0.0, 1.0)
+    brows = np.clip(next(planes) + next(planes), 0.0, 1.0)
+    ears = np.clip(next(planes) + next(planes), 0.0, 1.0)
+    mouth, upper_lip, lower_lip = next(planes), next(planes), next(planes)
+    mouth_lips = np.clip(mouth + upper_lip + lower_lip, 0.0, 1.0)
+    lips_only = np.clip(upper_lip + lower_lip, 0.0, 1.0)
+    del upper_lip, lower_lip
     if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter") and float(lips_only.max()) > 0.15:
         # Snap 512px upsampled lip probability tightly onto true physical vermilion edges so
         # soft lip blur never leaks outward onto perioral skin and creates a dark ring around lips.
@@ -264,13 +283,9 @@ def _build_face_parsing_maps(
             0.0,
             1.0,
         ).astype(np.float32)
-        mouth_lips = np.clip(np.maximum(lips_only, canonical_probs[10]), 0.0, 1.0).astype(np.float32)
-    hair = np.clip(canonical_probs[13], 0.0, 1.0).astype(np.float32)
-    hat = np.clip(canonical_probs[14], 0.0, 1.0).astype(np.float32)
-    earrings = np.clip(canonical_probs[15], 0.0, 1.0).astype(np.float32)
-    neck_jewelry = np.clip(canonical_probs[16], 0.0, 1.0).astype(np.float32)
-    neck = np.clip(canonical_probs[17], 0.0, 1.0).astype(np.float32)
-    clothing = np.clip(canonical_probs[18], 0.0, 1.0).astype(np.float32)
+        mouth_lips = np.clip(np.maximum(lips_only, mouth), 0.0, 1.0)
+    del mouth
+    hair, hat, earrings, neck_jewelry, neck, clothing = (np.clip(p, 0.0, 1.0) for p in planes)
 
     # Separate ONLY slender opaque eyeglass rims / nose-pads from transparent lens skin.
     # Broad shadows inside lenses (backlit cheek, orbital socket) must NEVER be classified as

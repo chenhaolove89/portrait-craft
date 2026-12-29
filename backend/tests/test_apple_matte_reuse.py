@@ -179,6 +179,21 @@ def test_native_comparison_requires_equal_inputs_and_export(monkeypatch):
             "export": {"decoded_rgb_sha256": "export", "seconds": 30, "peak_mb": 3400, "fit_mae": 1, "fit_p99": 2},
         })
     assert lab._compare(rows)["native_mask"] == "mask"
+    for row in rows:
+        item = {"shape": [1120, 1040], "masks": {str(i): str(i) for i in range(16)}}
+        row["timings"] = {
+            "nose": {"_build_face_parsing_maps": [item]},
+            "knit": {} if "reuse" in row["trial"] else {"_build_face_parsing_maps": [item]},
+        }
+    assert lab._compare(rows)["native_mask"] == "mask"
+    rows[2]["timings"]["nose"]["_build_face_parsing_maps"][0]["masks"]["7"] = "different"
+    with pytest.raises(ValueError, match="face masks changed"):
+        lab._compare(rows)
+    rows[2]["timings"]["nose"]["_build_face_parsing_maps"][0]["masks"]["7"] = "7"
+    rows[2]["timings"]["knit"] = rows[0]["timings"]["knit"]
+    with pytest.raises(ValueError, match="panning"):
+        lab._compare(rows)
+    rows[2]["timings"]["knit"] = {}
     rows[1]["masks"][0]["inputs"] = ["fit"]
     with pytest.raises(ValueError, match="tensor"):
         lab._compare(rows)
