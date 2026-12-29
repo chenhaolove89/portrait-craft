@@ -1,0 +1,99 @@
+name: Mac full-resolution editor check
+
+on:
+  push:
+    branches: [codex/mac-model-lab]
+    paths:
+      - '.github/workflows/mac-export-lab.yml'
+      - 'scripts/apple_export_lab.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 200
+    env:
+      UV_PYTHON: "3.12"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/setup
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Locate the verified package at the preview branch tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          branch=codex/mac-mlx-preview
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch" --jq .sha)
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          info=$(gh run list --branch "$branch" --commit "$revision" --status success --json databaseId,name,attempt \
+            --jq 'map(select(.name=="Apple Silicon Preview")) | first')
+          id=$(jq -er '.databaseId' <<< "$info")
+          attempt=$(jq -er '.attempt' <<< "$info")
+          echo "Candidate run $id attempt $attempt at $revision"
+          gh run download "$id" -n portrait-craft-mac-preview -D "$RUNNER_TEMP/preview"
+          gh run download "$id" -n "apple-packaged-models-$attempt" -D "$RUNNER_TEMP/checks"
+          cd "$RUNNER_TEMP/preview"
+          shasum -a 256 -c SHA256SUMS.txt
+          report="$RUNNER_TEMP/checks/packaged-builtin.json"
+          test "$(jq -r .build.revision "$report")" = "$revision"
+          engine=$(jq -r .build.engine_sha256 "$report")
+          [[ "$engine" =~ ^[a-f0-9]{64}$ ]]
+          echo "PREVIEW_REV=$revision" >> "$GITHUB_ENV"
+          echo "ENGINE_SHA=$engine" >> "$GITHUB_ENV"
+      - name: Mount the candidate read-only and prepare isolated model data
+        run: |
+          cd "$RUNNER_TEMP/preview"
+          hdiutil attach *.dmg -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted"
+          ditto "$RUNNER_TEMP/mounted/Portrait Craft Preview.app" "$RUNNER_TEMP/preview.app"
+          hdiutil detach "$RUNNER_TEMP/mounted"
+          cd "$GITHUB_WORKSPACE"
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+          done
+      - name: Preview, adjust exposure and export a 24 MP pro portrait
+        id: pro
+        timeout-minutes: 90
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save pro timings and project sample comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-pro-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/export/pro.json
+            backend/build/apple-lab/reports/export/pro-*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Preview, adjust exposure and export a 24 MP ultra portrait
+        id: ultra
+        if: ${{ !cancelled() && steps.pro.outcome != 'skipped' }}
+        timeout-minutes: 90
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save ultra timings and project sample comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-ultra-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/export/ultra.json
+            backend/build/apple-lab/reports/export/ultra-*.png
+          if-no-files-found: warn
+          retention-days: 14
