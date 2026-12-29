@@ -20,7 +20,7 @@ from urllib.request import urlopen
 
 import numpy as np
 from PIL import Image
-from portrait_craft.ai_runtime.apple_check import _write_report, photo_sample
+from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, photo_sample
 from portrait_craft.ai_runtime.mlx_provider import MLX
 from verify_mac_preview import launched, request, run
 
@@ -53,6 +53,47 @@ def _cache_shapes(folder: Path, fingerprints: list | None = None) -> dict[str, l
                         # A cache hit can touch mtime. A rewrite replaces the inode.
                         fingerprints.append((entry.name, entry.stat().st_ino, archive.getinfo(key + ".npy").CRC))
     return shapes
+
+
+# Fixed coordinates in the 960 × 1440 preview of photo_sample(), after +0.25 EV.
+# A single global MAE passed even when the neutral knit had orange squares.
+_DETAIL_BOXES = {
+    "nose": (330, 513, 470, 637),
+    "knit_right": (770, 1093, 910, 1217),
+    "knit_lower": (660, 1203, 800, 1327),
+}
+
+
+def _knit_check(preview: Image.Image, exported: Image.Image) -> dict:
+    if preview.size != (960, 1440) or exported.size != preview.size:
+        raise ValueError("The reference crop requires the 960 × 1440 project portrait")
+    regions = {}
+    for name, box in _DETAIL_BOXES.items():
+        if not name.startswith("knit_"):
+            continue
+        before, after = (np.asarray(img.crop(box), dtype=np.float32) for img in (preview, exported))
+        rb_pre = before[..., 0] - before[..., 2]
+        rb_post = after[..., 0] - after[..., 2]
+        drift = np.abs(rb_post - rb_pre)
+        # Clean reference: 2 / 3 levels at p99 / p99.9. Damaged export:
+        # 14–20 / 25–36. Also guard against a shared red cast in both images.
+        p99, p999 = np.percentile(drift, [99, 99.9])
+        red = max(np.percentile(rb_pre, 99), np.percentile(rb_post, 99))
+        regions[name] = {
+            "box": list(box), "rb_delta_p99": float(p99), "rb_delta_p999": float(p999),
+            "rb_delta_peak": float(drift.max()), "red_cast_p99": float(red),
+            "passed": bool(p99 <= 8 and p999 <= 16 and red <= 8),
+        }
+    return regions
+
+
+def _native_details(image: Image.Image, output: Path, tier: str) -> None:
+    """Retain native crops for visual review without uploading a full-size JPEG."""
+    if image.size != (4000, 6000):
+        raise ValueError("Expected the 24 MP project portrait")
+    for name, box in _DETAIL_BOXES.items():
+        crop = tuple(round(edge * 4000 / 960) for edge in box)
+        image.crop(crop).save(output.with_name(f"{tier}-native-{name}.png"))
 
 
 def _frame(port: int, route: str) -> Image.Image:
@@ -89,6 +130,7 @@ def _preview(port: int, route: str, payload: dict, webkit: Path | None) -> dict:
 
 def exercise(
     port: int, work: Path, output: Path, report: dict, sample: np.ndarray, *, webkit: Path | None = None,
+    project_portrait: bool = False,
 ) -> None:
     tier = report["tier"]
     source = work / "人像 原片"
@@ -179,6 +221,8 @@ def exercise(
     with Image.open(path) as frame:
         if frame.size != (w, h) or frame.format != "JPEG":
             raise ValueError("Export did not preserve native JPEG dimensions")
+        if project_portrait:
+            _native_details(frame, output, tier)
         smaller = frame.convert("RGB").resize(after.size, Image.Resampling.LANCZOS)
     delta = np.abs(np.asarray(smaller, np.float32) - np.asarray(after, np.float32))
     step = {
@@ -188,6 +232,8 @@ def exercise(
         "preview_mae": float(delta.mean()), "preview_p99": float(np.percentile(delta, 99)),
         "maps": _cache_shapes(cache), **_inspect_pool(port, tier),
     }
+    if project_portrait:
+        step["knit"] = _knit_check(after, smaller)
     report["steps"].append(step)
     _write_report(output, report)
     print(step, flush=True)
@@ -199,13 +245,100 @@ def exercise(
             raise ValueError(f"Missing full-sized restoration or matte cache at {phase['name']}")
     if report["steps"][0]["maps"] != report["steps"][1]["maps"]:
         raise ValueError("Exposure changed the cached maps")
+    if project_portrait and not all(region["passed"] for region in step["knit"].values()):
+        raise ValueError("Inspect the project sample for local color artifacts in dark knitwear")
     if step["preview_mae"] > 5 or step["warning_count"]:
         raise ValueError("Review export warnings or preview difference")
 
 
+def _install_pack(port: int, tier: str, models: Path, previous: dict[str, str]) -> dict:
+    """Exercise the same asynchronous install, progress and verify endpoints as first run."""
+    request(port, "/api/system/acceleration", {
+        "tier_override": tier, "model_preference": "quality", "execution_mode": "serial",
+    })
+    state = request(port, "/api/models")
+    acceleration = state["acceleration"]
+    if Path(acceleration["models_dir"]).resolve() != models.resolve() or acceleration["hardware"]["effective_tier"] != tier:
+        raise ValueError("Unexpected model destination or hardware tier")
+    selected = [m for m in state["models"] if m["runtime"] == "onnx" and m["slot"] in SLOTS and m["recommended_for_current_tier"]]
+    expected = {m["id"]: m["sha256"] for m in selected}
+    files = sum(1 + len(m["auxiliary_files"]) for m in selected)
+    if len(selected) != len(expected) or {m["slot"] for m in selected} != set(SLOTS) or len(expected) != 14 or files != 16:
+        raise ValueError("Unexpected recommendation or auxiliary file count")
+    reuse = set(expected) & set(previous)
+    if {m["id"] for m in selected if m["installed"]} != reuse or any(expected[k] != previous[k] for k in reuse):
+        raise ValueError("Previously installed models did not match")
+    if previous and not 0 < len(reuse) < len(expected):
+        raise ValueError("Expected a partial model pack upgrade")
+    started = time.monotonic()
+    attempts = []
+    for attempt in range(3):
+        tasks = request(port, "/api/models/install-recommended", {"tier": tier, "include_heavy_generative": False})["tasks"]
+        if len(tasks) != len(expected) or {t["model_id"] for t in tasks} != set(expected):
+            raise ValueError("Model center queued unexpected models")
+        completed = {t["model_id"]: t["verified_sha256"] for t in tasks if t["status"] == "completed"}
+        if any(expected[k] != v for k, v in completed.items()) or not reuse.issubset(completed):
+            raise ValueError("Existing weights requested again or had an incorrect checksum")
+        if attempt == 0 and set(completed) != reuse:
+            raise ValueError("Expected a fresh download of all missing models")
+        pending = set(expected) - set(completed)
+        while time.monotonic() - started < 1200:
+            listing = request(port, "/api/models")["models"]
+            current = {m["id"]: m for m in listing if m["id"] in expected}
+            if set(current) != set(expected):
+                raise ValueError("Models disappeared while installing")
+            downloads = {k: current[k]["download"] for k in pending}
+            if any(d is None or d["status"] == "cancelled" for d in downloads.values()):
+                raise ValueError("Download unexpectedly cancelled or missing")
+            if all(d["status"] in {"completed", "failed"} for d in downloads.values()):
+                break
+            time.sleep(2)
+        else:
+            raise TimeoutError(f"Timed out installing {tier}")
+        failed = sorted(k for k, d in downloads.items() if d["status"] == "failed")
+        attempts.append({"requested": len(pending), "failed": failed})
+        print(tier, attempts[-1], flush=True)
+        if not failed:
+            break
+        if attempt < 2:
+            time.sleep(3 * (attempt + 1))
+    else:
+        raise RuntimeError(f"Model Center download failed for {failed}")
+    elapsed = round(time.monotonic() - started, 2)
+    if any(d["verified_sha256"] != expected[k] or d["downloaded_bytes"] != d["total_bytes"] for k, d in downloads.items()):
+        raise ValueError("Incorrect download checksum or size")
+    for key, item in current.items():
+        if not item["installed"] or not item["active_for_slot"] or not item["recommended_for_current_tier"]:
+            raise ValueError(f"Model was not activated: {key}")
+        verification = request(port, f"/api/models/{key}/verify", {})
+        aux = verification.get("auxiliary_files", [])
+        if (
+            not verification["verified"] or verification["actual_sha256"] != expected[key]
+            or len(aux) != len(item["auxiliary_files"]) or not all(a["verified"] for a in aux)
+        ):
+            raise ValueError(f"Model verification failed for {key}")
+    return {
+        "tier": tier, "attempts": attempts, "seconds": elapsed, "files": files,
+        "models": expected, "reused": sorted(reuse), "verified": True,
+        "new_bytes": sum(m["disk_bytes"] for key, m in current.items() if key not in reuse),
+    }
+
+
+def _install_both(port: int, output: Path, report: dict, models: Path) -> None:
+    report["packs"] = []
+    previous = {}
+    for tier in ("pro", "ultra"):
+        pack = _install_pack(port, tier, models, previous)
+        previous = pack["models"]
+        report["packs"].append(pack)
+        _write_report(output, report)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tier", choices=("pro", "ultra"), required=True)
+    command = parser.add_mutually_exclusive_group(required=True)
+    command.add_argument("--tier", choices=("pro", "ultra"))
+    command.add_argument("--install", action="store_true", help="Use the frozen engine to download both tiers into a fresh lab")
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--engine-sha256", required=True)
     parser.add_argument("--webkit", type=Path, help="Compiled apple_webview_preview.swift probe")
@@ -219,7 +352,7 @@ def main() -> None:
     revision = (contents / "Resources/portrait-craft-revision.txt").read_text().strip()
     if _sha(engine) != args.engine_sha256 or revision != args.revision:
         raise ValueError("Unexpected candidate engine")
-    output = LAB / "reports/export" / f"{args.tier}.json"
+    output = LAB / "reports/export" / f"{args.tier or 'install'}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     report = {
         "revision": revision, "engine_sha256": args.engine_sha256, "platform": platform.platform(),
@@ -227,8 +360,10 @@ def main() -> None:
     }
     with tempfile.TemporaryDirectory(prefix="pc-export-") as tmp:
         work = Path(tmp)
-        models = work / "models"
-        for source in (LAB / "models").glob("*/*.onnx"):
+        models = (LAB if args.install else work) / "models"
+        models.mkdir(parents=True, exist_ok=False)
+        sources = [] if args.install else (LAB / "models").glob("*/*.onnx")
+        for source in sources:
             target = models / source.parent.name / source.name
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -239,8 +374,16 @@ def main() -> None:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        with launched([engine, "--port", str(port), "--data-dir", work / "data"], port, work / "engine.log", env=env):
-            exercise(port, work, output, report, photo_sample(), webkit=args.webkit)
+        with launched(
+            [engine, "--port", str(port), "--data-dir", work / "data"], port, work / "engine.log",
+            env=env, show_log=not args.install,
+        ):
+            if args.install:
+                _install_both(port, output, report, models)
+                report["completed"] = True
+                _write_report(output, report)
+                return
+            exercise(port, work, output, report, photo_sample(), webkit=args.webkit, project_portrait=True)
     observed = report["steps"][-1]["observed_during_export"]
     if any(observed.get(model) != MLX for model in report["selected"].values()):
         raise ValueError("Did not observe both selected MLX models during full-resolution export")

@@ -18,7 +18,7 @@ permissions:
 jobs:
   check:
     runs-on: macos-15
-    timeout-minutes: 200
+    timeout-minutes: 240
     env:
       UV_PYTHON: "3.12"
       PYTHONUNBUFFERED: "1"
@@ -85,9 +85,19 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           uv python install 3.12
           uv sync --directory backend --frozen --dev
-          for tier in pro ultra; do
-            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
-          done
+      - name: Install Pro into an empty model directory and upgrade to Ultra from the packaged engine
+        timeout-minutes: 45
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --install --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save installation checks without model weights
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-install-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/export/install.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Preview, adjust exposure and export a 24 MP pro portrait
         id: pro
         timeout-minutes: 90

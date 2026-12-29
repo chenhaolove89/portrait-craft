@@ -102,3 +102,92 @@ def test_webkit_preview_uses_desktop_scheme(lab, monkeypatch, page, elapsed):
     else:
         with pytest.raises(ValueError, match="WebKit"):
             lab._preview(*args)
+
+
+@pytest.mark.parametrize("defect", ["none", "single", "orange", "blue", "both", "small_cluster"])
+def test_project_sample_local_color_catches_bad_export_despite_low_overall_mae(lab, defect):
+    preview = Image.new("RGB", (960, 1440), (20, 22, 24))
+    exported = preview.copy()
+    if defect != "none":
+        side = {"single": 1, "small_cluster": 5}.get(defect, 20)
+        color = (20, 22, 60) if defect == "blue" else (60, 22, 24)
+        exported.paste(color, (800, 1130, 800 + side, 1130 + side))
+        if defect == "both":
+            preview = exported.copy()
+    assert np.abs(np.asarray(exported, np.float32) - np.asarray(preview, np.float32)).mean() < 0.01
+    checks = lab._knit_check(preview, exported)
+    assert checks["knit_right"]["passed"] is (defect in {"none", "single"})
+    assert checks["knit_lower"]["passed"]
+
+
+def test_fixed_reference_crops_require_known_geometry(lab, tmp_path):
+    tiny = Image.new("RGB", (24, 36))
+    with pytest.raises(ValueError, match="960"):
+        lab._knit_check(tiny, tiny)
+    with pytest.raises(ValueError, match="24 MP"):
+        lab._native_details(tiny, tmp_path / "pro.json", "pro")
+
+
+def test_fresh_and_incremental_installs_use_the_real_download_routes(lab, tmp_path, monkeypatch):
+    import hashlib
+    import time
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from portrait_craft.ai_runtime.manager import ModelManager
+    from portrait_craft.ai_runtime.manifest import (
+        load_builtin_manifest,
+        load_extended_onnx_manifest,
+    )
+    from portrait_craft.api.app import create_app
+    from portrait_craft.compute.local_provider import LocalComputeProvider
+    from portrait_craft.runtime import create_container
+
+    # Retain the real recommendations, auxiliary files and paths. Only the HTTP
+    # bodies and their manifest sizes/hashes are tiny deterministic fixtures.
+    catalog = load_builtin_manifest().merged(load_extended_onnx_manifest())
+    payload = b"offline weight fixture"
+    stamp = {"size_bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    catalog.models = [
+        spec.model_copy(update={
+            **stamp, "auxiliary_files": [a.model_copy(update=stamp) for a in spec.auxiliary_files],
+        })
+        for spec in catalog.models
+    ]
+    transfers = []
+
+    def respond(req):
+        transfers.append(req.url.path)
+        return httpx.Response(200, content=payload)
+
+    manager = ModelManager(
+        models_dir=tmp_path / "models", catalog=catalog, strict_commercial_edition=False,
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    container = create_container(
+        data_dir=tmp_path / "app", edition="personal", server_mode="all-in-one",
+        local_compute=LocalComputeProvider(model_manager=manager, strict_commercial_edition=False),
+    )
+    monkeypatch.setattr(lab, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: time.sleep(0.01)))
+    with TestClient(create_app(container, require_admin_token=False), client=("127.0.0.1", 50000)) as client:
+        def request(_port, route, payload=None):
+            response = client.get(route) if payload is None else client.post(route, json=payload)
+            response.raise_for_status()
+            return response.json()
+
+        monkeypatch.setattr(lab, "request", request)
+        report = {}
+        lab._install_both(1, tmp_path / "install.json", report, manager.models_dir)
+        pro, ultra = report["packs"]
+        assert pro["attempts"] == [{"requested": 14, "failed": []}]
+        assert pro["new_bytes"] == 16 * len(payload)
+        assert pro["reused"] == []
+        assert ultra["reused"] == sorted(set(pro["models"]) & set(ultra["models"]))
+        assert ultra["attempts"] == [{"requested": 14 - len(ultra["reused"]), "failed": []}]
+        assert len(transfers) * len(payload) == pro["new_bytes"] + ultra["new_bytes"]
+        with pytest.raises(ValueError, match="destination"):
+            lab._install_pack(1, "pro", tmp_path / "elsewhere", {})
+        with pytest.raises(ValueError, match="Previously installed"):
+            lab._install_pack(1, "pro", manager.models_dir, {})

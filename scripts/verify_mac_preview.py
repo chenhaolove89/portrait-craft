@@ -76,7 +76,7 @@ def request(port, route, payload=None, *, timeout=90):
 
 
 @contextmanager
-def launched(args, port, log, *, env=None):
+def launched(args, port, log, *, env=None, show_log=True):
     with log.open("wb") as output:
         proc = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=env)
         try:
@@ -95,7 +95,8 @@ def launched(args, port, log, *, env=None):
             else:
                 raise RuntimeError("Timed out waiting for app readiness")
         except Exception:
-            print(log.read_text(errors="replace")[-3000:])
+            if show_log:
+                print(log.read_text(errors="replace")[-3000:])
             raise
         finally:
             if proc.poll() is None:
