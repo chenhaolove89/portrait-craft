@@ -21,6 +21,46 @@ from portrait_craft.core.luts import CubeLUT, _apply_lut_cpu
 from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite
 
 
+def test_sidd_keeps_tone_across_tile_sizes_and_filters_real_noise():
+    from portrait_craft.ai_runtime.tiled import preserve_sidd_texture, run_tiled_rgb_inference
+
+    y, x = np.mgrid[:330, :671]
+    # A low-noise fabric, a smooth skin tone and flat sensor noise in one frame.
+    base = np.array([0.41, 0.29, 0.22], np.float32)
+    clean = np.broadcast_to(base, (330, 671, 3)).copy()
+    clean[:, :195] += (0.046 * np.cos(x[:, :195] / 1.5 + np.sin(y[:, :195] / 8)))[..., None]
+    pixels = clean.copy()
+    pixels[:, 429:] += np.random.default_rng(204).normal(0, 5 / 255, pixels[:, 429:].shape)
+    original = pixels.copy()
+
+    def predict(tile):
+        # Emulate an over-smoothed texture with an input-context-dependent channel cast.
+        sign = 1 if tile.shape[1] == 512 else -1
+        prediction = np.broadcast_to(base + sign * np.array([0.035, 0.005, -0.01], np.float32), tile.shape)
+        return preserve_sidd_texture(tile, prediction, 0.0)
+
+    results = [run_tiled_rgb_inference(pixels, predict, tile_size=edge, overlap=overlap)
+               for edge, overlap in ((256, 32), (512, 48))]
+    np.testing.assert_array_equal(original, pixels)
+    for result in results:
+        assert result.dtype == np.float32
+        assert np.max(np.abs(result[:, 250:370] - base)) < 1e-5
+        assert np.mean(np.abs(result[:, :150] - clean[:, :150])) < 0.012
+        assert np.mean(np.abs(result[:, 480:] - base)) < 0.004
+    np.testing.assert_allclose(*results, atol=1 / 255, rtol=0)
+
+
+def test_sidd_preserves_the_conditioned_high_noise_result():
+    from portrait_craft.ai_runtime.tiled import preserve_sidd_texture
+
+    source = np.random.default_rng(849).random((123, 179, 3), dtype=np.float32)
+    clean = np.full_like(source, 0.45)
+    low = preserve_sidd_texture(source, clean, 0.0)
+    assert preserve_sidd_texture(source, clean, 1.0) is clean
+    middle = preserve_sidd_texture(source, clean, 0.4)
+    np.testing.assert_allclose(middle, clean * 0.4 + low * 0.6, atol=1e-6, rtol=0)
+
+
 def test_mac_in_process_hardware_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import Mock
 

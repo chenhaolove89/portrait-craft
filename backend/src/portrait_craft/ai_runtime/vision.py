@@ -43,6 +43,7 @@ from portrait_craft.ai_runtime.pool import LoadedSession, NonFiniteOutputError
 from portrait_craft.ai_runtime.tiled import (
     nafnet_noise_mix,
     preserve_scunet_texture,
+    preserve_sidd_texture,
     run_nafnet_tile,
     run_tiled_rgb_inference,
     select_adaptive_tile_size,
@@ -1280,7 +1281,7 @@ class HeavyAIVisionSuite:
             if model_id == "scunet-psnr-denoise":
                 key += "_scunet_texture_v1"
             elif model_id == "nafnet-sidd-width64":
-                key += "_sidd_v6"
+                key += "_sidd_v7_apple" if snap.gpu.vendor == "apple" else "_sidd_v6"
             if snap.gpu.vendor == "apple" and apple_providers(model_id, self._providers())[0] == MLX:
                 mode = denoiser_precision(model.filename, (1, 3, requested_edge, requested_edge))
                 if mode != "fp32":
@@ -1353,6 +1354,8 @@ class HeavyAIVisionSuite:
                 pred = run_nafnet_tile(work, _predict, noise_mix) if is_sidd else _predict(work)
                 if loaded.model_id == "scunet-psnr-denoise":
                     pred = preserve_scunet_texture(work, pred)
+                elif is_sidd and snap.gpu.vendor == "apple":
+                    pred = preserve_sidd_texture(work, pred, noise_mix)
                 elif not is_sidd and float(pred.max()) > 2.0:
                     pred = pred / 255.0
                 pred = np.clip(pred, 0.0, 1.0).astype(np.float32)

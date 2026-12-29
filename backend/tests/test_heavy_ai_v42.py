@@ -487,6 +487,12 @@ def test_apple_restore_retries_at_distinct_sizes_and_caches_actual_tile(
     pixels = cv2.GaussianBlur(np.random.default_rng(13).random((575, 619, 3), dtype=np.float32), (0, 0), 1.6)
     original = pixels.copy()
     suite = HeavyAIVisionSuite(manager)
+    if model == "nafnet-sidd-width64":
+        from portrait_craft.ai_runtime.cache import compute_array_sha256
+
+        digest = compute_array_sha256(pixels)
+        old = f"float32_v2_denoise_{digest}_sidd_v6_mlx_block_{cap}_v1"
+        manager.map_cache.put(digest, "restore", model, {"restored_rgb": np.zeros_like(pixels)}, old)
     result = suite.restore_image_tiled(pixels, local_onnx_only=True)
     assert result is not None and result[1:] == (model, actual)
     shapes = [shape for session in sessions for shape in session.tile_shapes]
@@ -499,6 +505,10 @@ def test_apple_restore_retries_at_distinct_sizes_and_caches_actual_tile(
         from portrait_craft.ai_runtime.tiled import preserve_scunet_texture
 
         reference = preserve_scunet_texture(pixels, reference)
+    else:
+        from portrait_craft.ai_runtime.tiled import preserve_sidd_texture
+
+        reference = preserve_sidd_texture(pixels, reference, 0.0)
     np.testing.assert_allclose(result[0], reference, atol=1 / 255, rtol=0)
     cached = suite.restore_image_tiled(pixels, local_onnx_only=True)
     assert cached is not None and cached[1:] == result[1:]
