@@ -39,7 +39,7 @@ TIERS = {"pro": ("T0", "T2", 14), "ultra": ("T2", "T4", 5)}
 
 def _check_ui(ui: dict, tier: str) -> None:
     previous, code, count = TIERS[tier]
-    required = ["settings", "ready", "gallery", "preview"]
+    required = ["settings", "ready", "gallery", "source", "preview"]
     if tier == "pro":
         required.insert(0, "first")
     if (
@@ -51,7 +51,8 @@ def _check_ui(ui: dict, tier: str) -> None:
         or ui["profiles"] != [f"建议 {gb} GB 统一内存" for gb in (8, 12, 16, 24, 32)]
         or ui["execution"] != "严格串行" or ui["rows"] != 14 or "全部 14 项" not in ui["ready"]
         or ui["imported"] != 3 or ui["size"] != [720, 960]
-        or min(ui["download_ms"], ui["preview_ms"]) <= 0
+        or ui.get("source_size") != [720, 960] or not 0 < ui.get("source_ms", 0) < ui["preview_ms"]
+        or ui["download_ms"] <= 0
     ):
         raise ValueError("The production workbench did not reach the expected state")
 

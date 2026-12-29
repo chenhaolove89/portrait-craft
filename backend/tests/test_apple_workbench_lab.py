@@ -19,11 +19,12 @@ def state(tier):
     code, count = ("T2", 14) if first else ("T4", 5)
     return {
         "tier": tier, "completed": True, "errors": 0, "selected": code, "rows": 14, "initial": "T0" if first else "T2",
-        "snapshots": (["first"] if first else []) + ["settings", "ready", "gallery", "preview"],
+        "snapshots": (["first"] if first else []) + ["settings", "ready", "gallery", "source", "preview"],
         "cta": f"一键下载 {code} 推荐包 ({count} · 2.6 GB)", "steps": [{"name": "done"}],
         "profiles": [f"建议 {gb} GB 统一内存" for gb in (8, 12, 16, 24, 32)],
         "execution": "严格串行", "ready": "全部 14 项核心 AI 能力已生效",
         "before_pack": f"推荐模型已安装 {14 - count} / 14",
+        "source_ms": 420, "source_size": [720, 960],
         "imported": 3, "size": [720, 960], "download_ms": 30000, "preview_ms": 20000,
     }
 
@@ -46,6 +47,7 @@ def test_rendered_tiers_require_their_own_controls(lab, tier):
 
 
 @pytest.mark.parametrize("bad", [
+    {"source_ms": 0}, {"source_ms": 20000}, {"source_size": [1, 1]},
     {"completed": False}, {"errors": 1}, {"rows": 13}, {"steps": [{"name": "download"}]},
     {"before_pack": "全部 14 项核心 AI 能力已生效"},
     {"profiles": ["8 GB 显存"]}, {"snapshots": ["first", "settings"]}, {"imported": 2},

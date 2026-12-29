@@ -360,6 +360,28 @@ def verify(path, work):
                 "physical_m_series_unconfirmed", "below_target_memory", "insufficient_memory_headroom",
             }, summary
             print(f"Packaged {tier}: 14 tools, two cycles, 12 MLX and two CPU routes, 24 MP passed", flush=True)
+            # Hosted runners have only 7 GiB and were exercising 256px tiles.
+            # Reopen the actual packaged engine for both larger input sizes.
+            target_report = output.with_name(f"packaged-{tier}-target-tiles.json")
+            run(engine, "--apple-model-check", "--models-dir", models, "--tier", tier,
+                "--target-tiles", "--output", target_report, timeout=900)
+            target = json.loads(target_report.read_text())
+            edge = 384 if tier == "pro" else 512
+            assert target["packaged"] and target["build"] == identity and target["backend_mode"] == "auto"
+            assert target["ram_mb"] == measured["ram_mb"] and target["chip"] == measured["chip"]
+            assert target["target_tile_edge"] == edge and target["complete"] and not target["errors"]
+            assert target["tier"] == tier and target["cycles"] == 2 and len(target["results"]) == 2
+            assert not target["summary"]["device_check_passed"]
+            assert "target_tile_experiment" in target["summary"]["limitations"]
+            assert target["results"][0]["comparison"]["passed"] and target["results"][0]["quality"]["passed"]
+            for cycle, row in enumerate(target["results"], 1):
+                assert row["cycle"] == cycle and row["slot"] == "restore" and row["shape"] == [768, 576, 3]
+                assert not row["last_fallback"] and not row["oom"] and len(row["calls"]) >= (6 if edge == 384 else 4)
+                for call in row["calls"]:
+                    assert call["provider"] == "MLXExecutionProvider" and call["shapes"] == [[1, 3, edge, edge]]
+                    assert call["first_kernel_calls"]["MLXExecutionProvider"] > 0
+                    assert call["tile_precision"] == expected_precision and not call["precision_fallback"]
+            print(f"Packaged {tier}: {edge}px tiles passed; physical memory unconfirmed", flush=True)
         # CodeFormer is optional. Measure its two precision variants separately
         # and keep them out of the default editor's 14-tool download packs.
         for tier, model in (("pro", "codeformer-fp16"), ("ultra", "codeformer-fp32")):

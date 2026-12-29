@@ -26,7 +26,7 @@ ln -s /Applications "$stage/Applications"
 install -m 755 "$root/scripts/check_mac_models.command" "$stage/Check AI Models.command"
 install -m 644 "$root/docs/mac-preview-test.txt" "$stage/README.zh-CN.txt"
 install -m 644 "$root/docs/mac-preview-test.txt" "$out/README.zh-CN.txt"
-if [[ "${GITHUB_REF_NAME:-}" == "codex/mac-mlx-preview" || "${GITHUB_REF_NAME:-}" == "codex/mac-mlx-rc" || "${GITHUB_REF_NAME:-}" == "codex/mac-mlx-zoom" ]]; then
+if [[ "${GITHUB_REF_NAME:-}" == codex/mac-mlx-* ]]; then
   version="$version-metal-$(git rev-parse --short=8 HEAD)"
 fi
 name="Portrait-Craft-Preview-${version}-arm64.dmg"

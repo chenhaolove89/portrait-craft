@@ -361,6 +361,36 @@ def _required_ram(tier: str) -> int:
     return {"pro": 16384, "pro_max": 24576, "ultra": 32768}[tier]
 
 
+class _TargetTileSuite(HeavyAIVisionSuite):
+    """Change the requested tile only. Keep the real device, memory budget and retry behavior."""
+
+    def __init__(self, manager: ModelManager, tier: str) -> None:
+        super().__init__(manager)
+        self.edge = self._target_edge(tier)
+
+    @staticmethod
+    def _target_edge(tier: str) -> int:
+        return {"pro": 384, "pro_max": 512, "ultra": 512}[tier]
+
+    def _apple_restore_limit(self, ram_mb: int) -> int:
+        return self.edge
+
+
+def _check_target_tiles(tier: str, calls: list[dict]) -> None:
+    edge = _TargetTileSuite._target_edge(tier)
+    filename, precision = (
+        ("scunet_psnr.onnx", "fp16") if tier == "pro" else ("nafnet_sidd_width64.onnx", "block")
+    )
+    # For the 576 x 768 portrait, SCUNet covers 2 x 3 overlapping regions
+    # and SIDD covers 2 x 2. Its dark-region retry may add calls.
+    if len(calls) < (6 if tier == "pro" else 4) or any(
+        c.get("graph") != filename or c.get("provider") != MLX or c.get("shapes") != [[1, 3, edge, edge]]
+        or c.get("tile_precision") != precision or c.get("precision_fallback")
+        or not (c.get("first_kernel_calls") or {}).get(MLX) for c in calls
+    ):
+        raise ValueError("Target tile was missing, resized or used a different route or precision")
+
+
 def _hardware_model() -> str | None:
     if not is_apple_silicon():
         return None
@@ -394,6 +424,8 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
     readings.append(report.get("after_unload_mb"))
     peak = max((row[2] for row in readings if row), default=0)
     failures = []
+    if report.get("target_tile_edge") is not None:
+        failures.append("target_tile_experiment")
     if report["cpu_only"]:
         failures.append("cpu_reference")
     build = report.get("build") or {}
@@ -508,7 +540,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--save-samples", action="store_true", help="Save visual results for the packaged portrait")
     parser.add_argument("--large-photo", action="store_true", help="Include the 24 MP workload on a lab Mac")
     parser.add_argument("--device-check", action="store_true", help="Require the complete on-device diagnostic")
+    parser.add_argument("--target-tiles", action="store_true",
+                        help="Lab only: test this tier's target tiles without changing hardware readings")
     args = parser.parse_args(argv)
+    if args.target_tiles:
+        if (args.device_check or args.cpu_only or args.large_photo or args.slot or args.save_samples
+                or args.cycles < 2 or args.noise_sigma or args.edge != 768):
+            parser.error("Use --target-tiles separately with the standard portrait and at least two cycles")
+        args.slot = ["restore"]
+        args.portrait = args.compare_cpu = args.denoise_control = args.require_mlx = True
     if args.device_check:
         if args.slot or args.cpu_only or args.cycles < 2 or args.require_mlx or args.noise_sigma:
             parser.error("Device check uses all slots and the automatic providers for at least two cycles")
@@ -564,6 +604,8 @@ def main(argv: list[str] | None = None) -> int:
         "results": [],
         "errors": [],
     }
+    if args.target_tiles:
+        report["target_tile_edge"] = _TargetTileSuite._target_edge(args.tier)
     output = args.output.expanduser().resolve()
     if output.is_relative_to(args.models_dir.expanduser().resolve()):
         parser.error("Choose a report location outside your models directory")
@@ -582,6 +624,9 @@ def main(argv: list[str] | None = None) -> int:
                 execution_mode="serial",
             )
 
+    def make_suite(instance: ModelManager) -> HeavyAIVisionSuite:
+        return _TargetTileSuite(instance, args.tier) if args.target_tiles else HeavyAIVisionSuite(instance)
+
     output.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(prefix="pc-check-") as cache:
         manager = DiagnosticManager(
@@ -596,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
             ram_mb=snap.ram_total_mb,
             budget_mb=manager.pool.vram_budget_mb,
         )
-        suite = HeavyAIVisionSuite(manager)
+        suite = make_suite(manager)
         targets = manager.recommended_models_for_tier()
         baseline = None
         if args.compare_cpu:
@@ -632,7 +677,7 @@ def main(argv: list[str] | None = None) -> int:
                             print(f"{slot} CPU reference ...", flush=True)
                             cpu_events.clear()
                             reference = exercise(
-                                HeavyAIVisionSuite(baseline), image.copy(), slot, portrait=args.portrait,
+                                make_suite(baseline), image.copy(), slot, portrait=args.portrait,
                             )
                             record["cpu_calls"] = list(cpu_events)
                             status = baseline.pool.status()
@@ -648,6 +693,8 @@ def main(argv: list[str] | None = None) -> int:
                         start = time.perf_counter()
                     print(f"{slot} {route} {i + 1}/{args.cycles} ...", flush=True)
                     value = exercise(suite, image, slot, portrait=args.portrait)
+                    if args.target_tiles:
+                        _check_target_tiles(args.tier, events)
                     if original != hashlib.sha256(image).digest():
                         raise ValueError("Input modified")
                     if graphs != {e["graph"] for e in events}:

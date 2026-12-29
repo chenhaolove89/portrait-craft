@@ -1212,6 +1212,9 @@ class HeavyAIVisionSuite:
         except Exception:
             return None
 
+    def _apple_restore_limit(self, ram_mb: int) -> int:
+        return 256 if ram_mb < 16384 else (384 if ram_mb < 24576 else 512)
+
     def restore_image_tiled(
         self,
         image_float_rgb: NDArray[np.float32],
@@ -1289,8 +1292,7 @@ class HeavyAIVisionSuite:
         if snap.gpu.vendor == "apple":
             # Apply this before building the OOM retry list. Clamping inside the loop
             # repeats the same allocation for each nominally larger tile size.
-            cap = 256 if snap.ram_total_mb < 16384 else (384 if snap.ram_total_mb < 24576 else 512)
-            requested_edge = min(requested_edge, cap)
+            requested_edge = min(requested_edge, self._apple_restore_limit(snap.ram_total_mb))
 
         def _run_tiled(loaded: LoadedSession, requested_tile: int) -> NDArray[np.float32]:
             spec = self.manager.catalog.get(loaded.model_id)

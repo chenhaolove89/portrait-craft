@@ -2,7 +2,7 @@ name: Apple Silicon Preview
 
 on:
   push:
-    branches: [codex/apple-silicon-gpu, codex/mac-mlx-preview, codex/mac-mlx-rc, codex/mac-mlx-zoom]
+    branches: [codex/apple-silicon-gpu, codex/mac-mlx-preview, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive]
     paths:
       - '.github/workflows/mac-preview.yml'
       - 'apps/desktop/**'
@@ -16,8 +16,8 @@ permissions:
 
 jobs:
   preview:
-    # Test the packaged runtime on an earlier macOS than the source model lab.
-    runs-on: macos-15
+    # The interactive branch also tests on macOS 15 in the separate editor check.
+    runs-on: ${{ github.ref_name == 'codex/mac-mlx-interactive' && 'macos-latest' || 'macos-15' }}
     timeout-minutes: 280
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.5"
@@ -60,6 +60,7 @@ jobs:
           backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_apple_cli.py backend/tests/test_apple_check.py backend/tests/test_apple_precision.py \
             backend/tests/test_apple_map_cache.py backend/tests/test_apple_mask_ops.py backend/tests/test_apple_inpaint_lab.py \
             backend/tests/test_apple_matte_reuse.py backend/tests/test_apple_face_planes.py backend/tests/test_apple_normals.py \
+            backend/tests/test_apple_target_tiles.py backend/tests/test_apple_workbench_lab.py \
             backend/tests/test_apple_preview_profile.py backend/tests/test_auto_updater.py backend/tests/test_mac_bundle.py
       - name: Freeze and test the offline engine and Go bridge
         run: bash scripts/build_offline_installer_macos.sh --sidecar-only

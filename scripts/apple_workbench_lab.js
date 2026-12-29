@@ -179,9 +179,21 @@ function installWorkbenchLab(trial) {
     await shot("gallery");
     await click("edit", () => cards().find(b => b.getAttribute("aria-label")?.includes("01 原图")), true);
     const opened = time();
+    const source = await wait("source", () => all('img[alt="原图预览"]').find(img => {
+      if (!img.complete || !img.naturalWidth || !img.getBoundingClientRect().width) return false;
+      const url = new URL(img.src);
+      return url.origin === base && url.pathname.endsWith("/files/preview")
+        && url.searchParams.get("path") === photos[0] && url.searchParams.get("max_edge") === "1200"
+        && !find('[data-testid="retouch-loading-mask"]') && label(".viewer-render-state") === "原图 · 正在精修…";
+    }), 90000);
+    await source.decode();
+    result.source_ms = time() - opened;
+    result.source_size = [source.naturalWidth, source.naturalHeight];
+    await shot("source");
     const image = await wait("render", () => all('img[alt="精修效果预览"]').find(img =>
       img.src.startsWith(base + "/api/preview/frame/") && img.complete && img.naturalWidth > 0), 1050000);
     await image.decode();
+    check(!find('[data-testid="retouch-loading-mask"]') && !label(".viewer-render-state").includes("原图"));
     result.preview_ms = time() - opened;
     result.size = [image.naturalWidth, image.naturalHeight];
     result.route = image.src.slice(base.length);

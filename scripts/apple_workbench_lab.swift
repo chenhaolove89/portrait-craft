@@ -15,7 +15,7 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
     let types = ["html": "text/html", "js": "text/javascript", "css": "text/css",
                  "json": "application/json", "svg": "image/svg+xml", "png": "image/png",
                  "webp": "image/webp", "jpg": "image/jpeg", "woff2": "font/woff2"]
-    let shots = Set(["first", "settings", "ready", "gallery", "preview", "failure"])
+    let shots = Set(["first", "settings", "ready", "gallery", "source", "preview", "failure"])
 
     init(site: URL, output: URL) {
         self.site = site.resolvingSymlinksInPath()

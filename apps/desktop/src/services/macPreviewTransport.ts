@@ -3,10 +3,13 @@
  * preview can take longer. Use WebKit's explicit XHR timeout on this route
  * only, with the same request body, headers, HTTP error handling and abort.
  */
-export function usesMacPreviewTransport(url: string, init: RequestInit): boolean {
+export function isMacDesktop(): boolean {
   return typeof location !== "undefined" && location.protocol === "tauri:"
-    && navigator.platform.startsWith("Mac")
-    && init.method === "POST" && typeof init.body === "string"
+    && typeof navigator !== "undefined" && navigator.platform.startsWith("Mac");
+}
+
+export function usesMacPreviewTransport(url: string, init: RequestInit): boolean {
+  return isMacDesktop() && init.method === "POST" && typeof init.body === "string"
     && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/(?:api\/)?edit\/preview(?:\?|$)/.test(url);
 }
 

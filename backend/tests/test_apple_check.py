@@ -59,6 +59,14 @@ def test_device_check_covers_the_real_editor_download_pack(tier: str, tmp_path: 
     assert "face_restore" in apple_check.AVAILABLE_CHECKS and "face_restore" not in apple_check.SLOTS
 
 
+def test_even_a_complete_tile_experiment_is_not_device_acceptance() -> None:
+    report = _report()
+    report["target_tile_edge"] = 384
+    result = apple_check.summarize(report)
+    assert not result["device_check_passed"]
+    assert "target_tile_experiment" in result["limitations"]
+
+
 def test_device_check_rejects_source_build_forced_backend_and_missing_identity() -> None:
     report = _report()
     report.update(packaged=False, backend_mode="mlx")
