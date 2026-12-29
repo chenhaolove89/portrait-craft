@@ -324,6 +324,64 @@ def test_align_corners_sampling_matches_all_schp_scales(lab):
         replace_sampling(replacement, ordered=True, pool=False)
 
 
+@pytest.mark.parametrize("zero", (np.int8(-77), np.uint8(51)))
+def test_schp_final_quantization_matches_cpu_on_both_sides_of_all_boundaries(lab, zero):
+    from apple_schp_head import _oracle, table
+
+    scale = np.asarray(0.11626504, dtype=np.float32)
+    zp = np.asarray(zero)
+    cut, levels = table(scale, zp)
+    assert cut.shape == (255,) and levels.shape == (256,)
+    assert np.all(np.diff(cut) > 0)
+    values = np.concatenate((
+        np.nextafter(cut, np.float32(-np.inf)), cut, np.nextafter(cut, np.float32(np.inf)),
+        levels, np.random.default_rng(491).uniform(-20, 35, 3075).astype(np.float32),
+    ))
+    cpu, _ = _oracle(scale, zp, interpolate=False).run(None, {"input": values})
+    np.testing.assert_array_equal(cpu, levels[np.searchsorted(cut, values, side="right")])
+
+
+def test_schp_separates_only_the_expected_final_layer(lab):
+    import onnx
+    from apple_schp_grid_lab import replace_sampling
+    from apple_schp_head import FULL, SMALL, parameters
+
+    h = onnx.helper
+    m = _sampling_model()
+    del m.graph.output[:]
+    m.graph.output.append(h.make_tensor_value_info("logits", 1, FULL))
+    m.graph.initializer.extend([
+        onnx.numpy_helper.from_array(np.asarray(value), key)
+        for value, key in [(np.float32(0.1), "s"), (np.int8(-77), "z")]
+    ])
+    m.graph.node.extend([
+        h.make_node("QuantizeLinear", ["y_9", "s", "z"], ["q"]),
+        h.make_node("DequantizeLinear", ["q", "s", "z"], ["logits"]),
+    ])
+    src, scale, zp = parameters(m)
+    assert src == "x_9" and zp.item() == -77 and scale.item() == np.float32(0.1)
+    for mode in ("metal", "cpu"):
+        model = deepcopy(m)
+        assert replace_sampling(model, ordered=True, pool=False, final=mode) == {"ordered": 7, mode: 1}
+        assert sum(n.op_type == "Resize" for n in model.graph.node) == int(mode == "cpu")
+        onnx.checker.check_model(model)
+        expected = SMALL if mode == "metal" else FULL
+        assert tuple(d.dim_value for d in model.graph.output[0].type.tensor_type.shape.dim) == expected
+    m.graph.node[-1].input[-1] = "wrong"
+    with pytest.raises(ValueError, match="layout"):
+        replace_sampling(m, ordered=True, pool=False, final="metal")
+
+
+def test_schp_metal_input_validation_is_strict(lab):
+    from apple_schp_head import SMALL, MetalHead
+
+    head = object.__new__(MetalHead)
+    blank = np.zeros(SMALL, np.float32)
+    for arr, mode in ((blank.T, 1), (blank, 3), (blank.astype(np.float64), 2), (blank[:, :, :, ::-1], 4)):
+        with pytest.raises(ValueError, match="input"):
+            head.run(arr, mode)
+
+
 def test_schp_grid_only_for_exact_sampling_contract(lab):
     from apple_schp_grid_lab import replace_sampling
 

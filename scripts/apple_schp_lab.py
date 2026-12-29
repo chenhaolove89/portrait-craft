@@ -381,11 +381,12 @@ def centered_graph(
             raise ValueError("Missing mean control for Resize")
         _resize_axes(model, cpu_resize)
     if sampling is not None:
-        if sampling not in {"grid", "gridpool"} or pooling != "serial" or cpu_resize is not None:
+        if sampling not in {"grid", "gridpool", "cpulast", "metallast"} or pooling != "serial" or cpu_resize is not None:
             raise ValueError("Use the ordered pool and native axes for fixed resampling")
         from apple_schp_grid_lab import replace_sampling
 
-        replace_sampling(model, ordered=True, pool=sampling == "gridpool")
+        final = {"cpulast": "cpu", "metallast": "metal"}.get(sampling, "grid")
+        replace_sampling(model, ordered=True, pool=sampling != "grid", final=final)
     changes = _expand(model, table_adds=table_adds, direct=direct)
     if not changes.get("QLinearConv") or not changes.get("QLinearAdd"):
         raise ValueError("The CPU reference did not use the expected quantized operations")

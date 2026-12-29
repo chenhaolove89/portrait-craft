@@ -8,6 +8,8 @@ on:
       - 'scripts/apple_parsing_lab.py'
       - 'scripts/apple_schp_lab.py'
       - 'scripts/apple_schp_grid_lab.py'
+      - 'scripts/apple_schp_head.py'
+      - 'scripts/apple_schp_head.mm'
       - 'scripts/apple_schp_probe.py'
       - 'scripts/apple_yunet_lab.py'
       - 'backend/tests/test_apple_parsing_lab.py'
@@ -65,27 +67,19 @@ jobs:
           path: backend/build/apple-lab/reports/face-and-body/face_detector.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Locate the first quantized activation that differs from the CPU
-        if: ${{ !cancelled() && env.SLOT == 'human_parsing' && steps.prepare.outcome == 'success' }}
-        timeout-minutes: 12
-        run: backend/.venv/bin/python scripts/apple_schp_probe.py --sampling
-      - name: Store only numerical differences and execution counts
-        if: always() && env.SLOT == 'human_parsing'
-        uses: actions/upload-artifact@v4
-        with:
-          name: schp-boundaries-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/face-and-body/taps.json
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Compare eight CPU resizes with fixed sampling grids and 16x16 quantized pooling
+      - name: Compare the last SCHP decoder step on CPU, MLX and Metal
         if: ${{ !cancelled() && env.SLOT == 'human_parsing' && steps.prepare.outcome == 'success' }}
         timeout-minutes: 50
-        run: backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-sampling
+        run: |
+          xcrun --sdk macosx clang++ -std=c++17 -arch arm64 -fobjc-arc -fblocks -O3 -dynamiclib \
+            scripts/apple_schp_head.mm -framework Foundation -framework Metal \
+            -install_name @rpath/libSchpHead.dylib -o backend/build/apple-lab/libSchpHead.dylib
+          backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-head
       - name: Save SCHP timings, kernel counts and mask errors
         if: always() && env.SLOT == 'human_parsing'
         uses: actions/upload-artifact@v4
         with:
-          name: schp-sampling-${{ github.run_attempt }}
+          name: schp-head-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/face-and-body/human_parsing.json
           if-no-files-found: warn
           retention-days: 14

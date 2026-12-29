@@ -14,7 +14,7 @@ GRIDS = {
 }
 
 
-def corners(width: int, size: int):
+def coefficients(width: int, size: int):
     """Return each neighbor and its coefficient in the CPU's accumulation order.
 
     The last output coordinate points to the last input in each dimension.
@@ -26,6 +26,11 @@ def corners(width: int, size: int):
     hi = np.minimum(lo + 1, width - 1)
     below = np.where(lo == hi, np.float32(0.5), hi.astype(np.float32) - positions)
     above = np.where(lo == hi, np.float32(0.5), positions - lo.astype(np.float32))
+    return lo, hi, below, above
+
+
+def corners(width: int, size: int):
+    lo, hi, below, above = coefficients(width, size)
     for y, b in ((lo, below), (hi, above)):
         for x, a in ((lo, below), (hi, above)):
             yield y[:, None] * width + x[None, :], b[:, None] * a[None, :]
@@ -79,7 +84,7 @@ def _pool_mapping(node, params):
     return table, first
 
 
-def replace_sampling(model, *, ordered: bool, pool: bool):
+def replace_sampling(model, *, ordered: bool, pool: bool, final: str = "grid"):
     """Expand selected nodes only in the working graph created for this experiment."""
     import onnx
     from onnx import helper as h
@@ -87,6 +92,14 @@ def replace_sampling(model, *, ordered: bool, pool: bool):
     if not (ordered or pool) or [o.version for o in model.opset_import if not o.domain] != [21]:
         raise ValueError("Expected the static SCHP opset")
     graph = model.graph
+    if final not in ("grid", "metal", "cpu") or (not ordered and final != "grid"):
+        raise ValueError("Unexpected last sampling operation")
+    if final != "grid":
+        from apple_schp_head import SMALL, parameters
+
+        head_input, _, _ = parameters(model)
+        if final == "metal":
+            graph.output[0].CopyFrom(h.make_tensor_value_info(head_input, onnx.TensorProto.FLOAT, SMALL))
     targets = {f"node_upsample_bilinear2d{k}": v for k, v in GRIDS.items()}
     params = {v.name: v for v in graph.initializer}
     used = set(params) | {v for n in graph.node for v in (*n.input, *n.output)}
@@ -115,6 +128,12 @@ def replace_sampling(model, *, ordered: bool, pool: bool):
                     or attrs.get("antialias") or "axes" in attrs):
                 raise ValueError("Expected align_corners interpolation")
             channels, width, size = targets.pop(n.name)
+            if size == 512 and final != "grid":
+                if final == "cpu":
+                    n.attribute.append(h.make_attribute("axes", [0, 1, 2, 3]))
+                    expanded.append(n)
+                counts[final] += 1
+                continue
             if (width, size) not in grids:
                 grids[width, size] = [(const(idx), const(w)) for idx, w in corners(width, size)]
             flat = emit("Reshape", n.input[0], const(np.array([1, channels, width * width], np.int64)))
@@ -151,6 +170,8 @@ def replace_sampling(model, *, ordered: bool, pool: bool):
     graph.node.extend(reversed(keep))
     for table in (graph.initializer, graph.value_info):
         for j in reversed(range(len(table))):
-            if table[j].name not in required:
+            if table[j].name not in required or (
+                final == "metal" and table[j].name == head_input and not isinstance(table[j], onnx.TensorProto)
+            ):
                 del table[j]
     return dict(counts)

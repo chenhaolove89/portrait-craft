@@ -63,6 +63,12 @@ SAMPLING_ORDER = (
     "gridpool-direct-ordered-table-centered-1", "gridpool-direct-ordered-table-centered-2",
     "grid-direct-ordered-table-centered-2", "resizes-direct-ordered-table-centered-2", "cpu-2",
 )
+HEAD_ORDER = (
+    "cpu-1", "gridpool-direct-ordered-table-centered-1", "cpulast-direct-ordered-table-centered-1",
+    "metallast-direct-ordered-table-centered-1", "metallast-direct-ordered-table-centered-2",
+    "cpulast-direct-ordered-table-centered-2", "gridpool-direct-ordered-table-centered-2", "cpu-2",
+)
+SAMPLING_MODES = ("grid", "gridpool", "cpulast", "metallast")
 PLANES = ("person", "hair", "clothing", "face_neck_skin", "body_skin", "footwear", "hands_skin")
 OUT = LAB / "reports/face-and-body"
 
@@ -186,6 +192,7 @@ class _Probe:
         self.calls = []
         self.outputs = []
         self.updates = {}
+        self.head = None
 
     def get_inputs(self):
         return self.inputs
@@ -222,15 +229,19 @@ class _Probe:
 
                 graph, self.updates = centered_graph(
                     self.path, self.folder, dims, table_adds="table" in self.trial, direct="direct" in self.trial,
-                    pooling="serial" if mode in ("serial", "decoder", "resizes", "grid", "gridpool") else (
+                    pooling="serial" if mode in ("serial", "decoder", "resizes", *SAMPLING_MODES) else (
                         "thresholds" if mode == "thresholds" else None
                     ),
                     cpu_resize=mode if mode in ("decoder", "resizes") else None,
-                    sampling=mode if mode in ("grid", "gridpool") else None,
+                    sampling=mode if mode in SAMPLING_MODES else None,
                 )
                 if provider == CPU:
                     # Compare the expanded graph as written, without letting ORT fuse it again.
                     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+                if mode == "metallast":
+                    from apple_schp_head import MetalHead
+
+                    self.head = MetalHead(self.folder / "extended.onnx")
                 engine = schp_session(graph, opts, self.get_providers(), ordered="ordered" in self.trial)
             else:
                 variants = {"gather", "broadcast", "packed", "diagonal", "composed"}
@@ -244,7 +255,13 @@ class _Probe:
         if provider == MLX and tuple(engine.get_inputs()[0].shape) != dims:
             raise ValueError("Failed to bind editor input")
         loaded = time.perf_counter()
-        raw = engine.run(names, feeds)
+
+        def inference():
+            result = engine.run(names, feeds)
+            return self.head(result) if self.head is not None else result
+
+        initial_dispatches = self.head.completed if self.head is not None else 0
+        raw = inference()
         finished = time.perf_counter()
         kernels, cpu_ops = None, None
         if first:
@@ -258,8 +275,9 @@ class _Probe:
             resize_count = {"decoder": 2, "resizes": 8}.get(self.trial.partition("-")[0])
             if resize_count is not None and cpu_ops.get("Resize") != resize_count:
                 raise ValueError("The expected CPU Resize operations were not observed")
-            if mode in ("grid", "gridpool") and (
-                "Resize" in cpu_ops or cpu_ops.get("QLinearAveragePool", 0) != int(mode == "grid")
+            if mode in SAMPLING_MODES and (
+                cpu_ops.get("Resize", 0) != int(mode == "cpulast")
+                or cpu_ops.get("QLinearAveragePool", 0) != int(mode == "grid")
             ):
                 raise ValueError("Sampling nodes did not use the expected form")
             if sum(cpu_ops.values()) != kernels.get(CPU, 0):
@@ -269,11 +287,14 @@ class _Probe:
         warm = []
         for _ in range(3):
             started = time.perf_counter()
-            repeated = engine.run(names, feeds)
+            repeated = inference()
             warm.append(round((time.perf_counter() - started) * 1000, 4))
             if any(not np.array_equal(a, b) for a, b in zip(raw, repeated, strict=True)):
                 raise ValueError("Inconsistent output for identical inputs")
+        if self.head is not None and self.head.completed - initial_dispatches != 4:
+            raise ValueError("Missing completed Metal commands")
         self.calls.append({
+            "metal_head_commands": self.head.completed - initial_dispatches if self.head is not None else 0,
             "provider": provider, "kernels": kernels, "cpu_ops": cpu_ops, "shape": list(dims),
             "input": hashlib.sha256(np.ascontiguousarray(value)).hexdigest(),
             "load_ms": round((loaded - start) * 1000, 3) if first else 0,
@@ -350,7 +371,8 @@ def _trial(slot: str, trial: str, temp: Path) -> dict:
         manager.pool.unload_all()
         probe.sessions.clear()
     return {"trial": trial, "slot": slot, "model": target, "weights": spec.sha256,
-            "samples": rows, "updates": probe.updates}
+            "samples": rows, "updates": probe.updates,
+            "metal_head": probe.head.evidence if probe.head is not None else None}
 
 
 def _compare(trials, order=ORDER):
@@ -388,6 +410,7 @@ def _compare(trials, order=ORDER):
             raise ValueError("Missing samples")
         counts[t["trial"]] = {
             "raw_pass": all(i["raw"]["within_review_tolerance"] for i in t["samples"]),
+            "head_exact": t["metal_head"]["exact"] if t.get("metal_head") is not None else None,
             "editor_pass": all(i["editor"]["passed"] for i in t["samples"]),
             "warm_ms": round(sum(i["warm_ms"] for i in t["samples"]), 4),
             "opens": len(seen),
@@ -412,6 +435,7 @@ def main():
     modes.add_argument("--schp-pool", action="store_true")
     modes.add_argument("--schp-resize", action="store_true")
     modes.add_argument("--schp-sampling", action="store_true")
+    modes.add_argument("--schp-head", action="store_true")
     args = parser.parse_args()
     slots, order, scope = ("face_detector", "human_parsing"), ORDER, "forced_cpu_slot_comparison"
     if args.yunet_grid:
@@ -432,6 +456,8 @@ def main():
         slots, order, scope = ("human_parsing",), RESIZE_ORDER, "schp_resize_experiment"
     if args.schp_sampling:
         slots, order, scope = ("human_parsing",), SAMPLING_ORDER, "schp_sampling_experiment"
+    if args.schp_head:
+        slots, order, scope = ("human_parsing",), HEAD_ORDER, "schp_metal_head_experiment"
     if not is_apple_silicon() or not device_info():
         raise RuntimeError("Use native Apple Silicon with Metal")
     OUT.mkdir(parents=True, exist_ok=True)
