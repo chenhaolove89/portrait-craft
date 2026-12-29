@@ -7,6 +7,7 @@ on:
       - '.github/workflows/mac-parsing-lab.yml'
       - 'scripts/apple_parsing_lab.py'
       - 'scripts/apple_schp_lab.py'
+      - 'scripts/apple_schp_probe.py'
       - 'backend/tests/test_apple_schp_lab.py'
   workflow_dispatch:
 
@@ -59,12 +60,24 @@ jobs:
         run: |
           backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only \
             --tier pro --slot human_parsing
-          backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-centered
+          backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-tables
       - name: Save SCHP timings, kernel counts and mask errors
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: schp-centered-${{ github.run_attempt }}
+          name: schp-tables-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/face-and-body/human_parsing.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Locate the first quantized activation that differs from the CPU
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 12
+        run: backend/.venv/bin/python scripts/apple_schp_probe.py
+      - name: Store only numerical differences and execution counts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: schp-boundaries-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/face-and-body/taps.json
           if-no-files-found: warn
           retention-days: 14

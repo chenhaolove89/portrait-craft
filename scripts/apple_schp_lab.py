@@ -8,7 +8,48 @@ from pathlib import Path
 import numpy as np
 
 
-def _expand(model) -> dict[str, int]:
+def _add_table(node, arrays) -> np.ndarray:
+    """Ask this CPU's ORT for all pairs of 8-bit inputs, without using an image."""
+    import onnx
+    import onnxruntime as ort
+    from onnx import helper as h
+
+    if node.op_type != "QLinearAdd" or len(node.input) != 8 or node.domain != "com.microsoft":
+        raise ValueError("Expected QLinearAdd")
+    inputs, feeds, constants = [], {}, []
+    names = []
+    for i, source in enumerate(node.input):
+        name = f"arg_{i}"
+        names.append(name)
+        if i in (0, 3):
+            typ = arrays[node.input[i + 2]].dtype
+            if typ not in (np.int8, np.uint8):
+                raise ValueError("Expected 8-bit inputs")
+            vals = np.arange(256, dtype=np.int32) + np.iinfo(typ).min
+            grid = vals[:, None] if i == 0 else vals[None, :]
+            feeds[name] = np.broadcast_to(grid, (256, 256)).astype(typ)
+            inputs.append(h.make_tensor_value_info(name, h.np_dtype_to_tensor_dtype(typ), [256, 256]))
+        else:
+            if arrays[source].size != 1:
+                raise ValueError("Expected per-tensor add")
+            constants.append(onnx.numpy_helper.from_array(arrays[source], name))
+    expected = arrays[node.input[-1]].dtype
+    output = h.make_tensor_value_info("y", h.np_dtype_to_tensor_dtype(expected), [256, 256])
+    single = h.make_node(node.op_type, names, ["y"], domain=node.domain)
+    model = h.make_model(
+        h.make_graph([single], "add", inputs, [output], constants),
+        opset_imports=[h.make_opsetid("", 21), h.make_opsetid(node.domain, 1)], ir_version=10,
+    )
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    session = ort.InferenceSession(model.SerializeToString(), sess_options=opts, providers=["CPUExecutionProvider"])
+    table, = session.run(None, feeds)
+    if table.dtype != expected or table.shape != (256, 256):
+        raise ValueError("Unexpected add mapping")
+    return table.reshape(-1)
+
+
+def _expand(model, *, table_adds: bool = False) -> dict[str, int]:
     """Reproduce the scale and rounding order of the CPU graph using standard ONNX.
 
     MLX's QLinearConv only accepts small kernels. Compute centered input and weight
@@ -31,9 +72,9 @@ def _expand(model) -> dict[str, int]:
         nodes.append(h.make_node(op, list(inputs), [value], name=name, **attrs))
         return value
 
-    def const(value):
+    def const(value, dtype=np.float32):
         name = f"pc_schp_const_{len(graph.initializer)}"
-        graph.initializer.append(numpy_helper.from_array(np.asarray(value, np.float32), name))
+        graph.initializer.append(numpy_helper.from_array(np.asarray(value, dtype), name))
         return name
 
     def scale(name):
@@ -82,6 +123,20 @@ def _expand(model) -> dict[str, int]:
             acc = emit("Add", acc, const(arrays[b].reshape(1, -1, 1, 1)))
             ratio = (scale(xs) * scale(ws) / scale(ys)).reshape(1, -1, 1, 1)
             requant(emit("Mul", acc, const(ratio)), yz, output)
+        elif kind == "QLinearAdd" and table_adds:
+            # Gather row 256*x + y, accounting for signed activations. This
+            # also handles broadcast additions in the attention branch.
+            x, xs, xz, y, ys, yz, zs, zz = node.input
+            for param in (xs, ys, zs):
+                scale(param)
+            table = _add_table(node, arrays)
+            a = emit("Cast", x, to=onnx.TensorProto.INT32)
+            bval = emit("Cast", y, to=onnx.TensorProto.INT32)
+            index = emit("Add", emit("Mul", a, const(256, np.int32)), bval)
+            bias = -(np.iinfo(zero(xz).dtype).min * 256 + np.iinfo(zero(yz).dtype).min)
+            if bias:
+                index = emit("Add", index, const(bias, np.int32))
+            emit("Gather", const(table, zero(zz).dtype), index, output=output, axis=0)
         elif kind == "QLinearAdd":
             x, xs, xz, y, ys, yz, zs, zz = node.input
             a = emit("Mul", center(x, xz), const(scale(xs) / scale(zs)))
@@ -108,7 +163,9 @@ def _expand(model) -> dict[str, int]:
     return dict(updates)
 
 
-def centered_graph(path: Path, folder: Path, dims: tuple[int, ...]) -> tuple[str, dict[str, int]]:
+def centered_graph(
+    path: Path, folder: Path, dims: tuple[int, ...], *, table_adds: bool = False,
+) -> tuple[str, dict[str, int]]:
     """Use ORT's portable extended CPU fusions as the reference rounding boundaries."""
     import onnx
     import onnxruntime as ort
@@ -127,7 +184,7 @@ def centered_graph(path: Path, folder: Path, dims: tuple[int, ...]) -> tuple[str
     opts.log_severity_level = 3
     ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
     model = onnx.load(original)
-    changes = _expand(model)
+    changes = _expand(model, table_adds=table_adds)
     if not changes.get("QLinearConv") or not changes.get("QLinearAdd"):
         raise ValueError("The CPU reference did not use the expected quantized operations")
     onnx.checker.check_model(model)

@@ -32,6 +32,10 @@ SCHP_ORDER = (
     "cpu-1", "cpu-centered-1", "centered-1", "eager-centered-1",
     "eager-centered-2", "centered-2", "cpu-centered-2", "cpu-2",
 )
+TABLE_ORDER = (
+    "cpu-1", "cpu-table-centered-1", "centered-1", "table-centered-1",
+    "table-centered-2", "centered-2", "cpu-table-centered-2", "cpu-2",
+)
 PLANES = ("person", "hair", "clothing", "face_neck_skin", "body_skin", "footwear", "hands_skin")
 OUT = LAB / "reports/face-and-body"
 
@@ -183,7 +187,9 @@ class _Probe:
             if "centered" in self.trial:
                 from apple_schp_lab import centered_graph
 
-                graph, self.updates = centered_graph(self.path, self.folder, dims)
+                graph, self.updates = centered_graph(
+                    self.path, self.folder, dims, table_adds="table" in self.trial,
+                )
                 if provider == CPU:
                     # Compare the expanded graph as written, without letting ORT fuse it again.
                     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
@@ -352,12 +358,15 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--yunet-grid", action="store_true")
     modes.add_argument("--schp-centered", action="store_true")
+    modes.add_argument("--schp-tables", action="store_true")
     args = parser.parse_args()
     slots, order, scope = ("face_detector", "human_parsing"), ORDER, "forced_cpu_slot_comparison"
     if args.yunet_grid:
         slots, order, scope = ("face_detector",), GRID_ORDER, "yunet_grid_experiment"
     if args.schp_centered:
         slots, order, scope = ("human_parsing",), SCHP_ORDER, "schp_centered_experiment"
+    if args.schp_tables:
+        slots, order, scope = ("human_parsing",), TABLE_ORDER, "schp_table_experiment"
     if not is_apple_silicon() or not device_info():
         raise RuntimeError("Use native Apple Silicon with Metal")
     OUT.mkdir(parents=True, exist_ok=True)

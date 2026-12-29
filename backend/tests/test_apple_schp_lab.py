@@ -120,3 +120,57 @@ def test_comparison_requires_repeatable_conversion_and_raw_results(lab):
     broken = deepcopy(trials)
     broken[2]["samples"][2]["raw"]["within_review_tolerance"] = False
     assert not parent._compare(broken, parent.SCHP_ORDER)["centered-1"]["raw_pass"]
+
+
+@pytest.mark.parametrize("signed", [False, True])
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_table_matches_all_65536_pairs_on_cpu(lab, signed, broadcast):
+    import onnx
+    import onnxruntime as ort
+
+    h = onnx.helper
+    dtype = np.dtype("int8" if signed else "uint8")
+    number = h.np_dtype_to_tensor_dtype(dtype)
+    low = np.iinfo(dtype).min
+    x = np.arange(low, low + 256).astype(dtype)
+    constants = {
+        "xs": np.float32(0.17321), "xz": dtype.type(low + 9),
+        "ys": np.float32(0.04628), "yz": dtype.type(low + 184),
+        "zs": np.float32(0.12345), "zz": dtype.type(low + 37),
+    }
+    feeds = {"x": x[:, None], "y": x[None, :]}
+    if not broadcast:
+        feeds = {name: np.broadcast_to(a, (256, 256)).copy() for name, a in feeds.items()}
+    node = h.make_node("QLinearAdd", ["x", "xs", "xz", "y", "ys", "yz", "zs", "zz"], ["z"],
+                       domain="com.microsoft")
+    g = h.make_graph(
+        [node], "all_pairs",
+        [h.make_tensor_value_info(name, number, list(a.shape)) for name, a in feeds.items()],
+        [h.make_tensor_value_info("z", number, [256, 256])],
+        [onnx.numpy_helper.from_array(np.asarray(a), name) for name, a in constants.items()],
+    )
+    model = h.make_model(g, opset_imports=[h.make_opsetid("", 21), h.make_opsetid("com.microsoft", 1)], ir_version=10)
+
+    def run():
+        onnx.checker.check_model(model)
+        session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+        return session.run(None, feeds)[0]
+
+    expected = run()
+    assert lab._expand(model, table_adds=True) == {"QLinearAdd": 1}
+    np.testing.assert_array_equal(run(), expected)
+
+
+def test_boundary_probe_compares_signed_extremes_without_wrap(lab):
+    import apple_schp_probe as probe
+
+    a = np.array([-128, 0, 36, 127], dtype=np.int8)
+    assert probe._delta(a, a[::-1]) == {"size": 4, "count": 4, "max": 255}
+    with pytest.raises(ValueError, match="Inconsistent"):
+        probe._delta(a, a.astype(np.uint8))
+    model = _chain(True)
+    layers = probe._boundaries(model)
+    assert [kind for _, kind, *_ in layers] == ["QLinearConv", "QLinearAdd", "QLinearLeakyRelu", "QLinearConcat"]
+    lab._expand(model, table_adds=True)
+    with pytest.raises(ValueError, match="Missing original"):
+        probe._tap(model, [(0, "QLinearConv", "unrelated", layers[0][-1])])
