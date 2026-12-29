@@ -1,11 +1,11 @@
-name: Mac editor CPU and MLX timing
+name: Mac preview worker time breakdown
 
 on:
   push:
-    branches: [codex/mac-model-lab]
+    branches: [codex/mac-preview-perf]
     paths:
       - '.github/workflows/mac-preview-profile.yml'
-      - 'scripts/apple_preview_profile.py'
+      - 'scripts/apple_preview_trace.py'
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ permissions:
 jobs:
   compare:
     runs-on: macos-15
-    timeout-minutes: 335
+    timeout-minutes: 70
     env:
       UV_PYTHON: "3.12"
       MACOSX_DEPLOYMENT_TARGET: "14.5"
@@ -64,30 +64,19 @@ jobs:
           asyncio.run(install_foundation_models(target_dir=Path("backend/src/portrait_craft/models")))
           PY
           backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_profile.py
-          for tier in pro ultra; do
-            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier pro
+      - name: Measure first preview and both native regions
+        run: |
+          mkdir "$RUNNER_TEMP/frames"
+          for trial in cpu-1 auto-1; do
+            backend/.venv/bin/python scripts/apple_preview_trace.py --recipe "$RUNNER_TEMP/starter.json" \
+              --reference "$RUNNER_TEMP/frames" --trial "$trial"
           done
-      - name: Measure pro preview, zoom, pan and photo switches in CPU, auto, auto, CPU order
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        timeout-minutes: 110
-        run: backend/.venv/bin/python scripts/apple_preview_profile.py --tier pro --recipe "$RUNNER_TEMP/starter.json"
-      - name: Save pro timings without images
+      - name: Save only symbol timings and numerical checks
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: preview-profile-pro-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/preview-profile/pro-*.json
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Measure ultra preview, zoom, pan and photo switches in CPU, auto, auto, CPU order
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        timeout-minutes: 210
-        run: backend/.venv/bin/python scripts/apple_preview_profile.py --tier ultra --recipe "$RUNNER_TEMP/starter.json"
-      - name: Save ultra timings without images
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: preview-profile-ultra-${{ github.run_attempt }}
-          path: backend/build/apple-lab/reports/preview-profile/ultra-*.json
+          name: editor-workers-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/editor-trace/*.json
           if-no-files-found: warn
           retention-days: 14
