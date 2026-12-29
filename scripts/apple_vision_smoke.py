@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -53,6 +54,7 @@ def main() -> int:
     parser.add_argument("--noise-sigma", type=int, default=0)
     parser.add_argument("--cycles", type=int, default=2)
     parser.add_argument("--report-name", help="Unique basename for each measurement in a shared lab")
+    parser.add_argument("--engine", type=Path, help="Use an already verified preview engine instead of the source runtime")
     args = parser.parse_args()
     if args.report_name and not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.report_name):
         parser.error("Expected a report basename without directory components")
@@ -91,6 +93,8 @@ def main() -> int:
     # Preserve the distinction between the full pack and a requested subset.
     for slot in args.slot or ():
         params.extend(["--slot", slot])
+    if args.engine is not None:
+        return subprocess.run([args.engine, "--apple-model-check", *params], check=False).returncode
     return check(params)
 
 

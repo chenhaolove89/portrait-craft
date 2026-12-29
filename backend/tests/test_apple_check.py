@@ -91,17 +91,18 @@ def test_package_identity_reads_the_signed_bundle(tmp_path: Path, monkeypatch: p
 
 
 def test_review_requires_both_real_model_packs_and_the_same_engine(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
     import assess_mac_reports as review
 
     args = ["--revision", "b" * 40]
     builtin_names = [Path(m["filename"]).stem for m in review._read(review.MODELS / "builtin_micro_models.json").values()]
-    for tier, ram in review.RAM.items():
+    for tier, ram in (("pro", 16384), ("pro_max", 24576), ("ultra", 32768)):
         directory = tmp_path / tier
         directory.mkdir()
-        args.extend([f"--{tier}", str(directory)])
+        if tier in ("pro", "ultra"):
+            args.extend([f"--{tier}", str(directory)])
         report = _report()
         report.update(tier=tier, ram_mb=ram, sample_edge=768, noise_sigma=0)
         catalog = review._expected(tier)
@@ -127,7 +128,7 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
             item["graph"] = next(iter(catalog[item["slot"]][1]))
             item["total_ms"] = 1000
             item["cache_ms"] = 1
-            edges = {"depth": 728, "matte": 1024 if tier == "pro" else 2048, "restore": 384 if tier == "pro" else 512}
+            edges = {"depth": 728, "matte": 2048 if tier == "ultra" else 1024, "restore": edge}
             item["input_shapes"] = [[1, 3, edges[item["slot"]], edges[item["slot"]]]]
             if item["slot"] == "restore":
                 item["tile_precision"] = precision
@@ -148,15 +149,27 @@ def test_review_requires_both_real_model_packs_and_the_same_engine(
             }
         (directory / "models.json").write_text(json.dumps(report))
         (directory / "builtin.json").write_text(json.dumps(builtin))
+        single = [*args[:2], "--single", str(directory)]
+        assert review.main(single) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert set(result) == {"scope", "device_passed", "device"}
+        assert result["scope"] == "single_device" and result["device_passed"]
+        assert result["device"]["tier"] == tier and result["device"]["at_target_memory"]
+    for invalid in ([*args, "--single", str(directory)], args[:-2], args[:2]):
+        with pytest.raises(SystemExit) as error:
+            review.main(invalid)
+        assert error.value.code == 2
     assert review.main(args) == 0
     import zipfile
 
     packed = args[:2]
-    for tier in review.RAM:
+    for tier in ("pro", "ultra"):
         path = tmp_path / f"{tier}.zip"
         with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_DEFLATED) as zip_out:
             for name in ("models.json", "builtin.json"):
                 zip_out.write(tmp_path / tier / name, name)
+        assert review.main([*args[:2], "--single", str(path)]) == 0
+        assert review.main([*args[:2], "--single", str(path), "--engine-sha256", "f" * 64]) == 1
         packed.extend([f"--{tier}", str(path)])
     assert review.main(packed) == 0
     assert review.main([*packed, "--engine-sha256", "f" * 64]) == 1
@@ -438,6 +451,19 @@ def test_large_photo_lab_uses_the_complete_pack_without_explicit_slot_filters(
     assert downloaded == [(tier, list(apple_check.SLOTS))]
     assert "--slot" not in measured and "--portrait" in measured and "--large-photo" in measured
     assert "--compare-cpu" in measured and "--denoise-control" in measured
+    frozen = []
+
+    def run(argv, *, check):
+        assert not check
+        frozen.append(argv)
+        return SimpleNamespace(returncode=3)
+
+    monkeypatch.setattr(smoke, "subprocess", SimpleNamespace(run=run))
+    engine = Path("Preview App/Contents/MacOS/portrait-craft-backend")
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--engine", str(engine)])
+    assert smoke.main() == 3
+    assert frozen == [[engine, "--apple-model-check", *measured]]
+    assert downloaded == [(tier, list(apple_check.SLOTS))] * 2
     monkeypatch.setattr(sys, "argv", ["apple_vision_smoke.py", "--slot", "matte", "--tier", tier])
     measured.clear()
     assert smoke.main() == 0

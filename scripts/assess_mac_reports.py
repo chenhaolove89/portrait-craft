@@ -1,4 +1,4 @@
-"""Check a pair of offline Mac reports against one build and both recommended model packs."""
+"""Review one offline Mac report or verify both priority model packs against the same build."""
 
 from __future__ import annotations
 
@@ -13,12 +13,17 @@ import zlib
 from pathlib import Path
 
 from portrait_craft.ai_runtime.apple_benchmark import MODELS
-from portrait_craft.ai_runtime.apple_check import CPU_ALLOWED, SLOTS, summarize
+from portrait_craft.ai_runtime.apple_check import (
+    CPU_ALLOWED,
+    SLOTS,
+    _required_ram,
+    summarize,
+)
 from portrait_craft.ai_runtime.coreml import CPU
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.mlx_provider import _METAL_MICRO_MODELS, MLX
 
-RAM = {"pro": 16384, "ultra": 32768}
+PRIORITY_TIERS = ("pro", "ultra")
 
 
 def _finite(value: str) -> float:
@@ -209,7 +214,7 @@ def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256:
         reasons.append("builtin_or_lut_issue")
     expected = _expected(tier)
     tile_edge = _tile_edge(report["ram_mb"])
-    precision = {"pro": "fp16", "ultra": "block"}[tier]
+    precision = {"pro": "fp16", "pro_max": "block", "ultra": "block"}[tier]
     for item in report["results"]:
         slot = item["slot"]
         if slot not in expected:
@@ -248,7 +253,7 @@ def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256:
     return {
         "tier": tier, "chip": report["chip"], "ram_mb": report["ram_mb"],
         "engine_sha256": build.get("engine_sha256"), "peak_mb": summary["peak_footprint_mb"],
-        "at_target_memory": report["ram_mb"] == RAM[tier],
+        "at_target_memory": report["ram_mb"] == _required_ram(tier),
         "mlx_slots": len(summary["mlx_slots"]), "cpu_slots": summary["cpu_slots"],
         "large_photo_seconds": {i["slot"]: round(i["total_ms"] / 1000, 2) for i in report.get("photo_24mp", [])},
         "denoise": next((
@@ -261,18 +266,33 @@ def assess(tier: str, report: dict, builtin: dict, revision: str, engine_sha256:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    for tier in RAM:
-        parser.add_argument(f"--{tier}", type=Path, required=True, help="检测工具生成的报告目录或 ZIP 文件")
+    parser.add_argument("--single", type=Path, help="单独检查任一档位的报告目录或 ZIP，不判定两档是否一起通过")
+    for tier in PRIORITY_TIERS:
+        parser.add_argument(f"--{tier}", type=Path, help="检测工具生成的报告目录或 ZIP 文件")
     parser.add_argument("--revision", required=True, help="Full Git revision for the candidate build")
     parser.add_argument("--engine-sha256", help="Expected SHA-256 of the bundled backend executable")
     args = parser.parse_args(argv)
+    if args.single:
+        if args.pro or args.ultra:
+            parser.error("--single 只接受一台设备的报告，不能同时传入 --pro 或 --ultra")
+    elif not (args.pro and args.ultra):
+        parser.error("两档复核需要 --pro 和 --ultra，只有一份报告时请使用 --single")
     if args.engine_sha256 is not None and not re.fullmatch("[a-f0-9]{64}", args.engine_sha256):
         parser.error("请提供安装包中引擎的完整 64 位小写 SHA-256")
     if not re.fullmatch("[a-f0-9]{40}", args.revision):
         parser.error("请提供安装包的完整 40 位 Git 提交号")
     try:
+        if args.single:
+            models, builtin = _report_pair(args.single)
+            if models.get("tier") not in (*PRIORITY_TIERS, "pro_max"):
+                raise ValueError("无法识别模型档位")
+            device = assess(models["tier"], models, builtin, args.revision, args.engine_sha256)
+            print(json.dumps({
+                "scope": "single_device", "device_passed": not device["limitations"], "device": device,
+            }, indent=2, ensure_ascii=False))
+            return int(bool(device["limitations"]))
         results = []
-        for tier in RAM:
+        for tier in PRIORITY_TIERS:
             models, builtin = _report_pair(getattr(args, tier))
             results.append(assess(tier, models, builtin, args.revision, args.engine_sha256))
     except (

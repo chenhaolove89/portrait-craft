@@ -11,13 +11,14 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   measure:
     runs-on: macos-latest
     timeout-minutes: 260
     env:
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
       UV_PYTHON: "3.12"
       PYTHONUNBUFFERED: "1"
       PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
@@ -25,6 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
@@ -38,10 +40,65 @@ jobs:
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
           mkdir -p backend/build/apple-lab/reports
+      - name: Use the verified preview when its product sources match this run
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch=codex/mac-mlx-preview
+          if ! rev=$(git rev-parse --verify --quiet "refs/remotes/origin/$branch") ||
+            ! git diff --quiet "$rev" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native apps/desktop; then
+            echo "No identical preview source tree. Running the source checks only."
+            exit 0
+          fi
+          info=$(gh run list --branch "$branch" --commit "$rev" --status success --json databaseId,name,attempt \
+            --jq 'map(select(.name=="Apple Silicon Preview")) | first // empty')
+          if [[ -z "$info" ]]; then
+            echo "No verified package available for $rev. Running the source checks only."
+            exit 0
+          fi
+          id=$(jq -er '.databaseId' <<< "$info")
+          attempt=$(jq -er '.attempt' <<< "$info")
+          available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" \
+            --jq '[.artifacts[]|select(.name=="portrait-craft-mac-preview" and .expired==false)] | length')
+          if [[ "$available" == 0 ]]; then
+            echo "Package expired. Running the source checks only."
+            exit 0
+          fi
+          echo "Checking DMG from build $id attempt $attempt at $rev"
+          gh run download "$id" -n portrait-craft-mac-preview -D "$RUNNER_TEMP/package"
+          gh run download "$id" -n "apple-packaged-models-$attempt" -D "$RUNNER_TEMP/reference"
+          cd "$RUNNER_TEMP/package"
+          shasum -a 256 -c SHA256SUMS.txt
+          reference="$RUNNER_TEMP/reference/packaged-builtin.json"
+          test "$(jq -r .build.revision "$reference")" = "$rev"
+          hdiutil attach *.dmg -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted"
+          app="$RUNNER_TEMP/preview.app"
+          ditto "$RUNNER_TEMP/mounted/Portrait Craft Preview.app" "$app"
+          hdiutil detach "$RUNNER_TEMP/mounted"
+          codesign --verify --strict --deep "$app"
+          binary="$app/Contents/MacOS/portrait-craft-backend"
+          test "$(cat "$app/Contents/Resources/portrait-craft-revision.txt")" = "$rev"
+          test "$(shasum -a 256 "$binary" | awk '{print $1}')" = "$(jq -r .build.engine_sha256 "$reference")"
+          echo "PREVIEW_ENGINE=$binary" >> "$GITHUB_ENV"
+          cd "$GITHUB_WORKSPACE"
+          "$binary" --apple-benchmark --mlx --fixed-crops --edge 512 --runs 3 \
+            --output backend/build/apple-lab/reports/builtin.json
+      - name: Retain packaged built-in results
+        if: ${{ always() && env.PREVIEW_ENGINE != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-builtin-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/builtin.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Measure pro-complete
         timeout-minutes: 96
-        if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro --cycles 2 --report-name pro-complete --denoise-control --large-photo
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
+        run: |
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro \
+            --cycles 2 --report-name pro-complete --denoise-control --large-photo ${PREVIEW_ENGINE:+--engine "$PREVIEW_ENGINE"}
       - name: Save pro-complete measurements
         if: always()
         uses: actions/upload-artifact@v4
@@ -52,8 +109,10 @@ jobs:
           retention-days: 14
       - name: Measure ultra-complete
         timeout-minutes: 96
-        if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra --cycles 2 --report-name ultra-complete --denoise-control --large-photo
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
+        run: |
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier ultra \
+            --cycles 2 --report-name ultra-complete --denoise-control --large-photo ${PREVIEW_ENGINE:+--engine "$PREVIEW_ENGINE"}
       - name: Save ultra-complete measurements
         if: always()
         uses: actions/upload-artifact@v4
@@ -63,9 +122,11 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Measure pro-max-complete
-        timeout-minutes: 40
-        if: ${{ !cancelled() }}
-        run: backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro_max --cycles 2 --report-name pro-max-complete --denoise-control
+        timeout-minutes: 96
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
+        run: |
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --portrait --compare-cpu --tier pro_max \
+            --cycles 2 --report-name pro-max-complete --denoise-control --large-photo ${PREVIEW_ENGINE:+--engine "$PREVIEW_ENGINE"}
       - name: Save pro-max-complete measurements
         if: always()
         uses: actions/upload-artifact@v4
@@ -74,6 +135,25 @@ jobs:
           path: backend/build/apple-lab/reports/pro-max-complete.json
           if-no-files-found: warn
           retention-days: 14
+      - name: Verify all three packs against the mounted engine
+        if: ${{ !cancelled() && env.PREVIEW_ENGINE != '' }}
+        run: |
+          backend/.venv/bin/python - <<'PY'
+          from pathlib import Path
+          import os
+          from scripts.assess_mac_reports import _read, assess
+
+          root = Path("backend/build/apple-lab/reports")
+          builtin = _read(root / "builtin.json")
+          build = _read(Path(os.environ["RUNNER_TEMP"]) / "reference/packaged-builtin.json")["build"]
+          allowed = {"physical_m_series_unconfirmed", "below_target_memory", "insufficient_memory_headroom"}
+          for tier in ("pro", "pro_max", "ultra"):
+              report = _read(root / (tier.replace("_", "-") + "-complete.json"))
+              result = assess(tier, report, builtin, build["revision"], build["engine_sha256"])
+              print(tier, result)
+              if set(result["limitations"]) - allowed or result["mlx_slots"] != 12:
+                  raise ValueError("Packaged model check failed")
+          PY
       - name: Measure pro-tile-384
         if: ${{ !cancelled() }}
         run: backend/.venv/bin/python scripts/apple_model_probe.py --download --ep mlx_fixed --model scunet-psnr-denoise --edge 384 --portrait --runs 3 --timeout 420 --report-name pro-tile-384
