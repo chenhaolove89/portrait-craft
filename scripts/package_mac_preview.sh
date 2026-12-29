@@ -17,6 +17,7 @@ for binary in portrait-craft-backend portrait-craft-tsnet; do
 done
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict --deep --verbose=2 "$app"
+uv run --project "$root/backend" --frozen --with pyinstaller python "$root/scripts/audit_mac_bundle.py" "$app"
 out="$root/release-mac"
 mkdir -p "$out"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/pc-preview.XXXXXX")"

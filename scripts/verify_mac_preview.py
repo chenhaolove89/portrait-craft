@@ -296,7 +296,7 @@ def verify(path, work):
     finally:
         run("hdiutil", "detach", mount)
     plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-    assert plist["LSMinimumSystemVersion"].startswith("14.")
+    assert plist["LSMinimumSystemVersion"] == "14.5"
     assert plist["CFBundleIdentifier"] == "dev.portraitcraft.studio.macpreview"
     binaries = app / "Contents/MacOS"
     engine = binaries / "portrait-craft-backend"

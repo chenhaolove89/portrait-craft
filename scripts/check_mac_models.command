@@ -7,6 +7,15 @@ if [ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]; then
   exit 2
 fi
 
+system_version="$(sw_vers -productVersion)"
+major="${system_version%%.*}"
+tail_version="${system_version#*.}"
+minor="${tail_version%%.*}"
+if [ "$major" -lt 14 ] || { [ "$major" -eq 14 ] && [ "$minor" -lt 5 ]; }; then
+  echo "此预览版需要 macOS 14.5 或更高版本。"
+  exit 2
+fi
+
 app="${PC_TEST_APP:-/Applications/Portrait Craft Preview.app}"
 engine="$app/Contents/MacOS/portrait-craft-backend"
 if [ ! -x "$engine" ]; then

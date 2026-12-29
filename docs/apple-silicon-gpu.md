@@ -1,6 +1,8 @@
 # M 系列 Mac 的本地 AI 推理与验收
 
-本页适用于文件名带 `-metal-<提交号>-arm64.dmg` 的 Portrait Craft Preview 候选包。目标为 Apple Silicon、macOS 14 及以上、原生 arm64。官网旧包没有这一整套 MLX 路径和检测工具。当前候选包使用本地临时签名，尚未使用 Developer ID 签名或经过 Apple 公证。
+本页适用于文件名带 `-metal-<提交号>-arm64.dmg` 的 Portrait Craft Preview 候选包。目标为 Apple Silicon、macOS 14.5 及以上、原生 arm64。官网旧包没有这一整套 MLX 路径和检测工具。当前候选包使用本地临时签名，尚未使用 Developer ID 签名或经过 Apple 公证。
+
+当前依赖的 MediaPipe 0.10.21 在 arm64 上有三个原生组件声明最低系统为 14.5。安装包构建时会检查主程序、桥接程序和引擎内的原生库。`40aa13ef` 早期候选包自身标记的 14.0 低于组件要求，该包也请使用 14.5 或更高版本。
 
 ## 选哪个模型包
 
