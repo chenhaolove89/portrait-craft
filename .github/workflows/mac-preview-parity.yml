@@ -1,0 +1,111 @@
+name: Mac packaged and source preview comparison
+
+on:
+  push:
+    branches: [codex/mac-model-lab]
+    paths:
+      - '.github/workflows/mac-preview-parity.yml'
+      - 'scripts/apple_preview_parity.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Compile the same starter recipe as the packaged editor check
+        working-directory: apps/desktop
+        run: |
+          npm ci --ignore-scripts
+          node_modules/.bin/esbuild --bundle --platform=node --loader=ts --outfile="$RUNNER_TEMP/starter.cjs" <<'TS'
+          import { FALLBACK_PRESETS } from "./src/services/fallbackPresets";
+          import { fromPreset } from "./src/services/recipes";
+          const family = FALLBACK_PRESETS.find(p => p.name === "natural_family");
+          if (!family) throw Error("Missing new workspace preset");
+          const {preset, strength_overrides, adjustments, face_edits} = fromPreset(family);
+          console.log(JSON.stringify({preset, strength_overrides, adjustments, face_edits}));
+          TS
+          node "$RUNNER_TEMP/starter.cjs" > "$RUNNER_TEMP/starter.json"
+      - name: Prepare the isolated model directory and Apple Silicon runtime
+        id: prepare
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_parity.py
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+          done
+      - name: Locate the verified package at the preview branch tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          branch=codex/mac-mlx-preview
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch" --jq .sha)
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          info=$(gh run list --branch "$branch" --commit "$revision" --status success --json databaseId,name,attempt \
+            --jq 'map(select(.name=="Apple Silicon Preview")) | first')
+          id=$(jq -er '.databaseId' <<< "$info")
+          attempt=$(jq -er '.attempt' <<< "$info")
+          echo "Candidate run $id attempt $attempt at $revision"
+          git diff --exit-code --quiet "$revision" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native/apple-metal apps/desktop/src apps/desktop/package-lock.json apps/mobile/public/assets/sample-portrait.jpg
+          gh run download "$id" -n portrait-craft-mac-preview -D "$RUNNER_TEMP/preview"
+          gh run download "$id" -n "apple-packaged-models-$attempt" -D "$RUNNER_TEMP/checks"
+          cd "$RUNNER_TEMP/preview"
+          shasum -a 256 -c SHA256SUMS.txt
+          report="$RUNNER_TEMP/checks/packaged-builtin.json"
+          test "$(jq -r .build.revision "$report")" = "$revision"
+          engine=$(jq -r .build.engine_sha256 "$report")
+          [[ "$engine" =~ ^[a-f0-9]{64}$ ]]
+          echo "PREVIEW_REV=$revision" >> "$GITHUB_ENV"
+          echo "ENGINE_SHA=$engine" >> "$GITHUB_ENV"
+      - name: Mount the candidate read-only and prepare isolated model data
+        run: |
+          cd "$RUNNER_TEMP/preview"
+          hdiutil attach *.dmg -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted"
+          ditto "$RUNNER_TEMP/mounted/Portrait Craft Preview.app" "$RUNNER_TEMP/preview.app"
+          hdiutil detach "$RUNNER_TEMP/mounted"
+      - name: Compare the same six frames over loopback HTTP
+        timeout-minutes: 100
+        run: |
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_preview_parity.py --tier "$tier" --app "$RUNNER_TEMP/preview.app" \
+              --recipe "$RUNNER_TEMP/starter.json" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+          done
+      - name: Save checks and side-by-side crops of the built-in fixture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-sidecars-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/sidecars/*.json
+            backend/build/apple-lab/reports/sidecars/*.png
+          if-no-files-found: warn
+          retention-days: 14
