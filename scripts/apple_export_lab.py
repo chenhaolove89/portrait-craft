@@ -22,7 +22,12 @@ from urllib.request import urlopen
 
 import numpy as np
 from PIL import Image
-from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, photo_sample
+from portrait_craft.ai_runtime.apple_check import (
+    SLOTS,
+    _write_report,
+    photo_sample,
+    sample_image,
+)
 from portrait_craft.ai_runtime.mlx_provider import MLX
 from verify_mac_preview import exercise_desktop, launched, run
 from verify_mac_preview import request as engine_request
@@ -99,6 +104,69 @@ def _knit_check(preview: Image.Image, exported: Image.Image) -> dict:
     return regions
 
 
+def _rgb_sha(image: Image.Image) -> str:
+    """Compare decoded pixels across systems independently of JPEG metadata."""
+    digest = hashlib.sha256()
+    for y in range(0, image.height, 128):
+        band = image.crop((0, y, image.width, min(y + 128, image.height)))
+        digest.update(band.convert("RGB").tobytes())
+    return digest.hexdigest()
+
+
+def _followup_batch(port: int, work: Path, tier: str, recipe: dict) -> dict:
+    """Keep the 24 MP editor process alive and submit two distinct, uncached inputs."""
+    source, export = work / "连续 原片", work / "连续 输出"
+    source.mkdir()
+    inputs = {}
+    for i, (edge, noise) in enumerate(((768, 12), (1024, 0)), 1):
+        path = source / f"样片 {i}.png"
+        image = Image.fromarray(sample_image(i, edge, noise_sigma=noise))
+        image.save(path)
+        inputs[path.resolve()] = (image.size, _sha(path))
+    started = time.monotonic()
+    job = request(port, "/jobs", {
+        "input_dir": str(source), "output_dir": str(export), "create_psd": False, "create_proof": False,
+        "export_format": "jpg", "export_quality": 95, **recipe,
+    })
+    while time.monotonic() - started < 2100:
+        state = request(port, "/jobs/" + job["job_id"], timeout=600)
+        if state["status"] == "completed":
+            break
+        if state["status"] not in {"queued", "running"}:
+            raise RuntimeError(f"Follow-up batch stopped with status {state['status']}")
+        time.sleep(2)
+    else:
+        raise TimeoutError("Follow-up batch took over 35 minutes")
+    elapsed = round(time.monotonic() - started, 3)
+    if state["succeeded_images"] != 2 or len(state["results"]) != 2:
+        raise ValueError("Incomplete follow-up batch")
+    rows = []
+    seen = set()
+    maps = _cache_shapes(work / "cache/maps")
+    for result in state["results"]:
+        original = Path(result["source_path"]).resolve(strict=True)
+        path = Path(result["output_export_path"]).resolve(strict=True)
+        if original not in inputs or not path.is_relative_to(export.resolve()) or path in seen:
+            raise ValueError("Unexpected source or export path")
+        size, checksum = inputs.pop(original)
+        seen.add(path)
+        if result["status"] != "succeeded" or result["warnings"] or _sha(original) != checksum:
+            raise ValueError("Follow-up warning, error or source change")
+        width, height = size
+        if [height, width] not in maps["matte"] or [height, width, 3] not in maps["restored_rgb"]:
+            raise ValueError("Missing full-sized cache after batch")
+        with Image.open(path) as frame:
+            low, high = frame.convert("L").getextrema()
+            if frame.size != size or frame.format != "JPEG" or high - low < 64:
+                raise ValueError("Unexpected follow-up JPEG")
+            rows.append({
+                "size": list(size), "source_sha256": checksum, "decoded_rgb_sha256": _rgb_sha(frame),
+                "bytes": path.stat().st_size, "duration_ms": result.get("duration_ms"),
+            })
+    return {"images": sorted(rows, key=lambda r: r["size"]), "seconds": elapsed,
+            "sources_unchanged": True, "warning_count": 0, **_inspect_pool(port, tier)}
+
+
 def _native_details(image: Image.Image, output: Path, tier: str) -> None:
     """Retain native crops for visual review without uploading a full-size JPEG."""
     if image.size != (4000, 6000):
@@ -122,8 +190,27 @@ def _inspect_pool(port: int, tier: str) -> dict:
         raise ValueError("Incorrect tier, memory event or unintended fallback")
     return {
         "providers": {m["model_id"]: m["provider"] for m in pool["loaded_models"]},
+        "denoise": {m["model_id"]: m["last_tile"] for m in pool["loaded_models"] if m.get("last_tile")},
         "oom": pool["oom_events"], "fallback": pool["last_fallback_reason"],
     }
+
+
+def _verify_export_tiles(report: dict, samples: list[dict]) -> dict:
+    """Summarize completed calls observed during the job, independently of registration."""
+    edge = 256 if report["ram_mb"] < 16384 else (384 if report["ram_mb"] < 24576 else 512)
+    expected = {"pro": "fp16", "ultra": "block"}[report["tier"]]
+    if not samples or any(
+        tile.get("shape") != [1, 3, edge, edge] or tile.get("precision") != expected
+        or type(tile.get("calls")) is not int or tile["calls"] <= 0
+        for tile in samples
+    ):
+        raise ValueError("Missing completed MLX denoising tiles or unexpected precision")
+    # A poll can miss the last tiles when another model replaces the denoiser.
+    # This is evidence of execution, not a count of the full image grid.
+    calls = max(tile["calls"] for tile in samples)
+    if calls < 2:
+        raise ValueError("Did not observe a multi-tile MLX export")
+    return {"edge": edge, "precision": expected, "max_observed_calls": calls, "observations": len(samples)}
 
 
 def _preview(port: int, route: str, payload: dict, webkit: Path | None) -> dict:
@@ -213,6 +300,7 @@ def exercise(
     # The small virtual host can keep only one session. A snapshot after
     # export may show only the CPU clothing model that ran last.
     observed = {}
+    tiles = []
     last_check = None
     while time.monotonic() - started < 3600:
         status = request(port, "/jobs/" + job["job_id"], timeout=600)
@@ -223,6 +311,8 @@ def exercise(
         if last_check is None or time.monotonic() - last_check >= 8:
             running = _inspect_pool(port, tier)
             observed.update(running["providers"])
+            if tile := running["denoise"].get(report["selected"]["restore"]):
+                tiles.append(tile)
             last_check = time.monotonic()
         time.sleep(2)
     else:
@@ -235,6 +325,7 @@ def exercise(
     with Image.open(path) as frame:
         if frame.size != (w, h) or frame.format != "JPEG":
             raise ValueError("Export did not preserve native JPEG dimensions")
+        decoded = _rgb_sha(frame)
         if project_portrait:
             _native_details(frame, output, tier)
         smaller = frame.convert("RGB").resize(after.size, Image.Resampling.LANCZOS)
@@ -242,12 +333,13 @@ def exercise(
     step = {
         "name": "export", "seconds": elapsed, "size": [w, h], "source_unchanged": True,
         "warning_count": len(result["warnings"]), "bytes": path.stat().st_size, "sha256": _sha(path),
-        "observed_during_export": observed,
+        "observed_during_export": observed, "decoded_rgb_sha256": decoded,
         "preview_mae": float(delta.mean()), "preview_p99": float(np.percentile(delta, 99)),
         "maps": _cache_shapes(cache), **_inspect_pool(port, tier),
     }
     if project_portrait:
         step["knit"] = _knit_check(after, smaller)
+        step["denoise_export"] = _verify_export_tiles(report, tiles)
     report["steps"].append(step)
     _write_report(output, report)
     print(step, flush=True)
@@ -263,6 +355,9 @@ def exercise(
         raise ValueError("Inspect the project sample for local color artifacts in dark knitwear")
     if step["preview_mae"] > 5 or step["warning_count"]:
         raise ValueError("Review export warnings or preview difference")
+    if project_portrait:
+        report["followup_batch"] = _followup_batch(port, work, tier, recipe)
+        _write_report(output, report)
 
 
 def _install_pack(port: int, tier: str, models: Path, previous: dict[str, str]) -> dict:

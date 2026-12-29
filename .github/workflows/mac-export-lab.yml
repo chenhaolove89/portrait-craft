@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/mac-export-lab.yml'
       - 'scripts/apple_export_lab.py'
+      - 'scripts/compare_mac_exports.py'
       - 'scripts/apple_webview_preview.swift'
       - 'scripts/apple_webview_delay.py'
       - 'apps/desktop/src/services/macPreviewTransport.ts'
@@ -140,5 +141,29 @@ jobs:
           path: |
             backend/build/apple-lab/reports/export/ultra.json
             backend/build/apple-lab/reports/export/ultra-*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+  compare:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: editor-*
+          path: ${{ runner.temp }}/measurements
+      - name: Compare decoded 24 MP pixels and two subsequent exports per tier
+        run: python3 scripts/compare_mac_exports.py "$RUNNER_TEMP/measurements" | tee "$RUNNER_TEMP/pixel-check.json"
+        shell: bash
+      - name: Retain cross-version results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-pixels-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pixel-check.json
           if-no-files-found: warn
           retention-days: 14

@@ -122,6 +122,85 @@ def test_project_sample_local_color_catches_bad_export_despite_low_overall_mae(l
     assert checks["knit_lower"]["passed"]
 
 
+@pytest.mark.parametrize(("tier", "ram", "edge", "mode"), [
+    ("pro", 7168, 256, "fp16"), ("ultra", 7168, 256, "block"),
+    ("pro", 16384, 384, "fp16"), ("ultra", 32768, 512, "block"),
+])
+def test_export_records_only_successful_denoising_calls(lab, tier, ram, edge, mode):
+    report = {"tier": tier, "ram_mb": ram}
+    sample = {"shape": [1, 3, edge, edge], "precision": mode, "calls": 5}
+    verified = lab._verify_export_tiles(report, [sample, {**sample, "calls": 121}])
+    assert verified == {"edge": edge, "precision": mode, "max_observed_calls": 121, "observations": 2}
+    for invalid in ([], [{"calls": 30}], [{**sample, "calls": 1}], [sample, {**sample, "precision": "fp32"}],
+                    [{**sample, "shape": [1, 3, 128, 128]}], [{**sample, "calls": True}]):
+        with pytest.raises(ValueError):
+            lab._verify_export_tiles(report, invalid)
+
+
+def test_rgb_digest_covers_all_rows_and_ignores_metadata(lab):
+    import hashlib
+
+    picture = Image.fromarray(np.random.default_rng(5).integers(0, 256, size=(259, 201, 3), dtype=np.uint8))
+    expected = hashlib.sha256(picture.tobytes()).hexdigest()
+    picture.info["comment"] = "local test"
+    assert lab._rgb_sha(picture) == expected
+    picture.putpixel((200, 258), (0, 0, 0))
+    assert lab._rgb_sha(picture) != expected
+
+
+@pytest.mark.parametrize("issue", ["ok", "failed", "missing", "duplicate", "changed", "cache", "warning", "flat", "size"])
+def test_followup_batch_requires_two_preserved_sources_and_distinct_full_outputs(lab, tmp_path, monkeypatch, issue):
+    inputs = {768: (31, 37), 1024: (41, 53)}
+    rows = []
+    cache = tmp_path / "cache/maps"
+    cache.mkdir(parents=True)
+
+    def sample(i, edge, noise_sigma):
+        w, h = inputs[edge]
+        return np.random.default_rng(i).integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+
+    def reply(port, route, payload=None, **kwargs):
+        if route == "/jobs":
+            assert payload["export_format"] == "jpg" and payload["preset"] == "vivid_portrait"
+            folder = Path(payload["output_dir"])
+            folder.mkdir()
+            for i, original in enumerate(sorted(Path(payload["input_dir"]).glob("*.png"))):
+                out = folder / f"{i}.jpg"
+                with Image.open(original) as photo:
+                    width, height = photo.size
+                    if issue == "size":
+                        photo.resize((width // 2, height // 2)).save(out)
+                    elif issue == "flat":
+                        Image.new("RGB", photo.size, "white").save(out)
+                    else:
+                        photo.save(out)
+                if issue == "changed":
+                    original.write_bytes(b"changed")
+                if issue != "cache":
+                    np.savez(cache / f"test{i}.npz", matte=np.zeros((height, width), np.float32),
+                             restored_rgb=np.zeros((height, width, 3), np.float32))
+                rows.append({"source_path": str(original), "output_export_path": str(out),
+                             "status": "succeeded", "warnings": ["test"] if issue == "warning" else []})
+            return {"job_id": "batch"}
+        if route == "/jobs/batch":
+            return {"status": "failed" if issue == "failed" else "completed", "succeeded_images": 2,
+                    "results": rows[:1] if issue == "missing" else ([rows[0]] * 2 if issue == "duplicate" else rows[::-1])}
+        assert route == "/system/acceleration"
+        return {"pool": {"oom_events": 0, "last_fallback_reason": None, "loaded_models": []},
+                "hardware": {"effective_tier": "pro"}}
+
+    monkeypatch.setattr(lab, "sample_image", sample)
+    monkeypatch.setattr(lab, "request", reply)
+    args = (1234, tmp_path, "pro", {"preset": "vivid_portrait"})
+    if issue == "ok":
+        result = lab._followup_batch(*args)
+        assert result["sources_unchanged"] and result["warning_count"] == 0
+        assert [row["size"] for row in result["images"]] == [[31, 37], [41, 53]]
+    else:
+        with pytest.raises(RuntimeError if issue == "failed" else ValueError):
+            lab._followup_batch(*args)
+
+
 def test_fixed_reference_crops_require_known_geometry(lab, tmp_path):
     tiny = Image.new("RGB", (24, 36))
     with pytest.raises(ValueError, match="960"):
@@ -196,3 +275,59 @@ def test_fresh_and_incremental_installs_use_the_real_download_routes(lab, tmp_pa
             lab._install_pack(1, "pro", tmp_path / "elsewhere", {})
         with pytest.raises(ValueError, match="Previously installed"):
             lab._install_pack(1, "pro", manager.models_dir, {})
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "retry", "partial", "mixed", "input", "pixels", "batch", "models", "missing",
+    "engine_id", "tier", "fallback", "precision", "incomplete",
+])
+def test_compare_actual_pixels_across_mac_versions_and_retries(issue, tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import compare_mac_exports
+
+    for suffix, platform, attempt in (("", "15", 2), ("-current", "26", 1)):
+        meta = {"platform": platform, "revision": "b" * 40, "engine_sha256": "a" * 64, "completed": True}
+        if issue == "engine_id":
+            meta["engine_sha256"] = ""
+        if issue == "mixed" and suffix:
+            meta["engine_sha256"] = "c" * 64
+        packs = []
+        for tier in ("pro", "ultra"):
+            packs.append({"tier": tier, "verified": True, "models": {tier: "c" if issue == "models" and suffix else "a"}})
+            source = "f" * 64 if issue == "input" and suffix else "a" * 64
+            rgb = "0" * 64 if issue == "pixels" and suffix else "1" * 64
+            followup = "2" * 64 if issue == "batch" and suffix else "3" * 64
+            precision = {"pro": "fp16", "ultra": "block"}[tier]
+            row = {
+                **meta, "tier": "pro" if issue == "tier" else tier, "source_sha256": source,
+                "steps": [{"name": "export", "size": [4000, 6000], "source_unchanged": True,
+                           "warning_count": 0, "decoded_rgb_sha256": rgb, "sha256": platform * 32,
+                           "oom": 0, "fallback": "cpu" if issue == "fallback" else None,
+                           "denoise_export": {"max_observed_calls": 1 if issue == "incomplete" else 5,
+                                              "precision": "fp32" if issue == "precision" else precision}}],
+                "followup_batch": {
+                    "sources_unchanged": True, "warning_count": 0, "oom": 0, "fallback": None,
+                    "images": [{"size": size, "source_sha256": "4" * 64, "decoded_rgb_sha256": followup}
+                               for size in ([576, 768], [768, 1024])],
+                },
+            }
+            if issue == "missing" and suffix:
+                row["followup_batch"]["images"].pop()
+            p = tmp_path / f"editor-{tier}{suffix}-{attempt}"
+            p.mkdir()
+            (p / f"{tier}.json").write_text(json.dumps(row))
+        p = tmp_path / f"editor-install{suffix}-{attempt}"
+        p.mkdir()
+        (p / "install.json").write_text(json.dumps({**meta, "packs": packs}))
+
+    if issue in {"retry", "partial"}:
+        (tmp_path / f"editor-pro-{1 if issue == 'retry' else 3}").mkdir()
+    if issue not in {"ok", "retry", "pixels", "batch"}:
+        with pytest.raises(ValueError):
+            compare_mac_exports.compare(tmp_path)
+        return
+    review = compare_mac_exports.compare(tmp_path)
+    assert review["attempts"] == {"15": 2, "26": 1}
+    assert review["all_pixels_equal"] is (issue not in {"pixels", "batch"})
