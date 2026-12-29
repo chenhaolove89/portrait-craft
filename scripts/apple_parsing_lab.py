@@ -64,9 +64,9 @@ SAMPLING_ORDER = (
     "grid-direct-ordered-table-centered-2", "resizes-direct-ordered-table-centered-2", "cpu-2",
 )
 HEAD_ORDER = (
-    "cpu-1", "gridpool-direct-ordered-table-centered-1", "cpulast-direct-ordered-table-centered-1",
-    "metallast-direct-ordered-table-centered-1", "metallast-direct-ordered-table-centered-2",
-    "cpulast-direct-ordered-table-centered-2", "gridpool-direct-ordered-table-centered-2", "cpu-2",
+    "cpu-1", "metallast-direct-ordered-table-centered-1", "cpulast-direct-ordered-table-centered-1",
+    "gridpool-direct-ordered-table-centered-1", "gridpool-direct-ordered-table-centered-2",
+    "cpulast-direct-ordered-table-centered-2", "metallast-direct-ordered-table-centered-2", "cpu-2",
 )
 SAMPLING_MODES = ("grid", "gridpool", "cpulast", "metallast")
 PLANES = ("person", "hair", "clothing", "face_neck_skin", "body_skin", "footwear", "hands_skin")
@@ -198,7 +198,7 @@ class _Probe:
         return self.inputs
 
     def get_providers(self):
-        return [CPU] if self.trial.startswith("cpu") else [MLX, CPU]
+        return [CPU] if self.trial.startswith("cpu-") else [MLX, CPU]
 
     def run(self, names, feeds):
         import onnxruntime as ort
@@ -394,7 +394,14 @@ def _compare(trials, order=ORDER):
                 raise ValueError("Missing or inconsistent SCHP graph conversion")
         elif t.get("updates"):
             raise ValueError("Unexpected SCHP changes in control")
-        expected = CPU if t["trial"].startswith("cpu") else MLX
+        expected = CPU if t["trial"].startswith("cpu-") else MLX
+        variant = t["trial"].partition("-")[0]
+        if variant == "metallast":
+            head = t.get("metal_head")
+            if not head or head["elements"] != 18 * 512 * 512 or not 0 <= head["mode"] < 16:
+                raise ValueError("Missing Metal calibration")
+        elif t.get("metal_head") is not None:
+            raise ValueError("Unexpected Metal head")
         seen = set()
         for sample, ref in zip(t["samples"], base["samples"], strict=True):
             if sample["input"] != ref["input"] or sample["label"] != ref["label"]:
@@ -405,6 +412,10 @@ def _compare(trials, order=ORDER):
                 key = () if expected == CPU else tuple(c["shape"])
                 if key not in seen and not (c["kernels"] or {}).get(expected):
                     raise ValueError("Dispatch proof missing")
+                if c.get("metal_head_commands", 0) != (4 if variant == "metallast" else 0):
+                    raise ValueError("Inconsistent Metal head execution")
+                if variant == "cpulast" and key not in seen and c["cpu_ops"].get("Resize") != 1:
+                    raise ValueError("Expected exactly one CPU resize after the MLX backbone")
                 seen.add(key)
         if not seen:
             raise ValueError("Missing samples")

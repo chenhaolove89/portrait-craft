@@ -92,6 +92,36 @@ def test_composed_yunet_bias_covers_corner_edge_and_interior(lab, channels, size
         _zones(2, 17)
 
 
+def test_schp_head_routes_require_mlx_and_measured_final_step(lab, tmp_path):
+    rows = []
+    for trial in lab.HEAD_ORDER:
+        mode = trial.partition("-")[0]
+        expected = lab.CPU if mode == "cpu" else lab.MLX
+        probe = lab._Probe(tmp_path / "mock.onnx", trial, tmp_path, [])
+        assert probe.get_providers()[0] == expected
+        ops = {"Resize": 1} if mode == "cpulast" else {}
+        call = {
+            "provider": expected, "kernels": {expected: 1}, "cpu_ops": ops, "shape": [1, 3, 512, 512],
+            "input": "a", "metal_head_commands": 4 if mode == "metallast" else 0,
+        }
+        rows.append({
+            "trial": trial, "model": "m", "slot": "human_parsing", "weights": "a" * 64,
+            "updates": {"QLinearConv": 120, "QLinearAdd": 176} if mode != "cpu" else {},
+            "metal_head": {"elements": 18 * 512 * 512, "mode": 0, "exact": True} if mode == "metallast" else None,
+            "samples": [{
+                "label": label, "input": label, "output": "b" * 64, "warm_ms": 2,
+                "raw": {"within_review_tolerance": True}, "editor": {"passed": True},
+                "calls": [call.copy()],
+            } for label in lab.SAMPLES],
+        })
+    assert lab._compare(rows, lab.HEAD_ORDER)[lab.HEAD_ORDER[1]]["head_exact"]
+    for index, problem in ((1, {"metal_head_commands": 3}), (2, {"provider": lab.CPU}), (2, {"cpu_ops": {}})):
+        bad = deepcopy(rows)
+        bad[index]["samples"][0]["calls"][0].update(problem)
+        with pytest.raises(ValueError):
+            lab._compare(bad, lab.HEAD_ORDER)
+
+
 def test_incomplete_or_mixed_measurements_are_rejected(lab):
     items = [{
         "trial": name, "model": "model", "slot": "face_detector", "weights": "a" * 64,
