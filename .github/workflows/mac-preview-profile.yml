@@ -1,0 +1,85 @@
+name: Mac editor CPU and MLX timing
+
+on:
+  push:
+    branches: [codex/mac-model-lab]
+    paths:
+      - '.github/workflows/mac-preview-profile.yml'
+      - 'scripts/apple_preview_profile.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 335
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Compile the same starter recipe as the packaged editor check
+        working-directory: apps/desktop
+        run: |
+          npm ci --ignore-scripts
+          node_modules/.bin/esbuild --bundle --platform=node --loader=ts --outfile="$RUNNER_TEMP/starter.cjs" <<'TS'
+          import { FALLBACK_PRESETS } from "./src/services/fallbackPresets";
+          import { fromPreset } from "./src/services/recipes";
+          const family = FALLBACK_PRESETS.find(p => p.name === "natural_family");
+          if (!family) throw Error("Missing new workspace preset");
+          const {preset, strength_overrides, adjustments, face_edits} = fromPreset(family);
+          console.log(JSON.stringify({preset, strength_overrides, adjustments, face_edits}));
+          TS
+          node "$RUNNER_TEMP/starter.cjs" > "$RUNNER_TEMP/starter.json"
+      - name: Prepare the isolated model directory and Apple Silicon runtime
+        id: prepare
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_profile.py
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+          done
+      - name: Measure pro preview, zoom, pan and photo switches in CPU, auto, auto, CPU order
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 110
+        run: backend/.venv/bin/python scripts/apple_preview_profile.py --tier pro --recipe "$RUNNER_TEMP/starter.json"
+      - name: Save pro timings without images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-profile-pro-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/preview-profile/pro-*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure ultra preview, zoom, pan and photo switches in CPU, auto, auto, CPU order
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 210
+        run: backend/.venv/bin/python scripts/apple_preview_profile.py --tier ultra --recipe "$RUNNER_TEMP/starter.json"
+      - name: Save ultra timings without images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-profile-ultra-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/preview-profile/ultra-*.json
+          if-no-files-found: warn
+          retention-days: 14
