@@ -21,6 +21,108 @@ from portrait_craft.core.luts import CubeLUT, _apply_lut_cpu
 from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite
 
 
+def test_mac_in_process_hardware_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    values = {b"hw.memsize": (16 << 30).to_bytes(8, "little"), b"machdep.cpu.brand_string": b"Apple M3 Pro\0"}
+
+    def read(name, target, length, new, size):
+        assert new is None and size == 0
+        value = values.get(name)
+        if value is None:
+            return -1
+        n = ctypes.cast(length, ctypes.POINTER(ctypes.c_size_t))
+        assert n[0] >= len(value)
+        ctypes.memmove(target, value, len(value))
+        n[0] = len(value)
+        return 0
+
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(hardware.ctypes, "CDLL", lambda name: SimpleNamespace(sysctlbyname=Mock(side_effect=read)))
+    monkeypatch.setattr(hardware.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected fork"))
+    monkeypatch.setattr(metal_lut, "memory_info", lambda: (23000, 321, 567))
+    assert hardware._default_ram_probe() == (16384, 16384)
+    assert hardware._probe_apple_silicon_chip() == "Apple M3 Pro"
+    values[b"hw.memsize"] = b"\x00\x01"
+    assert hardware._default_ram_probe() == (0, 0)
+    values.clear()
+    assert hardware._default_ram_probe() == (0, 0)
+    assert hardware._probe_apple_silicon_chip() is None
+
+
+@pytest.mark.skipif(not coreml.is_apple_silicon(), reason="requires macOS arm64 sysctl")
+def test_mac_in_process_probe_matches_host() -> None:
+    import subprocess
+
+    memory = subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], text=True)
+    brand = subprocess.check_output(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], text=True)
+    assert hardware._default_ram_probe()[0] == int(memory) >> 20 > 0
+    assert hardware._probe_apple_silicon_chip() == brand.strip()
+
+
+def test_apple_status_samples_memory_without_reconfiguring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _mac_manager(tmp_path, 16384)
+    before = manager.snapshot
+    monkeypatch.setattr(metal_lut, "memory_info", lambda: (5432, 1200, 1600))
+    monkeypatch.setattr(metal_lut, "device_info", lambda: (5000, 4200, True))
+    state = manager.acceleration_status()
+    assert state["hardware"]["ram_available_mb"] == 5432
+    assert state["hardware"]["gpu"]["vram_free_mb"] == 800
+    assert state["hardware"]["gpu"]["vram_total_mb"] == before.gpu.vram_total_mb
+    assert state["pool"]["vram_budget_mb"] == before.active_profile.vram_budget_mb
+    assert manager.snapshot is before and before.ram_available_mb == 8192
+    monkeypatch.setattr(metal_lut, "memory_info", lambda: (20000, 1200, 1600))
+    monkeypatch.setattr(metal_lut, "device_info", lambda: (20000, 19000, False))
+    state = manager.acceleration_status()
+    assert state["hardware"]["ram_available_mb"] == 16384
+    assert state["hardware"]["gpu"]["vram_free_mb"] == 0
+    monkeypatch.setattr(metal_lut, "memory_info", lambda: None)
+    monkeypatch.setattr(metal_lut, "device_info", lambda: None)
+    assert manager.acceleration_status()["hardware"] == before.model_dump(mode="json")
+
+
+@pytest.mark.parametrize("route", ["/api/system/acceleration", "/models"])
+def test_mac_status_keeps_event_loop_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    from portrait_craft.api.app import create_app
+    from portrait_craft.compute.local_provider import LocalComputeProvider
+    from portrait_craft.runtime import create_container
+
+    manager = _mac_manager(tmp_path, 16384)
+    app = create_app(create_container(data_dir=tmp_path, local_compute=LocalComputeProvider(model_manager=manager)))
+    entered, release = threading.Event(), threading.Event()
+    status = manager.pool.status
+
+    def busy():
+        entered.set()
+        assert release.wait(12)
+        return status()
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client, ThreadPoolExecutor(2) as calls:
+        with monkeypatch.context() as patch:
+            patch.setattr(manager.pool, "status", busy)
+            patch.setattr(manager, "refresh_hardware", lambda: pytest.fail("status reconfigured the model pool"))
+            try:
+                pending = calls.submit(client.get, route)
+                assert entered.wait(5)
+                assert calls.submit(client.get, "/api/edition").result(timeout=5).status_code == 200
+            finally:
+                release.set()
+            response = pending.result(timeout=5)
+            assert response.status_code == 200
+            data = response.json()
+            assert data.get("acceleration", data)["hardware"]["effective_tier"] == "pro"
+        changed = client.post("/api/system/acceleration", json={"tier_override": "lite"})
+        assert changed.json()["hardware"]["effective_tier"] == "lite"
+        assert manager.snapshot.effective_tier == "lite" and manager.pool.max_loaded_models == 1
+
+
 def test_apple_shared_memory_does_not_exceed_metal_recommendation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hardware.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(hardware.platform, "machine", lambda: "arm64")
@@ -286,7 +388,7 @@ def test_mlx_retries_once_on_cpu_and_remembers_for_batch(
 def test_missing_apple_ram_probe_does_not_default_to_pro(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hardware.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(hardware.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(hardware.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(hardware, "_mac_sysctl", lambda name: b"")
     monkeypatch.setattr(metal_lut, "device_info", lambda: None)
     snap = hardware.HardwareProfiler(ort_probe=lambda: (True, "1.32.0", [COREML, CPU])).profile()
     assert snap.ram_total_mb == 0 and snap.recommended_tier == "lite"

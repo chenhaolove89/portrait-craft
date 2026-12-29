@@ -11,6 +11,28 @@ from portrait_craft.ai_runtime.heavy_perception import predict_human_parsing
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 
 
+def test_status_handles_concurrent_map_writes_and_evictions(tmp_path, monkeypatch):
+    cache = AssetMapCache(tmp_path)
+    maps = tmp_path / "maps"
+    maps.mkdir()
+    (maps / ".writing.tmp.npz").touch()
+    (maps / "ready.npz").write_bytes(b"x" * 1024**2)
+    stale = maps / "stale.npz"
+    stale.touch()
+    check = type(stale).is_file
+
+    def evict(item):
+        result = check(item)
+        if item == stale:
+            stale.unlink()
+        return result
+
+    monkeypatch.setattr(type(stale), "is_file", evict)
+    state = cache.stats()
+    assert not stale.exists()
+    assert state["disk_items"] == 1 and state["disk_mb"] == 1
+
+
 def _manager(tmp_path, slot, vendor="apple"):
     face = slot == "face_parsing"
     spec = SimpleNamespace(

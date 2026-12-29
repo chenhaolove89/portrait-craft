@@ -226,9 +226,18 @@ class AssetMapCache:
             maps_dir = self.cache_dir / "maps"
             if maps_dir.is_dir():
                 for item in maps_dir.iterdir():
-                    if item.is_file() and item.suffix == ".npz":
-                        disk_items += 1
-                        disk_bytes += item.stat().st_size
+                    # Writers atomically replace temporary files and prune old maps
+                    # while the model centre is polling. Count only committed maps.
+                    if item.suffix != ".npz" or item.name.startswith("."):
+                        continue
+                    try:
+                        if not item.is_file():
+                            continue
+                        size = item.stat().st_size
+                    except FileNotFoundError:
+                        continue
+                    disk_items += 1
+                    disk_bytes += size
         return {
             "memory_items": mem_items,
             "memory_mb": round(mem_bytes / (1024 * 1024), 2),

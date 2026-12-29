@@ -31,6 +31,7 @@ from portrait_craft.ai_runtime.hardware import (
     HardwareSnapshot,
     HardwareTier,
     TierMode,
+    live_apple_memory,
 )
 from portrait_craft.ai_runtime.manifest import (
     ALLOWED_DOWNLOAD_HOSTS,
@@ -42,7 +43,7 @@ from portrait_craft.ai_runtime.manifest import (
     load_extended_onnx_manifest,
     validate_commercial_compliance,
 )
-from portrait_craft.ai_runtime.pool import ModelPool, tier_downgrade_order
+from portrait_craft.ai_runtime.pool import ModelPool, PoolStats, tier_downgrade_order
 
 DownloadMirrorMode = Literal["auto", "official", "hf_mirror"]
 ModelPreference = Literal["quality", "efficiency"]
@@ -880,10 +881,11 @@ class ModelManager:
                 candidates.append((spec, path))
         return candidates
 
-    def active_slot_states(self) -> dict[CapabilitySlot, dict[str, Any]]:
+    def active_slot_states(self, *, pool_stats: PoolStats | None = None) -> dict[CapabilitySlot, dict[str, Any]]:
         snap = self.snapshot
         recommended_map = self.recommended_models_for_tier(snap.effective_tier)
-        pool_stats = self.pool.status()
+        if pool_stats is None:
+            pool_stats = self.pool.status()
         loaded_ids = {m["model_id"] for m in pool_stats.loaded_models}
         fallback_labels: dict[CapabilitySlot, str] = {
             "matte": "v3-mediapipe-opencv",
@@ -1897,7 +1899,7 @@ class ModelManager:
         recommended_map = self.recommended_models_for_tier(snap.effective_tier)
         pool_stats = self.pool.status()
         loaded_ids = {item["model_id"] for item in pool_stats.loaded_models}
-        active_slots = self.active_slot_states()
+        active_slots = self.active_slot_states(pool_stats=pool_stats)
         out: list[dict[str, Any]] = []
         with self._download_lock:
             dl_copy = {k: v.model_dump(mode="json") for k, v in self._downloads.items()}
@@ -1931,15 +1933,18 @@ class ModelManager:
 
     def acceleration_status(self) -> dict[str, Any]:
         snap = self.snapshot
+        if snap.gpu.vendor == "apple":
+            snap = live_apple_memory(snap)
         disk = self.disk_space_info()
+        pool_stats = self.pool.status()
         return {
             "hardware": snap.model_dump(mode="json"),
             "runtime_config": self._config.model_dump(mode="json"),
             "models_dir": str(self.models_dir),
             "disk_free_bytes": disk["disk_free_bytes"],
             "disk_total_bytes": disk["disk_total_bytes"],
-            "slots": self.active_slot_states(),
-            "pool": self.pool.status().model_dump(mode="json"),
+            "slots": self.active_slot_states(pool_stats=pool_stats),
+            "pool": pool_stats.model_dump(mode="json"),
             "map_cache": self.map_cache.stats(),
             "compliance": self.compliance_audit(),
         }
