@@ -87,6 +87,34 @@ def test_matte_compare_reports_mixed_precision_failure_and_preserves_control(lab
         lab._compare(rows)
 
 
+def test_rgb_projection_measures_corners_edges_and_retains_control(lab):
+    original = np.zeros((17, 15), np.float32)
+    edges = original.astype(bool)
+    edges[4:6] = True
+    candidate = original.copy()
+    candidate[-1, 0], candidate[1, 5], candidate[4, 2] = 0.25, 0.5, 1.0
+    observed = lab._boundaries(candidate, original, edges)
+    assert observed["corner_max_levels"] == 63.75
+    assert observed["border_max_levels"] == 127.5
+    assert observed["max_levels"] == 255 and observed["edge_p99_levels"] > 0
+
+    rows = _measurements(lab)
+    for trial, data in zip(lab.HEAD_ORDER, rows, strict=True):
+        data["trial"] = trial
+        mode = trial.split("-")[0]
+        if mode in ("strips", "composed"):
+            data["layout"] = {"mode": mode, "edge": 1024, "conv_count": 9 if mode == "composed" else 8}
+            for row in data["results"]:
+                row["vs_control"] = lab._boundaries(original, original, edges)
+    assert all(lab._compare(rows, head=True)["accepted"].values())
+    for i in (3, 4):
+        rows[i]["results"][0]["vs_control"] = observed.copy()
+    assert lab._compare(rows, head=True)["accepted"] == {"strips": True, "composed": False}
+    rows[3]["results"][0]["vs_control"]["corner_max_levels"] = 250
+    with pytest.raises(ValueError, match="border"):
+        lab._compare(rows, head=True)
+
+
 @pytest.mark.parametrize("case", ["order", "provider", "kernel", "pair", "changed", "unstable", "sample", "weight"])
 def test_matte_compare_rejects_incomplete_or_inconsistent_measurements(lab, case):
     rows = _measurements(lab)

@@ -27,6 +27,7 @@ from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 from portrait_craft.core.metal_lut import device_info, memory_info
 
 ORDER = ("cpu", "control-1", "shared-1", "linear16-1", "linear16-2", "shared-2", "control-2")
+HEAD_ORDER = ("cpu", "control-1", "strips-1", "composed-1", "composed-2", "strips-2", "control-2")
 OUT = LAB / "reports/matte-projections"
 SAMPLES = ("portrait", "shadow-grain", "fit")
 EDGES = {"pro": 1024, "ultra": 2048}
@@ -132,7 +133,12 @@ def _trial(tier: str, name: str, folder: Path) -> dict:
         # reduced the decoder's temporary buffers and streamed the large tensors.
         start = time.perf_counter()
         working = onnx.load(target, load_external_data=False)
-        report["layout"] = _projections(working.graph, half=mode == "linear16")
+        if mode in ("strips", "composed"):
+            from apple_matte_head_lab import shrink_rgb
+
+            report["layout"] = shrink_rgb(working.graph, EDGES[tier], mode)
+        else:
+            report["layout"] = _projections(working.graph, half=mode == "linear16")
         onnx.save_model(working, target)
         report["rewrite_ms"] = round((time.perf_counter() - start) * 1000, 2)
 
@@ -165,6 +171,13 @@ def _trial(tier: str, name: str, folder: Path) -> dict:
                     "call": events[0], "ms": elapsed, "memory_mb": memory_info(), "comparison": comparison,
                     "edge_pixels": int(edges.sum()), "edge_p99": float(np.percentile(np.abs(alpha[edges] - control[edges]), 99)),
                 }
+                unchanged = folder / f"{before}-control.npy"
+                if name == "control-1":
+                    with unchanged.open("xb") as stream:
+                        np.save(stream, alpha, allow_pickle=False)
+                if mode in ("strips", "composed"):
+                    baseline = np.load(unchanged, allow_pickle=False)
+                    row["vs_control"] = _boundaries(alpha, baseline, edges)
                 report["results"].append(row)
                 apple_check._write_report(output, report)
                 print(tier, name, label, elapsed, comparison, flush=True)
@@ -175,8 +188,20 @@ def _trial(tier: str, name: str, folder: Path) -> dict:
     return report
 
 
-def _compare(rows: list[dict]) -> dict:
-    if [r["trial"] for r in rows] != list(ORDER) or not all(r["completed"] for r in rows):
+def _boundaries(alpha: np.ndarray, reference: np.ndarray, edges: np.ndarray) -> dict:
+    if alpha.ndim != 2 or alpha.shape != reference.shape or edges.shape != alpha.shape or not edges.any():
+        raise ValueError("Invalid matte samples")
+    delta = np.abs(alpha - reference) * 255.0
+    border = np.concatenate([delta[:2].ravel(), delta[-2:].ravel(), delta[:, :2].ravel(), delta[:, -2:].ravel()])
+    return {
+        "max_levels": float(delta.max()), "edge_p99_levels": float(np.percentile(delta[edges], 99)),
+        "border_max_levels": float(border.max()), "corner_max_levels": float(delta[[0, -1]][:, [0, -1]].max()),
+    }
+
+
+def _compare(rows: list[dict], *, head: bool = False) -> dict:
+    expected = HEAD_ORDER if head else ORDER
+    if [r["trial"] for r in rows] != list(expected) or not all(r["completed"] for r in rows):
         raise ValueError("Incomplete matte comparison")
     fields = ("revision", "tier", "platform", "ram_mb", "chip", "model", "weight_sha256")
     tier = rows[0]["tier"]
@@ -189,6 +214,10 @@ def _compare(rows: list[dict]) -> dict:
             "pairs": 99, "projections": 198, "fp16_matrices": 99 if mode == "linear16" else 0,
         }:
             raise ValueError("Missing layout evidence")
+        if mode in ("strips", "composed") and r.get("layout") != {
+            "mode": mode, "edge": EDGES[tier], "conv_count": 9 if mode == "composed" else 2 * (EDGES[tier] // 256),
+        }:
+            raise ValueError("Unexpected head layout")
         for row, original in zip(r["results"], rows[0]["results"], strict=True):
             call = row["call"]
             if (
@@ -200,6 +229,14 @@ def _compare(rows: list[dict]) -> dict:
             ):
                 raise ValueError("Input, memory or provider evidence missing")
         passed = all(s["comparison"]["passed"] for s in r["results"])
+        if mode in ("strips", "composed"):
+            for sample in r["results"]:
+                checks = sample["vs_control"]
+                peak = checks["max_levels"]
+                if not (0 <= checks["corner_max_levels"] <= checks["border_max_levels"] <= peak
+                        and 0 <= checks["edge_p99_levels"] <= peak):
+                    raise ValueError("Invalid border comparison")
+                passed = passed and peak <= 1.0
         if mode in ("control", "cpu") and not passed:
             raise ValueError("Baseline differs from CPU")
         evidence[r["trial"]] = {
@@ -209,8 +246,15 @@ def _compare(rows: list[dict]) -> dict:
     for group in zip(*(r["results"] for r in rows), strict=True):
         if any(group[a]["alpha"] != group[b]["alpha"] for a, b in ((1, 6), (2, 5), (3, 4))):
             raise ValueError("Repeated matte changed")
-        if group[1]["alpha"] != group[2]["alpha"]:
+        if not head and group[1]["alpha"] != group[2]["alpha"]:
             raise ValueError("Lossless weight sharing changed the matte")
+    if head:
+        return {
+            "measurements": evidence,
+            "accepted": {
+                mode: all(evidence[f"{mode}-{i}"]["parity"] for i in (1, 2)) for mode in ("strips", "composed")
+            },
+        }
     return {"measurements": evidence, "shared_bit_exact": True, "linear16_parity": all(
         evidence[f"linear16-{i}"]["parity"] for i in (1, 2)
     )}
@@ -219,7 +263,8 @@ def _compare(rows: list[dict]) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tier", required=True, choices=EDGES)
-    parser.add_argument("--trial", choices=ORDER, help=argparse.SUPPRESS)
+    parser.add_argument("--head", action="store_true", help="Compare full-resolution RGB projections")
+    parser.add_argument("--trial", choices=set(ORDER + HEAD_ORDER), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not is_apple_silicon() or not device_info() or os.environ.get("PORTRAIT_CRAFT_APPLE_BACKEND", "auto") != "auto":
         parser.error("Run on an Apple Silicon Mac with the default providers")
@@ -230,7 +275,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="pc-matte-") as folder:
         rows = []
         failures = []
-        for trial in ORDER:
+        for trial in (HEAD_ORDER if args.head else ORDER):
             job = subprocess.run(
                 [sys.executable, __file__, "--tier", args.tier, "--trial", trial],
                 env={**os.environ, "PC_TRIAL_DIR": folder}, check=False,
@@ -243,10 +288,10 @@ def main() -> None:
             rows.append(json.loads((OUT / f"{args.tier}-{trial}.json").read_text(encoding="utf8")))
         if failures:
             raise SystemExit(f"Failed matte trials {failures}")
-        result = _compare(rows)
+        result = _compare(rows, head=args.head)
         apple_check._write_report(OUT / f"{args.tier}-summary.json", result)
         print(json.dumps(result, indent=2))
-        if not result["linear16_parity"]:
+        if not args.head and not result["linear16_parity"]:
             print("Rejected the half precision trial. The existing CPU parity threshold was exceeded.")
 
 
