@@ -195,6 +195,39 @@ class HardwareSnapshot(BaseModel):
     profiles: dict[HardwareTier, TierProfile]
 
 
+def _mac_sysctl(name: bytes) -> bytes:
+    """Read small, fixed hardware properties without forking the multi-threaded editor."""
+    try:
+        query = ctypes.CDLL(None).sysctlbyname
+        query.argtypes = [
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        query.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(256)
+        size = ctypes.c_size_t(len(buf))
+        if query(name, buf, ctypes.byref(size), None, 0) == 0 and 0 < size.value <= len(buf):
+            return buf.raw[:size.value]
+    except (OSError, AttributeError):
+        pass
+    return b""
+
+
+def live_apple_memory(snapshot: HardwareSnapshot) -> HardwareSnapshot:
+    """Sample changing counters without mutating the configured hardware or model budget."""
+    from portrait_craft.core.metal_lut import device_info, memory_info
+
+    ram, metal = memory_info(), device_info()
+    available = snapshot.ram_available_mb
+    gpu = snapshot.gpu
+    if ram is not None:
+        available = min(snapshot.ram_total_mb, ram[0])
+    if metal is not None and metal[0] > 0:
+        free = max(0, min(gpu.vram_total_mb, metal[0]) - metal[1])
+        gpu = gpu.model_copy(update={"vram_free_mb": free})
+    return snapshot.model_copy(update={"ram_available_mb": available, "gpu": gpu})
+
+
 def _default_ram_probe() -> tuple[int, int]:
     """Return (total_mb, available_mb) across Windows, Linux, and macOS."""
     system = platform.system().lower()
@@ -241,24 +274,14 @@ def _default_ram_probe() -> tuple[int, int]:
         except OSError:
             pass
     elif system == "darwin":
-        try:
-            res = subprocess.run(
-                ["sysctl", "-n", "hw.memsize"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip().isdigit():
-                total = int(res.stdout.strip()) // (1024 * 1024)
-                from portrait_craft.core.metal_lut import memory_info
+        raw = _mac_sysctl(b"hw.memsize")
+        # hw.memsize is a uint64_t on Apple Silicon. Never assume 16 GiB on probe failure.
+        if len(raw) != 8 or (total := int.from_bytes(raw, "little") >> 20) == 0:
+            return 0, 0
+        from portrait_craft.core.metal_lut import memory_info
 
-                memory = memory_info()
-                return total, min(total, memory[0]) if memory is not None else max(1024, int(total * 0.65))
-        except Exception:
-            pass
-        # Never report a verified 16 GiB device if macOS failed to provide the actual size.
-        return 0, 0
+        memory = memory_info()
+        return total, min(total, memory[0]) if memory is not None else int(total * 0.65)
     return 16384, 8192
 
 
@@ -401,20 +424,8 @@ def _probe_apple_silicon_chip() -> str | None:
     """Read real Apple Silicon chip name (e.g. 'Apple M3 Pro') via sysctl on macOS."""
     if platform.system().lower() != "darwin":
         return None
-    try:
-        res = subprocess.run(
-            ["sysctl", "-n", "machdep.cpu.brand_string"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        brand = res.stdout.strip()
-        if res.returncode == 0 and brand:
-            return brand
-    except Exception:
-        pass
-    return None
+    brand = _mac_sysctl(b"machdep.cpu.brand_string").partition(b"\0")[0]
+    return brand.decode("utf-8", errors="replace").strip() or None
 
 
 def _default_ort_probe() -> tuple[bool, str | None, list[str]]:
