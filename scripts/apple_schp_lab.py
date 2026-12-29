@@ -66,7 +66,24 @@ def _add_table(node, arrays) -> np.ndarray:
     return table.reshape(-1)
 
 
-def _expand(model, *, table_adds: bool = False) -> dict[str, int]:
+def _direct_filter(weight: np.ndarray, attrs: dict) -> np.ndarray:
+    """Keep the 128 original integer dot products and 16 unused outputs.
+
+    MLX 0.32.4 picks Winograd for sufficiently large stride-one 3x3 filters
+    with both channel counts divisible by 32. Use a multiple of 16 other than
+    32 here so these layers use a direct convolution. Leave other MLX graphs
+    and the process-wide MLX_CONV_WINOGRAD setting untouched.
+    """
+    if (
+        weight.shape != (128, 128, 3, 3) or weight.dtype != np.int8
+        or attrs.get("strides") != [1, 1] or attrs.get("dilations") != [1, 1]
+        or attrs.get("pads") != [1, 1, 1, 1] or attrs.get("group", 1) != 1
+    ):
+        raise ValueError("Unexpected layer2 SCHP kernel")
+    return np.pad(weight, [(0, 16), (0, 0), (0, 0), (0, 0)])
+
+
+def _expand(model, *, table_adds: bool = False, direct: bool = False) -> dict[str, int]:
     """Reproduce the scale and rounding order of the CPU graph using standard ONNX.
 
     MLX's QLinearConv only accepts small kernels. Compute centered input and weight
@@ -82,6 +99,7 @@ def _expand(model, *, table_adds: bool = False) -> dict[str, int]:
     nodes = []
     updates: Counter[str] = Counter()
     limits = {}
+    targets = {f"model.layer2.{i}.conv2.weight_quantized" for i in (1, 2, 3)} if direct else set()
 
     def emit(op, *inputs, output=None, **attrs):
         name = f"pc_schp_{len(nodes)}"
@@ -135,8 +153,15 @@ def _expand(model, *, table_adds: bool = False) -> dict[str, int]:
                     or arrays[b].dtype != np.int32 or arrays[b].shape != (arrays[w].shape[0],)
                     or attrs.get("channels_last", 0)):
                 raise ValueError("Unexpected SCHP filter layout or zero point")
-            weights = emit("Cast", w, to=onnx.TensorProto.FLOAT)
-            acc = emit("Conv", center(x, xz), weights, **attrs)
+            if w in targets:
+                targets.remove(w)
+                filters = _direct_filter(arrays[w], attrs)
+                weights = emit("Cast", const(filters, np.int8), to=onnx.TensorProto.FLOAT)
+                expanded = emit("Conv", center(x, xz), weights, **attrs)
+                acc = emit("Slice", expanded, const([0], np.int64), const([128], np.int64), const([1], np.int64))
+            else:
+                weights = emit("Cast", w, to=onnx.TensorProto.FLOAT)
+                acc = emit("Conv", center(x, xz), weights, **attrs)
             acc = emit("Add", acc, const(arrays[b].reshape(1, -1, 1, 1)))
             ratio = (scale(xs) * scale(ws) / scale(ys)).reshape(1, -1, 1, 1)
             requant(emit("Mul", acc, const(ratio)), yz, output)
@@ -171,6 +196,8 @@ def _expand(model, *, table_adds: bool = False) -> dict[str, int]:
                 values.append(requant(scaled, yz))
             emit("Concat", *values, output=output, **attrs)
         updates[kind] += 1
+    if targets:
+        raise ValueError("Expected three layer2 SCHP kernels")
     keep = {value for node in nodes for value in node.input}
     used = [item for item in graph.initializer if item.name in keep]
     del graph.node[:]
@@ -181,7 +208,7 @@ def _expand(model, *, table_adds: bool = False) -> dict[str, int]:
 
 
 def centered_graph(
-    path: Path, folder: Path, dims: tuple[int, ...], *, table_adds: bool = False,
+    path: Path, folder: Path, dims: tuple[int, ...], *, table_adds: bool = False, direct: bool = False,
 ) -> tuple[str, dict[str, int]]:
     """Use ORT's portable extended CPU fusions as the reference rounding boundaries."""
     import onnx
@@ -201,7 +228,7 @@ def centered_graph(
     opts.log_severity_level = 3
     ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
     model = onnx.load(original)
-    changes = _expand(model, table_adds=table_adds)
+    changes = _expand(model, table_adds=table_adds, direct=direct)
     if not changes.get("QLinearConv") or not changes.get("QLinearAdd"):
         raise ValueError("The CPU reference did not use the expected quantized operations")
     onnx.checker.check_model(model)

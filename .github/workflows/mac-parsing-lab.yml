@@ -55,15 +55,15 @@ jobs:
           path: backend/build/apple-lab/reports/face-and-body/taps.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Compare ordered and default convolutions on all seven SCHP masks
+      - name: Compare direct and transformed convolutions on all seven SCHP masks
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         timeout-minutes: 50
-        run: backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-affine
+        run: backend/.venv/bin/python scripts/apple_parsing_lab.py --schp-direct
       - name: Save SCHP timings, kernel counts and mask errors
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: schp-affine-${{ github.run_attempt }}
+          name: schp-direct-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/face-and-body/human_parsing.json
           if-no-files-found: warn
           retention-days: 14

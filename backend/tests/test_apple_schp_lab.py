@@ -176,6 +176,23 @@ def test_boundary_probe_compares_signed_extremes_without_wrap(lab):
         probe._tap(model, [(0, "QLinearConv", "unrelated", layers[0][-1])])
 
 
+def test_direct_transform_keeps_original_channels_and_requires_known_filters(lab):
+    rng = np.random.default_rng(7)
+    w = rng.integers(-127, 128, (128, 128, 3, 3), dtype=np.int8)
+    attrs = {"strides": [1, 1], "dilations": [1, 1], "pads": [1] * 4}
+    filters = lab._direct_filter(w, attrs)
+    assert filters.shape == (144, 128, 3, 3)
+    np.testing.assert_array_equal(filters[:128], w)
+    assert not filters[128:].any() and not np.shares_memory(filters, w)
+    for change in ({"group": 2}, {"strides": [2, 2]}, {"pads": [0] * 4}, {"dilations": [2, 2]}):
+        with pytest.raises(ValueError, match="layer2"):
+            lab._direct_filter(w, {**attrs, **change})
+    with pytest.raises(ValueError, match="layer2"):
+        lab._direct_filter(w.astype(np.float32), attrs)
+    with pytest.raises(ValueError, match="three layer2"):
+        lab._expand(_chain(), direct=True)
+
+
 def test_ordered_convolution_retains_rounding_boundaries(lab, tmp_path):
     import onnx
     import onnxruntime as ort
