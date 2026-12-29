@@ -1,0 +1,81 @@
+name: Mac face parsing and surface normals
+
+on:
+  push:
+    branches: [codex/mac-model-lab]
+    paths:
+      - '.github/workflows/mac-resize-lab.yml'
+      - 'scripts/apple_resize_lab.py'
+      - 'backend/tests/test_apple_resize_lab.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 95
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Verify Apple Silicon and prepare the original model files
+        id: prepare
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_resize_lab.py
+          for slot in face_parsing relight; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier pro --slot "$slot"
+          done
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier ultra --slot relight
+      - name: Compare SegFormer on three editor inputs
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 27
+        run: backend/.venv/bin/python scripts/apple_resize_lab.py --case face
+      - name: Save face timings and numeric comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resize-face-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/resize/face-*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Compare Metric3D ViT-S on three editor inputs
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 27
+        run: backend/.venv/bin/python scripts/apple_resize_lab.py --case small
+      - name: Save small timings and numeric comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resize-small-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/resize/small-*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Compare Metric3D ViT-L on three editor inputs
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 27
+        run: backend/.venv/bin/python scripts/apple_resize_lab.py --case large
+      - name: Save large timings and numeric comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resize-large-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/resize/large-*.json
+          if-no-files-found: warn
+          retention-days: 14
