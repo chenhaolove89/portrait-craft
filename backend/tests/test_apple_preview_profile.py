@@ -1,7 +1,9 @@
 """Keep the source timing probe tied to the same input, controls and complete outputs."""
 
+import hashlib
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -14,6 +16,40 @@ def timing(monkeypatch):
     import apple_preview_profile
 
     return apple_preview_profile
+
+
+@pytest.mark.parametrize("fault", ["good", "missing", "foreign", "changed", "duplicate", "uninstalled", "empty"])
+def test_verified_foundation_files_match_the_sidecar(timing, tmp_path, monkeypatch, fault):
+    file = tmp_path / "face.task"
+    data = b"model"
+    digest = hashlib.sha256(data).hexdigest()
+    spec = SimpleNamespace(filename=file.name, sha256=digest, size_bytes=len(data))
+    monkeypatch.setattr(timing, "FOUNDATION_MODELS", (spec,))
+    file.write_bytes(b"other" if fault == "changed" else data)
+    if fault == "missing":
+        file.unlink()
+    entry = {
+        "filename": "extra.task" if fault == "foreign" else file.name,
+        "local_path": str(file), "installed": fault != "uninstalled", "sha256": digest,
+    }
+    entries = {"empty": [], "duplicate": [entry, entry]}.get(fault, [entry])
+
+    class Client:
+        def get(self, route):
+            assert route == "/models/foundation"
+            return self
+
+        def raise_for_status(self):
+            return self
+
+        def json(self):
+            return {"models": entries}
+
+    if fault == "good":
+        assert timing._foundation_hashes(Client()) == {file.name: digest}
+    else:
+        with pytest.raises(ValueError):
+            timing._foundation_hashes(Client())
 
 
 def test_timing_rejects_incomplete_or_inconsistent_profiles(timing):
@@ -29,6 +65,7 @@ def test_timing_rejects_incomplete_or_inconsistent_profiles(timing):
             })
         rows.append({
             "trial": trial, "completed": True, "tier": "pro", "steps": steps, "inputs": ["a", "b"],
+            "foundation": {"face.task": "f" * 64},
             "models": {"matte": "test"}, "matte": "matte.onnx", "platform": "macOS",
             "chip": "Apple M1", "ram_mb": 16384, "revision": "a" * 40, "recipe_sha256": "d" * 64,
         })
@@ -38,7 +75,7 @@ def test_timing_rejects_incomplete_or_inconsistent_profiles(timing):
             timing._compare(bad)
     for key, value in [
         ("completed", False), ("chip", "different"), ("revision", "c" * 40), ("inputs", ["b", "a"]),
-        ("models", {}), ("recipe_sha256", "c" * 64), ("steps", steps[:-1]),
+        ("models", {}), ("foundation", {}), ("recipe_sha256", "c" * 64), ("steps", steps[:-1]),
     ]:
         bad = deepcopy(rows)
         bad[2][key] = value

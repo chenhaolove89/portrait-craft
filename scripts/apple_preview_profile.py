@@ -25,11 +25,32 @@ from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, photo_sa
 from portrait_craft.ai_runtime.coreml import CPU, is_apple_silicon
 from portrait_craft.ai_runtime.mlx_provider import MLX, AppleSession
 from portrait_craft.core.metal_lut import device_info, memory_info
+from portrait_craft.retouch.foundation_models import FOUNDATION_MODELS
 
 ORDER = ("cpu-1", "auto-1", "auto-2", "cpu-2")
 STAGES = ("preview", "exposure", "nose", "knit", "switch", "return")
 ZOOMS = {"nose": (0.35, 0.35, 1275, 1950), "knit": (0.78, 0.76, 2995, 4410)}
 OUT = LAB / "reports/preview-profile"
+
+
+def _foundation_hashes(client) -> dict[str, str]:
+    """Verify the files resolved by this engine, including resources inside a running onefile app."""
+    entries = client.get("/models/foundation").raise_for_status().json()["models"]
+    expected = {spec.filename: spec for spec in FOUNDATION_MODELS}
+    if len(entries) != len(expected) or {entry["filename"] for entry in entries} != expected.keys():
+        raise ValueError("Unexpected foundation model inventory")
+    hashes = {}
+    for entry in entries:
+        spec = expected[entry["filename"]]
+        if not entry["installed"] or not entry["local_path"]:
+            raise ValueError(f"Missing foundation model: {spec.filename}")
+        file = Path(entry["local_path"])
+        if file.name != spec.filename or not file.is_file() or file.stat().st_size != spec.size_bytes:
+            raise ValueError(f"Unexpected foundation file: {spec.filename}")
+        hashes[spec.filename] = _sha(file)
+        if hashes[spec.filename] != spec.sha256:
+            raise ValueError(f"Unexpected foundation weights: {spec.filename}")
+    return hashes
 
 
 @contextmanager
@@ -206,6 +227,7 @@ def _run(tier: str, trial: str, recipe_path: Path, reference: Path, folder: Path
         report.update(
             chip=config["hardware"]["gpu"]["name"], ram_mb=config["hardware"]["ram_total_mb"],
             models={s: targets[s] for s in SLOTS}, matte=manager.catalog.get(targets["matte"]).filename,
+            foundation=_foundation_hashes(client),
         )
         _sequence(client, folder, _starter_recipe(recipe_path), report, output, reference)
         _check_trial(report)
@@ -217,7 +239,9 @@ def _compare(rows: list) -> dict:
     if [r["trial"] for r in rows] != list(ORDER) or not all(r["completed"] for r in rows):
         raise ValueError("Expected four complete profiles in CPU, auto, auto, CPU order")
     for r in rows:
-        if any(r[k] != rows[0][k] for k in ("tier", "platform", "revision", "recipe_sha256", "chip", "ram_mb", "models", "inputs")):
+        if any(r[k] != rows[0][k] for k in (
+            "tier", "platform", "revision", "recipe_sha256", "chip", "ram_mb", "models", "inputs", "foundation",
+        )):
             raise ValueError("Different hardware, weights, recipe or input")
         _check_trial(r)
     out = {}

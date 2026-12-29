@@ -55,6 +55,14 @@ jobs:
           uv python install 3.12
           uv sync --directory backend --frozen --dev
           bash native/apple-metal/build.sh
+          # Match build_offline_installer_macos.sh in this clean checkout. The
+          # source package omits the five Apache-2.0 MediaPipe weights from Git.
+          backend/.venv/bin/python - <<'PY'
+          import asyncio
+          from pathlib import Path
+          from portrait_craft.retouch.foundation_models import install_foundation_models
+          asyncio.run(install_foundation_models(target_dir=Path("backend/src/portrait_craft/models")))
+          PY
           backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_profile.py
           for tier in pro ultra; do
             backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"

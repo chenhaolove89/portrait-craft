@@ -19,7 +19,7 @@ import cv2
 import httpx
 import numpy as np
 from apple_export_lab import _TEST_SESSION, LAB, _sha, _starter_recipe, launched, run
-from apple_preview_profile import STAGES, ZOOMS, _check_frame
+from apple_preview_profile import STAGES, ZOOMS, _check_frame, _foundation_hashes
 from PIL import Image
 from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, photo_sample
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
@@ -126,8 +126,7 @@ def _trial(work: Path, engine: Path, mode: str, tier: str, recipe: Path, frames:
             "mediapipe_version", "opencv_version", "guided_filter", "face_landmarks", "body_pose_model",
             "subject_segmentation", "clothing_segmentation",
         )}
-        result["foundation"] = {item["filename"]: item["installed"] for item in
-                                client.get("/models/foundation").raise_for_status().json()["models"]}
+        result["foundation"] = _foundation_hashes(client)
         state = client.post("/system/acceleration", json={
             "tier_override": tier, "execution_mode": "serial", "model_preference": "quality",
         }).raise_for_status().json()
@@ -208,8 +207,8 @@ def main():
     print(json.dumps(report["checks"], indent=2))
     if not all(report["checks"]["controls"][k] for k in ("runtime", "foundation")):
         raise SystemExit("Different imaging libraries or bundled foundation assets")
-    if any(s["difference"]["mae"] > 5 for s in report["checks"]["stages"].values()):
-        raise SystemExit("Preview exceeds the editor tolerance")
+    if any(not s["equal"]["after"] for s in report["checks"]["stages"].values()):
+        raise SystemExit("Different rendered pixels on the same machine and verified weights")
 
 
 if __name__ == "__main__":
