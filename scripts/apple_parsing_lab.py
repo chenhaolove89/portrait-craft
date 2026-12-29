@@ -28,6 +28,10 @@ from portrait_craft.core.metal_lut import device_info, memory_info
 SAMPLES = ("portrait", "fit", "dark", "pair", "original")
 ORDER = ("cpu-1", "fixed-1", "eager-1", "eager-2", "fixed-2", "cpu-2")
 GRID_ORDER = ("cpu-1", "fixed-1", "gather-1", "broadcast-1", "broadcast-2", "gather-2", "fixed-2", "cpu-2")
+SCHP_ORDER = (
+    "cpu-1", "cpu-centered-1", "centered-1", "eager-centered-1",
+    "eager-centered-2", "centered-2", "cpu-centered-2", "cpu-2",
+)
 PLANES = ("person", "hair", "clothing", "face_neck_skin", "body_skin", "footwear", "hands_skin")
 OUT = LAB / "reports/face-and-body"
 
@@ -144,6 +148,7 @@ class _Probe:
         self.sessions = {}
         self.calls = []
         self.outputs = []
+        self.updates = {}
 
     def get_inputs(self):
         return self.inputs
@@ -175,7 +180,15 @@ class _Probe:
                     if isinstance(axis, str) and axis:
                         opts.add_free_dimension_override_by_name(axis, size)
             mode = self.trial.split("-")[0]
-            graph = _grid_graph(self.path, dims, mode) if mode in {"gather", "broadcast"} else str(self.path)
+            if "centered" in self.trial:
+                from apple_schp_lab import centered_graph
+
+                graph, self.updates = centered_graph(self.path, self.folder, dims)
+                if provider == CPU:
+                    # Compare the expanded graph as written, without letting ORT fuse it again.
+                    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+            else:
+                graph = _grid_graph(self.path, dims, mode) if mode in {"gather", "broadcast"} else str(self.path)
             engine = ort.InferenceSession(graph, sess_options=opts, providers=self.get_providers())
             engine.disable_fallback()
             if engine.get_providers()[0] != provider:
@@ -283,7 +296,8 @@ def _trial(slot: str, trial: str, temp: Path) -> dict:
     finally:
         manager.pool.unload_all()
         probe.sessions.clear()
-    return {"trial": trial, "slot": slot, "model": target, "weights": spec.sha256, "samples": rows}
+    return {"trial": trial, "slot": slot, "model": target, "weights": spec.sha256,
+            "samples": rows, "updates": probe.updates}
 
 
 def _compare(trials, order=ORDER):
@@ -293,9 +307,18 @@ def _compare(trials, order=ORDER):
     if tuple(s["label"] for s in base["samples"]) != SAMPLES:
         raise ValueError("Missing or reordered fixture")
     counts = {}
+    changes = None
     for t in trials:
         if any(t[k] != base[k] for k in ("model", "slot", "weights")):
             raise ValueError("Model changed")
+        if "centered" in t["trial"]:
+            if changes is None:
+                changes = t.get("updates")
+            if (t["slot"] != "human_parsing" or not changes or changes != t.get("updates")
+                    or not all(changes.get(key, 0) > 0 for key in ("QLinearConv", "QLinearAdd"))):
+                raise ValueError("Missing or inconsistent SCHP graph conversion")
+        elif t.get("updates"):
+            raise ValueError("Unexpected SCHP changes in control")
         expected = CPU if t["trial"].startswith("cpu") else MLX
         seen = set()
         for sample, ref in zip(t["samples"], base["samples"], strict=True):
@@ -326,16 +349,22 @@ def _compare(trials, order=ORDER):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--yunet-grid", action="store_true")
-    grid = parser.parse_args().yunet_grid
-    order = GRID_ORDER if grid else ORDER
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--yunet-grid", action="store_true")
+    modes.add_argument("--schp-centered", action="store_true")
+    args = parser.parse_args()
+    slots, order, scope = ("face_detector", "human_parsing"), ORDER, "forced_cpu_slot_comparison"
+    if args.yunet_grid:
+        slots, order, scope = ("face_detector",), GRID_ORDER, "yunet_grid_experiment"
+    if args.schp_centered:
+        slots, order, scope = ("human_parsing",), SCHP_ORDER, "schp_centered_experiment"
     if not is_apple_silicon() or not device_info():
         raise RuntimeError("Use native Apple Silicon with Metal")
     OUT.mkdir(parents=True, exist_ok=True)
     hw = ModelManager(models_dir=LAB / "models").snapshot
-    for slot in (("face_detector",) if grid else ("face_detector", "human_parsing")):
+    for slot in slots:
         report = {
-            "scope": "yunet_grid_experiment" if grid else "forced_cpu_slot_comparison",
+            "scope": scope,
             "device_check_passed": False,
             "revision": os.environ.get("GITHUB_SHA"), "platform": platform.platform(),
             "ram_mb": hw.ram_total_mb, "chip": hw.gpu.name, "trials": [], "completed": False,
