@@ -2,7 +2,7 @@ name: Apple Silicon model validation
 
 on:
   push:
-    branches: [codex/mac-model-lab]
+    branches: [codex/mac-model-lab, codex/mac-mlx-rc]
     paths:
       - '.github/workflows/mac-model-lab.yml'
       - 'scripts/apple_model_probe.py'
@@ -47,7 +47,13 @@ jobs:
         run: |
           set -euo pipefail
           branch=codex/mac-mlx-preview
-          if ! rev=$(git rev-parse --verify --quiet "refs/remotes/origin/$branch") ||
+          if [[ "$GITHUB_REF_NAME" == codex/mac-mlx-rc ]]; then
+            branch=codex/mac-mlx-rc
+            rev=$(cat .github/mac-preview-revision)
+            [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+            git merge-base --is-ancestor "$rev" HEAD
+            git diff --quiet "$rev" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native apps/desktop apps/mobile/public/assets/sample-portrait.jpg
+          elif ! rev=$(git rev-parse --verify --quiet "refs/remotes/origin/$branch") ||
             ! git diff --quiet "$rev" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native apps/desktop; then
             echo "No identical preview source tree. Running the source checks only."
             exit 0
@@ -55,6 +61,7 @@ jobs:
           info=$(gh run list --branch "$branch" --commit "$rev" --status success --json databaseId,name,attempt \
             --jq 'map(select(.name=="Apple Silicon Preview")) | first // empty')
           if [[ -z "$info" ]]; then
+            if [[ "$branch" == codex/mac-mlx-rc ]]; then exit 1; fi
             echo "No verified package available for $rev. Running the source checks only."
             exit 0
           fi
@@ -63,6 +70,7 @@ jobs:
           available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" \
             --jq '[.artifacts[]|select(.name=="portrait-craft-mac-preview" and .expired==false)] | length')
           if [[ "$available" == 0 ]]; then
+            if [[ "$branch" == codex/mac-mlx-rc ]]; then exit 1; fi
             echo "Package expired. Running the source checks only."
             exit 0
           fi
@@ -153,6 +161,10 @@ jobs:
               print(tier, result)
               if set(result["limitations"]) - allowed or result["mlx_slots"] != 12:
                   raise ValueError("Packaged model check failed")
+              if os.environ["GITHUB_REF_NAME"] == "codex/mac-mlx-rc":
+                  repairs = [c for r in report["results"] if r["slot"] == "inpaint" for c in r["calls"]]
+                  if len(repairs) != 2 or any(c["first_kernel_calls"] != {"MLXExecutionProvider": 1} for c in repairs):
+                      raise ValueError("Unexpected LaMa execution on the packaged engine")
           PY
       - name: Measure pro-tile-384
         if: ${{ !cancelled() }}
