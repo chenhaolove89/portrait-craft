@@ -342,6 +342,12 @@ def verify(path, work):
                 c["graph"] == "lama_fp32.onnx" and c["shapes"] == [[1, 3, 512, 512], [1, 1, 512, 512]]
                 and c["first_kernel_calls"] == {"MLXExecutionProvider": 1} for c in repairs
             ), repairs
+            normals = [call for item in measured["results"] if item["slot"] == "relight" for call in item["calls"]]
+            backbone = "vits" if tier == "pro" else "vitl"
+            assert len(normals) == 2 and all(
+                c["graph"] == f"metric3d_v2_{backbone}_fp16.onnx" and c["shapes"] == [[1, 3, 518, 518]]
+                and c["first_kernel_calls"] == {"MLXExecutionProvider": 1} for c in normals
+            ), normals
             expected_precision = {"pro": "fp16", "ultra": "block"}[tier]
             restore_calls = [c for item in measured["results"] if item["slot"] == "restore" for c in item["calls"]]
             assert restore_calls and all(

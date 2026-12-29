@@ -318,6 +318,10 @@ class AppleSession:
                 apple_precision.optimize_matte(path, target)
             else:
                 apple_precision.promote_fp16(path, target)
+                from portrait_craft.ai_runtime import apple_normals
+
+                if path.name in apple_normals.RESIZES:
+                    apple_normals.consolidate_resizes(path, target)
             path = target
         try:
             session = ort.InferenceSession(str(path), sess_options=opts, providers=[MLX, CPU])
