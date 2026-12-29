@@ -194,3 +194,48 @@ def test_native_comparison_requires_equal_inputs_and_export(monkeypatch):
     rows[1]["steps"][2]["calls"] = rows[0]["steps"][2]["calls"]
     with pytest.raises(ValueError, match="reuse"):
         lab._compare(rows)
+
+
+@pytest.mark.parametrize(("apple", "tone", "overlap", "expected"), [
+    (True, 0.0, False, 0),
+    (False, 0.0, False, 1),
+    (True, 0.3, False, 1),
+    (True, 0.0, True, 1),
+])
+def test_skip_offscreen_parse_only_without_body_reference(monkeypatch, apple, tone, overlap, expected):
+    from portrait_craft.compute import local_provider as local
+    from portrait_craft.core.presets import get_preset
+    from portrait_craft.retouch.face import AnalyzedFace
+
+    monkeypatch.setattr(local, "is_apple_silicon", lambda: apple)
+    calls = []
+    provider = SimpleNamespace(
+        vision_suite=SimpleNamespace(
+            manager=SimpleNamespace(resolve_slot_candidates=lambda slot: [slot]),
+            face_parsing_crop_bounds=HeavyAIVisionSuite.face_parsing_crop_bounds,
+            predict_face_parsing_for_crop=lambda arr: calls.append(arr.shape),
+        ),
+        body_pose_available=False,
+    )
+    preset = get_preset("natural_family")
+    preset = preset.model_copy(update={
+        "strengths": preset.strengths.model_copy(update={"neutral_gray": 0.2, "body_skin_tone": tone}),
+    })
+    src = np.random.default_rng(334).integers(0, 255, (256, 256, 3), dtype=np.uint8)
+    face = AnalyzedFace(
+        landmarks=np.zeros((478, 2), np.float32), bounds=(24, 32, 72, 96),
+        skin_mask=np.zeros((256, 256), np.uint8),
+    )
+    roi = (80, 40, 99, 64) if overlap else (160, 160, 179, 184)
+    x, y, right, bottom = roi
+    crop = WorkingImage(src[y:bottom, x:right].astype(np.float32) / 255)
+    if overlap:
+        # The padded face still intersects this view even though the detected box does not.
+        monkeypatch.setattr(local, "build_accessory_guards", lambda *args, **kw: SimpleNamespace(
+            working_skin_mask=args[2],
+        ))
+        monkeypatch.setattr(local, "estimate_face_mesh_normals", lambda *args: None)
+        monkeypatch.setattr(local, "apply_neutral_gray", lambda data, *a, **k: data)
+    rendered, _ = local.LocalComputeProvider._skin_layers(provider, crop, src, [face], preset, roi_bounds=roi)
+    np.testing.assert_array_equal(rendered.rgb, crop.rgb)
+    assert len(calls) == expected

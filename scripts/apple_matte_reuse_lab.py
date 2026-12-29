@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +28,57 @@ from portrait_craft.core.metal_lut import device_info, memory_info
 
 ORDER = ("auto-original-1", "auto-reuse-1", "auto-reuse-2", "auto-original-2")
 OUT = profile.OUT.with_name("matte-reuse")
+
+
+@contextmanager
+def _measure_views(timings):
+    """Inclusive times of nested operations. These must not be added together."""
+    from portrait_craft.ai_runtime import vision
+    from portrait_craft.compute.local_provider import LocalComputeProvider
+    from portrait_craft.core import pipeline_roi
+    from portrait_craft.retouch.engine import LocalRetouchEngine
+
+    active = None
+    previous = profile._record
+
+    @contextmanager
+    def stage(events):
+        nonlocal active
+        active = {}
+        timings.append(active)
+        try:
+            with previous(events):
+                yield
+        finally:
+            active = None
+
+    def wrap(fn, name):
+        def measured(*args, **kwargs):
+            record = active
+            if record is None:
+                return fn(*args, **kwargs)
+            start = time.perf_counter()
+            value = fn(*args, **kwargs)
+            row = {"ms": round((time.perf_counter() - start) * 1000, 3)}
+            if name == "_build_face_parsing_maps":
+                row["shape"] = list(args[0].shape[:2])
+            record.setdefault(name, []).append(row)
+            return value
+
+        return measured
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(profile, "_record", stage))
+        for owner, name in (
+            (LocalComputeProvider, "retouch_precision"),
+            (LocalComputeProvider, "_skin_layers"),
+            (LocalRetouchEngine, "retouch"),
+            (HeavyAIVisionSuite, "predict_face_parsing_for_crop"),
+            (vision, "_build_face_parsing_maps"),
+            (pipeline_roi, "build_grade_skin_matte"),
+        ):
+            stack.enter_context(patch.object(owner, name, wrap(getattr(owner, name), name)))
+        yield
 
 
 def _export(client, folder, recipe, report):
@@ -111,7 +162,10 @@ def _run(tier, trial, recipe, reference):
 
     def execute(client, folder, config, report, output, reference):
         report.update(scope="native_matte_reuse", masks=records)
-        sequence(client, folder, config, report, output, reference)
+        timings = []
+        with _measure_views(timings):
+            sequence(client, folder, config, report, output, reference)
+        report["timings"] = dict(zip(profile.STAGES, timings, strict=True))
         report["export"], smaller = _export(client, folder, config, report)
         delta = np.abs(np.asarray(smaller, np.float32) - np.asarray(frames["exposure"], np.float32))
         report["export"].update(fit_mae=float(delta.mean()), fit_p99=float(np.percentile(delta, 99)))
@@ -127,6 +181,7 @@ def _run(tier, trial, recipe, reference):
         patch.object(profile, "_sequence", execute), patch.object(profile, "_check_frame", frame),
         patch.object(AppleSession, "run", inference), patch.object(HeavyAIVisionSuite, "predict_matte", capture),
         nullcontext() if reuse else patch("portrait_craft.core.pipeline.make_source", return_value=None),
+        nullcontext() if reuse else patch("portrait_craft.compute.local_provider.is_apple_silicon", return_value=False),
     ):
         profile._run(tier, trial, recipe, reference, Path(tmp))
 

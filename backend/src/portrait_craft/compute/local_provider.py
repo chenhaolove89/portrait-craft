@@ -18,6 +18,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
+from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 from portrait_craft.compute.base import ComputeProvider
@@ -480,6 +481,13 @@ class LocalComputeProvider(ComputeProvider):
         if has_face_parsing:
             for face_index, face in enumerate(faces):
                 if face_index in resolved_parsed:
+                    continue
+                # Avoid reconstructing all 19 full-resolution face maps when panning.
+                # Body tone can still need a face outside the view as its reference.
+                if (
+                    roi_bounds is not None and not tone_max and face_index not in tone_ref_faces
+                    and is_apple_silicon() and not _boxes_overlap(face_crop_bounds(face, source.shape), roi_bounds)
+                ):
                     continue
                 px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, parse_img.shape)
                 if px1 > px0 and py1 > py0:
