@@ -44,6 +44,11 @@ DIRECT_ORDER = (
     "cpu-1", "ordered-table-centered-1", "direct-ordered-table-centered-1", "eager-direct-ordered-table-centered-1",
     "eager-direct-ordered-table-centered-2", "direct-ordered-table-centered-2", "ordered-table-centered-2", "cpu-2",
 )
+POOL_ORDER = (
+    "cpu-1", "direct-ordered-table-centered-1", "serial-direct-ordered-table-centered-1",
+    "thresholds-direct-ordered-table-centered-1", "thresholds-direct-ordered-table-centered-2",
+    "serial-direct-ordered-table-centered-2", "direct-ordered-table-centered-2", "cpu-2",
+)
 PLANES = ("person", "hair", "clothing", "face_neck_skin", "body_skin", "footwear", "hands_skin")
 OUT = LAB / "reports/face-and-body"
 
@@ -197,6 +202,7 @@ class _Probe:
 
                 graph, self.updates = centered_graph(
                     self.path, self.folder, dims, table_adds="table" in self.trial, direct="direct" in self.trial,
+                    pooling=mode if mode in ("serial", "thresholds") else None,
                 )
                 if provider == CPU:
                     # Compare the expanded graph as written, without letting ORT fuse it again.
@@ -370,6 +376,7 @@ def main():
     modes.add_argument("--schp-tables", action="store_true")
     modes.add_argument("--schp-affine", action="store_true")
     modes.add_argument("--schp-direct", action="store_true")
+    modes.add_argument("--schp-pool", action="store_true")
     args = parser.parse_args()
     slots, order, scope = ("face_detector", "human_parsing"), ORDER, "forced_cpu_slot_comparison"
     if args.yunet_grid:
@@ -382,6 +389,8 @@ def main():
         slots, order, scope = ("human_parsing",), AFFINE_ORDER, "schp_affine_experiment"
     if args.schp_direct:
         slots, order, scope = ("human_parsing",), DIRECT_ORDER, "schp_direct_experiment"
+    if args.schp_pool:
+        slots, order, scope = ("human_parsing",), POOL_ORDER, "schp_pool_experiment"
     if not is_apple_silicon() or not device_info():
         raise RuntimeError("Use native Apple Silicon with Metal")
     OUT.mkdir(parents=True, exist_ok=True)

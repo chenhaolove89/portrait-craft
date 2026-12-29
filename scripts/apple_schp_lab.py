@@ -207,8 +207,122 @@ def _expand(model, *, table_adds: bool = False, direct: bool = False) -> dict[st
     return dict(updates)
 
 
+def _mean_thresholds(scale: np.ndarray, zero: np.ndarray) -> np.ndarray:
+    """Find the CPU transition values for the 36-element pool before rounding.
+
+    Sum a single nonzero element with 35 zeroes using the same reduction axes.
+    Probe only the float32 neighbourhood of each possible 8-bit transition.
+    """
+    import onnx
+    import onnxruntime as ort
+    from onnx import helper as h
+
+    if (
+        scale.dtype != np.float32 or scale.size != 1 or not (np.isfinite(scale.item()) and scale.item() > 0)
+        or zero.size != 1 or zero.dtype not in (np.int8, np.uint8)
+    ):
+        raise ValueError("Invalid mean quantization")
+    low = np.iinfo(zero.dtype).min
+    code = np.arange(low, low + 255)
+    midpoint = ((code - zero.item() + 0.5) * scale.item() * 36).astype(np.float32)
+    below = above = midpoint
+    samples = [midpoint]
+    for _ in range(5):
+        below = np.nextafter(below, np.float32(-np.inf))
+        above = np.nextafter(above, np.float32(np.inf))
+        samples = [below, *samples, above]
+    candidates = np.stack(samples, axis=1)
+    # Use complete vectors to model the real contiguous 2048-channel reduction.
+    scores = np.zeros((1, 6, 2, 6, 1, 2048), dtype=np.float32)
+    scores[0, 0, :, 0] = np.resize(candidates, (2, 1, 2048))
+    graph = h.make_graph(
+        [h.make_node("ReduceMean", ["src", "axes"], ["mean"], keepdims=0),
+         h.make_node("QuantizeLinear", ["mean", "scale", "zero"], ["out"])],
+        "rounding", [h.make_tensor_value_info("src", 1, scores.shape)],
+        [h.make_tensor_value_info("out", h.np_dtype_to_tensor_dtype(zero.dtype), [1, 2, 1, 2048])],
+        [onnx.numpy_helper.from_array(v, k) for k, v in
+         (("axes", np.array([1, 3], np.int64)), ("scale", scale), ("zero", zero))],
+    )
+    model = h.make_model(graph, opset_imports=[h.make_opsetid("", 21)], ir_version=10)
+    settings = ort.SessionOptions()
+    settings.intra_op_num_threads = 1
+    settings.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    engine = ort.InferenceSession(model.SerializeToString(), sess_options=settings, providers=["CPUExecutionProvider"])
+    result = engine.run(None, {"src": scores})[0].ravel()[:candidates.size].reshape(candidates.shape)
+    rises = result.astype(np.int32) - code[:, None]
+    if not (np.all(rises[:, 0] == 0) and np.all(rises[:, -1] == 1) and np.all(np.diff(rises, axis=1) >= 0)):
+        raise ValueError("Unexpected quantization boundaries")
+    return candidates[np.arange(255), rises.argmax(axis=1)]
+
+
+def _mean_graph(graph, *, thresholds: bool) -> None:
+    """Match the CPU accumulation order of the 6 by 6 adaptive pooling stage."""
+    import onnx
+    from onnx import helper as h
+    from onnx import numpy_helper as nh
+
+    parents = {o: n for n in graph.node for o in n.output}
+    init = {v.name: v for v in graph.initializer}
+    mean, = [n for n in graph.node if n.op_type == "ReduceMean" and n.name == "node_mean_1"]
+    gather = parents[mean.input[0]]
+    quant, = [n for n in graph.node if mean.output[0] in n.input]
+    if (
+        gather.op_type != "GatherND" or tuple(init[gather.input[1]].dims) != (6, 6, 6, 6, 2)
+        or not np.array_equal(nh.to_array(init[mean.input[1]]), [1, 3])
+        or not any(a.name == "keepdims" and a.i == 0 for a in mean.attribute)
+        or quant.op_type != "QuantizeLinear" or quant.input[0] != mean.output[0]
+    ):
+        raise ValueError("Unexpected mean branch")
+
+    nodes = []
+
+    def emit(op, *inputs, output=None, **attrs):
+        name = f"pc_reduce_{len(nodes)}"
+        value = output or name
+        nodes.append(h.make_node(op, list(inputs), [value], name=name, **attrs))
+        return value
+
+    def const(value, dtype=np.float32):
+        name = f"pc_reduce_init_{len(graph.initializer)}"
+        graph.initializer.append(nh.from_array(np.asarray(value, dtype=dtype), name))
+        return name
+
+    transposed = emit("Transpose", mean.input[0], perm=[1, 3, 0, 2, 4, 5])
+    blocks = emit("Reshape", transposed, const([36, 6, 6, 1, 2048], np.int64))
+    parts = [f"pc_reduce_part_{i}" for i in range(36)]
+    nodes.append(h.make_node("Split", [blocks], parts, axis=0, num_outputs=36))
+    total = parts[0]
+    for term in parts[1:]:
+        total = emit("Add", total, term)
+    summed = emit("Squeeze", total, const([0], np.int64))
+    if thresholds:
+        scale = nh.to_array(init[quant.input[1]])
+        zero = nh.to_array(init[quant.input[2]])
+        transitions = _mean_thresholds(scale, zero)
+        low = np.iinfo(zero.dtype).min - int(zero.item())
+        base = emit("Floor", emit("Mul", summed, const(1.0 / (36 * scale.item()))))
+        clipped = emit("Clip", base, const(low), const(low + 254))
+        index = emit("Cast", emit("Sub", clipped, const(low)), to=onnx.TensorProto.INT32)
+        boundary = emit("Gather", const(transitions), index, axis=0)
+        higher = emit("Cast", emit("GreaterOrEqual", summed, boundary), to=onnx.TensorProto.FLOAT)
+        rounded = emit("Add", emit("Add", clipped, higher), const(zero))
+        emit("Cast", rounded, output=quant.output[0], to=h.np_dtype_to_tensor_dtype(zero.dtype))
+    else:
+        emit("Div", summed, const(36), output=mean.output[0])
+
+    updated = []
+    for node in graph.node:
+        if node.output[0] == mean.output[0]:
+            updated.extend(nodes)
+        elif not thresholds or node.output[0] != quant.output[0]:
+            updated.append(node)
+    del graph.node[:]
+    graph.node.extend(updated)
+
+
 def centered_graph(
     path: Path, folder: Path, dims: tuple[int, ...], *, table_adds: bool = False, direct: bool = False,
+    pooling: str | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Use ORT's portable extended CPU fusions as the reference rounding boundaries."""
     import onnx
@@ -228,6 +342,10 @@ def centered_graph(
     opts.log_severity_level = 3
     ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
     model = onnx.load(original)
+    if pooling is not None:
+        if pooling not in ("serial", "thresholds") or not direct or not table_adds:
+            raise ValueError("Unexpected pooling mode")
+        _mean_graph(model.graph, thresholds=pooling == "thresholds")
     changes = _expand(model, table_adds=table_adds, direct=direct)
     if not changes.get("QLinearConv") or not changes.get("QLinearAdd"):
         raise ValueError("The CPU reference did not use the expected quantized operations")

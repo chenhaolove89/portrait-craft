@@ -176,6 +176,54 @@ def test_boundary_probe_compares_signed_extremes_without_wrap(lab):
         probe._tap(model, [(0, "QLinearConv", "unrelated", layers[0][-1])])
 
 
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8])
+def test_mean_preserves_all_quantization_boundaries_and_neighbouring_values(lab, dtype):
+    import onnx
+    import onnxruntime as ort
+
+    h, nh = onnx.helper, onnx.numpy_helper
+    typ = h.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    scale = np.float32(0.00159571168)
+    zero = dtype(np.iinfo(dtype).min)
+    axes = np.array([1, 3], np.int64)
+    indices = np.stack(np.unravel_index(np.arange(36 * 36), (36, 36)), axis=-1).reshape(6, 6, 6, 6, 2)
+    data = np.zeros((36, 36, 1, 2048), np.float32)
+    nodes = [
+        h.make_node("GatherND", ["x", "indices"], ["windows"]),
+        h.make_node("ReduceMean", ["windows", "axes"], ["mean"], keepdims=0, name="node_mean_1"),
+        h.make_node("QuantizeLinear", ["mean", "scale", "z"], ["out"]),
+    ]
+    graph = h.make_graph(
+        nodes, "pool", [h.make_tensor_value_info("x", 1, data.shape)],
+        [h.make_tensor_value_info("out", typ, [6, 6, 1, 2048])],
+        [nh.from_array(np.asarray(v), k) for k, v in
+         (("indices", indices), ("axes", axes), ("scale", scale), ("z", zero))],
+    )
+
+    def run(variant):
+        model = h.make_model(variant, opset_imports=[h.make_opsetid("", 21)], ir_version=10)
+        onnx.checker.check_model(model, full_check=True)
+        engine = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+        return engine.run(None, {"x": data})[0]
+
+    boundaries = lab._mean_thresholds(np.asarray(scale), np.asarray(zero))
+    data[0, 0, 0, :255] = np.nextafter(boundaries, np.float32(-np.inf))
+    data[0, 0, 0, 255:510] = boundaries
+    data[0, 0, 0, 510:765] = np.nextafter(boundaries, np.float32(np.inf))
+    data[0, 0, 0, 765:767] = [-500, 500]
+    data[1:] = np.random.default_rng(17).normal(0.2, 0.1, size=data[1:].shape)
+    # The first 6x6 window has only one nonzero summand.
+    data[1:6, :6] = 0
+    expected = run(graph)
+    lower = np.arange(255) + int(zero)
+    np.testing.assert_array_equal(expected[0, 0, 0, :255], lower)
+    np.testing.assert_array_equal(expected[0, 0, 0, 255:510], lower + 1)
+    for thresholds in (False, True):
+        variant = deepcopy(graph)
+        lab._mean_graph(variant, thresholds=thresholds)
+        np.testing.assert_array_equal(run(variant), expected)
+
+
 def test_direct_transform_keeps_original_channels_and_requires_known_filters(lab):
     rng = np.random.default_rng(7)
     w = rng.integers(-127, 128, (128, 128, 3, 3), dtype=np.int8)

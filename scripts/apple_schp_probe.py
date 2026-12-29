@@ -81,7 +81,7 @@ def _run(path: Path, folder: Path, x: np.ndarray, provider: str, layers, mode="r
     _tap(model, layers)
     data = model.SerializeToString()
     del model
-    engine = schp_session(data, opts, [MLX, CPU] if provider == MLX else [CPU], ordered=mode in ("ordered", "direct"))
+    engine = schp_session(data, opts, [MLX, CPU] if provider == MLX else [CPU], ordered=mode != "reference")
     del data
     inp, = engine.get_inputs()
     values = engine.run(None, {inp.name: x})
@@ -104,7 +104,7 @@ def probe(folder: Path, cpu_only: bool) -> dict:
     )
     primary = folder / "base"
     primary.mkdir()
-    graph, updates = centered_graph(path, primary, x.shape, table_adds=True)
+    graph, updates = centered_graph(path, primary, x.shape, table_adds=True, direct=True)
     reference = primary / "extended.onnx"
     layers = _boundaries(onnx.load(reference))
     values, trace = _run(reference, primary, x, CPU, layers)
@@ -114,14 +114,14 @@ def probe(folder: Path, cpu_only: bool) -> dict:
         "weights": spec.sha256, "input": hashlib.sha256(x).hexdigest(), "changes": updates,
         "baseline": trace, "layers": len(layers), "trials": [],
     }
-    for mode in ("reference", "ordered", "direct"):
-        if mode == "direct":
-            other = folder / "direct"
+    for mode in ("direct", "serial", "thresholds"):
+        if mode != "direct":
+            other = folder / mode
             other.mkdir()
-            graph, changes = centered_graph(path, other, x.shape, table_adds=True, direct=True)
+            graph, changes = centered_graph(path, other, x.shape, table_adds=True, direct=True, pooling=mode)
             if changes != updates or _boundaries(onnx.load(other / "extended.onnx")) != layers:
                 raise ValueError("Reference graph changed")
-        for provider in ([CPU] if cpu_only or mode == "reference" else [CPU, MLX]):
+        for provider in ([CPU] if cpu_only else [CPU, MLX]):
             actual, counts = _run(Path(graph), folder, x, provider, layers, mode)
             delta = np.abs(actual[0] - values[0])
             changes = []
@@ -148,4 +148,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="pc-schp-probe-") as temp:
         result = probe(Path(temp), args.cpu_only)
     OUT.mkdir(exist_ok=True, parents=True)
-    apple_check._write_report(OUT / ("cpu-direct.json" if args.cpu_only else "taps.json"), result)
+    apple_check._write_report(OUT / ("cpu-mean.json" if args.cpu_only else "taps.json"), result)
