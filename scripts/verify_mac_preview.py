@@ -337,6 +337,11 @@ def verify(path, work):
             assert len(summary["mlx_slots"]) == 12 and summary["cpu_slots"] == ["face_detector", "human_parsing"]
             assert all(item["oom"] == 0 and not item["last_fallback"] for item in measured["results"])
             assert len({c["graph"] for item in measured["results"] for c in item["calls"]}) == 16
+            repairs = [call for item in measured["results"] if item["slot"] == "inpaint" for call in item["calls"]]
+            assert len(repairs) == 2 and all(
+                c["graph"] == "lama_fp32.onnx" and c["shapes"] == [[1, 3, 512, 512], [1, 1, 512, 512]]
+                and c["first_kernel_calls"] == {"MLXExecutionProvider": 1} for c in repairs
+            ), repairs
             expected_precision = {"pro": "fp16", "ultra": "block"}[tier]
             restore_calls = [c for item in measured["results"] if item["slot"] == "restore" for c in item["calls"]]
             assert restore_calls and all(

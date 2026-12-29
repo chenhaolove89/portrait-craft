@@ -2,7 +2,7 @@ name: Apple Silicon Preview
 
 on:
   push:
-    branches: [codex/apple-silicon-gpu, codex/mac-mlx-preview]
+    branches: [codex/apple-silicon-gpu, codex/mac-mlx-preview, codex/mac-mlx-rc]
     paths:
       - '.github/workflows/mac-preview.yml'
       - 'apps/desktop/**'
@@ -57,7 +57,9 @@ jobs:
       - name: Compile Metal and check Apple inference paths
         run: |
           bash native/apple-metal/build.sh
-          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_apple_cli.py backend/tests/test_apple_check.py backend/tests/test_apple_precision.py backend/tests/test_auto_updater.py backend/tests/test_mac_bundle.py
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_apple_cli.py backend/tests/test_apple_check.py backend/tests/test_apple_precision.py \
+            backend/tests/test_apple_map_cache.py backend/tests/test_apple_mask_ops.py backend/tests/test_apple_inpaint_lab.py \
+            backend/tests/test_auto_updater.py backend/tests/test_mac_bundle.py
       - name: Freeze and test the offline engine and Go bridge
         run: bash scripts/build_offline_installer_macos.sh --sidecar-only
       - name: Check Metal and MLX inside the frozen engine before packaging
