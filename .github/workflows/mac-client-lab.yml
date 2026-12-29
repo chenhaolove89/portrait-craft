@@ -1,0 +1,119 @@
+name: Mac desktop model center, culling and preview
+
+on:
+  push:
+    branches: [codex/mac-model-lab]
+    paths:
+      - '.github/workflows/mac-client-lab.yml'
+      - 'scripts/apple_client_lab.py'
+      - 'scripts/apple_client_lab.ts'
+      - 'scripts/apple_client_lab.swift'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Build the desktop client for a disposable WKWebView
+        run: |
+          npm ci --ignore-scripts --prefix apps/desktop
+          apps/desktop/node_modules/.bin/tsc --noEmit --target es2022 --lib es2022,dom,dom.iterable \
+            --module esnext --moduleResolution bundler --strict --skipLibCheck --jsx react-jsx \
+            apps/desktop/node_modules/vite/client.d.ts scripts/apple_client_lab.ts
+          apps/desktop/node_modules/.bin/esbuild scripts/apple_client_lab.ts --bundle --format=iife \
+            --global-name=EditorLab --platform=browser '--define:import.meta.env={}' --target=safari17 \
+            --outfile="$RUNNER_TEMP/client.js"
+          swiftc -swift-version 5 scripts/apple_client_lab.swift -o "$RUNNER_TEMP/webkit-client"
+      - name: Prepare the isolated model directory and Apple Silicon runtime
+        id: prepare
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_client_lab.py
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+          done
+      - name: Locate the verified package at the preview branch tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          branch=codex/mac-mlx-preview
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch" --jq .sha)
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          info=$(gh run list --branch "$branch" --commit "$revision" --status success --json databaseId,name,attempt \
+            --jq 'map(select(.name=="Apple Silicon Preview")) | first')
+          id=$(jq -er '.databaseId' <<< "$info")
+          attempt=$(jq -er '.attempt' <<< "$info")
+          echo "Candidate run $id attempt $attempt at $revision"
+          git diff --exit-code --quiet "$revision" HEAD -- backend/src backend/pyproject.toml backend/uv.lock native/apple-metal apps/desktop/src apps/desktop/package-lock.json apps/mobile/public/assets/sample-portrait.jpg
+          gh run download "$id" -n portrait-craft-mac-preview -D "$RUNNER_TEMP/preview"
+          gh run download "$id" -n "apple-packaged-models-$attempt" -D "$RUNNER_TEMP/checks"
+          cd "$RUNNER_TEMP/preview"
+          shasum -a 256 -c SHA256SUMS.txt
+          report="$RUNNER_TEMP/checks/packaged-builtin.json"
+          test "$(jq -r .build.revision "$report")" = "$revision"
+          engine=$(jq -r .build.engine_sha256 "$report")
+          [[ "$engine" =~ ^[a-f0-9]{64}$ ]]
+          echo "PREVIEW_REV=$revision" >> "$GITHUB_ENV"
+          echo "ENGINE_SHA=$engine" >> "$GITHUB_ENV"
+      - name: Mount the candidate read-only and prepare isolated model data
+        run: |
+          cd "$RUNNER_TEMP/preview"
+          hdiutil attach *.dmg -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted"
+          ditto "$RUNNER_TEMP/mounted/Portrait Craft Preview.app" "$RUNNER_TEMP/preview.app"
+          hdiutil detach "$RUNNER_TEMP/mounted"
+      - name: Run the pro client scenario in WebKit
+        timeout-minutes: 60
+        run: |
+          backend/.venv/bin/python scripts/apple_client_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
+            --client "$RUNNER_TEMP/webkit-client" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save pro counts, scores and pixel digests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-client-pro-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/client/pro.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Run the ultra client scenario in WebKit
+        timeout-minutes: 60
+        run: |
+          backend/.venv/bin/python scripts/apple_client_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \
+            --client "$RUNNER_TEMP/webkit-client" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save ultra counts, scores and pixel digests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-client-ultra-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/client/ultra.json
+          if-no-files-found: warn
+          retention-days: 14
