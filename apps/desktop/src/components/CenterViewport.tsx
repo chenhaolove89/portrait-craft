@@ -870,6 +870,7 @@ export function CenterViewport({
         hasSemanticMask: Boolean(semanticMaskSrc) || canRequestSemanticMask,
         hasLocalMask: Boolean(activeLocalMaskSrc),
         hasBeforeImage: Boolean(baseBeforeSrc),
+        faceDiagnostics: basePreview?.face_diagnostics ?? fitPreview?.face_diagnostics,
         localMaskLayerId: activeLocalMaskLayerId,
         hasCreativeLut3D: Boolean(creativeLutB64),
         creativeLutAssetId,
@@ -880,6 +881,8 @@ export function CenterViewport({
       activeLocalMaskLayerId,
       activeLocalMaskSrc,
       baseBeforeSrc,
+      basePreview?.face_diagnostics,
+      fitPreview?.face_diagnostics,
       canRequestSemanticMask,
       cmLutB64,
       cmLutKey,
@@ -2086,7 +2089,7 @@ export function CenterViewport({
               <span className={`render-pulse ${previewBusy || showingPendingSource ? "busy" : ""}`} aria-hidden="true" />
               <span>
                 {showingPendingSource ? "原图 · 正在精修…" : gpuLiveActive && gpuDelta !== null
-                  ? "GPU 60fps 实时预览 · 正在同步 16-bit 精修…"
+                  ? (previewBusy ? "实时预览 · 正在精修…" : "实时预览")
                   : previewBusy
                     ? (highResActive ? "正在渲染 1:1 高清区域…" : "正在精修渲染…")
                     : "参数已更新，待刷新"}

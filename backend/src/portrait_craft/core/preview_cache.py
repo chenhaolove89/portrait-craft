@@ -19,6 +19,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
+from portrait_craft.ai_runtime.cache import AssetMapCache, new_preview_cache
 from portrait_craft.ai_runtime.matte_source import MatteSource
 from portrait_craft.core.edit_settings import Framing, FreqSepSoloView
 from portrait_craft.core.framing import Frame
@@ -35,7 +36,7 @@ from portrait_craft.core.models import (
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.body import BodyRetouchResult
 from portrait_craft.retouch.clothing import SemanticMatte
-from portrait_craft.retouch.engine import CachedFaceCrop, face_crop_bounds
+from portrait_craft.retouch.engine import CachedFaceCrop, WhiteningCurve, face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.freq_sep import estimate_freq_sep_roi_halo
 from portrait_craft.retouch.geometry import face_geometry_strength
@@ -82,6 +83,28 @@ class PreviewRender:
     semantic_mask_key: str | None = None
 
 
+class _FaceCropCache(OrderedDict[tuple[object, ...], CachedFaceCrop]):
+    """Keep native zoom crops from monopolizing unified memory.
+
+    Only count the crop and mask. Parsing maps are shared with the photo's
+    perception cache, and do not multiply with slider positions.
+    """
+
+    max_bytes = 32 * 1024**2
+    max_items = 24
+
+    def __setitem__(self, key: tuple[object, ...], item: CachedFaceCrop) -> None:
+        if item.image.nbytes + item.working_mask.nbytes > self.max_bytes:
+            self.pop(key, None)
+            return
+        super().__setitem__(key, item)
+        self.move_to_end(key)
+        total = sum(value.image.nbytes + value.working_mask.nbytes for value in self.values())
+        while len(self) > self.max_items or total > self.max_bytes:
+            _, evicted = self.popitem(last=False)
+            total -= evicted.image.nbytes + evicted.working_mask.nbytes
+
+
 @dataclass(slots=True)
 class _PreviewCacheEntry:
     """Cached 1440px decode + face/body inspection + lazy semantic mattes for snappy editing."""
@@ -116,9 +139,10 @@ class _PreviewCacheEntry:
     semantic_pack: tuple[tuple[Any, ...], Image.Image] | None = None
     analyzed_bodies: list[BodyPose] = field(default_factory=list)
     background_luma: float | None = None
-    face_crop_cache: OrderedDict[tuple[object, ...], CachedFaceCrop] = field(default_factory=OrderedDict)
+    face_crop_cache: _FaceCropCache = field(default_factory=_FaceCropCache)
     perception_cache: dict[tuple[object, ...], Any] = field(default_factory=dict)
     framed_before_cache: tuple[str, Image.Image] | None = None
+    preview_maps: AssetMapCache = field(default_factory=new_preview_cache)
     lock: threading.RLock = field(default_factory=threading.RLock)
 
 
@@ -135,7 +159,7 @@ class _FullResCacheEntry:
     background_luma: float
     base_face_metrics: list[SkinToneMetrics]
     original_view: Image.Image | None = None
-    face_crop_cache: OrderedDict[tuple[object, ...], CachedFaceCrop] = field(default_factory=OrderedDict)
+    face_crop_cache: _FaceCropCache = field(default_factory=_FaceCropCache)
     perception_cache: dict[tuple[object, ...], Any] = field(default_factory=dict)
     body_cache: OrderedDict[tuple[object, ...], BodyRetouchResult] = field(default_factory=OrderedDict)
     retouch_roi_cache: OrderedDict[tuple[object, ...], WorkingImage] = field(default_factory=OrderedDict)
@@ -155,6 +179,7 @@ class _FullResCacheEntry:
     atmospheric_light: tuple[float, float, float] | None = None
     restored: tuple[tuple[str, float, float], _FullResCacheEntry] | None = None
     restore_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    preview_maps: AssetMapCache = field(default_factory=new_preview_cache)
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     @property
@@ -179,7 +204,13 @@ def _build_face_diagnostics(
     regions: list[PreviewFaceRegion],
     base_metrics: list[SkinToneMetrics],
     preset: PresetConfig,
+    whitening_curves: dict[int, WhiteningCurve] | None = None,
+    neutral_gray_maps: dict[int, str] | None = None,
 ) -> list[FaceDiagnostic]:
+    # A tile is in the original face box. Never project it into a rotated,
+    # clipped, or warped face using just the new bounding rectangle.
+    if neutral_gray_maps and (preset.adjustments.framing != Framing() or _geometry_is_active(preset)):
+        neutral_gray_maps = None
     overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
     diagnostics: list[FaceDiagnostic] = []
     for region in regions:
@@ -200,7 +231,10 @@ def _build_face_diagnostics(
                 ita_deg=round(metrics.ita_deg, 1),
                 skin_tone_tier=tier,  # type: ignore[arg-type]
                 whitening_hint=hint,
-                effective_whitening_gain=round(gain_factor if eff_white > 0 else gain_factor, 2),
+                effective_whitening_gain=round(gain_factor, 2),
+                whitening_curve=whitening_curves.get(idx) if whitening_curves else None,
+                neutral_gray_map=neutral_gray_maps.get(idx) if neutral_gray_maps else None,
+                vivid_face_light=preset.look == "vivid",
             )
         )
     return diagnostics
@@ -350,11 +384,18 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
 
 
 def build_stage1_retouch_signature(preset: PresetConfig) -> tuple[Any, ...]:
-    """Signature of all inputs affecting Stage 1 (AI pre-restore + portrait skin/face/body/geometry)."""
+    """Cache only the inputs consumed *before* color_grade_precision."""
+    # Vivid also applies warmth locally before the global grade. Global
+    # highlights can activate neural reconstruction of clipped pixels.
+    grade_only = {"highlight_recovery"}
+    if preset.look != "vivid":
+        grade_only.add("warmth_shift")
+    highlights = preset.adjustments.color.highlights
     return (
         preset.look,
         preset.child_safe,
-        preset.strengths.model_dump_json(),
+        highlights if highlights <= -20.0 else None,
+        preset.strengths.model_dump_json(exclude=grade_only),
         tuple((e.face_index, e.overrides.model_dump_json()) for e in preset.face_edits),
         (
             preset.adjustments.restore.model_dump_json()
@@ -512,6 +553,7 @@ def build_packed_semantic_mask_b64(
     geometry_key: tuple[Any, ...],
     *,
     max_edge: int = 320,
+    reuse_source_matte: bool = False,
 ) -> str | None:
     """Build a compact ~10KB packed RGB PNG mask (R=Subject, G=Clothing, B=Skin) aligned with framing."""
     try:
@@ -551,6 +593,18 @@ def build_packed_semantic_mask_b64(
                 (sw, sh),
                 interpolation=cv2.INTER_AREA,
             )
+
+            # Build an unwarped subject matte once on the fit source. Feeding
+            # the 320px packing thumbnail back to the model would miss the
+            # source cache and repeat inference on the first shadow change.
+            if cached_subj is None and reuse_source_matte and patch is None:
+                with entry.lock:
+                    if entry.pre_subject_matte is None:
+                        entry.pre_subject_matte = _invoke_subject_matte(
+                            subject_masker, source,
+                            source_sha256=entry.source_sha256, matte_source=entry.matte_source,
+                        )
+                    cached_subj = entry.pre_subject_matte
 
             # R channel: Subject matte (reuse cached matte when available)
             if cached_subj is not None:

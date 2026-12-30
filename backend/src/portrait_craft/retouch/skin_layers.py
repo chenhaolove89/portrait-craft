@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from portrait_craft.ai_runtime.cache import cached_preview_filter
 from portrait_craft.core.edit_settings import BrushStroke
 from portrait_craft.core.precision import FloatRGB
 from portrait_craft.retouch.brush import render_protect_mask
@@ -161,7 +162,7 @@ def apply_neutral_gray(
     """Apply soft light to native-resolution luma, keeping source chroma and fine detail."""
     if strength <= 0 or min(skin.shape) < 16 or not np.any(skin > 127):
         return rgb
-    layer = neutral_gray_layer(rgb, skin, normals=normals)
+    layer = cached_preview_filter(neutral_gray_layer, rgb, skin, normals=normals)
     layer = cv2.resize(layer, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
     luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     # W3C Compositing and Blending, soft-light mode. Use its luma change as a

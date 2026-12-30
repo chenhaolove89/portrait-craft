@@ -4,6 +4,7 @@ import type {
   ColorGradingSettings,
   ColorMatchSettings,
   DefringeSettings,
+  FaceDiagnostic,
   Hue,
   LocalAdjustment,
   LocalToneAdjustments,
@@ -17,7 +18,10 @@ import {
 } from "./localSpatialMath";
 import { BODY_GEOMETRY_FIELDS, FACE_GEOMETRY_FIELDS } from "./parameterRegistry";
 import { defaultColorGrading } from "./recipes";
-import { GPU_RETOUCH_SMOOTH_WEIGHTS, GPU_RETOUCH_WHITEN_WEIGHTS, isGpuLiveRetouchKey } from "./retouchPreview";
+import {
+  GPU_RETOUCH_SMOOTH_WEIGHTS, GPU_RETOUCH_WHITEN_WEIGHTS, isGpuLiveRetouchKey,
+  GRAY_TILE_EDGE, MAX_PREVIEW_FACES, resolveRetouchFaces, type LiveRetouchFaces,
+} from "./retouchPreview";
 
 const IDENTITY_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
 const LUT_SIZE = 256;
@@ -81,13 +85,17 @@ export interface LocalLayerGpuDelta {
 }
 
 export interface RetouchGpuDelta {
-  /** Mix factor between before (0) and backend after (1), up to 1.45 for subtle extrapolation. */
+  /** Direction and amount of skin texture change, relative to the rendered frame. */
   blendFactor: number;
   /** Additional GPU edge-preserving Lab bilateral skin smoothing strength (0..0.78). */
   smoothLift: number;
   /** Live Lab L* / -b* skin whitening delta (-1..1). */
   whitenLift: number;
-  /** Live skin warmth shift delta (-1..1). */
+  faces: LiveRetouchFaces | null;
+  noFaces: boolean;
+  /** Previously rendered warmth, shadows and highlights. */
+  bakedTone: [number, number, number];
+  /** Live skin warmth shift delta (-2..2). */
   warmthLift: number;
   /** Live skin shadow lift delta (-1..1). */
   shadowLift: number;
@@ -654,13 +662,16 @@ function clampRange(value: number, min: number, max: number): number {
 }
 
 function resolveRetouchGpuDelta(
-  currentOverrides: WorkbenchRecipe["strength_overrides"],
-  renderedOverrides: WorkbenchRecipe["strength_overrides"],
+  current: WorkbenchRecipe,
+  rendered: WorkbenchRecipe,
   options?: {
     hasBeforeImage?: boolean;
     hasSemanticMask?: boolean;
+    faceDiagnostics?: FaceDiagnostic[];
   },
 ): { ok: boolean; delta: RetouchGpuDelta | null; needsBeforeImage: boolean } {
+  const currentOverrides = current.strength_overrides;
+  const renderedOverrides = rendered.strength_overrides;
   const curObj = (currentOverrides ?? {}) as unknown as Record<string, unknown>;
   const renObj = (renderedOverrides ?? {}) as unknown as Record<string, unknown>;
   const keys = new Set([...Object.keys(curObj), ...Object.keys(renObj)]);
@@ -670,7 +681,10 @@ function resolveRetouchGpuDelta(
   let dWarmth = 0;
   let dHighlightRec = 0;
   let dShadowLift = 0;
-  let anyRetouchChanged = false;
+  let dUnify = 0;
+  const changedFaces = current.face_edits !== rendered.face_edits &&
+    JSON.stringify(current.face_edits) !== JSON.stringify(rendered.face_edits);
+  let anyRetouchChanged = changedFaces;
 
   for (const key of keys) {
     const cv = curObj[key];
@@ -689,6 +703,8 @@ function resolveRetouchGpuDelta(
       dSmooth += diff * GPU_RETOUCH_SMOOTH_WEIGHTS[key];
     } else if (key in GPU_RETOUCH_WHITEN_WEIGHTS) {
       dWhiten += diff * GPU_RETOUCH_WHITEN_WEIGHTS[key];
+    } else if (key === "skin_tone_unify") {
+      dUnify += diff;
     } else if (key === "warmth_shift") {
       dWarmth += diff;
     } else if (key === "highlight_recovery") {
@@ -702,10 +718,18 @@ function resolveRetouchGpuDelta(
     return { ok: true, delta: null, needsBeforeImage: false };
   }
 
+  const faces = resolveRetouchFaces(current, rendered, options?.faceDiagnostics, Boolean(options?.hasSemanticMask));
+  const corrections = current.adjustments.mask_corrections;
+  const skinChanged = changedFaces || Boolean(dUnify || dSmooth || dWhiten);
+  if (faces === false || (dUnify && !faces) ||
+      (skinChanged && (corrections?.skin?.length || corrections?.protect?.length))) {
+    return { ok: false, delta: null, needsBeforeImage: false };
+  }
   const hasBefore = Boolean(options?.hasBeforeImage);
   const clampedSmooth = clampRange(dSmooth, -1.0, 1.0);
   // Pulling smoothing down requires the original before frame for faithful texture restoration.
-  if (clampedSmooth < -FLOAT_EPS && !hasBefore) {
+  const restoresTexture = faces ? faces.restoresTexture : clampedSmooth < -FLOAT_EPS;
+  if (restoresTexture && !hasBefore) {
     return { ok: false, delta: null, needsBeforeImage: false };
   }
 
@@ -716,7 +740,7 @@ function resolveRetouchGpuDelta(
         ? clampRange(1.0 + clampedSmooth * 0.45, 1.0, 1.45)
         : 1.0;
   const smoothLift = clampedSmooth > 0 ? clampRange(clampedSmooth * 0.72, 0.0, 0.78) : 0;
-  const needsBeforeImage = hasBefore && Math.abs(blendFactor - 1.0) > FLOAT_EPS;
+  const needsBeforeImage = hasBefore && restoresTexture;
 
   return {
     ok: true,
@@ -725,7 +749,14 @@ function resolveRetouchGpuDelta(
       blendFactor,
       smoothLift,
       whitenLift: clampRange(dWhiten, -1.0, 1.0),
-      warmthLift: clampRange(dWarmth, -1.0, 1.0),
+      faces,
+      noFaces: options?.faceDiagnostics?.length === 0,
+      bakedTone: [
+        renderedOverrides?.warmth_shift ?? 0,
+        renderedOverrides?.shadow_lift ?? 0,
+        renderedOverrides?.highlight_recovery ?? 0,
+      ],
+      warmthLift: clampRange(dWarmth, -2.0, 2.0),
       shadowLift: clampRange(dShadowLift, -1.0, 1.0),
       highlightRecovery: clampRange(dHighlightRec, -1.0, 1.0),
       hasBeforeImage: hasBefore,
@@ -831,7 +862,6 @@ function multiplyColMajor3x3(a: Float32Array, b: Float32Array): Float32Array {
 
 function nonGpuFieldsMatch(current: WorkbenchRecipe, rendered: WorkbenchRecipe): boolean {
   if (current.preset !== rendered.preset) return false;
-  if (JSON.stringify(current.face_edits) !== JSON.stringify(rendered.face_edits)) return false;
 
   const ca = current.adjustments;
   const ra = rendered.adjustments;
@@ -980,6 +1010,7 @@ export function computeDarkroomGpuDelta(
     hasSemanticMask?: boolean;
     hasLocalMask?: boolean;
     hasBeforeImage?: boolean;
+    faceDiagnostics?: FaceDiagnostic[];
     localMaskLayerId?: string | null;
     hasCreativeLut3D?: boolean;
     creativeLutAssetId?: string | null;
@@ -1104,9 +1135,10 @@ export function computeDarkroomGpuDelta(
     Math.abs(dBackgroundBlur) > FLOAT_EPS;
 
   const retouchCheck = resolveRetouchGpuDelta(
-    current.strength_overrides,
-    rendered.strength_overrides,
+    current,
+    rendered,
     {
+      faceDiagnostics: options?.faceDiagnostics,
       hasBeforeImage: effectiveHasBeforeImage,
       hasSemanticMask: options?.hasSemanticMask,
     },
@@ -1352,6 +1384,7 @@ uniform sampler2D u_lutTex;
 uniform sampler2D u_maskTex;
 uniform sampler2D u_localMaskTex;
 uniform sampler2D u_beforeTex;
+uniform highp sampler2D u_grayTex;
 uniform highp sampler3D u_creativeLut3dTex;
 uniform highp sampler3D u_cmLut3dTex;
 uniform vec4 u_uvRect;
@@ -1366,6 +1399,11 @@ uniform vec2 u_creativeLutParams; // x=oldStrength, y=newStrength
 uniform vec4 u_cmLutParams;       // x=oldStrength, y=newStrength, z=protectSkin, w=activeFlag
 uniform vec4 u_retouchParams;      // x=blendFactor, y=smoothLift, z=whitenLift, w=activeFlag
 uniform vec4 u_retouchToneParams;  // x=warmthLift, y=shadowLift, z=highlightRec, w=flags (bit0=hasBefore, bit1=hasSem)
+uniform vec3 u_retouchBakedTone;
+uniform int u_faceCount;
+uniform vec4 u_faceBounds[${MAX_PREVIEW_FACES}];
+uniform vec4 u_faceOffsets[${MAX_PREVIEW_FACES}]; // RGB offset and unification strength
+uniform vec4 u_faceParams[${MAX_PREVIEW_FACES}]; // smoothing, neutral gray, median L*, vivid
 uniform vec3 u_localSigmas;       // x=claritySigma, y=sharpnessSigma, z=dehazeSigma (ref px)
 uniform vec4 u_localTexParams;    // x=dClarity, y=dSharpness, z=dDehaze, w=dHueShift
 uniform vec4 u_localToneParams;   // x=dExposure, y=dContrast, z=dTemp, w=dTint
@@ -1767,37 +1805,141 @@ float estimateSkinProbability(vec3 rgb, vec3 lab, vec2 fullUv, bool useSem) {
   return clamp(skin, 0.0, 1.0);
 }
 
+// Match the RGB transfer functions in LocalComputeProvider.color_grade_precision.
+// Invert only the baked portrait grade. Return a difference, so pixels unaffected
+// by the slider do not drift from the displayed JPEG.
+const vec3 WARM_RGB = vec3(0.06, 0.015, -0.05);
+
+vec3 recoverHighlights(vec3 p) {
+  return max(p - 0.68, vec3(0.0)) * smoothstep(vec3(0.68), vec3(0.96), p) * 0.38;
+}
+
+float liftShadows(float y) {
+  return smoothstep(0.025, 0.16, y) * (1.0 - smoothstep(0.34, 0.70, y)) * 0.14;
+}
+
+vec3 applyPortraitTone(vec3 painted, vec3 offset, float skin, float subject) {
+  vec3 diff = u_retouchToneParams.xyz;
+  vec3 baked = u_retouchBakedTone;
+  vec3 next = baked + diff;
+  vec3 warmDelta = WARM_RGB * diff.x * skin;
+  if (abs(diff.y) + abs(diff.z) + dot(abs(offset), vec3(1.0)) < 1e-6) {
+    return painted + warmDelta;
+  }
+  vec3 unheated = painted - WARM_RGB * baked.x * skin;
+  vec3 mid = unheated;
+  if (baked.z * skin > 1e-4) {
+    for (int i = 0; i < 5; i++) mid = unheated + recoverHighlights(mid) * baked.z * skin;
+  }
+  vec3 adjusted = mid + offset;
+  if (abs(diff.y) > 1e-4 || baked.y > 1e-4) {
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    float y = dot(mid, luma);
+    float low = y - baked.y * subject * 0.14;
+    float high = y;
+    for (int i = 0; i < 8; i++) {
+      float t = (low + high) * 0.5;
+      if (t + liftShadows(t) * baked.y * subject < y) low = t;
+      else high = t;
+    }
+    float x = (low + high) * 0.5;
+    adjusted += (liftShadows(x + dot(offset, luma)) * next.y - liftShadows(x) * baked.y) * subject;
+  }
+  vec3 roll = (recoverHighlights(adjusted) * next.z - recoverHighlights(mid) * baked.z) * skin;
+  return painted + (adjusted - mid) - roll + warmDelta;
+}
+
+// Restore only missing fine detail, never the before frame's color or lighting.
+vec3 textureResidual(sampler2D frame, vec2 uv) {
+  vec2 stepUv = 1.5 / vec2(textureSize(frame, 0));
+  vec2 dx = vec2(stepUv.x, 0.0);
+  vec2 dy = vec2(0.0, stepUv.y);
+  return texture(frame, uv).rgb - 0.25 * (
+    texture(frame, uv + dx).rgb + texture(frame, uv - dx).rgb +
+    texture(frame, uv + dy).rgb + texture(frame, uv - dy).rgb);
+}
+
+// A sparse skin-weighted reference for the same local yellow, red and
+// luminance gates as the reflectance pass. Avoid sampling outside the ROI.
+vec3 unifySkin(vec3 lab, vec2 uv, float width, float amount) {
+  vec3 sum = vec3(0.0);
+  float total = 0.0;
+  vec2 stride = stepUvForSigma(max(4.0, width * 0.068));
+  for (int j = 0; j < 5; j++) {
+    for (int i = 0; i < 5; i++) {
+      vec2 pos = uv + vec2(G5_OFFSETS[i], G5_OFFSETS[j]) * stride;
+      if (any(lessThan(pos, vec2(0.0))) || any(greaterThan(pos, vec2(1.0)))) continue;
+      float w = texture(u_maskTex, u_uvRect.xy + pos * u_uvRect.zw).b * G5_WEIGHTS[i] * G5_WEIGHTS[j];
+      sum += srgbToLab(texture(u_baseTex, pos).rgb) * w;
+      total += w;
+    }
+  }
+  if (total < 1e-4) return lab;
+  vec3 gap = sum / total - lab;
+  float blotch = max(smoothstep(0.9, 3.8, -gap.z), smoothstep(1.8, 5.2, -gap.y));
+  float dark = smoothstep(1.0, 4.8, gap.x) * (1.0 - smoothstep(9.0, 17.0, gap.x));
+  float dull = smoothstep(0.5, 2.6, gap.y) * (0.35 + 0.65 * dark);
+  return lab + amount * vec3(
+    clamp(gap.x, 0.0, 9.0) * 0.32 * dark,
+    clamp(gap.y, -5.5, 4.0) * 0.56 * blotch + clamp(gap.y, 0.0, 3.6) * 0.48 * dull,
+    clamp(gap.z, -8.5, 5.5) * 0.66 * blotch
+  );
+}
+
 vec3 applyLiveRetouchDelta(vec3 rgb, vec2 uv, vec2 fullUv) {
-  float blendFactor = u_retouchParams.x;
-  float smoothLift = u_retouchParams.y;
-  float whitenLift = u_retouchParams.z;
-  float warmthLift = u_retouchToneParams.x;
-  float shadowLift = u_retouchToneParams.y;
-  float highlightRec = u_retouchToneParams.z;
   float flagBits = u_retouchToneParams.w;
   bool hasBefore = mod(flagBits, 2.0) > 0.5;
   bool useSem = flagBits >= 1.5;
-
-  vec3 curLab = srgbToLab(rgb);
-  float skinW = estimateSkinProbability(rgb, curLab, fullUv, useSem);
-  float subjW = useSem ? smoothstep(0.05, 0.40, texture(u_maskTex, fullUv).r) : 1.0;
-
-  // 1) Exact pullback toward before frame (blendFactor < 1) or subtle skin residual boost (> 1)
-  if (hasBefore && abs(blendFactor - 1.0) > 1e-4) {
-    vec3 beforeRgb = texture(u_beforeTex, uv).rgb;
-    if (blendFactor < 1.0) {
-      // Pull back smoothly over portrait region so pores/textures recover instantaneously
-      float regionW = useSem ? max(skinW, subjW * 0.85) : max(skinW, 0.72);
-      vec3 pulled = mix(beforeRgb, rgb, clamp(blendFactor, 0.0, 1.0));
-      rgb = mix(rgb, pulled, regionW);
-    } else if (skinW > 1e-3) {
-      vec3 diff = clamp(rgb - beforeRgb, vec3(-0.12), vec3(0.12));
-      float extra = clamp(blendFactor - 1.0, 0.0, 0.45) * skinW;
-      rgb = clamp(rgb + diff * extra, 0.0, 1.0);
+  vec3 sem = useSem ? texture(u_maskTex, fullUv).rgb : vec3(1.0);
+  float skinW = useSem ? sem.b : estimateSkinProbability(rgb, srgbToLab(rgb), fullUv, false);
+  float subjW = sem.r;
+  float gradeW = u_faceCount < 0 ? subjW : skinW;
+  vec3 original = rgb;
+  vec4 tone = vec4(vec3(8.0, 7.0, 9.0) * u_retouchParams.z / 255.0, 0.0);
+  float smoothLift = u_retouchParams.y;
+  float restore = max(0.0, 1.0 - u_retouchParams.x);
+  float width = 0.0;
+  float grayOffset = 0.0;
+  bool vivid = u_faceCount > 0 && u_faceParams[0].w > 0.5;
+  float medianL = 64.0;
+  if (skinW > 1e-3 && u_faceCount > 0) {
+    int face = 0;
+    vec2 tileUv = vec2(0.0);
+    // The packed skin texture restricts coverage. Boxes only assign skin
+    // pixels to people, in full-frame coordinates even in a zoomed ROI.
+    float distance2 = 1e10;
+    for (int i = 0; i < ${MAX_PREVIEW_FACES}; i++) {
+      if (i >= u_faceCount) break;
+      vec4 rect = u_faceBounds[i];
+      vec2 rel = (fullUv - rect.xy) * rect.zw;
+      float d = dot(rel, rel);
+      if (d < distance2) {
+        distance2 = d;
+        face = i;
+        tileUv = rel + 0.5;
+        tone = u_faceOffsets[i];
+        width = u_refSize.x / rect.z;
+        float s = clamp(u_faceParams[i].x, -1.0, 1.0);
+        medianL = u_faceParams[i].z;
+        smoothLift = max(0.0, s) * 0.72;
+        restore = max(0.0, -s) * 0.95;
+      }
     }
-    curLab = srgbToLab(rgb);
+    float gray = u_faceParams[face].y;
+    if (abs(gray) > 1e-4 && all(greaterThanEqual(tileUv, vec2(0.0))) && all(lessThanEqual(tileUv, vec2(1.0)))) {
+      // Keep bilinear interpolation within this person's 64x64 tile.
+      float inset = 0.5 / float(${GRAY_TILE_EDGE});
+      tileUv = clamp(tileUv, vec2(inset), vec2(1.0 - inset));
+      tileUv.y = (tileUv.y + float(face)) / float(u_faceCount);
+      grayOffset = (texture(u_grayTex, tileUv).r * 255.0 - 128.0) * gray / 1536.0;
+    }
+  }
+  if (hasBefore && restore > 1e-4 && skinW > 1e-3) {
+    vec3 residual = textureResidual(u_beforeTex, uv) - textureResidual(u_baseTex, uv);
+    rgb += clamp(residual, vec3(-0.05), vec3(0.05)) * restore * skinW * 0.55;
   }
 
+  vec3 curLab = srgbToLab(rgb);
   // 2) Real-time 5x5 edge-preserving Lab bilateral skin smoothing (protects lashes/lips/glasses)
   if (smoothLift > 1e-4 && skinW > 1e-3) {
     float minDim = min(u_refSize.x, u_refSize.y);
@@ -1833,36 +1975,25 @@ vec3 applyLiveRetouchDelta(vec3 rgb, vec2 uv, vec2 fullUv) {
       float k = clamp(smoothLift * skinW, 0.0, 0.80);
       curLab = mix(curLab, targetLab, k);
     }
+    rgb = labToSrgb(curLab);
   }
-
-  // 3) Live skin whitening, warmth, shadow lift & highlight recovery in CIE Lab
-  if (skinW > 1e-3 && (
-    abs(whitenLift) > 1e-4 ||
-    abs(warmthLift) > 1e-4 ||
-    abs(shadowLift) > 1e-4 ||
-    abs(highlightRec) > 1e-4
-  )) {
-    float hiGuard = 1.0 - smoothstep(80.0, 98.0, curLab.x);
-    float loGuard = smoothstep(10.0, 32.0, curLab.x);
-    if (abs(whitenLift) > 1e-4) {
-      curLab.x = clamp(curLab.x + whitenLift * 10.5 * hiGuard * skinW, 0.0, 100.0);
-      curLab.z = clamp(curLab.z - whitenLift * 2.6 * skinW, -127.0, 127.0);
-    }
-    if (abs(warmthLift) > 1e-4) {
-      curLab.y = clamp(curLab.y + warmthLift * 2.2 * skinW, -127.0, 127.0);
-      curLab.z = clamp(curLab.z + warmthLift * 7.5 * skinW, -127.0, 127.0);
-    }
-    if (abs(shadowLift) > 1e-4) {
-      float shBell = loGuard * (1.0 - smoothstep(35.0, 74.0, curLab.x));
-      curLab.x = clamp(curLab.x + shadowLift * 12.0 * shBell * skinW, 0.0, 100.0);
-    }
-    if (abs(highlightRec) > 1e-4) {
-      float hiBell = smoothstep(58.0, 94.0, curLab.x);
-      curLab.x = clamp(curLab.x - highlightRec * 11.0 * hiBell * skinW, 0.0, 100.0);
-    }
+  if (skinW > 1e-3 && abs(tone.w) > 1e-4) {
+    rgb = labToSrgb(unifySkin(curLab, uv, width, tone.w * skinW));
   }
-
-  return labToSrgb(curLab);
+  // The measured response includes midtone protection. Only gate extreme pixels again.
+  float headroom = smoothstep(9.0, 18.0, curLab.x) * (1.0 - smoothstep(90.0, 100.0, curLab.x));
+  vec3 offset = (rgb - original) + skinW * headroom * tone.rgb + grayOffset;
+  if (vivid) {
+    // Vivid applies warmth and shadows to the face in Lab before its fixed grade.
+    if (skinW < 1e-3) return original;
+    vec3 lab = srgbToLab(clamp(original + offset, 0.0, 1.0));
+    float gap = clamp((76.0 - medianL) / 33.0, 0.0, 0.75);
+    float shade = 1.0 - smoothstep(45.0, 80.0, lab.x);
+    lab.x += shade * (6.0 + 15.0 * gap) * skinW * u_retouchToneParams.y;
+    lab.yz += vec2(14.0, 20.0) * u_retouchToneParams.x * skinW;
+    return labToSrgb(lab);
+  }
+  return clamp(applyPortraitTone(original, offset, gradeW, subjW), 0.0, 1.0);
 }
 
 vec3 applyCameraCalibrationGpu(vec3 rgb) {
@@ -2260,9 +2391,11 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   const maskTex = gl.createTexture();
   const localMaskTex = gl.createTexture();
   const beforeTex = gl.createTexture();
+  const grayTex = gl.createTexture();
+  let uploadedGray: Uint8Array | null = null;
   const creativeLut3dTex = gl.createTexture();
   const cmLut3dTex = gl.createTexture();
-  if (!vao || !vbo || !baseTex || !lutTex || !maskTex || !localMaskTex || !beforeTex || !creativeLut3dTex || !cmLut3dTex) {
+  if (!vao || !vbo || !baseTex || !lutTex || !maskTex || !localMaskTex || !beforeTex || !grayTex || !creativeLut3dTex || !cmLut3dTex) {
     gl.deleteProgram(program);
     return null;
   }
@@ -2292,6 +2425,8 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   configureTexture(maskTex);
   configureTexture(localMaskTex);
   configureTexture(beforeTex);
+  configureTexture(grayTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([128]));
 
   // Initialize 1x1 fallback textures so texture units 2, 3 & 4 are always complete.
   gl.activeTexture(gl.TEXTURE2);
@@ -2335,6 +2470,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
     maskTex: loc("u_maskTex"),
     localMaskTex: loc("u_localMaskTex"),
     beforeTex: loc("u_beforeTex"),
+    grayTex: loc("u_grayTex"),
     creativeLut3dTex: loc("u_creativeLut3dTex"),
     cmLut3dTex: loc("u_cmLut3dTex"),
     uvRect: loc("u_uvRect"),
@@ -2349,6 +2485,11 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
     cmLutParams: loc("u_cmLutParams"),
     retouchParams: loc("u_retouchParams"),
     retouchToneParams: loc("u_retouchToneParams"),
+    retouchBakedTone: loc("u_retouchBakedTone"),
+    faceCount: loc("u_faceCount"),
+    faceBounds: loc("u_faceBounds[0]"),
+    faceOffsets: loc("u_faceOffsets[0]"),
+    faceParams: loc("u_faceParams[0]"),
     localSigmas: loc("u_localSigmas"),
     localTexParams: loc("u_localTexParams"),
     localToneParams: loc("u_localToneParams"),
@@ -2525,6 +2666,16 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.bindTexture(gl.TEXTURE_3D, cmLut3dTex);
       gl.uniform1i(uniforms.cmLut3dTex, 6);
 
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, grayTex);
+      gl.uniform1i(uniforms.grayTex, 7);
+      const samples = delta.retouchDelta?.faces?.graySamples;
+      if (samples && samples !== uploadedGray) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, GRAY_TILE_EDGE, samples.length / GRAY_TILE_EDGE,
+          0, gl.RED, gl.UNSIGNED_BYTE, samples);
+        uploadedGray = samples;
+      }
+
       gl.uniformMatrix3fv(uniforms.calibMat, false, delta.calibMatrix3x3);
       gl.uniform3f(
         uniforms.calibDefringe,
@@ -2574,6 +2725,13 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
         const rd = delta.retouchDelta;
         const flagBits = (rd.hasBeforeImage ? 1 : 0) + (rd.useSemanticMask ? 2 : 0);
         gl.uniform4f(uniforms.retouchParams, rd.blendFactor, rd.smoothLift, rd.whitenLift, 1);
+        gl.uniform3fv(uniforms.retouchBakedTone, rd.bakedTone);
+        gl.uniform1i(uniforms.faceCount, rd.noFaces ? -1 : rd.faces ? rd.faces.params.length / 4 : 0);
+        if (rd.faces) {
+          gl.uniform4fv(uniforms.faceBounds, rd.faces.bounds);
+          gl.uniform4fv(uniforms.faceOffsets, rd.faces.offsets);
+          gl.uniform4fv(uniforms.faceParams, rd.faces.params);
+        }
         gl.uniform4f(
           uniforms.retouchToneParams,
           rd.warmthLift,
@@ -2667,6 +2825,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.deleteTexture(maskTex);
       gl.deleteTexture(localMaskTex);
       gl.deleteTexture(beforeTex);
+      gl.deleteTexture(grayTex);
       gl.deleteTexture(creativeLut3dTex);
       gl.deleteTexture(cmLut3dTex);
       gl.deleteBuffer(vbo);

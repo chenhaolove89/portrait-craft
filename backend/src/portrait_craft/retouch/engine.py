@@ -15,6 +15,7 @@ from PIL import Image
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import FaceParsingMaps, HeavyAIVisionSuite
 
+from portrait_craft.ai_runtime.cache import cached_preview_filter, preview_maps
 from portrait_craft.core.edit_settings import BrushStroke, PortraitMask
 from portrait_craft.core.models import (
     FaceDetectionSummary,
@@ -109,10 +110,67 @@ from portrait_craft.retouch.skin_tone import (
     compute_group_skin_tone_target,
     compute_ita_metrics,
     detect_makeup_and_contour_mask,
+    sample_whitening_curve,
 )
 from portrait_craft.retouch.tonal_math import rgb_to_lab
 
 _DEFAULT_REPAIR_RESIDUAL_BLEMISHES = repair_residual_blemishes
+
+
+WhiteningCurve = tuple[tuple[float, float, float], ...]
+
+
+def _preview_whitening_curve(
+    source: RGBImage,
+    crop: RGBImage,
+    tone_mask: Mask,
+    mask: Mask,
+    eyeshadow: NDArray[np.float32],
+    makeup: NDArray[np.float32],
+    face_width: float,
+    group_target_l: float | None,
+    unify_strength: float,
+    child_safe: bool,
+) -> WhiteningCurve | None:
+    if preview_maps.get() is None:
+        return None
+    # Sample contiguous patches with a halo. Downscaling smooths away
+    # pores, while isolated nearest samples create false creases at edges.
+    h, w = crop.shape[:2]
+    step = max(1, (max(h, w) + 159) // 160)
+    x, y, width, height = cv2.boundingRect(mask)
+
+    def axis(start: int, span: int, limit: int) -> tuple[NDArray[np.intp], NDArray[np.bool_]]:
+        if span <= 192:
+            left = max(0, min(start + span // 2 - 96, limit - 192))
+            index = np.arange(left, min(limit, left + 192), dtype=np.intp)
+            return index, np.ones(len(index), dtype=bool)
+        centers = start + np.array([1, 3, 5]) * span // 6
+        offsets = np.arange(-32, 32)
+        index = (centers[:, None] + offsets).ravel().astype(np.intp)
+        return index, np.tile(np.abs(offsets) < 20, 3)
+
+    try:
+        xs, x_valid = axis(x, width, w)
+        ys, y_valid = axis(y, height, h)
+
+        def sample(arr: NDArray[Any]) -> NDArray[Any]:
+            return arr[ys[:, None], xs]
+
+        valid_skin = sample(mask)
+        valid_skin[~(y_valid[:, None] & x_valid)] = 0
+        curve = cached_preview_filter(
+            sample_whitening_curve,
+            sample(source), sample(crop), sample(tone_mask), valid_skin, sample(eyeshadow), sample(makeup),
+            # Face-wide statistics remain independent of the patch locations.
+            crop[::step, ::step], tone_mask[::step, ::step],
+            face_width=min(384.0, face_width), group_target_l=group_target_l,
+            unify_strength=unify_strength, child_safe=child_safe,
+        )
+    except (MemoryError, cv2.error):
+        # Optional live hints must never block a full precision render.
+        return None
+    return tuple((round(float(r), 3), round(float(g), 3), round(float(b), 3)) for r, g, b in curve)
 
 
 @dataclass(slots=True)
@@ -124,6 +182,7 @@ class CachedFaceCrop:
     flyaways: int
     teeth: int
     catchlights: int
+    whitening_curve: WhiteningCurve | None = None
 
 
 @dataclass(slots=True)
@@ -135,6 +194,7 @@ class EngineResult:
         default_factory=dict
     )
     working_mask_by_face: dict[int, Mask] = field(default_factory=dict)
+    whitening_curves: dict[int, WhiteningCurve] = field(default_factory=dict)
     demographics_by_face: dict[int, FaceDemographics] = field(default_factory=dict)
 
 
@@ -238,7 +298,7 @@ def _face_cache_key(
         s.neck_wrinkle_removal,
         s.under_eye_cleanup,
         s.dodge_burn,
-        s.warmth_shift,
+        s.warmth_shift if preset.look == "vivid" else None,
         s.shadow_lift,
         s.preserve_texture,
         s.eye_white,
@@ -635,6 +695,7 @@ class LocalRetouchEngine:
         catchlight_eyes = 0
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] = {}
         working_mask_by_face: dict[int, Mask] = {}
+        whitening_curves: dict[int, WhiteningCurve] = {}
         background_luma = (
             background_luma_override
             if background_luma_override is not None
@@ -784,6 +845,8 @@ class LocalRetouchEngine:
                 if cached_crop is not None and cached_crop.image.shape == (cy1 - cy0, cx1 - cx0, 3):
                     output[cy0:cy1, cx0:cx1] = cached_crop.image
                     working_mask_by_face[face_index] = cached_crop.working_mask
+                    if cached_crop.whitening_curve is not None:
+                        whitening_curves[face_index] = cached_crop.whitening_curve
                     if cached_crop.parsing is not None:
                         parsed_by_face[face_index] = cached_crop.parsing
                     candidate_count += cached_crop.blemishes
@@ -1002,7 +1065,8 @@ class LocalRetouchEngine:
                     crop = improved
                     beautygrpo_faces += 1
             if strengths.shine_removal > 0:
-                crop = remove_facial_shine(
+                crop = cached_preview_filter(
+                    remove_facial_shine,
                     crop,
                     working_mask,
                     local_landmarks,
@@ -1011,7 +1075,8 @@ class LocalRetouchEngine:
                 )
             eff_eye_wrinkle = max(strengths.fine_wrinkle_removal, strengths.eye_bag_removal * 0.85)
             if max(strengths.eye_bag_removal, strengths.fine_wrinkle_removal) > 0:
-                crop = reduce_eye_bags(
+                crop = cached_preview_filter(
+                    reduce_eye_bags,
                     crop,
                     local_landmarks,
                     working_mask,
@@ -1024,7 +1089,8 @@ class LocalRetouchEngine:
                 )
             eff_smile = max(strengths.smile_line_sculpt, strengths.nasolabial_fold * 0.85)
             if max(strengths.nasolabial_fold, strengths.smile_line_sculpt) > 0:
-                crop = soften_nasolabial_folds(
+                crop = cached_preview_filter(
+                    soften_nasolabial_folds,
                     crop,
                     local_landmarks,
                     working_mask,
@@ -1034,7 +1100,8 @@ class LocalRetouchEngine:
                     dimple_protect_map=guards.dimple_protect_mask,
                     makeup_protect_map=makeup_guard.makeup_mask,
                 )
-            crop = smooth_skin(
+            crop = cached_preview_filter(
+                smooth_skin,
                 crop,
                 working_mask,
                 strength=strengths.skin_smoothing,
@@ -1048,6 +1115,12 @@ class LocalRetouchEngine:
             )
             eff_whiten = min(0.25, strengths.skin_whitening) if preset.child_safe else strengths.skin_whitening
             eff_unify = min(0.35, strengths.skin_tone_unify) if preset.child_safe else strengths.skin_tone_unify
+            curve = _preview_whitening_curve(
+                skin_source, crop, tone_mask, mask, makeup_guard.eyeshadow_mask, makeup_guard.makeup_mask,
+                face_width, group_target_l, eff_unify, preset.child_safe,
+            )
+            if curve is not None:
+                whitening_curves[face_index] = curve
             apply_vibrance = (not preset.child_safe) and (
                 max(eff_whiten, eff_unify, strengths.skin_smoothing) > 0.25
             )
@@ -1132,7 +1205,7 @@ class LocalRetouchEngine:
             crop = catchlights.image
             if cache_key is not None and face_crop_cache is not None:
                 face_crop_cache[cache_key] = CachedFaceCrop(
-                    image=crop.copy(), working_mask=guards.working_skin_mask,
+                    image=crop.copy(), working_mask=guards.working_skin_mask, whitening_curve=curve,
                     parsing=parsed_by_face.get(face_index), blemishes=blemishes.candidate_count,
                     flyaways=flyaways.candidates, teeth=teeth.candidates, catchlights=catchlights.candidates,
                 )
@@ -1718,6 +1791,7 @@ class LocalRetouchEngine:
             blemish_candidates=candidate_count,
             parsed_by_face=parsed_by_face,
             working_mask_by_face=working_mask_by_face,
+            whitening_curves=whitening_curves,
             demographics_by_face=demographics_by_face,
         )
 
