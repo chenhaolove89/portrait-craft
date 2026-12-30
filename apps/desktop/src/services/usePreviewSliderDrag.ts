@@ -4,10 +4,10 @@ import { useEffect, useState } from "react";
 // may release outside the panel. Only defer the automatic full render. The
 // recipe, GPU preview, keyboard and explicit refresh still update normally.
 export function watchPreviewSliders(host: Window, onDrag: (active: boolean) => void) {
-  let pointer: number | null = null;
+  let drag: { id: number; input: HTMLInputElement } | null = null;
   function finish() {
-    if (pointer !== null) {
-      pointer = null;
+    if (drag) {
+      drag = null;
       onDrag(false);
     }
   }
@@ -19,14 +19,23 @@ export function watchPreviewSliders(host: Window, onDrag: (active: boolean) => v
       finish();
       return;
     }
-    pointer = event.pointerId;
+    drag = { id: event.pointerId, input };
     onDrag(true);
   }
   function release(event: PointerEvent) {
-    if (pointer === event.pointerId) finish();
+    if (drag?.id === event.pointerId) finish();
   }
   function move(event: PointerEvent) {
-    if (!event.buttons) release(event);
+    // A native range can deliver zero-button moves while its thumb is still
+    // tracking. Only infer a missed release after leaving the inactive range.
+    if (drag?.id !== event.pointerId || event.buttons !== 0) return;
+    const { input } = drag;
+    if (event.target !== input && !input.hasPointerCapture(event.pointerId) && !input.matches(":active")) finish();
+  }
+  function key(event: KeyboardEvent) {
+    if (drag && event.target === drag.input && /^(Arrow(Left|Right|Up|Down)|Home|End|PageUp|PageDown)$/.test(event.key)) {
+      finish();
+    }
   }
   const capture = { capture: true };
   host.addEventListener("pointerdown", down, capture);
@@ -34,6 +43,7 @@ export function watchPreviewSliders(host: Window, onDrag: (active: boolean) => v
   host.addEventListener("pointercancel", release, capture);
   host.addEventListener("lostpointercapture", release, capture);
   host.addEventListener("pointermove", move, capture);
+  host.addEventListener("keydown", key, capture);
   host.addEventListener("blur", finish);
   host.document.addEventListener("visibilitychange", finish);
   return () => {
@@ -42,6 +52,7 @@ export function watchPreviewSliders(host: Window, onDrag: (active: boolean) => v
     host.removeEventListener("pointercancel", release, capture);
     host.removeEventListener("lostpointercapture", release, capture);
     host.removeEventListener("pointermove", move, capture);
+    host.removeEventListener("keydown", key, capture);
     host.removeEventListener("blur", finish);
     host.document.removeEventListener("visibilitychange", finish);
     finish();

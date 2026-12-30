@@ -120,6 +120,10 @@ class FakeRange {
   type = "range";
   disabled = false;
   inEditor = true;
+  active = false;
+  captured = false;
+  matches(selector: string) { return selector === ":active" && this.active; }
+  hasPointerCapture() { return this.captured; }
   closest() { return this.inEditor ? this : null; }
 }
 
@@ -131,9 +135,9 @@ function sliderHarness() {
   const input = new FakeRange();
   const log: boolean[] = [];
   const stop = watchPreviewSliders(host as unknown as Window, active => log.push(active));
-  const emit = (type: string, changes = {}) => {
+  const emit = (type: string, changes = {}, target = input) => {
     const event = new Event(type);
-    Object.defineProperty(event, "target", { value: input });
+    Object.defineProperty(event, "target", { value: target });
     Object.assign(event, { pointerId: 4, isPrimary: true, button: 0, buttons: 1, ...changes });
     (type === "visibilitychange" ? host.document : host).dispatchEvent(event);
   };
@@ -155,6 +159,44 @@ describe("workbench range gestures", () => {
     },
   );
 
+  it("keeps tracking a held range even when pointermove reports zero buttons", () => {
+    const { emit, log, stop } = sliderHarness();
+    emit("pointerdown");
+    for (let i = 0; i < 8; i++) emit("pointermove", { buttons: 0 });
+    expect(log).toEqual([true]);
+    emit("pointerup", { buttons: 0 });
+    expect(log).toEqual([true, false]);
+    stop();
+  });
+
+  it("respects capture and active ranges before recovering a missed release outside", () => {
+    const { input, emit, log, stop } = sliderHarness();
+    const outside = new FakeRange();
+    emit("pointerdown");
+    input.captured = true;
+    emit("pointermove", { buttons: 0 }, outside);
+    input.captured = false;
+    input.active = true;
+    emit("pointermove", { buttons: 0 }, outside);
+    input.active = false;
+    emit("pointermove", { buttons: 0, pointerId: 9 }, outside);
+    expect(log).toEqual([true]);
+    emit("pointermove", { buttons: 0 }, outside);
+    expect(log).toEqual([true, false]);
+    stop();
+  });
+
+  it("hands a missed release back to keyboard input on the same range", () => {
+    const { emit, log, stop } = sliderHarness();
+    emit("pointerdown");
+    emit("pointermove", { buttons: 0 });
+    emit("keydown", { key: "Shift" });
+    expect(log).toEqual([true]);
+    emit("keydown", { key: "ArrowLeft" });
+    expect(log).toEqual([true, false]);
+    stop();
+  });
+
   it("ignores keyboard, non-primary and unrelated controls, recovers missed releases and cleans up on switch", () => {
     const { input, emit, log, stop } = sliderHarness();
     emit("keydown");
@@ -168,7 +210,7 @@ describe("workbench range gestures", () => {
     expect(log).toEqual([]);
     input.disabled = false;
     emit("pointerdown");
-    emit("pointermove", { buttons: 0 });
+    emit("pointermove", { buttons: 0 }, new FakeRange());
     emit("pointerdown");
     stop();
     emit("pointerdown");
