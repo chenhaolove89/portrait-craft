@@ -15,7 +15,12 @@ from numpy.typing import NDArray
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
 
-from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.cache import (
+    compute_array_sha256,
+    pack_preview_crop,
+    preview_maps,
+    unpack_preview_crop,
+)
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.heavy_perception import (
     DemographicsPrediction,
@@ -938,6 +943,24 @@ class HeavyAIVisionSuite:
         if any(spec.id == "lama-inpaint-large" for spec, _ in candidates):
             # The Fourier MatMul in this LaMa graph can abort the process on DirectML.
             providers = tuple(p for p in providers if p != "DmlExecutionProvider") or ("CPUExecutionProvider",)
+        # Resolve cloud routing, licensing and installed weights *before* looking
+        # up a local prediction. The downstream feather depends on local_only.
+        cache = preview_maps.get()
+        key = None
+        if cache is not None and patch_rgb.nbytes <= cache.max_memory_bytes:
+            primary, path = candidates[0]
+            route = apple_providers(primary.id, providers) if self.manager.pool.unified_memory else providers
+            with suppress(OSError, MemoryError):
+                stat = path.stat()
+                variant = (
+                    primary.sha256, str(path), stat.st_size, stat.st_mtime_ns,
+                    route[0], self.manager.config.commercial_only, engine_mode, local_only,
+                    compute_array_sha256(binary),
+                )
+                key = (compute_array_sha256(patch_rgb), "inpaint", primary.id, repr(variant))
+                hit = cache.get(*key)
+                if hit is not None:
+                    return unpack_preview_crop(patch_rgb, hit), primary.id
         res = self.manager.pool.run_with_oom_guard(
             candidates,
             _run_inpaint,
@@ -946,6 +969,15 @@ class HeavyAIVisionSuite:
         )
         if res is None:
             return None
+        if (
+            cache is not None and key is not None
+            and res.model_id == primary.id and res.provider == route[0]
+            and res.downgraded_from is None
+        ):
+            # Do not pin a fallback or turn a successful repair into a failed
+            # preview when memory is tight.
+            with suppress(MemoryError):
+                cache.put(*key[:3], pack_preview_crop(patch_rgb, res.value), variant=key[3])
         return res.value, res.model_id
 
     def predict_surface_normals(

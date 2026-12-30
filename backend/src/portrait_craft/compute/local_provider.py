@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from base64 import b64encode
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version
@@ -18,6 +19,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
+from portrait_craft.ai_runtime.cache import preview_maps
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
@@ -189,6 +191,46 @@ def _geometry_requested(preset: PresetConfig) -> bool:
     return any(
         strengths.allow_face_reshape and face_geometry_strength(strengths) > 0
         for strengths in [preset.strengths, *overrides]
+    )
+
+
+def _preview_gray_map(
+    crop: NDArray[np.float32],
+    adjusted: NDArray[np.float32],
+    strength: float,
+    bounds: tuple[int, int, int, int],
+    origin: tuple[int, int],
+) -> str | None:
+    """Pack the actual unit-strength soft-light offset, not the source pixels.
+
+    One R8 64x64 tile per visible face. Soft light adds the same amount to
+    all three channels. Encode signed deltas around 128 with 1/1536 steps.
+    """
+    x0, y0, x1, y1 = bounds
+    x0, y0, x1, y1 = x0 - origin[0], y0 - origin[1], x1 - origin[0], y1 - origin[1]
+    h, w = crop.shape[:2]
+    if strength < 1e-4 or not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+        return None
+    try:
+        diff = adjusted[y0:y1, x0:x1, 0] - crop[y0:y1, x0:x1, 0]
+        tile = cv2.resize(diff, (64, 64), interpolation=cv2.INTER_AREA)
+        data = np.rint(np.clip(128.0 + tile * (1536.0 / strength), 0, 255)).astype(np.uint8)
+        return b64encode(data.tobytes()).decode("ascii")
+    except (MemoryError, cv2.error):
+        return None
+
+
+def needs_grade_subject(preset: PresetConfig, skin_matte: NDArray[np.float32] | None) -> bool:
+    """Warmth and highlight recovery already have their own mask on a face.
+
+    Shadows, vivid looks and regions with no valid skin still need the subject
+    matte. This includes a zoomed patch outside a face in the same photograph.
+    """
+    strengths = preset.strengths
+    if preset.look == "vivid" or strengths.shadow_lift > 0:
+        return True
+    return (strengths.highlight_recovery > 0 or strengths.warmth_shift != 0) and (
+        skin_matte is None or not skin_matte.size or float(skin_matte.max()) <= 1e-3
     )
 
 
@@ -411,6 +453,7 @@ class LocalComputeProvider(ComputeProvider):
         parsing_source: RGBImage | None = None,
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
         working_mask_by_face: dict[int, Any] | None = None,
+        preview_gray_maps: dict[int, str] | None = None,
         demographics_by_face: dict[int, FaceDemographics] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
@@ -558,6 +601,10 @@ class LocalComputeProvider(ComputeProvider):
                 gray_crops.append(((left, top, right, bottom), working_mask, eff_strength, crop_normals))
             adjusted = apply_neutral_gray(crop, working_mask, eff_strength, normals=crop_normals)
             if adjusted is not crop:
+                if preview_gray_maps is not None and in_roi:
+                    tile = _preview_gray_map(crop, adjusted, strength, face.bounds, origin)
+                    if tile:
+                        preview_gray_maps[face_index] = tile
                 if roi_bounds is not None and face_index in tone_ref_faces:
                     if tone_source is source:
                         tone_source = source.copy()
@@ -683,6 +730,9 @@ class LocalComputeProvider(ComputeProvider):
         else:
             composited = image.apply_8bit_edit(view, result.image)
         skin_layers: list[LayerPlan] = []
+        gray_maps: dict[int, str] | None = (
+            {} if capture_geometry_outputs is not None and preview_maps.get() is not None else None
+        )
         if use_skin_layers:
             cleaned_source = np.asarray(result.image, dtype=np.uint8)
             composited, skin_layers = self._skin_layers(
@@ -700,11 +750,15 @@ class LocalComputeProvider(ComputeProvider):
                 parsing_source=source,
                 parsed_by_face=result.parsed_by_face,
                 working_mask_by_face=result.working_mask_by_face,
+                preview_gray_maps=gray_maps,
                 demographics_by_face=result.demographics_by_face,
             )
         layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
         if capture_geometry_outputs is not None:
             capture_geometry_outputs["parsed_by_face"] = result.parsed_by_face
+            capture_geometry_outputs["whitening_curves"] = result.whitening_curves
+            if gray_maps:
+                capture_geometry_outputs["neutral_gray_maps"] = gray_maps
             capture_geometry_outputs["source_faces"] = resolved_faces
         if defer_geometry:
             displacement_capture: list[DisplacementPatch] = []

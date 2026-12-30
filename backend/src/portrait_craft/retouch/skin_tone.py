@@ -17,6 +17,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.portrait_specials import limit_skin_shadow_artifacts
 from portrait_craft.retouch.skin_sculpt import (
     _normalized_gauss,
     effective_face_width,
@@ -362,6 +363,95 @@ def detect_makeup_and_contour_mask(
     )
 
 
+def _apply_whitening(
+    out_l_low: FloatMap,
+    out_a_low: FloatMap,
+    out_b_low: FloatMap,
+    l_high: FloatMap,
+    metrics: SkinToneMetrics,
+    s_white: float,
+    s_unify: float,
+    group_target_l: float | None,
+    eyeshadow_mask: FloatMap,
+    makeup_mask: FloatMap,
+) -> tuple[FloatMap, FloatMap, FloatMap]:
+    """Share the exact ITA and protection math with the small interactive sample."""
+    _, target_lift, delta_a, delta_b = adaptive_whitening_gains(
+        metrics,
+        s_white,
+        group_target_l=group_target_l,
+        unify_strength=s_unify,
+    )
+    if target_lift > 0.001 or abs(delta_a) > 0.001 or abs(delta_b) > 0.001:
+        # Keep brightening optically proportional across midtones & contours so 3D shading
+        # (jawline, cheek falloff, nose bridge) never collapses into a flat white mask,
+        # while protecting fine dark anatomical creases (e.g. double eyelids) from washing out.
+        shadow_room = smoothstep(metrics.l_med + 4.0 - out_l_low, -4.0, 14.0)
+        highlight_headroom = 1.0 - smoothstep(out_l_low, 79.0, 93.0)
+        dark_floor = smoothstep(out_l_low, 16.0, 32.0)
+        fine_crease_keep = 1.0 - 0.58 * smoothstep(-l_high, 1.5, 4.5)
+        is_backlit_member = group_target_l is not None and metrics.l_med < group_target_l - 1.5
+        shadow_wrap = 0.34 if is_backlit_member else 0.18
+        tone_lift = (
+            target_lift * (0.88 + shadow_wrap * shadow_room) * highlight_headroom * dark_floor * fine_crease_keep
+        )
+        # Restrain brightening over eye shadow & lower-lid makeup so earthy/warm pigment stays rich.
+        tone_lift *= 1.0 - 0.72 * eyeshadow_mask
+        out_l_low = np.clip(out_l_low + tone_lift, 0.0, 100.0)
+
+        makeup_chroma_keep = 1.0 - 0.85 * makeup_mask
+        rosy_headroom = 0.48 + 0.52 * highlight_headroom
+        out_a_low = out_a_low + delta_a * dark_floor * rosy_headroom * (1.0 - 0.70 * eyeshadow_mask)
+        out_b_low = out_b_low + delta_b * dark_floor * makeup_chroma_keep
+    return out_l_low, out_a_low, out_b_low
+
+
+def sample_whitening_curve(
+    source: RGBImage,
+    image: RGBImage,
+    tone_mask: Mask,
+    face_mask: Mask,
+    eyeshadow: FloatMap,
+    makeup: FloatMap,
+    metric_image: RGBImage,
+    metric_mask: Mask,
+    *,
+    face_width: float,
+    group_target_l: float | None,
+    unify_strength: float,
+    child_safe: bool,
+) -> FloatMap:
+    """Estimate signed RGB offsets per skin pixel at each quarter of the slider.
+
+    Use a sparse sample prepared by the caller, with no model or extra full
+    render. The shadow limiter is nonlinear, particularly on textured skin.
+    Measure it relative to the same unwhitened sample, not the last drag.
+    """
+    result = np.zeros((4, 3), dtype=np.float32)
+    valid = (face_mask > 125).astype(np.uint8)
+    if not np.any(valid) or not np.any(tone_mask > 20):
+        return result
+    lab = rgb_to_lab(image)
+    metrics = compute_ita_metrics(rgb_to_lab(metric_image), metric_mask)
+    light = lab[..., 0]
+    low = cv2.GaussianBlur(light, (0, 0), max(0.65, min(2.0, face_width * 0.0045)))
+    high = light - low
+    alpha = smoothstep(tone_mask.astype(np.float32) / 255.0, 0.04, 0.46)[..., None]
+    original = limit_skin_shadow_artifacts(source, image, face_width)
+    for index in range(1 if child_safe else 4):
+        lifted, red, yellow = _apply_whitening(
+            low, lab[..., 1], lab[..., 2], high, metrics, (index + 1) * 0.25,
+            unify_strength, group_target_l, eyeshadow, makeup,
+        )
+        adjusted = lab_to_rgb(np.stack((np.clip(lifted + high, 0.0, 100.0), red, yellow), axis=-1))
+        blended = np.rint(image * (1.0 - alpha) + adjusted * alpha).astype(np.uint8)
+        protected = limit_skin_shadow_artifacts(source, blended, face_width)
+        result[index] = cv2.mean(protected.astype(np.float32) - original, mask=valid)[:3]
+    if child_safe:
+        result[1:] = result[0]
+    return result
+
+
 def apply_adaptive_skin_tone(
     image: RGBImage,
     landmarks: Landmarks | None,
@@ -459,33 +549,10 @@ def apply_adaptive_skin_tone(
     # Stage 2: ITA-adaptive face brightening + multi-face collaborative lift + warm peach vitality.
     if s_white > 0.0:
         metrics = compute_ita_metrics(lab, clean_skin_mask)
-        gain_factor, target_lift, delta_a, delta_b = adaptive_whitening_gains(
-            metrics,
-            s_white,
-            group_target_l=group_target_l,
-            unify_strength=s_unify,
+        out_l_low, out_a_low, out_b_low = _apply_whitening(
+            out_l_low, out_a_low, out_b_low, l_high, metrics, s_white, s_unify, group_target_l,
+            guard.eyeshadow_mask, guard.makeup_mask,
         )
-        if target_lift > 0.001 or abs(delta_a) > 0.001 or abs(delta_b) > 0.001:
-            # Keep brightening optically proportional across midtones & contours so 3D shading
-            # (jawline, cheek falloff, nose bridge) never collapses into a flat white mask,
-            # while protecting fine dark anatomical creases (e.g. double eyelids) from washing out.
-            shadow_room = smoothstep(metrics.l_med + 4.0 - out_l_low, -4.0, 14.0)
-            highlight_headroom = 1.0 - smoothstep(out_l_low, 79.0, 93.0)
-            dark_floor = smoothstep(out_l_low, 16.0, 32.0)
-            fine_crease_keep = 1.0 - 0.58 * smoothstep(-l_high, 1.5, 4.5)
-            is_backlit_member = group_target_l is not None and metrics.l_med < group_target_l - 1.5
-            shadow_wrap = 0.34 if is_backlit_member else 0.18
-            tone_lift = (
-                target_lift * (0.88 + shadow_wrap * shadow_room) * highlight_headroom * dark_floor * fine_crease_keep
-            )
-            # Restrain brightening over eye shadow & lower-lid makeup so earthy/warm pigment stays rich.
-            tone_lift *= 1.0 - 0.72 * guard.eyeshadow_mask
-            out_l_low = np.clip(out_l_low + tone_lift, 0.0, 100.0)
-
-            makeup_chroma_keep = 1.0 - 0.85 * guard.makeup_mask
-            rosy_headroom = 0.48 + 0.52 * highlight_headroom
-            out_a_low = out_a_low + delta_a * dark_floor * rosy_headroom * (1.0 - 0.70 * guard.eyeshadow_mask)
-            out_b_low = out_b_low + delta_b * dark_floor * makeup_chroma_keep
 
     # Stage 3: Pure-pigment vibrance restoration strictly where genuine makeup excess exists.
     if apply_makeup_vibrance and float(guard.makeup_mask.max()) > 0.02:

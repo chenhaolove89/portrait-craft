@@ -54,11 +54,18 @@ jobs:
           uv python install 3.12
           uv sync --directory backend --frozen --dev
           npm ci --prefix apps/desktop
+      - name: Check live portrait sliders and precision fallback
+        working-directory: apps/desktop
+        run: |
+          npm run typecheck
+          npm test -- --maxWorkers=2 src/services/retouchPreview.test.ts src/services/routeCExperience.test.tsx \
+            src/components/StrictAuditRound22Regressions.test.tsx src/services/macPreviewTransport.test.ts
       - name: Compile Metal and check Apple inference paths
         run: |
           bash native/apple-metal/build.sh
           backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_apple_cli.py backend/tests/test_apple_check.py backend/tests/test_apple_precision.py \
-            backend/tests/test_apple_map_cache.py backend/tests/test_apple_mask_ops.py backend/tests/test_apple_inpaint_lab.py \
+            backend/tests/test_preview_retouch_cache.py backend/tests/test_apple_map_cache.py \
+            backend/tests/test_apple_mask_ops.py backend/tests/test_apple_inpaint_lab.py \
             backend/tests/test_apple_matte_reuse.py backend/tests/test_apple_face_planes.py backend/tests/test_apple_normals.py \
             backend/tests/test_apple_target_tiles.py backend/tests/test_apple_workbench_lab.py \
             backend/tests/test_apple_preview_profile.py backend/tests/test_auto_updater.py backend/tests/test_mac_bundle.py

@@ -514,6 +514,9 @@ class FaceDiagnostic(BaseModel):
     skin_tone_tier: Literal["very_light", "light", "intermediate", "tan", "brown", "dark"]
     whitening_hint: str
     effective_whitening_gain: float = Field(ge=0.0, le=1.0)
+    whitening_curve: tuple[tuple[float, float, float], ...] | None = None
+    neutral_gray_map: str | None = None
+    vivid_face_light: bool = False
     person_id: str | None = None
     person_label: str | None = None
 
