@@ -75,6 +75,7 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
             reply(nil, "Invalid drag")
             return
         }
+        if !NSApp.isActive { NSApp.activate() }
         if !window.isKeyWindow {
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(webView)
@@ -93,7 +94,13 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
                 reply(nil, "Cannot create drag event")
                 return
             }
-            window.sendEvent(event)
+            // NSWindow can discard a click that activates an accessory app.
+            // Deliver the original AppKit event directly to this view's responder.
+            switch type {
+            case .leftMouseDown: webView.mouseDown(with: event)
+            case .leftMouseDragged: webView.mouseDragged(with: event)
+            default: webView.mouseUp(with: event)
+            }
             if i < 9 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(24)) { send(i + 1) }
             } else {
@@ -101,7 +108,7 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
                 reply(true, nil)
             }
         }
-        send(0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { send(0) }
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,

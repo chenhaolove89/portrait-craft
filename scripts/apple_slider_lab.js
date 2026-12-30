@@ -25,6 +25,14 @@ async function exerciseSliders({all, base, check, click, delay, edits, find, lab
       if (e.type === "input") log.inputs.push(Number(node.value));
     };
     const types = ["pointerdown", "pointermove", "pointerup", "input"];
+    const hit = e => {
+      if (!e.isTrusted) return;
+      const box = node.getBoundingClientRect();
+      log[e.type] = [Math.round(e.clientX - box.left), Math.round(e.clientY - box.top),
+        e.target === node, e.buttons];
+    };
+    const mouse = ["mousedown", "mouseup", "pointerdown", "pointerup"];
+    for (const t of mouse) document.addEventListener(t, hit, true);
     for (const t of types) node.addEventListener(t, record);
     try {
       await window.webkit.messageHandlers.drag.postMessage(xy);
@@ -33,6 +41,7 @@ async function exerciseSliders({all, base, check, click, delay, edits, find, lab
       check(log.down === 1 && log.up === 1 && log.moves >= 1);
     } finally {
       for (const t of types) node.removeEventListener(t, record);
+      for (const t of mouse) document.removeEventListener(t, hit, true);
     }
     return log;
   }

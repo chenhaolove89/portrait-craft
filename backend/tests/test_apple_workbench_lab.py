@@ -195,3 +195,16 @@ def test_slider_qa_rejects_stale_frames_untrusted_input_and_wrong_masks(lab):
     frames["color-100"] = frames["color-0"]
     with pytest.raises(ValueError, match="stale"):
         _check_interactions(stats, frames)
+
+
+def test_slider_export_comparison_checks_identical_encoded_pixels(lab):
+    import numpy as np
+    from apple_slider_lab import _as_preview, _delta
+    from PIL import Image
+
+    noise = np.random.default_rng(472).integers(0, 256, size=(128, 128, 3), dtype=np.uint8)
+    preview = _as_preview(Image.fromarray(noise))
+    assert _delta(noise, preview)["mae"] > 1
+    assert _delta(_as_preview(Image.fromarray(noise)), preview)["pixels"] == 0
+    noise[44:80, 24:56] = 0
+    assert _delta(_as_preview(Image.fromarray(noise)), preview)["pixels"] > 0

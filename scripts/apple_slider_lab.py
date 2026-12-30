@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import time
@@ -141,6 +142,14 @@ def _delta(a: np.ndarray, b: np.ndarray) -> dict:
             "peak": int(diff.max())}
 
 
+def _as_preview(image: Image.Image) -> np.ndarray:
+    """Run the exported pixels through the product's actual preview encoder."""
+    from portrait_craft.api.app import _jpeg_preview_bytes
+
+    with Image.open(io.BytesIO(_jpeg_preview_bytes(image))) as encoded:
+        return np.asarray(encoded.convert("RGB"))
+
+
 def _effects(images: dict) -> dict:
     """Require local removal of a known bright spot as well as nontrivial changes."""
     origin = images["baseline"]
@@ -199,6 +208,7 @@ def verify_sliders(port: int, source: Path, work: Path, frames: dict, report: di
         frame.save(output.parent / f"export-{name}.png")
         results["exports"][name] = {
             "rgb": _rgb_sha(frame), "verified": True, "vs_preview": _delta(exports[name], previews[name]),
+            "encoded_vs_preview": _delta(_as_preview(frame), previews[name]),
         }
         _write_report(output, report)
     results["export_effects"] = _effects(exports)
@@ -207,7 +217,9 @@ def verify_sliders(port: int, source: Path, work: Path, frames: dict, report: di
     _write_report(output, report)
     if (
         not results["original_unchanged"] or any(row["mae"] > .02 for row in results["matched"].values())
-        or any(row["vs_preview"]["mae"] > 5 for row in results["exports"].values())
+        # JPEG compression alone can exceed 5 on deliberately noisy input.
+        # Keep the raw error above, and require every pixel to match after identical encoding.
+        or any(row["encoded_vs_preview"]["pixels"] for row in results["exports"].values())
     ):
         raise ValueError("Inspect the original, slider resets or export fidelity")
     for key in ("preview_effects", "export_effects"):
