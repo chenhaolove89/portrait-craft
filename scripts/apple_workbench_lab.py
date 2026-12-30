@@ -28,6 +28,8 @@ from apple_export_lab import (
     run,
 )
 from apple_preview_profile import _foundation_hashes
+from apple_slider_lab import marked_portrait, verify_sliders
+from apple_slider_lab import scenario as slider_scenario
 from PIL import Image
 from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, photo_sample
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
@@ -105,21 +107,26 @@ def _project_photos(work: Path, large: bool) -> list[Path]:
     return photos
 
 
-def _render(exe: Path, work: Path, port: int, report: dict, output: Path, *, large: bool = False) -> dict:
+def _render(
+    exe: Path, work: Path, port: int, report: dict, output: Path, *, large: bool = False, sliders: bool = False,
+) -> dict:
     tier = report["tier"]
     folder = output.parent
     photos = _project_photos(work, large)
+    if sliders:
+        marked_portrait(photos[0])
     args = {"port": port, "tier": tier, "key": _TEST_SESSION, "photos": [str(f) for f in photos]}
     report["fixtures"] = [_sha(f) for f in photos]
     _write_report(output, report)
-    scenario = Path(__file__).with_suffix(".js")
+    scenario = slider_scenario(work) if sliders else Path(__file__).with_suffix(".js")
     process = subprocess.run(
         [exe, SITE, scenario, folder], input=json.dumps(args).encode(), stdout=subprocess.PIPE,
-        check=True, timeout=2850,
+        check=True, timeout=3600 if sliders else 2850,
     )
     ui = json.loads(process.stdout)
     route = ui.pop("route", "")
     payload = ui.pop("payload", None)
+    frames = ui.pop("slider_frames", {})
     report["ui"] = ui
     _write_report(output, report)
     print(tier, "last step", ui["steps"][-1]["name"] if ui["steps"] else "boot", "errors", ui["errors"])
@@ -142,6 +149,10 @@ def _render(exe: Path, work: Path, port: int, report: dict, output: Path, *, lar
     image.save(folder / "frame.png")
     report["rgb"] = _rgb_sha(image)
     report["pool"] = _inspect_pool(port, tier)
+    if sliders:
+        if frames["baseline"]["route"] != route:
+            raise ValueError("The AI panel switched to a different preview")
+        verify_sliders(port, photos[0], work, frames, report, output)
     if report["fixtures"] != [_sha(f) for f in photos]:
         raise ValueError("Source image changed")
     return payload
@@ -218,12 +229,17 @@ def _replay(root: Path, engine: Path, env: dict, report: dict, payload: dict, ou
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--large-photo", action="store_true", help="Open the same 24 MP JPEG as the zoom and export test")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--large-photo", action="store_true", help="Open the same 24 MP JPEG as the zoom and export test")
+    mode.add_argument("--sliders", action="store_true", help="Exercise AI controls and export the displayed recipes")
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--engine-sha256", required=True)
     args = parser.parse_args()
+    scope = "webkit_workbench_24mp" if args.large_photo else "webkit_production_workbench"
+    if args.sliders:
+        scope = "webkit_ai_sliders"
     if not is_apple_silicon() or os.getenv("GITHUB_ACTIONS") != "true":
         parser.error("Use an isolated Apple Silicon lab")
     contents = args.app.resolve(strict=True) / "Contents"
@@ -251,7 +267,7 @@ def main() -> None:
             work.mkdir()
             output = folder / f"{tier}.json"
             report = {
-                "scope": "webkit_workbench_24mp" if args.large_photo else "webkit_production_workbench",
+                "scope": scope,
                 "revision": args.revision,
                 "engine_sha256": args.engine_sha256, "scenario_revision": os.environ["GITHUB_SHA"],
                 "platform": platform.platform(), "tier": tier, "completed": False, "tested_at_target_memory": False,
@@ -270,10 +286,10 @@ def main() -> None:
                 report["foundation"] = _foundation_hashes(client)
                 hw = request(port, "/system/acceleration")["hardware"]
                 report.update(chip=hw["gpu"]["name"], ram_mb=hw["ram_total_mb"])
-                payload = _render(args.client, work, port, report, output, large=args.large_photo)
+                payload = _render(args.client, work, port, report, output, large=args.large_photo, sliders=args.sliders)
                 report["catalog"] = _catalog(port, tier, previous)
                 previous = report["catalog"]["digests"]
-            if not args.large_photo:
+            if not args.large_photo and not args.sliders:
                 if tier == "pro":
                     shutil.copytree(LAB / "cache/maps", root / "saved-pro/cache/maps")
                 else:

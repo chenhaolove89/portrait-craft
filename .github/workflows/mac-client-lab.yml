@@ -11,6 +11,7 @@ on:
       - 'scripts/apple_client_lab.ts'
       - 'scripts/apple_client_lab.swift'
       - 'scripts/apple_workbench_lab.*'
+      - 'scripts/apple_slider_lab.*'
       - 'backend/tests/test_apple_workbench_lab.py'
   workflow_dispatch:
 
@@ -23,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        photo: ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' && '["standard","24mp"]' || '["standard"]') }}
+        photo: ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' && '["standard","24mp","sliders"]' || '["standard"]') }}
     # Each size starts from its own empty model and photo cache.
     runs-on: ${{ matrix.photo == '24mp' && 'macos-15' || 'macos-latest' }}
     timeout-minutes: 150
@@ -51,6 +52,7 @@ jobs:
           npm ci --ignore-scripts --prefix apps/desktop
           npm run build --prefix apps/desktop
           node --check scripts/apple_workbench_lab.js
+          node --check scripts/apple_slider_lab.js
           swiftc -swift-version 5 scripts/apple_workbench_lab.swift -o "$RUNNER_TEMP/webkit-workbench"
           apps/desktop/node_modules/.bin/tsc --noEmit --target es2022 --lib es2022,dom,dom.iterable \
             --module esnext --moduleResolution bundler --strict --skipLibCheck --jsx react-jsx \
@@ -74,17 +76,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/prepare_mac_preview.py
       - name: Download both packs in the production UI, open a project and check the rendered frame
-        timeout-minutes: 100
+        timeout-minutes: ${{ matrix.photo == 'sliders' && 138 || 100 }}
         run: |
           extra=()
           if [[ "${{ matrix.photo }}" == 24mp ]]; then extra+=(--large-photo); fi
+          if [[ "${{ matrix.photo }}" == sliders ]]; then
+            extra+=(--sliders)
+            # Use the exact public preview, even if a new candidate is uploaded to the build.
+            test "$PREVIEW_REV" = 071e6ea160be01f3ad7014295818823fa5a54722
+            test "$ENGINE_SHA" = f63939363c06d4257e421905b3f0de82f4ac7452fbfcce11b948d6f5c50a817a
+            printf '%s  %s\n' 217464bac145f43d214d7e0b7ecb77f6c4b580eaf96e38121111e5e398578cef \
+              "$RUNNER_TEMP"/package/*.dmg | shasum -a 256 -c -
+          fi
           backend/.venv/bin/python scripts/apple_workbench_lab.py "${extra[@]}" --app "$RUNNER_TEMP/preview.app" \
             --client "$RUNNER_TEMP/webkit-workbench" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
       - name: Save only UI observations and WebView snapshots of the project fixtures
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-workbench${{ matrix.photo == '24mp' && '-24mp' || '' }}-${{ github.run_attempt }}
+          name: desktop-workbench${{ matrix.photo == '24mp' && '-24mp' || matrix.photo == 'sliders' && '-sliders' || '' }}-${{ github.run_attempt }}
           path: |
             backend/build/apple-lab/reports/workbench/*/*.json
             backend/build/apple-lab/reports/workbench/*/*.png

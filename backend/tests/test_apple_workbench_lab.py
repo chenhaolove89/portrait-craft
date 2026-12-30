@@ -119,3 +119,79 @@ def test_disk_confirmation_requires_every_model_and_auxiliary_weight(lab, monkey
     targets[-1]["active_for_slot"] = False
     with pytest.raises(ValueError, match="selected"):
         lab._catalog(0, "pro", {})
+
+
+def test_slider_fixture_is_reproducible_and_separate_from_the_workbench(lab, tmp_path):
+    from PIL import Image
+
+    photo, *_ = lab._project_photos(tmp_path, False)
+    untouched = lab._sha(photo)
+    copy = tmp_path / "copy.jpg"
+    lab.marked_portrait(copy)
+    with Image.open(copy) as frame:
+        assert frame.size == (720, 960) and min(frame.getpixel((60, 44))) > 200
+    checksum = lab._sha(copy)
+    lab.marked_portrait(copy)
+    assert untouched == lab._sha(photo) != checksum == lab._sha(copy)
+    script = lab.slider_scenario(tmp_path).read_text(encoding="utf-8")
+    assert "function installWorkbenchLab(" in script and "async function exerciseSliders(" in script
+
+
+def test_slider_qa_requires_real_changes_in_each_tool(lab):
+    import numpy as np
+    from apple_slider_lab import CONTROLS, _check_effects, _effects
+
+    baseline = np.zeros((960, 720, 3), dtype=np.uint8)
+    baseline[33:56, 49:72] = 235
+    images = {"baseline": baseline, "applied": np.zeros_like(baseline)}
+    for key in CONTROLS:
+        images[key + "-0"] = baseline
+        images[key + "-100"] = baseline + 3
+    _check_effects(_effects(images))
+    for wrong in ("denoise-100", "color-100", "skin-100", "applied"):
+        with pytest.raises(ValueError):
+            _check_effects(_effects({**images, wrong: baseline}))
+    with pytest.raises(ValueError):
+        _check_effects(_effects({**images, "color-0": baseline + 1}))
+
+
+def test_slider_qa_rejects_stale_frames_untrusted_input_and_wrong_masks(lab):
+    from copy import deepcopy
+
+    from apple_slider_lab import CONTROLS, _check_interactions, _states
+
+    shown, frames = {}, {}
+    for i, (name, vals) in enumerate(_states().items()):
+        denoise, skin, color, layer = vals
+        shown[name] = {"values": vals, "width": 720, "height": 960}
+        frames[name] = {"route": f"/api/preview/frame/abc-{i}", "payload": {
+            "full_resolution_roi": False,
+            "adjustments": {
+                "restore": {"mode": "off" if denoise is None else "denoise", "strength": denoise},
+                "ai_skin": skin, "ai_color": {"strength": color}, "cleanup_id": "a" * 64 if layer else None,
+            },
+        }}
+    drags = {f"{k}-{v}": v for k in CONTROLS for v in (0, 100)}
+    shots = [*drags, "brush-small", "brush-large", "expanded", "removed", "applied", "cleared"]
+    drags.update({"brush-small": 2, "paint-small": None, "brush-large": 7, "paint-large": None,
+                  "expand": 30, "contract": 0, "expand-again": 30})
+    stats = {
+        "shots": shots, "displayed": shown,
+        "masks": {"smallSize": 2, "largeSize": 7, "small": 1000, "afterResize": 1000, "large": 4100,
+                  "contracted": 4100, "expanded": 10000, "repeated": 10000, "model": "lama-inpaint-large",
+                  "percent": 1.45},
+        "drags": [{"name": k, "inputs": [1, v] if v is not None else [], "value": v,
+                   "moves": 8, "down": 1, "up": 1} for k, v in drags.items()],
+    }
+    _check_interactions(stats, frames)
+    for bad in ({"expanded": 4100}, {"afterResize": 4100}, {"contracted": 10000}, {"percent": 9}):
+        with pytest.raises(ValueError):
+            _check_interactions({**stats, "masks": {**stats["masks"], **bad}}, frames)
+    for bad in ({"down": 0}, {"moves": 0}, {"up": 0}, {"inputs": []}, {"inputs": [0, 0]}):
+        altered = deepcopy(stats)
+        altered["drags"][0].update(bad)
+        with pytest.raises(ValueError):
+            _check_interactions(altered, frames)
+    frames["color-100"] = frames["color-0"]
+    with pytest.raises(ValueError, match="stale"):
+        _check_interactions(stats, frames)

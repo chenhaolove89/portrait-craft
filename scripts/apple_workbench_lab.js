@@ -1,6 +1,6 @@
 // Inject only into the isolated lab WebView at document start. No HTTP mocks:
 // all catalog, project, download, image and editor requests go to the app engine.
-function installWorkbenchLab(trial) {
+function installWorkbenchLab(trial, exercise) {
   "use strict";
   const {port, key, tier, photos} = trial;
   const base = "http://127.0.0.1:" + port;
@@ -207,6 +207,9 @@ function installWorkbenchLab(trial) {
     result.faces = render.faces;
     await delay(2600);
     await shot("preview");
+    if (exercise) {
+      await exercise({all, base, check, click, delay, edits, find, label, read, result, step, time, wait});
+    }
     step("done");
   }
   window.runWorkbenchLab = async () => {
