@@ -1,7 +1,7 @@
 // Separate a visible, local WebGL adjustment from the later full engine render.
 // Observe the product transport without changing requests, timing or responses.
-async function exerciseLiveRetouch({all, base, check, click, delay, edits, find, label, result, step, time, wait}) {
-  const live = result.live = {gestures: [], extra: [], shots: [], requests: [], frames: {}, blocked: false};
+async function exerciseLiveRetouch({all, base, check, click, delay, edits, find, frameState, label, result, step, time, wait}) {
+  const live = result.live = {gestures: [], extra: [], repeat: [], shots: [], requests: [], frames: {}, blocked: false};
   const output = result.live_frames = {};
   const toggle = () => find('button[aria-label="实时预览"]');
   const refresh = () => find('button[aria-label="刷新预览"]');
@@ -46,7 +46,7 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
     const view = image();
     check(view);
     const rect = view.getBoundingClientRect();
-    live.shots.push({name, ms: time(), on: on(), active: Boolean(active()), status: label(".viewer-render-state"),
+    live.shots.push({name, ms: time(), canvas: frameState(), on: on(), active: Boolean(active()), status: label(".viewer-render-state"),
       box: [rect.x, rect.y, rect.width, rect.height], requests: live.requests.length});
     await window.webkit.messageHandlers.snapshot.postMessage(name);
   }
@@ -78,7 +78,7 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
     const begin = r.x + 7 + (r.width - 14) * (Number(el.value) - min) / (max - min);
     const end = r.x + 1 + (r.width - 2) * (target - min) / (max - min);
     check(document.elementFromPoint(begin, cy) === el && document.elementFromPoint(end, cy) === el);
-    const g = {name, from: Number(el.value), inputs: [], moves: 0, alreadyActive: Boolean(active())};
+    const g = {name, canvas: frameState(), from: Number(el.value), inputs: [], moves: 0, alreadyActive: Boolean(active())};
     record.push(g);
     const observe = event => {
       if (!event.isTrusted) return;
@@ -102,16 +102,17 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
       if (on()) {
         await bridge.drag.postMessage(points);
       } else {
+        const before = image().src, count = live.requests.length;
         await bridge.hold.postMessage(points);
         try {
           await wait("held-" + name, () => g.pointerdown && g.inputs.at(-1)?.[0] === target, 5000);
           await delay(300);
-          check(!g.pointerup && !on() && !live.requests.length && image().src === original);
+          check(!g.pointerup && !on() && live.requests.length === count && image().src === before);
           const box = image().getBoundingClientRect();
-          g.held = {ms: time(), active: Boolean(active()), box: [box.x, box.y, box.width, box.height]};
+          g.held = {ms: time(), canvas: frameState(), requests: count, active: Boolean(active()), box: [box.x, box.y, box.width, box.height]};
           await bridge.snapshot.postMessage(name + "-held");
           g.held.end = time();
-          check(!g.pointerup && !live.requests.length && Number(el.value) === target);
+          check(!g.pointerup && live.requests.length === count && Number(el.value) === target);
         } finally {
           await bridge.release.postMessage(true);
         }
@@ -125,13 +126,12 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
     check(g.pointerdown <= g.pointerup && g.moves > 0 && g.inputs.length >= 2 &&
       g.inputs.at(-1)[0] === target && Number(el.value) === target);
   }
-  let original;
   try {
     await click("portrait", () => find('.atelier-rail-btn[aria-label="人像美化"]'));
     await wait("all-faces", () => find('.face-card-all[aria-pressed="true"]') && range("white") && range("smooth"));
     const initial = live.initial = [Number(range("white").value), Number(range("smooth").value)];
     check(on() && initial.every(v => v > 0 && v < 1));
-    original = await settled("portrait-base", initial);
+    const original = await settled("portrait-base", initial);
     await click("manual", toggle);
     await wait("manual-ready", () => !on());
     // Test each extra control in isolation. Unify is the backend-only comparison.
@@ -158,7 +158,12 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
     await click("automatic", toggle);
     await wait("automatic-ready", on);
     await drag("auto-low", "white", 0);
-    await settled("white-auto", [0, initial[1]], after);
+    const refreshed = await settled("white-auto", [0, initial[1]], after);
+    await click("manual-again", toggle);
+    await wait("manual-again-ready", () => !on());
+    const count = live.requests.length;
+    await drag("repeat-high", "white", 1, live.repeat);
+    check(image().src === refreshed && count === live.requests.length);
     check(!live.blocked && !find('[data-testid="retouch-loading-mask"]'));
   } finally {
     XMLHttpRequest.prototype.open = open;

@@ -250,7 +250,7 @@ def test_held_controls_verify_input_range_and_capture_before_release(lab, tmp_pa
         for edge, target in (("low", lo), ("high", 1)):
             items.append({
                 "name": f"{key}-{edge}", "moves": 8, "pointerdown": 10, "pointerup": 62,
-                "held": {"ms": 35, "end": 57, "active": key != "unify", "box": box},
+                "held": {"ms": 35, "end": 57, "active": key != "unify", "box": box, "requests": 0},
                 "inputs": [[.9, 20], [target, 30]],
             })
     live = {"extra": items[:-4], "gestures": items[-4:], "requests": [{"ms": 100}], "shots": [{"box": box}]}
@@ -268,8 +268,32 @@ def test_held_controls_verify_input_range_and_capture_before_release(lab, tmp_pa
         bad["extra"][0].update(patch)
         with pytest.raises(ValueError):
             ui._held_controls(tmp_path, bad)
-    for patch in ({"ms": 29}, {"end": 63}, {"box": [220, 70, 540, 720]}):
+    for patch in ({"ms": 29}, {"end": 63}, {"requests": 1}, {"box": [220, 70, 540, 720]}):
         bad = deepcopy(live)
         bad["gestures"][0]["held"].update(patch)
         with pytest.raises(ValueError):
             ui._held_controls(tmp_path, bad)
+
+
+def test_repeat_drag_checks_the_new_frame_and_blocks_stale_traffic(lab, tmp_path, monkeypatch):
+    import apple_portrait_ui as ui
+    import numpy as np
+
+    box = [200, 50, 540, 720]
+    drag = {"name": "repeat-high", "from": 0, "moves": 8, "pointerdown": 10, "pointerup": 62,
+            "held": {"ms": 35, "end": 57, "active": True, "box": box, "requests": 2},
+            "inputs": [[.9, 20], [1, 30]]}
+    live = {"repeat": [drag], "requests": [{}, {}], "shots": [{"box": box, "ms": 8}]}
+
+    def frame(path, _):
+        return np.full((48, 64, 3), int(path.name == "repeat-high-held.png"), np.uint8)
+
+    monkeypatch.setattr(ui, "_photo", frame)
+    assert ui._repeat(tmp_path, live)["observed"]
+    drag["held"]["active"] = False
+    assert not ui._repeat(tmp_path, live)["observed"]
+    for patch in ({"from": .8}, {"moves": 0}, {"pointerdown": 4}, {"pointerup": 41}):
+        with pytest.raises(ValueError):
+            ui._repeat(tmp_path, {**live, "repeat": [{**drag, **patch}]})
+    with pytest.raises(ValueError):
+        ui._repeat(tmp_path, {**live, "requests": [{}, {}, {}]})

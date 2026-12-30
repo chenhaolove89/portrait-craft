@@ -13,6 +13,7 @@ on:
       - 'scripts/apple_workbench_lab.*'
       - 'scripts/apple_slider_lab.*'
       - 'scripts/apple_portrait_ui.*'
+      - 'scripts/apple_portrait_canvas.js'
       - 'backend/tests/test_apple_workbench_lab.py'
   workflow_dispatch:
 
@@ -25,7 +26,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        photo: ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' && '["live","standard","24mp","sliders"]' || '["standard"]') }}
+        # A focused retry of the live canvas check does not need three more full model downloads.
+        photo: >-
+          ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' &&
+              (startsWith(github.event.head_commit.message, '[人像快览]') &&
+              '["live"]' || '["live","standard","24mp","sliders"]') || '["standard"]') }}
     # Each size starts from its own empty model and photo cache.
     runs-on: ${{ matrix.photo == '24mp' && 'macos-15' || 'macos-latest' }}
     timeout-minutes: 150
@@ -55,6 +60,7 @@ jobs:
           node --check scripts/apple_workbench_lab.js
           node --check scripts/apple_slider_lab.js
           node --check scripts/apple_portrait_ui.js
+          node --check scripts/apple_portrait_canvas.js
           swiftc -swift-version 5 scripts/apple_workbench_lab.swift -o "$RUNNER_TEMP/webkit-workbench"
           apps/desktop/node_modules/.bin/tsc --noEmit --target es2022 --lib es2022,dom,dom.iterable \
             --module esnext --moduleResolution bundler --strict --skipLibCheck --jsx react-jsx \

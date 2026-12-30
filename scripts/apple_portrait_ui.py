@@ -19,9 +19,10 @@ CONTROLS = ("gray", "texture", "warmth", "highlight", "shadow", "unify", "white"
 def live_scenario(work: Path) -> Path:
     parent = Path(__file__).parent
     base = (parent / "apple_workbench_lab.js").read_text(encoding="utf-8")
+    observe = (parent / "apple_portrait_canvas.js").read_text(encoding="utf-8")
     exercise = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
     js = work / "portrait.js"
-    js.write_text(f"(trial) => ({base})(trial, ({exercise}))", encoding="utf-8")
+    js.write_text(f"(trial) => ({base})(trial, ({observe})(({exercise})))", encoding="utf-8")
     return js
 
 
@@ -79,7 +80,7 @@ def _held_controls(folder: Path, live: dict) -> dict:
             if (g["moves"] < 1 or len({x for x, _ in events}) < 2 or events[-1][0] != goal
                     or not g["pointerdown"] <= events[0][1] <= events[-1][1] <= held["ms"] <= held["end"]
                     <= g["pointerup"] <= live["requests"][0]["ms"]
-                    or held["box"] != live["shots"][0]["box"]):
+                    or held["requests"] or held["box"] != live["shots"][0]["box"]):
                 raise ValueError("Snapshot did not capture a stable held slider")
         a, b = (_photo(folder / (g["name"] + "-held.png"), g["held"]["box"]) for g in (lo, hi))
         change = _delta(a, b)
@@ -100,6 +101,21 @@ def _screens(folder: Path, live: dict) -> dict:
     if results["final_white"]["pixels"] < 500:
         raise ValueError("Whitening did not change the displayed final render")
     return results
+
+
+def _repeat(folder: Path, live: dict) -> dict:
+    """After two engine renders, can the next manual drag still update this window?"""
+    gesture, = live["repeat"]
+    held, samples = gesture["held"], gesture["inputs"]
+    if (gesture["name"] != "repeat-high" or gesture["from"] != 0 or gesture["moves"] < 1
+            or len({x for x, _ in samples}) < 2 or samples[-1][0] != 1
+            or not live["shots"][-1]["ms"] <= gesture["pointerdown"] <= samples[0][1] <= samples[-1][1]
+            <= held["ms"] <= held["end"] <= gesture["pointerup"]
+            or held["box"] != live["shots"][-1]["box"] or held["requests"] != len(live["requests"])):
+        raise ValueError("Expected one more manual drag without a new engine frame")
+    change = _delta(_photo(folder / "white-auto.png", held["box"]),
+                    _photo(folder / "repeat-high-held.png", held["box"]))
+    return {"webgl": held["active"], "changed": change, "observed": held["active"] and change["pixels"] > 500}
 
 
 def verify_live(port: int, folder: Path, live: dict, frames: dict, report: dict, output: Path) -> None:
@@ -123,6 +139,10 @@ def verify_live(port: int, folder: Path, live: dict, frames: dict, report: dict,
         raise ValueError("Final strength change used an incorrect frame")
     # Virtual hosts can lack WebGL. Keep this separate from success of HTTP rendering.
     report["portrait"] = {"screens": results, "held": held, "webgl_observed": observed, "final_rgb": pixels}
+    report["portrait"]["repeat"] = _repeat(folder, live)
+    trace = report["ui"]["canvasTrace"]
+    print(report["tier"], "WebGL contexts", trace["contexts"], "observer errors", trace["observerErrors"],
+          "repeat", report["portrait"]["repeat"], flush=True)
     _write_report(output, report)
     print(report["tier"], "held controls", {k: v["observed"] for k, v in held.items()}, flush=True)
     print(report["tier"], "visible WebGL", observed, "screen changes", results, flush=True)
