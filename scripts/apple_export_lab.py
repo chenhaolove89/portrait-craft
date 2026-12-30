@@ -264,10 +264,13 @@ def _preview_with_matte(
     if any((cache / f"{key}.npz").exists() for key in (alpha, native)):
         raise ValueError("Expected a fresh matte for this photo")
     observed = {}
+    polls = []
     with ThreadPoolExecutor(max_workers=1) as worker:
         pending = worker.submit(_preview, port, route, payload, webkit)
         while not wait([pending], timeout=1.5).done:
+            started = time.monotonic()
             _observe_matte(observed, _inspect_pool(port, tier)["providers"], model)
+            polls.append(round(time.monotonic() - started, 5))
         response = pending.result()
     _observe_matte(observed, _inspect_pool(port, tier)["providers"], model)
     # Only predict_matte's MLX path writes this key, using the original image
@@ -276,7 +279,7 @@ def _preview_with_matte(
     if not shared and (model not in observed or (cache / f"{alpha}.npz").exists()):
         raise ValueError("Missing direct MLX matte inference for a non-shared input")
     return response, {
-        "model": model, "preview_provider": observed.get(model), "alpha": snapshot,
+        "model": model, "preview_provider": observed.get(model), "alpha": snapshot, "polls_s": polls,
         "native_matte_key": native, "original_size": size,
     }
 

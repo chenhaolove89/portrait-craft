@@ -55,6 +55,23 @@ def test_full_resolution_delta_checks_overlap_and_strip_boundaries(lab):
         lab._compare_pixels(original, original.crop((0, 0, 640, 639)), 384)
 
 
+@pytest.mark.parametrize("point", [[255, 256], [0, 0], [430, 618]])
+def test_saved_pair_preserves_native_pixels_at_fixed_and_border_coordinates(lab, tmp_path, point):
+    a = np.zeros((619, 431, 3), np.uint8)
+    b = a.copy()
+    x, y = point
+    b[max(0, y - 7):y + 8, max(0, x - 7):x + 8, 0] = 17
+    output = tmp_path / "pair.png"
+    peak = lab._save_pair(Image.fromarray(a), Image.fromarray(b), point, output)
+    assert peak == 17
+    with Image.open(output) as image:
+        pair = np.asarray(image)
+        assert image.size == (640, 320) and not pair[:, :320].any()
+        assert np.count_nonzero(pair[:, 320:]) == np.count_nonzero(b)
+    with pytest.raises(ValueError):
+        lab._save_pair(Image.fromarray(a), Image.fromarray(b), [431, 0], output)
+
+
 def test_grid_metrics_match_direct_comparison(lab):
     rng = np.random.default_rng(5)
     a = rng.integers(5, 250, size=(1050, 900, 3), dtype=np.uint8)
@@ -64,6 +81,32 @@ def test_grid_metrics_match_direct_comparison(lab):
     assert changes["mae"] == pytest.approx(float(np.mean(delta)))
     assert changes["p99"] == np.percentile(delta, 99)
     assert changes["peak_15px_mean"] == lab.cv2.blur(delta.astype(np.float32), (15, 15)).max()
+
+
+@pytest.mark.parametrize("edge", [256, 512])
+def test_sidd_source_comparison_pairs_predictions_and_keeps_high_noise_path(lab, edge):
+    import apple_sidd_pairs as experiment
+
+    original = np.full((576, 540, 3), 127, np.uint8)
+    calls = []
+
+    def predict(tile):
+        calls.append(tile.shape)
+        return tile + np.array([0.02, 0, -0.01], np.float32)
+
+    old, new, mix = experiment._paired(original, edge, predict)
+    assert mix == 0 and np.all(original == 127)
+    np.testing.assert_allclose(new, original.astype(np.float32) / 255, atol=1e-6)
+    xs, ys, _ = lab._grid(540, 576, edge)
+    assert calls == [(edge, edge, 3)] * (len(xs) * len(ys))
+    result = experiment._metrics(original, original, old, new, 0)
+    assert not result["identical"] and result["current"]["mae"] < result["previous"]["mae"]
+    assert experiment._delta(old, new)["peak_15px_mean"] > 4
+    noisy = experiment.sample_image(0, 768, noise_sigma=28)
+    old, new, mix = experiment._paired(noisy, edge, predict)
+    assert mix == 1 and np.array_equal(old, new)
+    with pytest.raises(ValueError, match="High-noise"):
+        experiment._metrics(noisy, experiment.sample_image(0, 768), old, new * 0, 28)
 
 
 def test_pair_checks_memory_source_hardware_and_trial_identity(lab):

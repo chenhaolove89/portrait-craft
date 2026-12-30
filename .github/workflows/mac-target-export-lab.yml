@@ -4,8 +4,10 @@ on:
   push:
     branches: [codex/mac-mlx-verify]
     paths:
+      - '.github/mac-preview-revision'
       - '.github/workflows/mac-target-export-lab.yml'
       - 'scripts/apple_target_export_lab.py'
+      - 'scripts/apple_sidd_pairs.py'
   workflow_dispatch:
 
 permissions:
@@ -15,7 +17,7 @@ permissions:
 jobs:
   compare:
     runs-on: macos-15
-    timeout-minutes: 200
+    timeout-minutes: 220
     env:
       UV_PYTHON: "3.12"
       MACOSX_DEPLOYMENT_TARGET: "14.5"
@@ -77,5 +79,17 @@ jobs:
         with:
           name: source-export-ultra-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/target-export/ultra-*
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Compare both SIDD corrections on the same MLX predictions
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 20
+        run: backend/.venv/bin/python scripts/apple_sidd_pairs.py
+      - name: Save paired noise measurements without weights
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-sidd-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/target-export/paired-sidd.json
           if-no-files-found: warn
           retention-days: 14

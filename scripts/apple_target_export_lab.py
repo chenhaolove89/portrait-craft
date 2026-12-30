@@ -299,6 +299,18 @@ def _pair(a: dict, b: dict, tier: str):
                 raise ValueError("Face count changed")
 
 
+def _save_pair(left: Image.Image, right: Image.Image, point: list[int], path: Path) -> float:
+    """Retain a native crop pair and independently measure the specified channel error."""
+    px, py = point
+    if left.size != right.size or min(left.size) < 320 or not (0 <= px < left.width and 0 <= py < left.height):
+        raise ValueError("Expected a common crop in both images")
+    x, y = max(0, min(px - 160, left.width - 320)), max(0, min(py - 160, left.height - 320))
+    a, b = (np.asarray(f.crop((x, y, x + 320, y + 320))) for f in (left, right))
+    Image.fromarray(np.concatenate((a, b), axis=1)).save(path)
+    means = cv2.blur(cv2.absdiff(a, b).astype(np.float32), (15, 15))
+    return float(means[py - y, px - x].max())
+
+
 def _compare(tier: str, work: Path):
     a, b = (json.loads((OUT / f"{tier}-{mode}.json").read_text()) for mode in ORDER)
     _pair(a, b, tier)
@@ -311,10 +323,16 @@ def _compare(tier: str, work: Path):
                 raise ValueError("Changed comparison image")
             checks[stage] = _compare_pixels(left, right, b["edge"])
             if stage == "export":
-                x, y = checks[stage]["peak_xy"]
-                x, y = max(0, min(x - 160, left.width - 320)), max(0, min(y - 160, left.height - 320))
-                pair = np.concatenate([np.asarray(f.crop((x, y, x + 320, y + 320))) for f in (left, right)], axis=1)
-                Image.fromarray(pair).save(OUT / f"{tier}-peak.png")
+                peak = _save_pair(left, right, checks[stage]["peak_xy"], OUT / f"{tier}-peak.png")
+                if abs(peak - checks[stage]["peak_15px_mean"]) > 1e-4:
+                    raise ValueError("Peak region and full-image channel measurements differ")
+                if tier == "ultra":
+                    # Retain the same field of view as the rejected pre-fix export.
+                    old_peak = [2561, 1207]
+                    checks[stage]["previous_peak_xy"] = old_peak
+                    checks[stage]["previous_peak_15px_mean"] = _save_pair(
+                        left, right, old_peak, OUT / "ultra-hairline.png",
+                    )
     _write_report(OUT / f"{tier}-comparison.json", checks)
     print(tier, checks, flush=True)
     if not all(v["passed"] for v in checks.values()):

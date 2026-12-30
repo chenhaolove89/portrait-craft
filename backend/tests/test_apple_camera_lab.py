@@ -69,6 +69,7 @@ def test_samples_allow_only_known_images_and_named_sites(camera):
            __psynch_cvwait (in libsystem_kernel.dylib) 1830
            _PyEval_EvalFrameDefault  (in Python) 34
            cv::blur(float* input)  (in cv2.abi3.so) 32
+           blas_thread_server (in libopenblas64_.0.dylib) 25
            0x0ef15a (in Python) 84
            foo (in private) 99
            /private/path (in Python) 32
@@ -77,7 +78,7 @@ def test_samples_allow_only_known_images_and_named_sites(camera):
     """
     assert camera._top_sites(text) == [
         ["libsystem_kernel.dylib", "__psynch_cvwait", 1830], ["Python", "_PyEval_EvalFrameDefault", 34],
-        ["cv2.abi3.so", "cv::blur", 32],
+        ["cv2.abi3.so", "cv::blur", 32], ["libopenblas64_.0.dylib", "blas_thread_server", 25],
     ]
     assert camera._top_sites("private") == []
 
@@ -116,7 +117,8 @@ def test_watch_redacts_unrelated_processes_and_stack_text(camera, tmp_path, monk
 
 
 @pytest.mark.parametrize("fault", ("models", "rawpy", "foundation", "order", "preview_sha256",
-                                   "before_sha256", "size", "file_sha256", "decoded_rgb_sha256", "faces"))
+                                   "before_sha256", "size", "file_sha256", "decoded_rgb_sha256", "faces",
+                                   "missing_poll", "long_poll", "control_poll"))
 def test_control_requires_same_engine_inputs_order_and_pixels(camera, fault):
     from copy import deepcopy
 
@@ -125,13 +127,21 @@ def test_control_requires_same_engine_inputs_order_and_pixels(camera, fault):
     for kind in ("heic", "tiff", "dng"):
         scenario["photos"][kind] = {
             "size": [384, 512], "file_sha256": "a", "decoded_rgb_sha256": "b", "faces": 1,
-            "before_sha256": "c", "preview_sha256": "d",
+            "before_sha256": "c", "preview_sha256": "d", "preview_s": 30,
         }
     control = deepcopy(scenario)
+    for photo in scenario["photos"].values():
+        photo["matte_evidence"] = {"polls_s": [0.1, 0.3]}
     scenario["control"] = control
     camera._verify_control(scenario)
     if fault == "order":
         control["photos"]["heic"] = control["photos"].pop("heic")
+    elif fault == "missing_poll":
+        scenario["photos"]["dng"]["matte_evidence"]["polls_s"] = []
+    elif fault == "long_poll":
+        scenario["photos"]["dng"]["matte_evidence"]["polls_s"] = [31]
+    elif fault == "control_poll":
+        control["photos"]["dng"]["matte_evidence"] = {"polls_s": [0.5]}
     elif fault in control:
         control[fault] = None
     else:
@@ -176,3 +186,107 @@ def test_unpolled_control_does_not_query_pool_until_both_frames(camera, monkeypa
     (tmp_path / "cache/maps/stale.npz").touch()
     with pytest.raises(ValueError, match="empty camera cache"):
         camera._previews(*args, poll=False)
+
+
+def _catalog(expected):
+    return {
+        "models": [{"id": model, "slot": slot, "active_for_slot": True, "installed": True,
+                    "recommended_for_current_tier": True} for slot, model in expected.items()],
+        "acceleration": {
+            "hardware": {"effective_tier": "pro"},
+            "runtime_config": {"tier_override": "pro", "model_preference": "quality", "execution_mode": "serial"},
+            "slots": {k: {"active_model_id": v} for k, v in expected.items()},
+            "pool": {"oom_events": 0, "last_fallback_reason": None, "loaded_models": [
+                {"model_id": expected["matte"], "provider": "MLXExecutionProvider"},
+            ]},
+        },
+    }
+
+
+@pytest.mark.parametrize("fault", ("inactive", "absent", "stale", "duplicate", "installed", "recommended_for_current_tier",
+                                   "tier_override", "execution_mode", "model_preference", "oom_events", "last_fallback_reason"))
+def test_model_center_must_keep_the_whole_pack_active(camera, fault):
+    expected = {k: k + "_model" for k in camera.SLOTS}
+    info = _catalog(expected)
+    assert camera._check_catalog(info, "pro", expected) == {"matte_model": "MLXExecutionProvider"}
+    state = info["acceleration"]
+    if fault == "inactive":
+        info["models"][0]["active_for_slot"] = False
+    elif fault == "absent":
+        info["models"].pop()
+    elif fault == "stale":
+        state["slots"]["matte"]["active_model_id"] = "old"
+    elif fault == "duplicate":
+        info["models"].append(info["models"][0])
+    elif fault in state["pool"]:
+        state["pool"][fault] = 1
+    elif fault in state["runtime_config"]:
+        state["runtime_config"][fault] = None
+    else:
+        info["models"][0][fault] = False
+    with pytest.raises(ValueError):
+        camera._check_catalog(info, "pro", expected)
+
+
+@pytest.mark.parametrize("fault", (None, "repeated_input", "stale_exposure", "wrong_reopen", "no_poll", "alpha"))
+def test_album_switches_photos_with_live_status_and_returns_to_originals(camera, tmp_path, monkeypatch, fault):
+    import hashlib
+    from threading import Event
+
+    original = np.full((8, 8, 3), 120, np.uint8)
+    expected = {k: k + "_model" for k in camera.SLOTS}
+    first = tmp_path / "first.tif"
+    first.write_bytes(b"test")
+    item = {"size": [8, 8], "decoded_rgb_sha256": "1" * 64, "kind": "tiff", "file_sha256": camera._sha(first),
+            "before_sha256": hashlib.sha256(original).hexdigest(), "preview_sha256": hashlib.sha256(original + 8).hexdigest()}
+    report = {"models": expected, "photos": {"tiff": item}}
+    monkeypatch.setitem(camera.MODEL_SIDES, expected["matte"], 4)
+    queried = Event()
+    alpha = {}
+
+    def fixture(file, *, edge):
+        file.write_bytes(str(edge).encode())
+        queried.clear()
+        return {"size": [8, 8], "kind": camera.CASES[file.name][0], "file_sha256": camera._sha(file),
+                "decoded_rgb_sha256": "1" * 64 if fault == "repeated_input" else camera._sha(file)}, original
+
+    def request(port, route, payload=None, *, timeout):
+        if route == "/api/models":
+            queried.set()
+            return _catalog(expected)
+        assert route == "/edit/preview?delivery=url"
+        fresh = Path(payload["input_path"]) != first
+        adjusted = payload["adjustments"]["color"]["exposure"] < 0
+        if fresh and not adjusted and fault != "no_poll":
+            assert queried.wait(3)
+        drop = (adjusted and fault != "stale_exposure") or (not fresh and fault == "wrong_reopen")
+        return {"before": original, "after": original + (1 if drop else 8), "source_size": [8, 8], "faces": 1}
+
+    def snapshot(cache, key, side):
+        alpha[key] = alpha.get(key, 0) + 1
+        return {"key": key, "inode": alpha[key] if fault == "alpha" else 1}
+
+    def wait(futures, *, timeout):
+        from concurrent.futures import wait as actual_wait
+        assert timeout == 0.7
+        return actual_wait(futures, timeout=2 if fault == "no_poll" else 0.005)
+
+    monkeypatch.setattr(camera, "_fixture", fixture)
+    monkeypatch.setattr(camera, "_frame", lambda port, image: image)
+    monkeypatch.setattr(camera, "_alpha_snapshot", snapshot)
+    monkeypatch.setattr(camera, "request", request)
+    monkeypatch.setattr(camera, "wait", wait)
+    monkeypatch.setattr(camera, "_write_report", lambda *args: None)
+    recipe = {"adjustments": {"color": {"exposure": 0.25}}}
+    args = (1, tmp_path, tmp_path / "engine", "pro", recipe, report, tmp_path / "report.json", {first: (item, original)})
+    if fault:
+        with pytest.raises(ValueError):
+            camera._album(*args)
+        assert not report["album"]["completed"]
+    else:
+        camera._album(*args)
+        out = report["album"]
+        assert out["completed"] and len(alpha) == len(out["new"]) == 6
+        assert all(v["model_center_s"] and v["exposure_drop"] == 7 for v in out["new"])
+        assert out["reopened"]["tiff"]["preview_sha256"] == item["preview_sha256"]
+        assert recipe["adjustments"]["color"]["exposure"] == 0.25

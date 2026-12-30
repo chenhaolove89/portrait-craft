@@ -14,7 +14,9 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import cv2
@@ -25,6 +27,7 @@ import tifffile
 from apple_export_lab import (
     _TEST_SESSION,
     LAB,
+    _alpha_snapshot,
     _cache_shapes,
     _frame,
     _inspect_pool,
@@ -45,7 +48,7 @@ from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, sample_i
 from portrait_craft.ai_runtime.cache import AssetMapCache, compute_array_sha256
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.manager import ModelManager
-from portrait_craft.ai_runtime.matte_source import grid_key
+from portrait_craft.ai_runtime.matte_source import MODEL_SIDES, grid_key
 from portrait_craft.core.precision import DISPLAY_P3_ICC, _srgb_to_display_p3, read_working_srgb
 
 OUT = LAB / "reports/camera"
@@ -199,6 +202,7 @@ def _stack_counts(text: str) -> dict:
         "libdispatch", "libsystem_malloc", "libsystem_kernel", "libsystem_pthread", "dyld", "wait_for",
         "fork_exec", "pythread", "_framework_bindings", "mediapipe", "cv2.", "cvtcolor", "multiarray",
         "vimage", "cblas", "tflite", "objc_msgsend", "pthread_mutex", "pthread_cond", "sched_yield",
+        "openblas", "blas_thread", "pthread_atfork", "pthread_join", "gemm", "gemv",
     )}
 
 
@@ -208,6 +212,7 @@ def _top_sites(sample: str) -> list[list]:
     known = re.compile(
         r"(?:Python|libsystem_\w+|libc\+\+|libdispatch|dyld|Metal\w*|AGX\w*|Accelerate|"
         r"Core\w+|Foundation|libobjc|libswift\w+|libBLAS|libLAPACK|vImage|libpng\w*|"
+        r"libopenblas(?:64_)?|libscipy_openblas(?:64_)?|vecLib|"
         r"libraw\w*|_rawpy|cv2|_framework_bindings|_multiarray_umath|_imaging\w*|"
         r"onnxruntime\w*|libonnxruntime\w*|libmlx\w*|libPortraitCraftMetal)(?:[.-][\w.+-]+)?"
     )
@@ -337,6 +342,9 @@ def _verify_control(report: dict):
             raise ValueError("Incomplete or reordered camera previews")
     for key, item in report["photos"].items():
         other = control["photos"][key]
+        polls = item["matte_evidence"]["polls_s"]
+        if not polls or not all(0 <= t <= item["preview_s"] for t in polls) or "matte_evidence" in other:
+            raise ValueError(f"Missing or unexpected concurrent polling for {key}")
         if any(item[field] != other[field] for field in (
             "size", "file_sha256", "decoded_rgb_sha256", "faces", "before_sha256", "preview_sha256",
         )):
@@ -388,6 +396,102 @@ def _export(port: int, work: Path, source: Path, tier: str, recipe: dict, report
         raise ValueError("Unexpected denoising in the camera batch")
 
 
+# Extra, cold files per round. Keep height divisible by eight for the simulated Bayer sensor.
+ALBUM_EDGES = ((3072, 2304, 3200), (3360, 2560, 2880))
+
+
+def _check_catalog(info: dict, tier: str, expected: dict) -> dict:
+    """Check what the model center actually shows, including each slot's loaded selection."""
+    state = info["acceleration"]
+    settings, pool = state["runtime_config"], state["pool"]
+    if (state["hardware"]["effective_tier"] != tier or settings["tier_override"] != tier
+            or settings["model_preference"] != "quality" or settings["execution_mode"] != "serial"
+            or pool["oom_events"] or pool["last_fallback_reason"]):
+        raise ValueError("Tier, memory or provider changed while switching photos")
+    active = [m for m in info["models"] if m["slot"] in SLOTS and m["active_for_slot"]]
+    if (set(expected) != set(SLOTS) or len(active) != len(SLOTS)
+            or {m["slot"]: m["id"] for m in active} != expected
+            or any(not m["installed"] or not m["recommended_for_current_tier"] for m in active)
+            or any(state["slots"][k]["active_model_id"] != key for k, key in expected.items())):
+        raise ValueError("Model center lost an installed model or reported the wrong active model")
+    return {m["model_id"]: m["provider"] for m in pool["loaded_models"]}
+
+
+def _album(port: int, work: Path, engine: Path, tier: str, recipe: dict, report: dict, path: Path, fixtures: dict):
+    """Stay in the exporting process. Vary the source dimensions, edit, then revisit the first three files."""
+    cache = work / "cache/maps"
+    expected = report["models"]
+    model = expected["matte"]
+    side = MODEL_SIDES[model]
+    alternate = deepcopy(recipe)
+    alternate["adjustments"]["color"]["exposure"] = -0.25
+    out = report["album"] = {"new": [], "reopened": {}, "interval_s": 0.7, "completed": False}
+    route = "/edit/preview?delivery=url"
+    seen = {row["decoded_rgb_sha256"] for row in report["photos"].values()}
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for i, edges in enumerate(ALBUM_EDGES):
+            album = work / f"切换 {i + 1}"
+            album.mkdir()
+            for name, edge in zip(CASES, edges, strict=True):
+                source = album / name
+                row, preview = _fixture(source, edge=edge)
+                digest, (w, h) = row["decoded_rgb_sha256"], row["size"]
+                alpha = AssetMapCache.make_key(digest, "matte", model, grid_key(h, w))
+                if digest in seen or max(h, w) <= side or (cache / f"{alpha}.npz").exists():
+                    raise ValueError("Expected another previously unseen photo")
+                seen.add(digest)
+                out["new"].append(row)
+                _write_report(path, report)
+                print(tier, "album", row["kind"], edge, flush=True)
+                payload = {"input_path": str(source), **recipe}
+                polls = row["model_center_s"] = []
+                providers = {}
+                start = time.monotonic()
+                with _watch(work, engine, f"{tier} album {edge}", alpha):
+                    pending = worker.submit(request, port, route, payload, timeout=1500)
+                    # Same non-overlapping interval used by the desktop during downloads.
+                    while not wait([pending], timeout=out["interval_s"]).done:
+                        t = time.monotonic()
+                        info = request(port, "/api/models", timeout=600)
+                        polls.append(round(time.monotonic() - t, 5))
+                        _observe_matte(providers, _check_catalog(info, tier, expected), model)
+                    body = pending.result()
+                before, after = (np.asarray(_frame(port, body[k])) for k in ("before", "after"))
+                row.update(preview_s=round(time.monotonic() - start, 3), faces=body["faces"],
+                           before_error=_difference(preview, before), edit_mae=_difference(before, after)["mae"],
+                           before_sha256=hashlib.sha256(before).hexdigest(), preview_sha256=hashlib.sha256(after).hexdigest(),
+                           matte_provider=providers.get(model), alpha=_alpha_snapshot(cache, alpha, side))
+                if (not polls or body["source_size"] != row["size"] or row["faces"] < 1
+                        or row["before_error"]["mae"] > 3 or row["edit_mae"] < 1):
+                    raise ValueError("Incorrect photo or missing concurrent model center checks")
+                start = time.monotonic()
+                changed = request(port, route, {"input_path": str(source), **alternate}, timeout=1500)
+                a, b = (np.asarray(_frame(port, changed[k])) for k in ("before", "after"))
+                row.update(adjust_s=round(time.monotonic() - start, 3), adjusted_sha256=hashlib.sha256(b).hexdigest(),
+                           exposure_drop=float(after.mean() - b.mean()))
+                if (not np.array_equal(a, before) or row["exposure_drop"] <= 1 or _sha(source) != row["file_sha256"]
+                        or changed["source_size"] != row["size"] or _alpha_snapshot(cache, alpha, side) != row["alpha"]):
+                    raise ValueError("Changing exposure changed the input or alpha, or showed a stale image")
+                _write_report(path, report)
+    for original, (photo, _) in fixtures.items():
+        key = photo["kind"]
+        initial = report["photos"][key]
+        start = time.monotonic()
+        response = request(port, route, {"input_path": str(original), **recipe}, timeout=1500)
+        before, after = (np.asarray(_frame(port, response[k])) for k in ("before", "after"))
+        row = out["reopened"][key] = {
+            "seconds": round(time.monotonic() - start, 3),
+            "before_sha256": hashlib.sha256(before).hexdigest(), "preview_sha256": hashlib.sha256(after).hexdigest(),
+            "file_sha256": _sha(original),
+        }
+        if response["source_size"] != photo["size"] or any(row[k] != initial[k] for k in row if k.endswith("_sha256")):
+            raise ValueError("The reopened image differs from the initial preview")
+        _write_report(path, report)
+    _check_catalog(request(port, "/api/models", timeout=600), tier, expected)
+    out["completed"] = True
+    _write_report(path, report)
+
+
 def _session(engine: Path, work: Path, source: Path, tier: str, recipe: dict, report: dict,
              output: Path, fixtures: dict, expected: dict, *, poll: bool):
     current = report if poll else report["control"]
@@ -426,6 +530,8 @@ def _session(engine: Path, work: Path, source: Path, tier: str, recipe: dict, re
         if poll:
             with _watch(work, engine, f"{tier} export"):
                 _export(port, work, source, tier, recipe, report, output, frames)
+            if report["check_album"]:
+                _album(port, work, engine, tier, recipe, report, output, fixtures)
         else:
             current["completed"] = True
 
@@ -434,6 +540,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--recipe", type=Path, required=True)
+    parser.add_argument("--album", action="store_true", help="Continue switching photos under model center polling")
     parser.add_argument("--revision", required=True)
     parser.add_argument("--engine-sha256", required=True)
     parser.add_argument("--tier", choices=("pro", "ultra"), required=True)
@@ -451,7 +558,7 @@ def main():
     report = {
         "scope": "synthetic_camera_batch", "revision": args.revision, "engine_sha256": args.engine_sha256,
         "recipe_sha256": _sha(args.recipe), "tier": args.tier, "platform": platform.platform(), "exposure": 0.25,
-        "completed": False, "tested_at_target_memory": False,
+        "completed": False, "tested_at_target_memory": False, "check_album": args.album,
     }
     recipe = _starter_recipe(args.recipe)
     recipe["adjustments"]["color"]["exposure"] = report["exposure"]

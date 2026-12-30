@@ -4,6 +4,7 @@ on:
   push:
     branches: [codex/mac-mlx-verify]
     paths:
+      - '.github/mac-preview-revision'
       - '.github/workflows/mac-camera-trace.yml'
       - 'scripts/apple_camera_trace.py'
   workflow_dispatch:
@@ -15,7 +16,7 @@ permissions:
 jobs:
   compare:
     runs-on: macos-latest
-    timeout-minutes: 80
+    timeout-minutes: 185
     env:
       UV_PYTHON: "3.12"
       MACOSX_DEPLOYMENT_TARGET: "14.5"
@@ -84,5 +85,21 @@ jobs:
         with:
           name: camera-trace-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/camera-source/pro.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Repeat the Pro camera batch in the packaged engine on a second host
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 95
+        run: |
+          backend/.venv/bin/python scripts/apple_camera_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
+            --recipe "$RUNNER_TEMP/starter.json" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save independent Pro results and reduced project fixtures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera-repeat-pro-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/camera/pro.json
+            backend/build/apple-lab/reports/camera/pro-*.png
           if-no-files-found: warn
           retention-days: 14

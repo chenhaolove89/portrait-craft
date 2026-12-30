@@ -74,7 +74,7 @@ jobs:
       - name: Run the pro mixed camera batch
         timeout-minutes: 95
         run: |
-          backend/.venv/bin/python scripts/apple_camera_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
+          backend/.venv/bin/python scripts/apple_camera_lab.py --tier pro --album --app "$RUNNER_TEMP/preview.app" \
             --recipe "$RUNNER_TEMP/starter.json" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
       - name: Save pro results and reduced project fixture comparisons
         if: always()
@@ -90,7 +90,7 @@ jobs:
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 95
         run: |
-          backend/.venv/bin/python scripts/apple_camera_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \
+          backend/.venv/bin/python scripts/apple_camera_lab.py --tier ultra --album --app "$RUNNER_TEMP/preview.app" \
             --recipe "$RUNNER_TEMP/starter.json" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
       - name: Save ultra results and reduced project fixture comparisons
         if: always()
