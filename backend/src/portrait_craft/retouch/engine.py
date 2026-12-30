@@ -117,7 +117,10 @@ from portrait_craft.retouch.tonal_math import rgb_to_lab
 _DEFAULT_REPAIR_RESIDUAL_BLEMISHES = repair_residual_blemishes
 
 
-WhiteningCurve = tuple[tuple[float, float, float], ...]
+@dataclass(frozen=True, slots=True)
+class WhiteningCurve:
+    offsets: tuple[tuple[float, float, float], ...]
+    group_lift: tuple[float, float, float] | None = None
 
 
 def _preview_whitening_curve(
@@ -129,7 +132,6 @@ def _preview_whitening_curve(
     makeup: NDArray[np.float32],
     face_width: float,
     group_target_l: float | None,
-    unify_strength: float,
     child_safe: bool,
 ) -> WhiteningCurve | None:
     if preview_maps.get() is None:
@@ -165,12 +167,13 @@ def _preview_whitening_curve(
             # Face-wide statistics remain independent of the patch locations.
             crop[::step, ::step], tone_mask[::step, ::step],
             face_width=min(384.0, face_width), group_target_l=group_target_l,
-            unify_strength=unify_strength, child_safe=child_safe,
+            child_safe=child_safe,
         )
     except (MemoryError, cv2.error):
         # Optional live hints must never block a full precision render.
         return None
-    return tuple((round(float(r), 3), round(float(g), 3), round(float(b), 3)) for r, g, b in curve)
+    points = tuple((round(float(r), 3), round(float(g), 3), round(float(b), 3)) for r, g, b in curve)
+    return WhiteningCurve(points[:4], points[4] if len(points) == 5 else None)
 
 
 @dataclass(slots=True)
@@ -1117,7 +1120,7 @@ class LocalRetouchEngine:
             eff_unify = min(0.35, strengths.skin_tone_unify) if preset.child_safe else strengths.skin_tone_unify
             curve = _preview_whitening_curve(
                 skin_source, crop, tone_mask, mask, makeup_guard.eyeshadow_mask, makeup_guard.makeup_mask,
-                face_width, group_target_l, eff_unify, preset.child_safe,
+                face_width, group_target_l, preset.child_safe,
             )
             if curve is not None:
                 whitening_curves[face_index] = curve

@@ -223,6 +223,7 @@ def _build_face_diagnostics(
         eff_white = min(0.25, raw_white) if preset.child_safe else raw_white
         gain_factor, _, _, _ = adaptive_whitening_gains(metrics, eff_white if eff_white > 0 else 0.5)
         tier, hint = classify_ita_tier(metrics, child_safe=preset.child_safe)
+        curve = whitening_curves.get(idx) if whitening_curves else None
         diagnostics.append(
             FaceDiagnostic(
                 face_index=idx,
@@ -232,7 +233,9 @@ def _build_face_diagnostics(
                 skin_tone_tier=tier,  # type: ignore[arg-type]
                 whitening_hint=hint,
                 effective_whitening_gain=round(gain_factor, 2),
-                whitening_curve=whitening_curves.get(idx) if whitening_curves else None,
+                whitening_curve=curve.offsets if curve else None,
+                whitening_group_lift=curve.group_lift if curve and not preset.child_safe else None,
+                child_safe=preset.child_safe,
                 neutral_gray_map=neutral_gray_maps.get(idx) if neutral_gray_maps else None,
                 vivid_face_light=preset.look == "vivid",
             )

@@ -50,6 +50,27 @@ describe("portrait preview deltas", () => {
     expect(computeDarkroomGpuDelta(local, base, two)).toBeNull();
   });
 
+  it("applies collaborative fill only beyond the existing face lift, in both directions", () => {
+    const backlit = { ...face(), whitening_group_lift: [5, 6, 7] as [number, number, number] };
+    const delta = (w: number, first: number, next: number, safe = false) => {
+      const a = recipe(w), b = recipe(w);
+      a.strength_overrides.skin_tone_unify = next;
+      b.strength_overrides.skin_tone_unify = first;
+      const data = resolveRetouchFaces(a, b, [{ ...backlit, child_safe: safe }, face(1)], true);
+      if (!data) throw new Error("missing faces");
+      return data.offsets;
+    };
+    const values = delta(0.14, 0, 1);
+    expect(values[0] * 255).toBeCloseTo((0.78 - 0.14) * 5, 4);
+    expect(values[2]).toBeCloseTo(-delta(0.14, 1, 0)[2], 6);
+    expect(values[4]).toBe(0);
+    expect(delta(0, 0, 1)[0]).toBe(0);
+    expect(delta(0.8, 0, 1)[0]).toBe(0);
+    expect(delta(0.14, 0, 1, true)[0]).toBe(0);
+    expect(delta(0.14, 0, 1, true)[3]).toBeCloseTo(0.35);
+    expect(delta(0.14, 0.5, 1, true)[3]).toBe(0);
+  });
+
   it("preserves both endpoints for warmth and uses the rendered strengths for inversion", () => {
     const base = recipe(0);
     const next = recipe(0);
