@@ -86,6 +86,18 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
       if (event.type === "pointermove" && g.pointerdown && !g.pointerup) ++g.moves;
       if (event.type === "pointerdown" || event.type === "pointerup") g[event.type] = time();
     };
+    // Record the actual WebKit lifecycle on the automatic drag. Never override
+    // the native event or use the observer to decide whether rendering is due.
+    const trace = event => {
+      if (event.isTrusted && g.events.length < 32) g.events.push({
+        type: event.type, ms: time(), pointer: event.pointerType, button: event.button, buttons: event.buttons,
+        id: event.pointerId, primary: event.isPrimary, range: event.target === el,
+        captured: el.hasPointerCapture(event.pointerId), active: el.matches(":active")
+      });
+    };
+    const tracked = on() ? ["pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture"] : [];
+    if (tracked.length) g.events = [];
+    for (const type of tracked) window.addEventListener(type, trace, true);
     const types = ["input", "pointerdown", "pointermove", "pointerup"];
     for (const type of types) el.addEventListener(type, observe);
     let timer;
@@ -120,6 +132,7 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
     } finally {
       cancelAnimationFrame(timer);
       for (const type of types) el.removeEventListener(type, observe);
+      for (const type of tracked) window.removeEventListener(type, trace, true);
     }
     check(g.pointerdown <= g.pointerup && g.moves > 0 && g.inputs.length >= 2 &&
       g.inputs.at(-1)[0] === target && Number(el.value) === target);

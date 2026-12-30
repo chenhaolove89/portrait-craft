@@ -13,6 +13,7 @@ on:
       - 'scripts/apple_workbench_lab.*'
       - 'scripts/apple_slider_lab.*'
       - 'scripts/apple_portrait_ui.*'
+      - 'scripts/apple_slider_drag.ts'
       - 'scripts/apple_portrait_canvas.js'
       - 'backend/tests/test_apple_workbench_lab.py'
   workflow_dispatch:
@@ -64,11 +65,30 @@ jobs:
           swiftc -swift-version 5 scripts/apple_workbench_lab.swift -o "$RUNNER_TEMP/webkit-workbench"
           apps/desktop/node_modules/.bin/tsc --noEmit --target es2022 --lib es2022,dom,dom.iterable \
             --module esnext --moduleResolution bundler --strict --skipLibCheck --jsx react-jsx \
-            apps/desktop/node_modules/vite/client.d.ts scripts/apple_client_lab.ts
+            apps/desktop/node_modules/vite/client.d.ts scripts/apple_client_lab.ts scripts/apple_slider_drag.ts
           apps/desktop/node_modules/.bin/esbuild scripts/apple_client_lab.ts --bundle --format=iife \
             --global-name=EditorLab --platform=browser '--define:import.meta.env={}' --target=safari17 \
             --outfile="$RUNNER_TEMP/client.js"
           swiftc -swift-version 5 scripts/apple_client_lab.swift -o "$RUNNER_TEMP/webkit-client"
+      - name: Check native WKWebView slider tracking before loading models
+        if: matrix.photo == 'live'
+        timeout-minutes: 3
+        run: |
+          probe="$RUNNER_TEMP/range"
+          mkdir -p "$probe"
+          apps/desktop/node_modules/.bin/esbuild scripts/apple_slider_drag.ts --bundle --format=iife \
+            --global-name=RangeLab --platform=browser --target=safari17 --outfile="$probe/slider.js"
+          echo '<!doctype html><section data-preview-on-release="true"><input type="range" min="0" max="100" value="100" style="width:420px;margin:100px"></section><script src="slider.js"></script>' > "$probe/index.html"
+          echo '() => { window.runWorkbenchLab = () => window.RangeLab.run(); }' > "$RUNNER_TEMP/probe.js"
+          echo '{}' | "$RUNNER_TEMP/webkit-workbench" "$probe" "$RUNNER_TEMP/probe.js" "$RUNNER_TEMP" > "$RUNNER_TEMP/gesture.json"
+          python3 - "$RUNNER_TEMP/gesture.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              result = json.load(f)
+          print(json.dumps(result), flush=True)
+          assert len(set(result["values"])) >= 2 and result["values"][-1] == 0
+          assert result["held"] == [True] and result["released"] == [True, False]
+          PY
       - name: Prepare the isolated model directory and Apple Silicon runtime
         id: prepare
         run: |
