@@ -41,9 +41,17 @@ def _check_gestures(live: dict) -> None:
         raise ValueError("Unexpected traffic during manual adjustments")
     requests = [r for r in live["requests"] if r["path"] == "preview"]
     expected = [[1, live["initial"][1]], [0, live["initial"][1]]]
-    if (len(requests) < 2 or any(r["status"] != 200 for r in (requests[0], requests[-1]))
-            or [requests[0]["values"], requests[-1]["values"]] != expected):
-        raise ValueError("Missing manual or automatic render")
+    if (len(requests) != 2 or len(live["requests"]) != 2 or shots[-1]["requests"] != 2
+            or any(r["status"] != 200 for r in requests) or [r["values"] for r in requests] != expected):
+        raise ValueError("Expected exactly one manual and one automatic render")
+    drag = live["gestures"][-1]
+    held = drag["held"]
+    if (drag["from"] != 1 or held["requests"] != 1 or held["box"] != shots[-2]["box"]
+            or not requests[0]["end"] <= drag["pointerdown"] <= drag["inputs"][0][1]
+            <= drag["inputs"][-1][1] <= held["ms"] - 500
+            or not held["ms"] <= held["end"] <= drag["pointerup"] <= requests[1]["ms"]
+            <= requests[1]["end"] <= shots[-1]["ms"]):
+        raise ValueError("Automatic render must wait for release, even after pausing on a value")
     for name, values in zip((SHOTS[0], *SHOTS[-2:]), [live["initial"], *expected], strict=True):
         frame = live["frames"][name]
         if values != frame["values"] or frame["size"] != [720, 960]:
@@ -123,8 +131,12 @@ def verify_live(port: int, folder: Path, live: dict, frames: dict, report: dict,
     results = _screens(folder, live)
     active = [shot["active"] for shot in live["shots"][1:5]]
     held = _held_controls(folder, live)
-    observed = (all(active) and all(results[key]["pixels"] > 500 for key in ("live_white", "live_smooth"))
-                and held["white"]["observed"] and held["smooth"]["observed"])
+    auto = live["gestures"][-1]["held"]
+    photo = _photo(folder / "auto-low-held.png", auto["box"])
+    results["auto_held"] = _delta(_photo(folder / "white-final.png", auto["box"]), photo)
+    results["auto_to_final"] = _delta(photo, _photo(folder / "white-auto.png", auto["box"]))
+    observed = (all(active) and auto["active"] and all(v["observed"] for v in held.values())
+                and all(results[key]["pixels"] > 500 for key in ("live_white", "live_smooth", "auto_held")))
     if set(frames) != {SHOTS[0], *SHOTS[-2:]}:
         raise ValueError("Missing final previews")
     pixels = {}
@@ -146,3 +158,5 @@ def verify_live(port: int, folder: Path, live: dict, frames: dict, report: dict,
     _write_report(output, report)
     print(report["tier"], "held controls", {k: v["observed"] for k, v in held.items()}, flush=True)
     print(report["tier"], "visible WebGL", observed, "screen changes", results, flush=True)
+    if not observed or not report["portrait"]["repeat"]["observed"]:
+        raise ValueError("Could not verify all held WebGL controls before and after engine renders")

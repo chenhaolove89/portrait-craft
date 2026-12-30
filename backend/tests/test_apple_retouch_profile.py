@@ -37,7 +37,7 @@ def test_each_control_starts_from_same_recipe(probe):
 def test_require_actual_inference_and_matching_frames(probe, large):
     data = dict.fromkeys(["product", "chip", "tier", "fixture", "recipe", "revision", "foundation", "models", "ram_mb"], 1)
     steps = []
-    for step, field, value in probe.BASIC if large else probe.BASIC + probe.EXTRA:
+    for step, field, value in probe._plan(large):
         steps.append({
             "step": step, "faces": 1, "ms": 1, "rgb": f"{field}-{value}",
             "calls": [], "maps": [], "stages": {},
@@ -46,8 +46,23 @@ def test_require_actual_inference_and_matching_frames(probe, large):
     source = deepcopy(package)
     source["engine"] = None
     cold = source["steps"][0]
-    cold.update(calls=[{"action": "run"}], stages={"analyze": [1]})
+    cold.update(calls=[{"action": "run", "model": "lama_fp32.onnx"}], stages={"analyze": [1]})
+    for row in source["steps"][1:4]:
+        row["maps"] = [{"slot": "inpaint", "hit": True}]
+    for row in source["steps"][-len(probe.GRADE):]:
+        row["stages"] = {"color_grade_precision": [1]}
     probe._compare(source, package)
+    for index, patch in (
+        (0, {"calls": [{"action": "run", "model": "other.onnx"}]}),
+        (1, {"maps": [{"slot": "inpaint", "hit": False}]}), (2, {"maps": []}),
+        (3, {"calls": cold["calls"]}), (4, {"calls": [{"action": "open", "model": "other.onnx"}]}),
+        (-2, {"stages": {"color_grade_precision": [1], "retouch_precision": [2]}}),
+        (-1, {"calls": cold["calls"]}),
+    ):
+        broken = deepcopy(source)
+        broken["steps"][index].update(patch)
+        with pytest.raises(ValueError):
+            probe._compare(broken, package)
     for field in ("fixture", "recipe", "models", "product", "tier", "engine"):
         with pytest.raises(ValueError):
             probe._compare(source, {**package, field: None})
@@ -61,3 +76,28 @@ def test_require_actual_inference_and_matching_frames(probe, large):
     cold["calls"] = [{"action": "open"}]
     with pytest.raises(ValueError):
         probe._compare(source, package)
+
+
+def test_paired_engines_require_interleaved_identity_and_pixel_parity(probe):
+    first, second = ("old", "old-engine"), ("new", "new-engine")
+    shared = dict.fromkeys(("tier", "revision", "recipe", "fixture", "platform", "foundation", "models",
+                           "chip", "ram_mb"), 1)
+    reports = [
+        dict(shared, large=False, completed=True, scope="paired_portrait_reuse",
+             product=rev, engine=engine, oom=0, fallback=None,
+             steps=[dict(step=name, ms=leg + 1, faces=1, rgb=f"{field}-{value}")
+                    for name, field, value in probe.PAIRED])
+        for leg, (rev, engine) in enumerate((first, second, second, first))
+    ]
+    probe._compare_paired(reports, first, second)
+    with pytest.raises(ValueError):
+        probe._compare_paired(reports[1:] + reports[:1], first, second)
+    for key, value in (("engine", "wrong"), ("recipe", 2), ("fixture", 2), ("oom", 1), ("fallback", "cpu"),
+                       ("completed", False), ("large", True)):
+        broken = deepcopy(reports)
+        broken[2][key] = value
+        with pytest.raises(ValueError):
+            probe._compare_paired(broken, first, second)
+    reports[-1]["steps"][2]["rgb"] = "wrong"
+    with pytest.raises(ValueError):
+        probe._compare_paired(reports, first, second)

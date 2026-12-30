@@ -84,7 +84,7 @@ jobs:
           for tier in $tiers; do
             backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
           done
-      - name: Verify source and packaged engine match the public Mac preview
+      - name: Verify source and packaged engine match the Mac candidate
         if: matrix.sample != 'matte'
         id: product
         env:
@@ -115,6 +115,42 @@ jobs:
               --tier "${{ matrix.sample }}" "${flags[@]}" || rc=1
           done
           exit "$rc"
+      - name: Verify the previous Mac release before timing either package
+        if: matrix.sample != 'matte' && success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="Portrait-Craft-Preview-0.4.2-beta.2-metal-071e6ea1-arm64.dmg"
+          gh release download mac-metal-0.4.2-beta.2-071e6ea1 --pattern "$image" --dir "$RUNNER_TEMP/previous"
+          dmg="$RUNNER_TEMP/previous/$image"
+          printf '%s  %s\n' 217464bac145f43d214d7e0b7ecb77f6c4b580eaf96e38121111e5e398578cef "$dmg" | shasum -a 256 -c -
+          mount="$RUNNER_TEMP/old-mount"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          ditto "$mount/Portrait Craft Preview.app" "$RUNNER_TEMP/previous.app"
+          codesign --verify --strict --deep "$RUNNER_TEMP/previous.app"
+      - name: Compare both installed engines in reverse order on the same runner
+        if: matrix.sample != 'matte' && success()
+        env:
+          PREVIOUS_REV: 071e6ea160be01f3ad7014295818823fa5a54722
+          PREVIOUS_SHA: f63939363c06d4257e421905b3f0de82f4ac7452fbfcce11b948d6f5c50a817a
+        run: |
+          set -euo pipefail
+          old="$RUNNER_TEMP/previous.app/Contents"
+          test "$(cat "$old/Resources/portrait-craft-revision.txt")" = "$PREVIOUS_REV"
+          export CANDIDATE_REV="$PREVIEW_REV" CANDIDATE_SHA="$ENGINE_SHA"
+          candidate="$PREVIEW_ENGINE"
+          for leg in 1 2 3 4; do
+            if [[ $leg == 1 || $leg == 4 ]]; then
+              export PREVIEW_ENGINE="$old/MacOS/portrait-craft-backend" PREVIEW_REV="$PREVIOUS_REV" ENGINE_SHA="$PREVIOUS_SHA"
+            else
+              export PREVIEW_ENGINE="$candidate" PREVIEW_REV="$CANDIDATE_REV" ENGINE_SHA="$CANDIDATE_SHA"
+            fi
+            echo "Leg $leg / $PREVIEW_REV"
+            backend/.venv/bin/python scripts/apple_retouch_profile.py --recipe "$RUNNER_TEMP/starter.json" \
+              --tier "${{ matrix.sample }}" --packaged --pair-leg "$leg"
+          done
       - name: Keep portrait timings and the three whitening frames
         if: ${{ always() && matrix.sample != 'matte' }}
         uses: actions/upload-artifact@v4

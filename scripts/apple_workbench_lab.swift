@@ -26,7 +26,7 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
     private typealias Reply = (Any?, String?) -> Void
     private var releaseHeld: ((@escaping Reply) -> Void)?
     private var dragging = false
-    private let heldShots = Set(["white", "smooth", "gray", "texture", "warmth", "highlight", "shadow", "unify", "repeat"]
+    private let heldShots = Set(["white", "smooth", "gray", "texture", "warmth", "highlight", "shadow", "unify", "repeat", "auto"]
         .flatMap { [$0 + "-low-held", $0 + "-high-held"] })
 
     init(site: URL, output: URL) {

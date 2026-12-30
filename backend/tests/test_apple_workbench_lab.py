@@ -219,17 +219,27 @@ def test_manual_live_preview_requires_stable_engine_frame_and_final_requests(lab
         "initial": [.14, .22], "blocked": False,
         "gestures": [{"name": name, "moves": 2, "pointerdown": 10, "pointerup": 32,
                       "inputs": [[.4, 11], [int(name.endswith("high")), 30]]} for name in ui.DRAGS],
-        "shots": [{"name": name, "requests": max(0, i - 4), "on": i in (0, 6)}
+        "shots": [{"name": name, "requests": max(0, i - 4), "on": i in (0, 6), "box": [5, 5, 480, 640], "ms": 2000}
                   for i, name in enumerate(ui.SHOTS)],
         "frames": {name: {"size": [720, 960], "values": [value, .22]}
                    for name, value in (("portrait-base", .14), ("white-final", 1), ("white-auto", 0))},
-        "requests": [{"path": "preview", "status": 200, "values": [n, .22]} for n in (1, 0)],
+        "requests": [{"path": "preview", "status": 200, "values": [n, .22], "ms": ms, "end": ms + 100}
+                     for n, ms in ((1, 50), (0, 1100))],
     }
+    data["gestures"][-1].update(
+        pointerdown=200, pointerup=1000, inputs=[[.4, 210], [0, 250]],
+        held={"ms": 900, "end": 950, "requests": 1, "box": data["shots"][-2]["box"]}, **{"from": 1},
+    )
     ui._check_gestures(data)
+    extra = deepcopy(data)
+    extra["requests"].insert(1, {**extra["requests"][1], "ms": 700, "status": 0})
+    with pytest.raises(ValueError):
+        ui._check_gestures(extra)
     for key, index, attr, value in (
         ("shots", 2, "requests", 1), ("shots", 3, "on", True), ("gestures", 0, "moves", 0),
         ("gestures", 2, "inputs", [[0, 12]]), ("requests", -1, "status", 0),
-        ("frames", "white-final", "values", [0, .22]),
+        ("frames", "white-final", "values", [0, .22]), ("requests", -1, "ms", 980),
+        ("gestures", -1, "pointerup", 940), ("gestures", -1, "inputs", [[.4, 210], [0, 820]]),
     ):
         broken = deepcopy(data)
         broken[key][index][attr] = value

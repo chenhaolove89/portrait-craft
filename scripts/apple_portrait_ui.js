@@ -99,23 +99,21 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
       step("drag-" + name);
       const bridge = window.webkit.messageHandlers;
       const points = [begin, cy, end, cy];
-      if (on()) {
-        await bridge.drag.postMessage(points);
-      } else {
-        const before = image().src, count = live.requests.length;
-        await bridge.hold.postMessage(points);
-        try {
-          await wait("held-" + name, () => g.pointerdown && g.inputs.at(-1)?.[0] === target, 5000);
-          await delay(300);
-          check(!g.pointerup && !on() && live.requests.length === count && image().src === before);
-          const box = image().getBoundingClientRect();
-          g.held = {ms: time(), canvas: frameState(), requests: count, active: Boolean(active()), box: [box.x, box.y, box.width, box.height]};
-          await bridge.snapshot.postMessage(name + "-held");
-          g.held.end = time();
-          check(!g.pointerup && live.requests.length === count && Number(el.value) === target);
-        } finally {
-          await bridge.release.postMessage(true);
-        }
+      const automatic = on(), before = image().src, count = live.requests.length;
+      await bridge.hold.postMessage(points);
+      try {
+        await wait("held-" + name, () => g.pointerdown && g.inputs.at(-1)?.[0] === target, 5000);
+        // Pause beyond the automatic render delay while the real range still has capture.
+        await delay(automatic ? 750 : 300);
+        const box = image().getBoundingClientRect();
+        g.held = {ms: time(), canvas: frameState(), requests: live.requests.length, active: Boolean(active()),
+          box: [box.x, box.y, box.width, box.height]};
+        check(!g.pointerup && on() === automatic && live.requests.length === count && image().src === before);
+        await bridge.snapshot.postMessage(name + "-held");
+        g.held.end = time();
+        check(!g.pointerup && image().src === before && live.requests.length === count && Number(el.value) === target);
+      } finally {
+        await bridge.release.postMessage(true);
       }
       await wait("release-" + name, () => g.pointerup, 5000);
       await delay(650);
@@ -134,7 +132,7 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
     const original = await settled("portrait-base", initial);
     await click("manual", toggle);
     await wait("manual-ready", () => !on());
-    // Test each extra control in isolation. Unify is the backend-only comparison.
+    // Test each extra control in isolation, including skin tone unification.
     for (const key of ["gray", "texture", "warmth", "highlight", "shadow", "unify"]) {
       const first = Number(range(key).value);
       await drag(key + "-low", key, Number(range(key).min), live.extra);
