@@ -86,12 +86,16 @@ jobs:
           done
       - name: Verify source and packaged engine match the Mac candidate
         if: matrix.sample != 'matte'
-        id: product
         env:
           GH_TOKEN: ${{ github.token }}
+        run: python3 .github/prepare_mac_preview.py
+      - name: Check the exact candidate before comparing model calls
+        if: matrix.sample != 'matte'
+        id: product
         run: |
-          python3 .github/prepare_mac_preview.py
-          printf '%s  %s\n' 217464bac145f43d214d7e0b7ecb77f6c4b580eaf96e38121111e5e398578cef \
+          test "$PREVIEW_REV" = 5ce5d14f1127039def37ad3e40b5f27ba7b44c52
+          test "$ENGINE_SHA" = d8e6666d24b3306088214355766acb56c7b20f95ccd85c48ba602ace906fa759
+          printf '%s  %s\n' 8aa70b8a3fb71b7d8d4b62f9987ced61c561407cebc96dce9b212381f17dc9bc \
             "$RUNNER_TEMP"/package/*.dmg | shasum -a 256 -c -
       - name: Count model loads, inference and analysis on the same portrait
         if: matrix.sample != 'matte'
