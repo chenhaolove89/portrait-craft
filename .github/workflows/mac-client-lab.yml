@@ -113,9 +113,9 @@ jobs:
           fi
           if [[ "$GITHUB_REF_NAME" == codex/mac-mlx-verify ]]; then
             # Pin all four workbench scenarios to the same tested build.
-            test "$PREVIEW_REV" = 5ce5d14f1127039def37ad3e40b5f27ba7b44c52
-            test "$ENGINE_SHA" = d8e6666d24b3306088214355766acb56c7b20f95ccd85c48ba602ace906fa759
-            printf '%s  %s\n' 8aa70b8a3fb71b7d8d4b62f9987ced61c561407cebc96dce9b212381f17dc9bc \
+            test "$PREVIEW_REV" = b7b9d2e4545e5bce961288fd231db7db1618cc2e
+            test "$ENGINE_SHA" = c1ea70b49e5fe3edc52ad3906cf932a019a66781b7e388c2b68280bb5e628561
+            printf '%s  %s\n' 7b0d13618a34d35455e13a62fe145a98a59ac6404367478d4ed8fe5c99ce2316 \
               "$RUNNER_TEMP"/package/*.dmg | shasum -a 256 -c -
           fi
           backend/.venv/bin/python scripts/apple_workbench_lab.py "${extra[@]}" --app "$RUNNER_TEMP/preview.app" \
