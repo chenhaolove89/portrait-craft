@@ -13,6 +13,7 @@ from portrait_craft.ai_runtime.apple_check import _write_report
 
 DRAGS = ("white-low", "white-high", "smooth-low", "smooth-high", "auto-low")
 SHOTS = ("portrait-base", *DRAGS[:4], "white-final", "white-auto")
+CONTROLS = ("gray", "texture", "warmth", "highlight", "shadow", "unify", "white", "smooth")
 
 
 def live_scenario(work: Path) -> Path:
@@ -48,22 +49,47 @@ def _check_gestures(live: dict) -> None:
             raise ValueError("Expected the rendered frame for the selected intensity")
 
 
+def _photo(path: Path, box: list[float]) -> np.ndarray:
+    with Image.open(path) as image:
+        if image.size not in ((1440, 900), (2880, 1800)):
+            raise ValueError("Unexpected viewport size")
+        scale = image.width / 1440
+        x, y, w, h = box
+        # Avoid adjacent UI and status overlays near the edges.
+        if w < 200 or h < 300 or x < 0 or y < 0 or x + w > 1440 or y + h > 900:
+            raise ValueError("Photo outside viewport")
+        crop = [round(v * scale) for v in (x + 24, y + 50, x + w - 24, y + h - 50)]
+        area = np.asarray(image.crop(crop).convert("RGB"))
+    if area.std() < 8:
+        raise ValueError("Empty image area")
+    return area
+
+
+def _held_controls(folder: Path, live: dict) -> dict:
+    """Measure each pair while the mouse button is down and the engine frame is unchanged."""
+    gestures = live["extra"] + live["gestures"][:4]
+    expected = [f"{k}-{edge}" for k in CONTROLS for edge in ("low", "high")]
+    if [g["name"] for g in gestures] != expected:
+        raise ValueError("Missing held controls")
+    measured = {}
+    for key, lo, hi in zip(CONTROLS, gestures[::2], gestures[1::2], strict=True):
+        lower = {"texture": .72, "warmth": -1}.get(key, 0)
+        for g, goal in ((lo, lower), (hi, 1)):
+            held, events = g["held"], g["inputs"]
+            if (g["moves"] < 1 or len({x for x, _ in events}) < 2 or events[-1][0] != goal
+                    or not g["pointerdown"] <= events[0][1] <= events[-1][1] <= held["ms"] <= held["end"]
+                    <= g["pointerup"] <= live["requests"][0]["ms"]
+                    or held["box"] != live["shots"][0]["box"]):
+                raise ValueError("Snapshot did not capture a stable held slider")
+        a, b = (_photo(folder / (g["name"] + "-held.png"), g["held"]["box"]) for g in (lo, hi))
+        change = _delta(a, b)
+        active = lo["held"]["active"] and hi["held"]["active"]
+        measured[key] = {"webgl": active, "changed": change, "observed": active and change["pixels"] > 500}
+    return measured
+
+
 def _screens(folder: Path, live: dict) -> dict:
-    areas = {}
-    for shot in live["shots"]:
-        name = shot["name"]
-        with Image.open(folder / f"{name}.png") as image:
-            if image.size not in ((1440, 900), (2880, 1800)):
-                raise ValueError("Unexpected viewport size")
-            scale = image.width / 1440
-            x, y, w, h = shot["box"]
-            # Avoid adjacent UI and status overlays near the edges.
-            if w < 200 or h < 300 or x < 0 or y < 0 or x + w > 1440 or y + h > 900:
-                raise ValueError("Photo outside viewport")
-            box = [round(v * scale) for v in (x + 24, y + 50, x + w - 24, y + h - 50)]
-            areas[name] = np.asarray(image.crop(box).convert("RGB"))
-        if areas[name].std() < 8:
-            raise ValueError("Empty image area")
+    areas = {s["name"]: _photo(folder / (s["name"] + ".png"), s["box"]) for s in live["shots"]}
     results = {
         k: _delta(areas[a], areas[b]) for k, a, b in (
             ("live_white", "white-low", "white-high"), ("live_smooth", "smooth-low", "smooth-high"),
@@ -80,7 +106,9 @@ def verify_live(port: int, folder: Path, live: dict, frames: dict, report: dict,
     _check_gestures(live)
     results = _screens(folder, live)
     active = [shot["active"] for shot in live["shots"][1:5]]
-    observed = all(active) and all(results[key]["pixels"] > 500 for key in ("live_white", "live_smooth"))
+    held = _held_controls(folder, live)
+    observed = (all(active) and all(results[key]["pixels"] > 500 for key in ("live_white", "live_smooth"))
+                and held["white"]["observed"] and held["smooth"]["observed"])
     if set(frames) != {SHOTS[0], *SHOTS[-2:]}:
         raise ValueError("Missing final previews")
     pixels = {}
@@ -94,6 +122,7 @@ def verify_live(port: int, folder: Path, live: dict, frames: dict, report: dict,
     if len(set(pixels.values())) != 3 or pixels["portrait-base"] != report["rgb"]:
         raise ValueError("Final strength change used an incorrect frame")
     # Virtual hosts can lack WebGL. Keep this separate from success of HTTP rendering.
-    report["portrait"] = {"screens": results, "webgl_observed": observed, "final_rgb": pixels}
+    report["portrait"] = {"screens": results, "held": held, "webgl_observed": observed, "final_rgb": pixels}
     _write_report(output, report)
+    print(report["tier"], "held controls", {k: v["observed"] for k, v in held.items()}, flush=True)
     print(report["tier"], "visible WebGL", observed, "screen changes", results, flush=True)

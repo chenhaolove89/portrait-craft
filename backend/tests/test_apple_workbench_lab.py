@@ -235,3 +235,41 @@ def test_manual_live_preview_requires_stable_engine_frame_and_final_requests(lab
         broken[key][index][attr] = value
         with pytest.raises(ValueError):
             ui._check_gestures(broken)
+
+
+def test_held_controls_verify_input_range_and_capture_before_release(lab, tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    import apple_portrait_ui as ui
+    import numpy as np
+
+    box = [200, 50, 540, 720]
+    items = []
+    for key in ui.CONTROLS:
+        lo = {"texture": .72, "warmth": -1}.get(key, 0)
+        for edge, target in (("low", lo), ("high", 1)):
+            items.append({
+                "name": f"{key}-{edge}", "moves": 8, "pointerdown": 10, "pointerup": 62,
+                "held": {"ms": 35, "end": 57, "active": key != "unify", "box": box},
+                "inputs": [[.9, 20], [target, 30]],
+            })
+    live = {"extra": items[:-4], "gestures": items[-4:], "requests": [{"ms": 100}], "shots": [{"box": box}]}
+
+    def area(path, _):
+        bright = "high" in path.name and not path.name.startswith("texture")
+        return np.full((40, 50, 3), int(bright), np.uint8)
+
+    monkeypatch.setattr(ui, "_photo", area)
+    checks = ui._held_controls(tmp_path, live)
+    assert checks["white"]["observed"] and checks["smooth"]["observed"]
+    assert not checks["unify"]["observed"] and not checks["texture"]["observed"]
+    for patch in ({"pointerup": 56}, {"moves": 0}, {"inputs": [[.9, 20], [.95, 30]]}, {"name": "unknown"}):
+        bad = deepcopy(live)
+        bad["extra"][0].update(patch)
+        with pytest.raises(ValueError):
+            ui._held_controls(tmp_path, bad)
+    for patch in ({"ms": 29}, {"end": 63}, {"box": [220, 70, 540, 720]}):
+        bad = deepcopy(live)
+        bad["gestures"][0]["held"].update(patch)
+        with pytest.raises(ValueError):
+            ui._held_controls(tmp_path, bad)

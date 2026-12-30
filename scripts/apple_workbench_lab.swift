@@ -23,7 +23,11 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
                      "denoise-0", "denoise-100", "skin-0", "skin-100", "color-0", "color-100",
                      "brush-small", "brush-large", "expanded", "removed", "applied", "cleared",
                      "portrait-base", "white-low", "white-high", "smooth-low", "smooth-high", "white-final", "white-auto"])
-    var dragging = false
+    private typealias Reply = (Any?, String?) -> Void
+    private var releaseHeld: ((@escaping Reply) -> Void)?
+    private var dragging = false
+    private let heldShots = Set(["white", "smooth", "gray", "texture", "warmth", "highlight", "shadow", "unify"]
+        .flatMap { [$0 + "-low-held", $0 + "-high-held"] })
 
     init(site: URL, output: URL) {
         self.site = site.resolvingSymlinksInPath()
@@ -67,7 +71,7 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
 
     // Route mouse events through the lab window only. Never move the system
     // pointer, post global events or ask the runner for accessibility access.
-    func drag(_ webView: WKWebView, _ body: Any, _ reply: @escaping (Any?, String?) -> Void) {
+    private func drag(_ webView: WKWebView, _ body: Any, hold: Bool, reply: @escaping Reply) {
         guard !dragging, let window = webView.window, window.contentView === webView,
               let xy = body as? [Double], xy.count == 4,
               xy.allSatisfy({ $0.isFinite && $0 >= 0 }),
@@ -82,7 +86,7 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
             window.makeFirstResponder(webView)
         }
         dragging = true
-        func send(_ i: Int) {
+        func send(_ i: Int, _ complete: @escaping Reply) {
             let t = min(1, Double(i) / 8)
             let x = xy[0] + (xy[2] - xy[0]) * t, y = xy[1] + (xy[3] - xy[1]) * t
             let local = NSPoint(x: x, y: webView.isFlipped ? y : webView.bounds.height - y)
@@ -92,7 +96,7 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
                      windowNumber: window.windowNumber, context: nil, eventNumber: i + 1,
                      clickCount: 1, pressure: i == 9 ? 0 : 1) else {
                 self.dragging = false
-                reply(nil, "Cannot create drag event")
+                complete(nil, "Cannot create drag event")
                 return
             }
             // NSWindow can discard a click that activates an accessory app.
@@ -102,14 +106,18 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
             case .leftMouseDragged: webView.mouseDragged(with: event)
             default: webView.mouseUp(with: event)
             }
-            if i < 9 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(24)) { send(i + 1) }
+            if hold && i == 8 {
+                // The caller waits for the final trusted input and the snapshot before releasing.
+                self.releaseHeld = { done in send(9, done) }
+                complete(true, nil)
+            } else if i < 9 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(24)) { send(i + 1, complete) }
             } else {
                 self.dragging = false
-                reply(true, nil)
+                complete(true, nil)
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { send(0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { send(0, reply) }
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
@@ -119,11 +127,17 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
             replyHandler(nil, "Wrong lab page")
             return
         }
-        if message.name == "drag" {
-            drag(webView, message.body, replyHandler)
+        if message.name == "drag" || message.name == "hold" {
+            drag(webView, message.body, hold: message.name == "hold", reply: replyHandler)
             return
         }
-        guard message.name == "snapshot", let name = message.body as? String, shots.contains(name) else {
+        if message.name == "release", let release = releaseHeld {
+            releaseHeld = nil
+            release(replyHandler)
+            return
+        }
+        guard message.name == "snapshot", let name = message.body as? String,
+              shots.contains(name) || (releaseHeld != nil && heldShots.contains(name)) else {
             replyHandler(nil, "Invalid lab request")
             return
         }
@@ -176,7 +190,9 @@ let config = WKWebViewConfiguration()
 config.websiteDataStore = .nonPersistent()
 config.setURLSchemeHandler(probe, forURLScheme: "tauri")
 config.userContentController.addScriptMessageHandler(probe, contentWorld: .page, name: "snapshot")
-config.userContentController.addScriptMessageHandler(probe, contentWorld: .page, name: "drag")
+for handler in ["drag", "hold", "release"] {
+    config.userContentController.addScriptMessageHandler(probe, contentWorld: .page, name: handler)
+}
 config.userContentController.addUserScript(WKUserScript(
     source: "(\(js))(\(spec));", injectionTime: .atDocumentStart, forMainFrameOnly: true))
 let rect = NSRect(x: 0, y: 0, width: 1440, height: 900)

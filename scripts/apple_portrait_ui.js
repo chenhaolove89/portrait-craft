@@ -1,7 +1,7 @@
 // Separate a visible, local WebGL adjustment from the later full engine render.
 // Observe the product transport without changing requests, timing or responses.
 async function exerciseLiveRetouch({all, base, check, click, delay, edits, find, label, result, step, time, wait}) {
-  const live = result.live = {gestures: [], shots: [], requests: [], frames: {}, blocked: false};
+  const live = result.live = {gestures: [], extra: [], shots: [], requests: [], frames: {}, blocked: false};
   const output = result.live_frames = {};
   const toggle = () => find('button[aria-label="实时预览"]');
   const refresh = () => find('button[aria-label="刷新预览"]');
@@ -11,7 +11,11 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
   const image = () => all('img[alt="精修效果预览"]').find(i => i.complete && i.naturalWidth &&
     i.getBoundingClientRect().width && i.src.startsWith(base + "/api/preview/frame/"));
   const values = payload => [payload.strength_overrides.skin_whitening, payload.strength_overrides.skin_smoothing];
-  const range = key => find('input[type="range"][aria-label="' + (key === "white" ? "皮肤美白" : "水润磨皮") + '"]');
+  const labels = {
+    white: "皮肤美白", smooth: "水润磨皮", gray: "中性灰磨皮", texture: "原生肤质保留",
+    warmth: "肤色冷暖", highlight: "面部控光", shadow: "暗部提亮", unify: "肤色统一"
+  };
+  const range = key => find('input[type="range"][aria-label="' + labels[key] + '"]');
   const watch = (url, body) => {
     if (typeof body !== "string" || !body.includes('"strength_overrides"')) return;
     const route = new URL(url, base);
@@ -61,20 +65,21 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
     await snapshot(name);
     return view.src;
   }
-  async function drag(name, key, target) {
+  async function drag(name, key, target, record = live.gestures) {
     const el = await wait("range-" + name, () => {
       const n = range(key);
       return n && !n.disabled && n.getBoundingClientRect().width > 40 && n;
     });
-    check(Number(el.min) === 0 && Number(el.max) === 1);
+    const min = Number(el.min), max = Number(el.max);
+    check(max > min && (target === min || target === max));
     el.scrollIntoView({block: "center", behavior: "instant"});
     await delay(300);
     const r = el.getBoundingClientRect(), cy = r.y + r.height / 2;
-    const begin = r.x + 7 + (r.width - 14) * Number(el.value);
-    const end = r.x + 1 + (r.width - 2) * target;
+    const begin = r.x + 7 + (r.width - 14) * (Number(el.value) - min) / (max - min);
+    const end = r.x + 1 + (r.width - 2) * (target - min) / (max - min);
     check(document.elementFromPoint(begin, cy) === el && document.elementFromPoint(end, cy) === el);
     const g = {name, from: Number(el.value), inputs: [], moves: 0, alreadyActive: Boolean(active())};
-    live.gestures.push(g);
+    record.push(g);
     const observe = event => {
       if (!event.isTrusted) return;
       if (event.type === "input") g.inputs.push([Number(el.value), time()]);
@@ -92,7 +97,25 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
     tick();
     try {
       step("drag-" + name);
-      await window.webkit.messageHandlers.drag.postMessage([begin, cy, end, cy]);
+      const bridge = window.webkit.messageHandlers;
+      const points = [begin, cy, end, cy];
+      if (on()) {
+        await bridge.drag.postMessage(points);
+      } else {
+        await bridge.hold.postMessage(points);
+        try {
+          await wait("held-" + name, () => g.pointerdown && g.inputs.at(-1)?.[0] === target, 5000);
+          await delay(300);
+          check(!g.pointerup && !on() && !live.requests.length && image().src === original);
+          const box = image().getBoundingClientRect();
+          g.held = {ms: time(), active: Boolean(active()), box: [box.x, box.y, box.width, box.height]};
+          await bridge.snapshot.postMessage(name + "-held");
+          g.held.end = time();
+          check(!g.pointerup && !live.requests.length && Number(el.value) === target);
+        } finally {
+          await bridge.release.postMessage(true);
+        }
+      }
       await wait("release-" + name, () => g.pointerup, 5000);
       await delay(650);
     } finally {
@@ -102,14 +125,25 @@ async function exerciseLiveRetouch({all, base, check, click, delay, edits, find,
     check(g.pointerdown <= g.pointerup && g.moves > 0 && g.inputs.length >= 2 &&
       g.inputs.at(-1)[0] === target && Number(el.value) === target);
   }
+  let original;
   try {
     await click("portrait", () => find('.atelier-rail-btn[aria-label="人像美化"]'));
     await wait("all-faces", () => find('.face-card-all[aria-pressed="true"]') && range("white") && range("smooth"));
     const initial = live.initial = [Number(range("white").value), Number(range("smooth").value)];
     check(on() && initial.every(v => v > 0 && v < 1));
-    const original = await settled("portrait-base", initial);
+    original = await settled("portrait-base", initial);
     await click("manual", toggle);
     await wait("manual-ready", () => !on());
+    // Test each extra control in isolation. Unify is the backend-only comparison.
+    for (const key of ["gray", "texture", "warmth", "highlight", "shadow", "unify"]) {
+      const first = Number(range(key).value);
+      await drag(key + "-low", key, Number(range(key).min), live.extra);
+      await drag(key + "-high", key, Number(range(key).max), live.extra);
+      await click("reset-" + key, () => range(key).closest(".pc-optical-range").querySelector(".range-label-wrap"), true);
+      await wait("restored-" + key, () => Number(range(key).value) === first);
+      await delay(400);
+      check(!live.requests.length && !on() && image().src === original);
+    }
     for (const [name, key, value] of [["white-low", "white", 0], ["white-high", "white", 1],
          ["smooth-low", "smooth", 0], ["smooth-high", "smooth", 1]]) {
       await drag(name, key, value);
