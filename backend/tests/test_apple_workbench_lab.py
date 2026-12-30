@@ -208,3 +208,30 @@ def test_slider_export_comparison_checks_identical_encoded_pixels(lab):
     assert _delta(_as_preview(Image.fromarray(noise)), preview)["pixels"] == 0
     noise[44:80, 24:56] = 0
     assert _delta(_as_preview(Image.fromarray(noise)), preview)["pixels"] > 0
+
+
+def test_manual_live_preview_requires_stable_engine_frame_and_final_requests(lab):
+    from copy import deepcopy
+
+    import apple_portrait_ui as ui
+
+    data = {
+        "initial": [.14, .22], "blocked": False,
+        "gestures": [{"name": name, "moves": 2, "pointerdown": 10, "pointerup": 32,
+                      "inputs": [[.4, 11], [int(name.endswith("high")), 30]]} for name in ui.DRAGS],
+        "shots": [{"name": name, "requests": max(0, i - 4), "on": i in (0, 6)}
+                  for i, name in enumerate(ui.SHOTS)],
+        "frames": {name: {"size": [720, 960], "values": [value, .22]}
+                   for name, value in (("portrait-base", .14), ("white-final", 1), ("white-auto", 0))},
+        "requests": [{"path": "preview", "status": 200, "values": [n, .22]} for n in (1, 0)],
+    }
+    ui._check_gestures(data)
+    for key, index, attr, value in (
+        ("shots", 2, "requests", 1), ("shots", 3, "on", True), ("gestures", 0, "moves", 0),
+        ("gestures", 2, "inputs", [[0, 12]]), ("requests", -1, "status", 0),
+        ("frames", "white-final", "values", [0, .22]),
+    ):
+        broken = deepcopy(data)
+        broken[key][index][attr] = value
+        with pytest.raises(ValueError):
+            ui._check_gestures(broken)

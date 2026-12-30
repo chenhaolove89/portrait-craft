@@ -12,6 +12,7 @@ on:
       - 'scripts/apple_client_lab.swift'
       - 'scripts/apple_workbench_lab.*'
       - 'scripts/apple_slider_lab.*'
+      - 'scripts/apple_portrait_ui.*'
       - 'backend/tests/test_apple_workbench_lab.py'
   workflow_dispatch:
 
@@ -24,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        photo: ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' && '["standard","24mp","sliders"]' || '["standard"]') }}
+        photo: ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' && '["live","standard","24mp","sliders"]' || '["standard"]') }}
     # Each size starts from its own empty model and photo cache.
     runs-on: ${{ matrix.photo == '24mp' && 'macos-15' || 'macos-latest' }}
     timeout-minutes: 150
@@ -53,6 +54,7 @@ jobs:
           npm run build --prefix apps/desktop
           node --check scripts/apple_workbench_lab.js
           node --check scripts/apple_slider_lab.js
+          node --check scripts/apple_portrait_ui.js
           swiftc -swift-version 5 scripts/apple_workbench_lab.swift -o "$RUNNER_TEMP/webkit-workbench"
           apps/desktop/node_modules/.bin/tsc --noEmit --target es2022 --lib es2022,dom,dom.iterable \
             --module esnext --moduleResolution bundler --strict --skipLibCheck --jsx react-jsx \
@@ -80,8 +82,8 @@ jobs:
         run: |
           extra=()
           if [[ "${{ matrix.photo }}" == 24mp ]]; then extra+=(--large-photo); fi
-          if [[ "${{ matrix.photo }}" == sliders ]]; then
-            extra+=(--sliders)
+          if [[ "${{ matrix.photo }}" == sliders || "${{ matrix.photo }}" == live ]]; then
+            extra+=("--${{ matrix.photo }}")
             # Use the exact public preview, even if a new candidate is uploaded to the build.
             test "$PREVIEW_REV" = 071e6ea160be01f3ad7014295818823fa5a54722
             test "$ENGINE_SHA" = f63939363c06d4257e421905b3f0de82f4ac7452fbfcce11b948d6f5c50a817a
@@ -94,7 +96,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-workbench${{ matrix.photo == '24mp' && '-24mp' || matrix.photo == 'sliders' && '-sliders' || '' }}-${{ github.run_attempt }}
+          name: desktop-workbench${{ matrix.photo == '24mp' && '-24mp' || matrix.photo == 'sliders' && '-sliders' || matrix.photo == 'live' && '-live' || '' }}-${{ github.run_attempt }}
           path: |
             backend/build/apple-lab/reports/workbench/*/*.json
             backend/build/apple-lab/reports/workbench/*/*.png

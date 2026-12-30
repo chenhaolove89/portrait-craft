@@ -21,7 +21,8 @@ final class Workbench: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScr
                  "webp": "image/webp", "jpg": "image/jpeg", "woff2": "font/woff2"]
     let shots = Set(["first", "settings", "ready", "gallery", "source", "preview", "failure",
                      "denoise-0", "denoise-100", "skin-0", "skin-100", "color-0", "color-100",
-                     "brush-small", "brush-large", "expanded", "removed", "applied", "cleared"])
+                     "brush-small", "brush-large", "expanded", "removed", "applied", "cleared",
+                     "portrait-base", "white-low", "white-high", "smooth-low", "smooth-high", "white-final", "white-auto"])
     var dragging = false
 
     init(site: URL, output: URL) {
