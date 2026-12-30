@@ -43,8 +43,17 @@ def test_require_actual_inference_and_matching_frames(probe, large):
             "calls": [], "maps": [], "stages": {},
         })
     package = {**data, "engine": "digest", "steps": steps, "large": large, "completed": True}
+    if not large:
+        package["group"] = {"fixture": "test", "steps": [
+            {"step": name, "halves": halves, "group_lift": [[5, 5, 5], None]}
+            for name, halves in (("start", [1, 2]), ("all", [3, 4]), ("left", [3, 2]),
+                                 ("right", [1, 4]), ("back", [1, 2]))
+        ]}
     source = deepcopy(package)
     source["engine"] = None
+    if not large:
+        for i, row in enumerate(source["group"]["steps"]):
+            row.update(stages={"analyze": [1]} if i == 0 else {}, calls=[])
     cold = source["steps"][0]
     cold.update(calls=[{"action": "run", "model": "lama_fp32.onnx"}], stages={"analyze": [1]})
     for row in source["steps"][1:4]:
@@ -52,6 +61,12 @@ def test_require_actual_inference_and_matching_frames(probe, large):
     for row in source["steps"][-len(probe.GRADE):]:
         row["stages"] = {"color_grade_precision": [1]}
     probe._compare(source, package)
+    if not large:
+        for index, patch in ((1, {"calls": cold["calls"]}), (2, {"halves": [3, 4]}), (4, {"group_lift": []})):
+            broken = deepcopy(source)
+            broken["group"]["steps"][index].update(patch)
+            with pytest.raises(ValueError):
+                probe._compare(broken, package)
     for index, patch in (
         (0, {"calls": [{"action": "run", "model": "other.onnx"}]}),
         (1, {"maps": [{"slot": "inpaint", "hit": False}]}), (2, {"maps": []}),

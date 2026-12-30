@@ -32,7 +32,12 @@ from apple_export_lab import (
 from apple_preview_profile import _foundation_hashes, _record
 from apple_slider_lab import marked_portrait
 from PIL import Image
-from portrait_craft.ai_runtime.apple_check import SLOTS, _write_report, photo_sample
+from portrait_craft.ai_runtime.apple_check import (
+    SLOTS,
+    _write_report,
+    photo_sample,
+    sample_image,
+)
 from portrait_craft.ai_runtime.cache import AssetMapCache
 from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.manager import ModelManager
@@ -195,6 +200,63 @@ def _validate(rows: list[dict], large: bool, traced: bool, *, paired: bool = Fal
             raise ValueError(f"No effect on adjusting {b}")
 
 
+def _group_adjustments(client, folder: Path, initial: dict, *, traced: bool) -> dict:
+    """Exercise the darker and brighter faces separately, then restore the first frame."""
+    left = sample_image(0, 900)
+    right = np.clip(np.rint(left[:, ::-1].astype(np.float32) * 1.15), 0, 255).astype(np.uint8)
+    source = folder / "双人.png"
+    Image.fromarray(np.concatenate((left, right), axis=1)).save(source)
+    result = {"fixture": _sha(source), "steps": []}
+    targets: list[int] = []
+    for name in ("start", "all", "left", "right", "back"):
+        payload = {**_settings(initial, "only", .14), "input_path": str(source)}
+        if name == "all":
+            payload["strength_overrides"]["skin_tone_unify"] = 1
+        elif name in ("left", "right"):
+            face_index = targets[0 if name == "left" else 1]
+            payload["face_edits"] = [{"face_index": face_index, "overrides": {"skin_tone_unify": 1}}]
+        row = {"step": name}
+        with _trace(row) if traced else nullcontext():
+            start = time.perf_counter()
+            route = "/edit/preview?delivery=url" + ("" if name == "start" else "&include_semantic_mask=false")
+            response = client.post(route, json=payload)
+            row["ms"] = round((time.perf_counter() - start) * 1000, 3)
+        view = response.raise_for_status().json()
+        faces = sorted(view["face_diagnostics"], key=lambda face: face["box"]["x"])
+        if view["source_size"] != [1350, 900] or view["faces"] != 2 or len(faces) != 2:
+            raise ValueError("Expected both faces on the project fixture")
+        identifiers = [f["face_index"] for f in faces]
+        if not targets:
+            targets = identifiers
+        if targets != identifiers or len(set(targets)) != 2 or not faces[0]["box"]["x"] < .5 < faces[1]["box"]["x"]:
+            raise ValueError("Unstable face mapping")
+        row["group_lift"] = [f.get("whitening_group_lift") for f in faces]
+        if (not row["group_lift"][0] or min(row["group_lift"][0]) <= 0
+                or any(f.get("child_safe") or len(f["whitening_curve"]) != 4 for f in faces)):
+            raise ValueError("Missing sampled response for the eligible darker face")
+        with Image.open(io.BytesIO(client.get(view["after"]).raise_for_status().content)) as frame:
+            if frame.size != (1350, 900):
+                raise ValueError("Unexpected two-face preview size")
+            row["halves"] = [_rgb_sha(frame.crop((x, 0, x + 675, 900))) for x in (0, 675)]
+        result["steps"].append(row)
+    _validate_group(result, traced)
+    return result
+
+
+def _validate_group(report: dict, traced: bool) -> None:
+    rows = report["steps"]
+    if [row["step"] for row in rows] != ["start", "all", "left", "right", "back"]:
+        raise ValueError("Incomplete two-face comparison")
+    if traced and (not rows[0]["stages"].get("analyze") or any(
+        r["calls"] or r["stages"].get("analyze") for r in rows[1:]
+    )):
+        raise ValueError("Expected one analysis and no further model calls for isolated skin controls")
+    base, both, left, right, back = (r["halves"] for r in rows)
+    if (base != back or base[0] == both[0] or base[1] == both[1]
+            or left != [both[0], base[1]] or right != [base[0], both[1]]):
+        raise ValueError("One face changed the other or was not adjusted")
+
+
 def _sequence(client, file: Path, initial: dict, report: dict, output: Path, *, traced: bool) -> None:
     large = report["large"]
     rows = report["steps"] = []
@@ -226,6 +288,8 @@ def _sequence(client, file: Path, initial: dict, report: dict, output: Path, *, 
         _write_report(output, report)
         log = dict(Counter((event["action"], event["model"]) for event in row.get("calls", [])))
         print(report["tier"], "source" if traced else "package", name, row["ms"], log, flush=True)
+    if not large and not paired:
+        report["group"] = _group_adjustments(client, file.parent, initial, traced=traced)
     pool = client.get("/system/acceleration").raise_for_status().json()["pool"]
     report.update(oom=pool["oom_events"], fallback=pool["last_fallback_reason"])
     if report["oom"] or report["fallback"] or _sha(file) != report["fixture"]:
@@ -304,6 +368,14 @@ def _compare(a: dict, b: dict) -> None:
             raise ValueError(f"Mismatched {key}")
     _validate(a["steps"], a["large"], True)
     _validate(b["steps"], b["large"], False)
+    if not a["large"]:
+        _validate_group(a["group"], True)
+        _validate_group(b["group"], False)
+        if a["group"]["fixture"] != b["group"]["fixture"] or any(
+            src["halves"] != pkg["halves"] or src["group_lift"] != pkg["group_lift"]
+            for src, pkg in zip(a["group"]["steps"], b["group"]["steps"], strict=True)
+        ):
+            raise ValueError("Two-face results differ between source and package")
     for src, pkg in zip(a["steps"], b["steps"], strict=True):
         if src["rgb"] != pkg["rgb"] or src["faces"] != pkg["faces"]:
             raise ValueError(f"Source and package differ at {src['step']}")
