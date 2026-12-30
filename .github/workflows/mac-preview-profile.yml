@@ -1,11 +1,13 @@
-name: Mac native matte reuse and 24 MP export
+name: Mac preview reuse, portrait adjustment and 24 MP export
 
 on:
   push:
-    branches: [codex/mac-matte-reuse]
+    branches: [codex/mac-matte-reuse, codex/mac-mlx-verify]
     paths:
       - '.github/workflows/mac-preview-profile.yml'
       - 'scripts/apple_matte_reuse_lab.py'
+      - 'scripts/apple_retouch_profile.py'
+      - 'backend/tests/test_apple_retouch_profile.py'
       - 'backend/src/portrait_craft/**'
       - 'scripts/apple_preview_profile.py'
       - 'backend/tests/test_apple_matte_reuse.py'
@@ -14,9 +16,14 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' && '["pro","ultra"]' || '["matte"]') }}
     runs-on: macos-latest
     timeout-minutes: 345
     env:
@@ -28,6 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
@@ -68,15 +76,60 @@ jobs:
           asyncio.run(install_foundation_models(target_dir=Path("backend/src/portrait_craft/models")))
           PY
           backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_profile.py backend/tests/test_apple_matte_reuse.py backend/tests/test_apple_face_planes.py
-          for tier in pro ultra; do
+          tiers="pro ultra"
+          if [[ "${{ matrix.sample }}" != matte ]]; then
+            tiers="${{ matrix.sample }}"
+            backend/.venv/bin/python -m pytest -q backend/tests/test_apple_retouch_profile.py
+          fi
+          for tier in $tiers; do
             backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
           done
+      - name: Verify source and packaged engine match the public Mac preview
+        if: matrix.sample != 'matte'
+        id: product
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/prepare_mac_preview.py
+          printf '%s  %s\n' 217464bac145f43d214d7e0b7ecb77f6c4b580eaf96e38121111e5e398578cef \
+            "$RUNNER_TEMP"/package/*.dmg | shasum -a 256 -c -
+      - name: Count model loads, inference and analysis on the same portrait
+        if: matrix.sample != 'matte'
+        run: |
+          rc=0
+          for size in fit large; do
+            flags=()
+            if [[ "$size" == large ]]; then flags+=(--large); fi
+            backend/.venv/bin/python scripts/apple_retouch_profile.py --recipe "$RUNNER_TEMP/starter.json" \
+              --tier "${{ matrix.sample }}" "${flags[@]}" || rc=1
+          done
+          exit "$rc"
+      - name: Replay each setting in the verified preview package
+        if: ${{ !cancelled() && steps.product.outcome == 'success' }}
+        run: |
+          rc=0
+          for size in fit large; do
+            flags=(--packaged)
+            if [[ "$size" == large ]]; then flags+=(--large); fi
+            backend/.venv/bin/python scripts/apple_retouch_profile.py --recipe "$RUNNER_TEMP/starter.json" \
+              --tier "${{ matrix.sample }}" "${flags[@]}" || rc=1
+          done
+          exit "$rc"
+      - name: Keep portrait timings and the three whitening frames
+        if: ${{ always() && matrix.sample != 'matte' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: retouch-reuse-${{ matrix.sample }}-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/retouch/
+          if-no-files-found: warn
+          retention-days: 14
       - name: Check pro fit, zoom, switch and 24 MP export
+        if: matrix.sample == 'matte'
         timeout-minutes: 153
         run: |
           backend/.venv/bin/python scripts/apple_matte_reuse_lab.py --recipe "$RUNNER_TEMP/starter.json" --tier pro
       - name: Save pro timings and digests
-        if: always()
+        if: ${{ always() && matrix.sample == 'matte' }}
         uses: actions/upload-artifact@v4
         with:
           name: matte-reuse-pro-${{ github.run_attempt }}
@@ -84,12 +137,12 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Check ultra fit, zoom, switch and 24 MP export
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.sample == 'matte' && steps.prepare.outcome == 'success' }}
         timeout-minutes: 153
         run: |
           backend/.venv/bin/python scripts/apple_matte_reuse_lab.py --recipe "$RUNNER_TEMP/starter.json" --tier ultra
       - name: Save ultra timings and digests
-        if: always()
+        if: ${{ always() && matrix.sample == 'matte' }}
         uses: actions/upload-artifact@v4
         with:
           name: matte-reuse-ultra-${{ github.run_attempt }}
