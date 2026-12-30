@@ -53,14 +53,21 @@ const FACE_KEYS = new Set([
 type Recipe = Pick<WorkbenchRecipe, "strength_overrides" | "face_edits">;
 type RGB = [number, number, number];
 
-function whiteningOffset(face: FaceDiagnostic, amount: number): RGB {
+function whiteningOffset(face: FaceDiagnostic, amount: number, unify: number): RGB {
   const curve = face.whitening_curve;
-  const level = Math.max(0, Math.min(1, amount));
+  const level = Math.max(0, Math.min(face.child_safe ? 0.25 : 1, amount));
   if (curve?.length === 4 && curve.every(row => row.length === 3 && row.every(Number.isFinite))) {
     const x = level * 4;
     const i = Math.min(3, Math.floor(x));
     const lo = i ? curve[i - 1] : [0, 0, 0];
-    return curve[i].map((v, c) => (lo[c] + (v - lo[c]) * (x - i)) / 255) as RGB;
+    // The precision engine only adds cooperative light with whitening on.
+    // Its base curve already includes the whitening part of max(w, 0.78*u).
+    const lift = face.whitening_group_lift;
+    const extra = level > 0 && !face.child_safe && lift?.length === 3 && lift.every(Number.isFinite)
+      ? Math.max(0, 0.78 * unify - level) : 0;
+    return curve[i].map((v, c) =>
+      (lo[c] + (v - lo[c]) * (x - i) + (extra && lift ? extra * lift[c] : 0)) / 255,
+    ) as RGB;
   }
   // Legacy engines expose the ITA gain but no measured RGB curve.
   const gain = level * face.effective_whitening_gain / 255;
@@ -144,9 +151,12 @@ export function resolveRetouchFaces(
     const b = old.get(face.face_index);
     const now = current.strength_overrides;
     const base = rendered.strength_overrides;
-    const to = whiteningOffset(face, a?.skin_whitening ?? now.skin_whitening ?? 0);
-    const from = whiteningOffset(face, b?.skin_whitening ?? base.skin_whitening ?? 0);
-    const unify = (a?.skin_tone_unify ?? now.skin_tone_unify ?? 0) - (b?.skin_tone_unify ?? base.skin_tone_unify ?? 0);
+    const limit = face.child_safe ? 0.35 : 1;
+    const nextUnify = Math.min(limit, a?.skin_tone_unify ?? now.skin_tone_unify ?? 0);
+    const oldUnify = Math.min(limit, b?.skin_tone_unify ?? base.skin_tone_unify ?? 0);
+    const to = whiteningOffset(face, a?.skin_whitening ?? now.skin_whitening ?? 0, nextUnify);
+    const from = whiteningOffset(face, b?.skin_whitening ?? base.skin_whitening ?? 0, oldUnify);
+    const unify = nextUnify - oldUnify;
     offsets.set([to[0] - from[0], to[1] - from[1], to[2] - from[2], unify], 4 * i);
     let smooth = 0;
     let gray = 0;

@@ -418,14 +418,14 @@ def sample_whitening_curve(
     *,
     face_width: float,
     group_target_l: float | None,
-    unify_strength: float,
     child_safe: bool,
 ) -> FloatMap:
     """Estimate signed RGB offsets per skin pixel at each quarter of the slider.
 
     Use a sparse sample prepared by the caller, with no model or extra full
     render. The shadow limiter is nonlinear, particularly on textured skin.
-    Measure it relative to the same unwhitened sample, not the last drag.
+    The reference is the same unwhitened sample on every drag. For eligible
+    group members a fifth row stores the extra lift per unit of cooperation.
     """
     result = np.zeros((4, 3), dtype=np.float32)
     valid = (face_mask > 125).astype(np.uint8)
@@ -438,17 +438,27 @@ def sample_whitening_curve(
     high = light - low
     alpha = smoothstep(tone_mask.astype(np.float32) / 255.0, 0.04, 0.46)[..., None]
     original = limit_skin_shadow_artifacts(source, image, face_width)
-    for index in range(1 if child_safe else 4):
+
+    def response(whitening: float, unification: float) -> tuple[float, ...]:
         lifted, red, yellow = _apply_whitening(
-            low, lab[..., 1], lab[..., 2], high, metrics, (index + 1) * 0.25,
-            unify_strength, group_target_l, eyeshadow, makeup,
+            low, lab[..., 1], lab[..., 2], high, metrics, whitening,
+            unification, None if child_safe else group_target_l, eyeshadow, makeup,
         )
         adjusted = lab_to_rgb(np.stack((np.clip(lifted + high, 0.0, 100.0), red, yellow), axis=-1))
         blended = np.rint(image * (1.0 - alpha) + adjusted * alpha).astype(np.uint8)
         protected = limit_skin_shadow_artifacts(source, blended, face_width)
-        result[index] = cv2.mean(protected.astype(np.float32) - original, mask=valid)[:3]
+        return cv2.mean(protected.astype(np.float32) - original, mask=valid)[:3]
+
+    for index in range(1 if child_safe else 4):
+        result[index] = response((index + 1) * 0.25, 0.0)
     if child_safe:
         result[1:] = result[0]
+    elif group_target_l is not None and metrics.l_med < group_target_l - 1.2:
+        # The group lift tracks max(whitening, 0.78 * unification). Sample
+        # only its extra contribution, leaving the four base points reusable.
+        full = np.asarray(response(0.25, 1.0), dtype=np.float32)
+        slope = (full - result[0]) / (0.78 - 0.25)
+        return np.vstack((result, slope))
     return result
 
 

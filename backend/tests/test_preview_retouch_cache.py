@@ -217,17 +217,44 @@ def test_preview_sampling_protects_children_and_never_runs_on_export():
     mask = np.zeros(crop.shape[:2], np.uint8)
     mask[30:320, 65:363] = 255
     guard = np.zeros_like(mask, np.float32)
-    args = (crop, crop, mask, mask, guard, guard, 302.0, None, 0.2)
+    args = (crop, crop, mask, mask, guard, guard, 302.0, None)
     assert _preview_whitening_curve(*args, False) is None
     maps = new_preview_cache()
     with use_preview_maps(maps):
         normal = _preview_whitening_curve(*args, False)
-        assert normal and len(normal) == 4 and normal[3][0] > normal[0][0] > 0
+        assert normal and len(normal.offsets) == 4 and normal.offsets[3][0] > normal.offsets[0][0] > 0
+        assert normal.group_lift is None
         assert _preview_whitening_curve(*args, False) == normal
         assert maps.stats()["hits"] == 1
-        assert _preview_whitening_curve(*args, True) == (normal[0],) * 4
-        assert _preview_whitening_curve(crop, crop, mask * 0, *args[3:], False) == ((0, 0, 0),) * 4
+        limited = _preview_whitening_curve(*args, True)
+        assert limited and limited.offsets == (normal.offsets[0],) * 4 and limited.group_lift is None
+        empty = _preview_whitening_curve(crop, crop, mask * 0, *args[3:], False)
+        assert empty and empty.offsets == ((0, 0, 0),) * 4 and empty.group_lift is None
         assert maps.stats()["misses"] == 3
+
+
+def test_group_fill_stays_with_the_eligible_face_and_is_disabled_in_child_safe_mode():
+    crop = np.full((110, 180, 3), [194, 139, 119], np.uint8)
+    mask = np.full(crop.shape[:2], 255, np.uint8)
+    guard = np.zeros_like(mask, np.float32)
+    args = (crop, crop, mask, mask, guard, guard, 124.0)
+    with use_preview_maps(new_preview_cache()):
+        backlit = _preview_whitening_curve(*args, 74.0, False)
+        bright = _preview_whitening_curve(*args, 45.0, False)
+        limited = _preview_whitening_curve(*args, 74.0, True)
+    assert backlit and backlit.group_lift and min(backlit.group_lift) > 0
+    assert bright and bright.group_lift is None
+    assert limited and limited.group_lift is None
+    preset = get_preset("natural_family").model_copy(deep=True)
+    metrics = [SkinToneMetrics(62, 14, 16, 37), SkinToneMetrics(75, 14, 16, 57)]
+    regions = [PreviewFaceRegion(face_index=i, x=i * 0.5, y=0.1, width=0.3, height=0.55) for i in (1, 0)]
+    curves = {0: backlit, 1: bright}
+    diag = _build_face_diagnostics(regions, metrics, preset, curves)
+    assert diag[0].whitening_group_lift is None
+    assert diag[1].whitening_group_lift == backlit.group_lift and diag[1].whitening_curve == backlit.offsets
+    preset.child_safe = True
+    assert all(d.child_safe and d.whitening_group_lift is None
+               for d in _build_face_diagnostics(regions, metrics, preset, curves))
 
 
 def test_gray_soft_light_tile_is_signed_strength_independent_and_omitted_on_reframe():

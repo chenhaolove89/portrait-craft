@@ -515,6 +515,8 @@ class FaceDiagnostic(BaseModel):
     whitening_hint: str
     effective_whitening_gain: float = Field(ge=0.0, le=1.0)
     whitening_curve: tuple[tuple[float, float, float], ...] | None = None
+    whitening_group_lift: tuple[float, float, float] | None = None
+    child_safe: bool = False
     neutral_gray_map: str | None = None
     vivid_face_light: bool = False
     person_id: str | None = None
