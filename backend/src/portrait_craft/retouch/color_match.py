@@ -472,6 +472,18 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
         source_quantiles = stats.source_quantiles
         scale = stats.scale
         use_regions = stats.use_regions and subject_mask is not None
+        if not use_regions:
+            # An identity transfer must preserve native RGB, including detail
+            # absent from the metering grid. A Lab round trip alone can move
+            # saturated pixels by several 16-bit levels on different CPUs.
+            if source_quantiles is not None and self._reference_quantiles is not None:
+                identity = np.array_equal(source_quantiles, self._reference_quantiles)
+            else:
+                identity = np.array_equal(source_mean, self._reference_mean) and np.array_equal(
+                    stats.source_std, self._reference_std,
+                )
+            if identity:
+                return source.copy()
         fg_src_mean = stats.fg_src_mean
         bg_src_mean = stats.bg_src_mean
         fg_scale = stats.fg_scale

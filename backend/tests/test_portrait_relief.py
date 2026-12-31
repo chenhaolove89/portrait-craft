@@ -51,6 +51,27 @@ def test_neutral_gray_distinguishes_round_patches_from_directional_shading(
     assert abs(center_shift(0.18, 0.17, 0.10)) < 0.009
 
 
+def test_neutral_gray_resists_an_opposing_sculpt_shadow_only_on_compact_patches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Model:
+        def predict_nafnet_face_sculpt(self, rgb, weights, normals):
+            return np.full_like(weights, 0.45), None
+
+    monkeypatch.setattr(foundation_vision, "get_builtin_micro_suite", Model)
+    y, x = np.mgrid[-128:128, -128:128].astype(np.float32)
+    skin = np.full(x.shape, 255, np.uint8)
+
+    def lift(width: float) -> float:
+        value = 0.71 - 0.13 * np.exp(-((x / width) ** 2 + (y / 12) ** 2))
+        rgb = np.repeat(value[..., None], 3, axis=2)
+        correction = apply_neutral_gray(rgb, skin, 0.85) - rgb
+        return float(correction[120:136, 120:136, 0].mean())
+
+    assert lift(12) > 0.018
+    assert abs(lift(70)) < 0.010
+
+
 def test_neutral_gray_psd_encodes_the_same_shading_decisions() -> None:
     y, x = np.mgrid[-100:100, -100:100].astype(np.float32)
     light = 0.52 - 0.082 * np.exp(-(x**2 + y**2) / 150.0)

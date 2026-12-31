@@ -211,7 +211,12 @@ def _estimate_gray_layer(
         # Use the same spatial safeguards for learned and analytical corrections.
         planar_gate = smoothstep(np.abs(difference), 0.0020, 0.0120)
         nn_shift = (nn_ng - 0.5) * sample_weights
-        shift = (0.82 * shift + 0.48 * nn_shift) * planar_gate
+        fused = 0.82 * shift + 0.48 * nn_shift
+        # A learned contour shadow can cancel the recovery of a compact
+        # dark patch. Trust the measured lift where both rings agree and
+        # the edges are round. Leave ridges and broad side light alone.
+        confidence = smoothstep(unevenness, 0.4, 1.0) * smoothstep(difference, 0.012, 0.05)
+        shift = (fused + confidence * np.maximum(shift - fused, 0.0)) * planar_gate
     return np.clip(0.5 + shift * unevenness, 0.36, 0.64).astype(np.float32)
 
 

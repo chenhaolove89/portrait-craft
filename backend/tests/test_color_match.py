@@ -303,6 +303,26 @@ def test_matching_a_large_image_to_itself_preserves_native_detail(histogram: boo
     assert float(np.max(np.abs(matched - src))) < 1e-4
 
 
+@pytest.mark.parametrize("histogram", [False, True])
+def test_identity_transfer_preserves_float_crops_but_not_swapped_regions(histogram: bool) -> None:
+    source = np.random.default_rng(74).random((64, 96, 3), dtype=np.float32)
+    source[:, :48] *= 0.35
+    source[:, 48:] = 0.5 + 0.5 * source[:, 48:]
+    source.setflags(write=False)
+    subject = np.zeros(source.shape[:2], dtype=np.float32)
+    subject[:, :48] = 1
+    match = prepare_color_match(
+        source, _settings(histogram_match=histogram, region_match=True), reference_subject=subject,
+    )
+    crop = source[5:37, 3:21]
+    same = match.apply_float(crop, source_stats=match.estimate_source_stats(source, None))
+    np.testing.assert_array_equal(same, crop)
+    assert not np.shares_memory(same, source)
+    # Same whole-frame distribution, different foreground and background.
+    swapped = match.apply_float(source, subject_mask=1.0 - subject)
+    assert swapped[:, :48].mean() > source[:, :48].mean() + 0.15
+
+
 def test_large_shift_compresses_chroma_before_clipping_lightness() -> None:
     from portrait_craft.retouch.tonal_math import lab_to_rgb_float, rgb_to_lab_float
 
