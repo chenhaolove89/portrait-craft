@@ -2,6 +2,18 @@ import type { EditPreview, PortraitMask, PreviewCropRect } from "../types/api";
 
 export type ZoomMode = "fit" | "100" | "200" | "custom";
 
+/** Tie both the debounce and the issued request to the visible crop's lifetime. */
+export function scheduleRoiRequest(start: () => void | (() => void)): () => void {
+  let cancel: void | (() => void);
+  const timer = setTimeout(() => {
+    cancel = start();
+  }, 110);
+  return () => {
+    clearTimeout(timer);
+    cancel?.();
+  };
+}
+
 export interface ViewportSize {
   width: number;
   height: number;

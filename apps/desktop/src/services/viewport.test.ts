@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clampPan,
   computeFitScale,
@@ -7,8 +7,41 @@ import {
   isPreviewMaskPending,
   mergeRoiPreviewMetadata,
   resolveEffectiveScale,
+  scheduleRoiRequest,
 } from "./viewport";
 import type { EditPreview } from "../types/api";
+
+describe("native preview request lifetime", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("does not start a request if the viewport leaves high zoom during debounce", () => {
+    vi.useFakeTimers();
+    const start = vi.fn();
+    const leave = scheduleRoiRequest(start);
+    vi.advanceTimersByTime(109);
+    leave();
+    vi.runAllTimers();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("cancels a queued request on exit and permits the same crop on re-entry", () => {
+    vi.useFakeTimers();
+    const cancelFirst = vi.fn();
+    const cancelSecond = vi.fn();
+    const start = vi.fn().mockReturnValueOnce(cancelFirst).mockReturnValueOnce(cancelSecond);
+    const leave = scheduleRoiRequest(start);
+    vi.advanceTimersByTime(110);
+    expect(start).toHaveBeenCalledTimes(1);
+    leave();
+    expect(cancelFirst).toHaveBeenCalledTimes(1);
+    const leaveAgain = scheduleRoiRequest(start);
+    vi.advanceTimersByTime(110);
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(cancelSecond).not.toHaveBeenCalled();
+    leaveAgain();
+    expect(cancelSecond).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("viewport zoom and ROI math", () => {
   it("computes fit and discrete zoom scales without upscaling smaller photos in fit", () => {

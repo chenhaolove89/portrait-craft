@@ -49,6 +49,7 @@ from portrait_craft.core.preview_cache import (
     _resolve_framed_roi,
     _roi_halo_pixels,
 )
+from portrait_craft.core.preview_cancel import check_preview_cancelled
 from portrait_craft.core.proofs import _clothing_coverage, _local_preview_mask
 from portrait_craft.retouch.adjustments import (
     apply_adjustments_float,
@@ -143,6 +144,9 @@ async def render_fullres_roi_preview(
     del portrait_mask  # Full-res ROI currently focuses on pixel-accurate loupe inspection.
     pre_cm_key = pipeline._color_sample_key(source, preset) if color_match is not None else None
     original = await pipeline._get_or_build_fullres_entry(source, preset.adjustments.cleanup_id)
+    # Other requests may be waiting on the same build. Let it complete before
+    # abandoning the work specific to this viewport.
+    check_preview_cancelled()
     pre_restored = restore_is_active(preset.adjustments.restore)
     entry = (
         await _get_restored_fullres_entry(pipeline, original, preset.adjustments.restore)
@@ -179,6 +183,7 @@ async def render_fullres_roi_preview(
 
     def _compute_roi_sync() -> PreviewRender | tuple[float, float, float]:
         with original.lock, entry.lock:
+            check_preview_cancelled()
             native_size = entry.before.size
             frame = Frame.create(native_size, preset.adjustments.framing)
             framed_size = frame.framed_size
@@ -536,6 +541,7 @@ async def render_fullres_roi_preview(
                 use_cache: bool,
                 local_preview: LocalMaskPreview | None = None,
             ) -> NDArray[np.float32]:
+                check_preview_cancelled()
                 bx0, by0, bx1, by1 = box
                 box_cache_key = (box, retouch_sig)
                 box_retouched = entry.retouch_roi_cache.get(box_cache_key) if use_cache else None
@@ -563,6 +569,8 @@ async def render_fullres_roi_preview(
                         faces=entry.analyzed_faces,
                         roi_bounds=box,
                         source_view=entry.view,
+                        source_u8=entry.source_u8,
+                        gray_layer_cache=entry.gray_layer_cache,
                         background_luma_override=entry.background_luma,
                         face_crop_cache=entry.face_crop_cache,
                         bodies=entry.bodies,
@@ -583,6 +591,7 @@ async def render_fullres_roi_preview(
                         while len(entry.retouch_roi_geom_cache) > 4:
                             entry.retouch_roi_geom_cache.popitem(last=False)
 
+                check_preview_cancelled()
                 roi_faces = geom_meta.get("warped_faces") or entry.analyzed_faces
                 roi_parsed = geom_meta.get("parsed_by_face")
 
@@ -613,6 +622,7 @@ async def render_fullres_roi_preview(
                         displacement=geom_meta.get("displacement_patch"),
                     )
 
+                check_preview_cancelled()
                 preview_id = local_preview.layer_id if local_preview is not None else None
                 local_needs_sem = local_layers_need_semantic_context(
                     preset.adjustments.local_adjustments, preview_layer_id=preview_id,

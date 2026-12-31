@@ -119,6 +119,7 @@ from portrait_craft.core.preset_v2 import (
     resolve_preset_v2_to_config,
 )
 from portrait_craft.core.presets import resolve_preset
+from portrait_craft.core.preview_cancel import PreviewDisconnected, run_native_preview
 from portrait_craft.core.project_models import (
     ProjectCreateRequest,
     ProjectImportRequest,
@@ -151,7 +152,7 @@ from portrait_craft.core.review_shares import (
     ReviewSubmissionConflictError,
     ReviewUnavailableError,
 )
-from portrait_craft.core.scheduler import PriorityLevel
+from portrait_craft.core.scheduler import PriorityLevel, QueueCancelled
 from portrait_craft.core.security import (
     PathSecurityError,
     is_loopback_host,
@@ -2211,6 +2212,7 @@ def create_app(
     @api.post("/api/edit/preview")
     async def edit_preview(
         request: EditPreviewRequest,
+        connection: Request,
         include_semantic_mask: bool = True,
         include_clothing_mask: bool = False,
         delivery: Literal["inline", "url"] = "inline",
@@ -2237,8 +2239,17 @@ def create_app(
             resolved_input = _resolve_preview_input(request)
             color_luts: list[CubeLUT] = []
             color_masks: list[Image.Image] = []
-            async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="edit_preview"):
-                preview = await deps.pipeline.render_preview_details(
+
+            async def wait_for_disconnect() -> None:
+                # FastAPI has consumed the JSON body. A viewport pan or a new
+                # slider value can close this request before the GPU is free.
+                while (await connection.receive())["type"] != "http.disconnect":
+                    pass
+
+            async with deps.gpu_scheduler.acquire(
+                PriorityLevel.INTERACTIVE_PREVIEW, label="edit_preview", cancel_when=wait_for_disconnect,
+            ):
+                render = deps.pipeline.render_preview_details(
                     resolved_input,
                     preset,
                     portrait_mask=request.portrait_mask,
@@ -2252,6 +2263,14 @@ def create_app(
                     capture_color_lut=color_luts,
                     capture_color_mask=color_masks,
                 )
+                if request.full_resolution_roi:
+                    preview = await run_native_preview(render, wait_for_disconnect)
+                else:
+                    preview = await render
+        except QueueCancelled as exc:
+            raise HTTPException(status_code=499, detail="Preview request disconnected while queued.") from exc
+        except PreviewDisconnected as exc:
+            raise HTTPException(status_code=499, detail="Native preview disconnected.") from exc
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:

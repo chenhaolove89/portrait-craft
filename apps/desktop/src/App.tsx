@@ -1240,6 +1240,13 @@ export function App({
     const controller = new AbortController();
     roiAbortRef.current = controller;
     const expectedVersion = previewVersion.current;
+    const finish = () => {
+      if (roiAbortRef.current !== controller) return;
+      roiAbortRef.current = null;
+      if (expectedVersion === previewVersion.current && !previewAbortRef.current) {
+        setPreviewBusy(false);
+      }
+    };
     setPreviewBusy(true);
     setPreviewError(null);
     void previewEdits(previewSource, recipe, {
@@ -1265,14 +1272,12 @@ export function App({
           setPreviewError(err instanceof Error ? err.message : "无法生成 1:1 高清局部预览。");
         }
       })
-      .finally(() => {
-        if (roiAbortRef.current === controller) {
-          roiAbortRef.current = null;
-          if (expectedVersion === previewVersion.current && !previewAbortRef.current) {
-            setPreviewBusy(false);
-          }
-        }
-      });
+      .finally(finish);
+    return () => {
+      if (roiAbortRef.current !== controller) return;
+      controller.abort();
+      finish();
+    };
   }, [activeFreqSepView, cropMode, health, healthError, localMaskTargetId, maskTarget, mode, previewSource, recipe, stagedPreview]);
 
   useEffect(() => {
@@ -1925,7 +1930,7 @@ export function App({
               holdingBefore={holdingBefore}
               onHoldingBefore={setHoldingBefore}
               panKeyActive={panKeyActive}
-              onRequestRoi={handleRequestRoi}
+              onRequestRoi={mode === "edit" ? handleRequestRoi : undefined}
               onRequestSemanticMask={requestSemanticMask}
               onDropFiles={(paths, rawFiles) => {
                 if (paths.length) {

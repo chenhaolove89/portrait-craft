@@ -54,6 +54,7 @@ from portrait_craft.retouch.pose import BodyPose
 from portrait_craft.retouch.pro_color import defringe_is_active
 from portrait_craft.retouch.relight import relight_is_active
 from portrait_craft.retouch.restore import restore_is_active
+from portrait_craft.retouch.skin_layers import NeutralGrayCache
 from portrait_craft.retouch.skin_tone import (
     SkinToneMetrics,
     adaptive_whitening_gains,
@@ -150,6 +151,7 @@ class _FullResCacheEntry:
     face_crop_cache: OrderedDict[tuple[object, ...], CachedFaceCrop] = field(default_factory=OrderedDict)
     perception_cache: dict[tuple[object, ...], Any] = field(default_factory=dict)
     body_cache: OrderedDict[tuple[object, ...], BodyRetouchResult] = field(default_factory=OrderedDict)
+    gray_layer_cache: NeutralGrayCache = field(default_factory=OrderedDict)
     retouch_roi_cache: OrderedDict[tuple[object, ...], WorkingImage] = field(default_factory=OrderedDict)
     retouch_roi_geom_cache: OrderedDict[tuple[object, ...], dict[str, Any]] = field(default_factory=OrderedDict)
     subject_matte: NDArray[np.float32] | None = None

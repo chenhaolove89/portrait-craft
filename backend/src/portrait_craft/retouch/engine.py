@@ -24,6 +24,7 @@ from portrait_craft.core.models import (
     RetouchStrengths,
     SessionToneTarget,
 )
+from portrait_craft.core.preview_cancel import check_preview_cancelled
 
 try:
     from portrait_craft.retouch.beautygrpo import (
@@ -492,7 +493,7 @@ class LocalRetouchEngine:
 
     def retouch(
         self,
-        image: Image.Image,
+        image: Image.Image | RGBImage,
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
         *,
@@ -510,8 +511,11 @@ class LocalRetouchEngine:
         research_adult_faces: frozenset[int] = frozenset(),
         perception_cache: dict[tuple[object, ...], Any] | None = None,
     ) -> EngineResult:
-        rgb_image = image.convert("RGB")
-        source = np.asarray(rgb_image, dtype=np.uint8)
+        # Precision rendering already has a read-only RGB view. Avoid another
+        # full image conversion when only a native-resolution crop is wanted.
+        source = np.asarray(image.convert("RGB"), dtype=np.uint8) if isinstance(image, Image.Image) else image
+        if source.ndim != 3 or source.shape[2] != 3 or source.dtype != np.uint8:
+            raise ValueError("Retouching requires an H x W x 3 uint8 RGB image.")
         if faces is None:
             faces = self.restore_faces(source, face_summary)
 
@@ -759,6 +763,7 @@ class LocalRetouchEngine:
             face_lighting = meter_portrait_light(source, faces, excluded=excluded)
         resolved: list[tuple[RetouchStrengths, float, float]] = []
         for face_index, face in enumerate(faces):
+            check_preview_cancelled()
             local_overrides = overrides.get(face_index)
             strengths = preset.strengths
             explicit_keys: set[str] = set()
@@ -920,6 +925,7 @@ class LocalRetouchEngine:
                 )
                 if perception_cache is not None and not has_overlap_with_other_face:
                     perception_cache[guards_key] = guards
+            check_preview_cancelled()
             working_mask_by_face[face_index] = guards.working_skin_mask.copy()
             raw_tone_mask = (
                 guards.tone_skin_mask.copy()
@@ -1020,6 +1026,7 @@ class LocalRetouchEngine:
                         inpainter=self.inpainter,
                     )
                 skin_source = crop
+                check_preview_cancelled()
                 mark_guard = None
                 spot_count = 0
                 pigment_requested = max(strengths.freckle_reduction, strengths.mole_removal) > 0
@@ -1149,6 +1156,7 @@ class LocalRetouchEngine:
                     if improved is not None:
                         crop = improved
                         beautygrpo_faces += 1
+                check_preview_cancelled()
                 if strengths.shine_removal > 0:
                     crop = remove_facial_shine(
                         crop,
@@ -1159,6 +1167,7 @@ class LocalRetouchEngine:
                     )
                 eff_eye_wrinkle = max(strengths.fine_wrinkle_removal, strengths.eye_bag_removal * 0.85)
                 if max(strengths.eye_bag_removal, strengths.fine_wrinkle_removal) > 0:
+                    check_preview_cancelled()
                     crop = reduce_eye_bags(
                         crop,
                         local_landmarks,
@@ -1172,6 +1181,7 @@ class LocalRetouchEngine:
                     )
                 eff_smile = max(strengths.smile_line_sculpt, strengths.nasolabial_fold * 0.85)
                 if max(strengths.nasolabial_fold, strengths.smile_line_sculpt) > 0:
+                    check_preview_cancelled()
                     crop = soften_nasolabial_folds(
                         crop,
                         local_landmarks,
@@ -1182,6 +1192,7 @@ class LocalRetouchEngine:
                         dimple_protect_map=guards.dimple_protect_mask,
                         makeup_protect_map=makeup_guard.makeup_mask,
                     )
+                check_preview_cancelled()
                 crop = smooth_skin(
                     crop,
                     working_mask,
@@ -1200,6 +1211,7 @@ class LocalRetouchEngine:
                     perception_cache[repair_slot] = _CachedSkinRepair(
                         repair_sig, skin_source.copy(), crop.copy(), mark_guard, face_blemishes, face_flyaways,
                     )
+            check_preview_cancelled()
             fill_skin_mask = None
             if mark_guard is not None:
                 if lighting.fill > 0 and not vivid:
@@ -1228,6 +1240,7 @@ class LocalRetouchEngine:
                     apply_makeup_vibrance=apply_vibrance,
                     group_target_l=lighting.target_l,
                 )
+            check_preview_cancelled()
             if vivid:
                 crop = apply_vivid_face_light(crop, local_landmarks, tone_mask, strengths)
             else:
@@ -1311,6 +1324,7 @@ class LocalRetouchEngine:
             destination_crop[:] = crop
             intersections.clear()
 
+        check_preview_cancelled()
         # Extended neck/submental & hair crown region pass (reuses wide FaceParsing maps, zero extra AI cost).
         for face_index, face in enumerate(faces):
             strengths, _, _ = resolved[face_index]

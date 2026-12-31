@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from unittest.mock import patch
+
 import cv2
 import numpy as np
 import pytest
@@ -21,6 +24,38 @@ from portrait_craft.retouch.engine import CachedFaceCrop, face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
 from portrait_craft.retouch.pose import BodyPose, StaticBodyAnalyzer
 from portrait_craft.retouch.skin_layers import apply_neutral_gray
+
+
+def test_native_gray_cache_reuses_only_identical_layer_inputs_and_reblends_strength() -> None:
+    rng = np.random.default_rng(777)
+    rgb = rng.random((48, 61, 3), dtype=np.float32)
+    skin = np.full(rgb.shape[:2], 255, np.uint8)
+    normals = rng.random(rgb.shape, dtype=np.float32)
+    cache = OrderedDict()
+    weak = apply_neutral_gray(rgb, skin, 0.2, normals=normals)
+    strong = apply_neutral_gray(rgb, skin, 0.8, normals=normals)
+    assert not np.array_equal(weak, strong)
+    with patch.object(skin_layers, "_without_directional_light", wraps=skin_layers._without_directional_light) as fit:
+        def render() -> np.ndarray:
+            return apply_neutral_gray(rgb, skin, 0.8, normals=normals, layer_cache=cache)
+
+        first = apply_neutral_gray(rgb, skin, 0.2, normals=normals, layer_cache=cache)
+        np.testing.assert_array_equal(first, weak)
+        np.testing.assert_array_equal(render(), strong)
+        assert fit.call_count == 1
+        rgb[5, 15] *= 0.5
+        render()
+        skin[:10] = 0
+        render()
+        normals[11, 12] *= 0.1
+        render()
+        normals = None
+        final = render()
+        assert fit.call_count == 5
+        assert len(cache) == 4
+        np.testing.assert_array_equal(render(), final)
+        assert fit.call_count == 5
+    np.testing.assert_array_equal(final, apply_neutral_gray(rgb, skin, 0.8))
 
 
 def test_neutral_gray_reduces_midtone_patch_without_smoothing_texture() -> None:
@@ -376,6 +411,35 @@ def test_match_body_skin_tones_scales_native_poses_override_above_1024px() -> No
     assert float(native_pose.landmarks[0, 0]) == 700.0
 
 
+def test_native_gray_roi_reuses_read_only_rgb_without_full_frame_conversions() -> None:
+    provider = LocalComputeProvider(face_analyzer=_Faces([]), body_analyzer=StaticBodyAnalyzer())
+    working = WorkingImage(np.random.default_rng(23).random((92, 195, 3), dtype=np.float32))
+    view = working.to_image()
+    rgb = np.asarray(view)
+    assert not rgb.flags.writeable
+    preset = PresetConfig(
+        name="roi_gray", display_name="ROI", description="",
+        strengths=RetouchStrengths(neutral_gray=0.5, body_skin_tone=0),
+    )
+    summary = provider.inspect_image(view)
+    box = (40, 10, 95, 78)
+    original_bytes = Image.Image.tobytes
+
+    def crop_bytes(image: Image.Image, *args, **kwargs) -> bytes:
+        assert image.size != view.size
+        return original_bytes(image, *args, **kwargs)
+
+    with patch.object(Image.Image, "tobytes", crop_bytes):
+        roi, _ = provider.retouch_precision(
+            working, preset, summary, faces=[], bodies=[], source_view=view,
+            source_u8=rgb, roi_bounds=box,
+        )
+    np.testing.assert_array_equal(roi.rgb, working.rgb[10:78, 40:95])
+    np.testing.assert_array_equal(rgb, np.asarray(view))
+    with pytest.raises(ValueError, match="Cached RGB view"):
+        provider.retouch_precision(working, preset, summary, source_view=view, source_u8=rgb[:-1])
+
+
 def test_body_skin_tone_roi_offscreen_face_matches_full_retouch() -> None:
     full_h, full_w = 512, 320
     channels = np.broadcast_to(np.array([0.42, 0.50, 0.50], dtype=np.float32), (full_h, full_w, 3)).copy()
@@ -491,6 +555,7 @@ def test_body_skin_tone_roi_offscreen_face_matches_full_retouch() -> None:
         faces=[face],
         roi_bounds=body_only_roi,
         source_view=source_img,
+        source_u8=source_u8,
         face_crop_cache=face_crop_cache,
         bodies=[pose],
         body_skin_override=skin,
