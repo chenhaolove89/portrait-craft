@@ -17,7 +17,7 @@ from portrait_craft.compute.local_provider import (
     _clothing_matte_needed_for_retouch,
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
-    build_grade_skin_matte,
+    grade_portrait_precision,
 )
 from portrait_craft.core.edit_settings import (
     ColorAdjustments,
@@ -32,7 +32,10 @@ from portrait_craft.core.models import (
     PreviewCropRect,
     has_active_body_geometry,
 )
-from portrait_craft.core.pipeline_color_match import apply_color_match_to_working
+from portrait_craft.core.pipeline_color_match import (
+    apply_color_match_to_working,
+    protected_color_match_skin,
+)
 from portrait_craft.core.pipeline_layers import build_framed_face_regions
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.preview_cache import (
@@ -59,9 +62,8 @@ from portrait_craft.retouch.body import (
 )
 from portrait_craft.retouch.clothing import SemanticMatte
 from portrait_craft.retouch.color_match import (
-    Lut3DSourceStats,
+    ColorMatchLuts,
     NeuralLut3DColorMatchTransform,
-    NeuralLutSourceStats,
     PreparedColorMatch,
     ReinhardColorMatchTransform,
     ReinhardSourceStats,
@@ -136,6 +138,7 @@ async def render_fullres_roi_preview(
 ) -> PreviewRender:
     """Render a padded native-resolution ROI matching full-image export semantics."""
     del portrait_mask  # Full-res ROI currently focuses on pixel-accurate loupe inspection.
+    pre_cm_key = pipeline._color_sample_key(source, preset) if color_match is not None else None
     original = await pipeline._get_or_build_fullres_entry(source, preset.adjustments.cleanup_id)
     pre_restored = restore_is_active(preset.adjustments.restore)
     entry = (
@@ -161,35 +164,15 @@ async def render_fullres_roi_preview(
 
     need_whole_view_cm = (
         color_match is not None
-        and color_match.settings.strength > 0
+        and color_match.settings.effective_strength > 0
         and isinstance(
             color_match.transform,
             (ReinhardColorMatchTransform, SemanticLut3DColorMatchTransform, NeuralLut3DColorMatchTransform),
         )
     )
-    whole_view: Any = None
-    if need_whole_view_cm:
-        stat = source.stat()
-        pre_cm_key = (f"{source}:{stat.st_mtime_ns}:{stat.st_size}", preset.model_dump_json())
-        with pipeline._preview_cache_lock:
-            whole_view = pipeline._fit_graded_cache.get(pre_cm_key)
-        if whole_view is None:
-            fit_entry = await pipeline._get_or_build_preview_entry(source, preset.adjustments.cleanup_id)
-            fit_edited, _ = await pipeline._render_precision(
-                pipeline.local_compute,
-                WorkingImage(fit_entry.before.rgb.copy()),
-                preset,
-                fit_entry.face_summary,
-                analyzed_faces=fit_entry.analyzed_faces,
-                atmospheric_light=airlight,
-                apply_post_crop_vignette=False,
-            )
-            whole_view = await asyncio.to_thread(fit_edited.to_image)
-            with pipeline._preview_cache_lock:
-                pipeline._fit_graded_cache[pre_cm_key] = whole_view
-                pipeline._fit_graded_cache.move_to_end(pre_cm_key)
-                while len(pipeline._fit_graded_cache) > 6:
-                    pipeline._fit_graded_cache.popitem(last=False)
+    whole_view: NDArray[np.float32] | None = None
+    if need_whole_view_cm and pre_cm_key is not None:
+        whole_view = await pipeline._whole_color_sample(source, preset, pre_cm_key)
 
     def _compute_roi_sync() -> PreviewRender:
         with original.lock, entry.lock:
@@ -526,21 +509,12 @@ async def render_fullres_roi_preview(
                 ),
             )
             lut = pipeline._selected_lut(preset)
-            source_stats: ReinhardSourceStats | Lut3DSourceStats | NeuralLutSourceStats | None = None
+            transfer: ColorMatchLuts | ReinhardSourceStats | None = None
             if need_whole_view_cm and whole_view is not None and color_match is not None:
-                small_subj = None
-                if color_match.settings.region_match:
-                    import cv2
-
-                    full_subj = cached_subject_matte_full()
-                    small_subj = cv2.resize(
-                        full_subj,
-                        whole_view.size,
-                        interpolation=cv2.INTER_AREA,
-                    )
-                source_stats = color_match.transform.estimate_source_stats(
+                # The matcher resizes the matte to its statistics grid once.
+                transfer = color_match.prepare_tiles(
                     whole_view,
-                    subject_mask=small_subj,
+                    subject_mask=cached_subject_matte_full() if color_match.settings.uses_regions else None,
                 )
 
             def _render_adjusted_box(
@@ -617,30 +591,12 @@ async def render_fullres_roi_preview(
                         if needs_portrait_grade
                         else None
                     )
-                    full_grade_skin_matte = (
-                        build_grade_skin_matte(roi_faces, (h, w))
-                        if (
-                            preset.strengths.warmth_shift != 0
-                            or preset.strengths.highlight_recovery > 0
-                        )
-                        else None
+                    graded_box = grade_portrait_precision(
+                        pipeline.local_compute, box_retouched, preset, source=original.before,
+                        faces=roi_faces, subject_matte=roi_matte, origin=(bx0, by0),
+                        source_faces=geom_meta.get("source_faces", entry.analyzed_faces),
+                        displacement=geom_meta.get("displacement_patch"),
                     )
-                    roi_skin_matte = (
-                        full_grade_skin_matte[by0:by1, bx0:bx1]
-                        if full_grade_skin_matte is not None
-                        else None
-                    )
-                    try:
-                        graded_box = pipeline.local_compute.color_grade_precision(
-                            box_retouched, preset, subject_matte=roi_matte, skin_matte=roi_skin_matte,
-                        )
-                    except TypeError:
-                        try:
-                            graded_box = pipeline.local_compute.color_grade_precision(
-                                box_retouched, preset, subject_matte=roi_matte,
-                            )
-                        except TypeError:
-                            graded_box = pipeline.local_compute.color_grade_precision(box_retouched, preset)
 
                 local_needs_sem = local_layers_need_semantic_context(preset.adjustments.local_adjustments)
                 local_needs_subj = local_layers_need_subject_matte(preset.adjustments.local_adjustments)
@@ -706,24 +662,30 @@ async def render_fullres_roi_preview(
                         ),
                     )
                 )
-                if color_match is not None and color_match.settings.strength > 0:
+                if color_match is not None and color_match.settings.effective_strength > 0:
                     skin_mask_box = None
                     subject_mask_box = None
-                    if color_match.settings.protect_skin and roi_faces:
-                        skin_mask_box = (
-                            np.maximum.reduce(
-                                [face.skin_mask[by0:by1, bx0:bx1] for face in roi_faces],
-                            ).astype(np.float32)
-                            / 255.0
-                        )
-                    if color_match.settings.region_match:
+                    if color_match.settings.uses_regions:
                         subject_mask_box = cached_subject_matte_full()[by0:by1, bx0:bx1]
+                    if color_match.settings.protect_skin and roi_faces:
+                        skin_mask_box = protected_color_match_skin(
+                            original.before, roi_faces, pipeline.local_compute.clothing_segmenter,
+                            geom_meta.get("displacement_patch"), region=box, entry=original,
+                            background_subject=subject_mask_box if color_match.settings.match_area == "background" else None,
+                        )
+                    if isinstance(transfer, ColorMatchLuts):
+                        pixels = transfer.apply_float(
+                            box_adjusted.rgb,
+                            skin_mask=skin_mask_box,
+                            subject_mask=subject_mask_box,
+                        )
+                        return WorkingImage(pixels).rgb
                     box_adjusted = apply_color_match_to_working(
                         box_adjusted,
                         color_match,
                         skin_mask=skin_mask_box,
                         subject_mask=subject_mask_box,
-                        source_stats=source_stats,
+                        source_stats=transfer,
                     )
                 return box_adjusted.rgb
 

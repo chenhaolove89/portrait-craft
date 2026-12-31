@@ -722,9 +722,12 @@ export type ColorMatchMethod = "reinhard" | "lut_3d" | "neural_lut";
 export interface ColorMatchSettings {
   reference_path: string;
   strength: number;
+  tone_strength?: number | null;
+  color_strength?: number | null;
   histogram_match: boolean;
   protect_skin: boolean;
   region_match?: boolean;
+  match_area?: "all" | "subject" | "background";
   method: ColorMatchMethod;
 }
 
@@ -847,6 +850,7 @@ export interface EditPreview {
   active_lut_asset_id?: string | null;
   active_color_match_lut_b64?: string | null;
   active_color_match_key?: string | null;
+  active_color_match_mask?: string | null;
 }
 
 export interface PresetConfig {

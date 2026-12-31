@@ -608,6 +608,85 @@ def test_foundation_vision_caches_interactive_onnx_sliders() -> None:
     }
 
 
+def test_crop_cache_limits_bytes_on_replace_evict_and_clear() -> None:
+    from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite
+
+    suite = BuiltinMicroModelSuite()
+    suite._crop_cache_max_bytes = 48
+    one = np.zeros((4,), np.float32)
+    suite._crop_cache_put(("a",), one)
+    suite._crop_cache_put(("a",), (one, one.copy()))
+    suite._crop_cache_put(("b",), one)
+    assert suite._crop_cache_bytes == 48
+    assert suite._crop_cache_get(("a",)) is not None
+    suite._crop_cache_put(("c",), one)
+    assert suite._crop_cache_get(("b",)) is None
+    assert suite._crop_cache_bytes == 48
+    suite._crop_cache_put(("large",), np.empty(49, np.uint8))
+    assert suite._crop_cache_get(("large",)) is None
+    assert suite._crop_cache_bytes == 48
+    suite.unload_all()
+    assert suite._crop_cache_bytes == 0
+    assert not suite._crop_infer_cache
+
+
+def test_crop_cache_expands_raw_model_grid_before_clipping_and_isolates_writes() -> None:
+    from types import SimpleNamespace
+
+    from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite
+
+    suite = BuiltinMicroModelSuite()
+    rgb = np.zeros((79, 137, 3), np.uint8)
+    lens = np.ones((79, 137), np.float32)
+    shape = (32, 32)
+    rng = np.random.default_rng(781)
+    prob = rng.uniform(-0.4, 1.4, (1, 1, *shape)).astype(np.float32)
+    residual = rng.normal(0, 0.1, (1, 3, *shape)).astype(np.float32)
+    session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="input")])
+    grid_height = round(79 * 32 / 137)
+    expected_prob = np.clip(cv2.resize(prob[0, 0, :grid_height], (137, 79)), 0.0, 1.0)
+    expected_res = cv2.resize(residual[0, :, :grid_height].transpose(1, 2, 0), (137, 79))
+    with (
+        patch.object(suite, "_get_session", return_value=session),
+        patch.object(suite, "_run_session", return_value=[prob, residual]) as run,
+    ):
+        for _ in range(2):
+            result = suite.predict_eyeglass_deglare(rgb, lens, max_infer_edge=32)
+            assert result is not None
+            np.testing.assert_array_equal(result[0], expected_prob)
+            np.testing.assert_array_equal(result[1], expected_res)
+            result[0].fill(0)
+            result[1].fill(0)
+        assert run.call_count == 1
+        assert suite._crop_cache_bytes == grid_height * 32 * 4 * 4
+        lens[0, 0] = 0
+        suite.predict_eyeglass_deglare(rgb, lens, max_infer_edge=32)
+        assert run.call_count == 2
+
+
+def test_crop_cache_lesions_use_full_resolution_mask_on_hits() -> None:
+    from types import SimpleNamespace
+
+    from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite
+
+    suite = BuiltinMicroModelSuite()
+    rgb = np.zeros((91, 91, 3), np.uint8)
+    mask = np.random.default_rng(11).integers(0, 256, (91, 91), dtype=np.uint8)
+    prob = np.ones((1, 5, 24, 24), np.float32)
+    session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="input")])
+    with (
+        patch.object(suite, "_get_session", return_value=session),
+        patch.object(suite, "_run_session", return_value=[prob]) as run,
+    ):
+        for _ in range(2):
+            result = suite.predict_skin_lesion_seg(rgb, mask, max_infer_edge=24)
+            assert result is not None
+            np.testing.assert_array_equal(result.acne_redness, mask.astype(np.float32) / 255)
+            result.acne_redness.fill(0)
+        assert run.call_count == 1
+        assert suite._crop_cache_bytes == 5 * 24 * 24 * 4
+
+
 async def test_submit_batch_rejects_liquify_cleanup_and_spatial_local_masks(tmp_path: Path) -> None:
     """P2: Multi-photo submit_batch must reject coordinate-bound liquify, cleanup_id, and brush/gradient masks."""
     import pytest

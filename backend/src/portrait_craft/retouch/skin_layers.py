@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import cv2
 import numpy as np
 from numpy.typing import NDArray
@@ -95,6 +97,40 @@ def estimate_face_mesh_normals(
     return unit_n
 
 
+def _local_unevenness(
+    neighborhood: FloatMask, difference: FloatMask, weights: FloatMask,
+) -> FloatMask:
+    """Separate compact patches from broad shading and long ridges in detrended skin."""
+    # The input already has a 1.3%-of-face low pass. A small grid is enough
+    # to measure direction and extent without another native-resolution pyramid.
+    size = _bounded_size(neighborhood.shape, 256)
+    local = cv2.resize(neighborhood, size, interpolation=cv2.INTER_AREA)
+    valid = cv2.resize(weights, size, interpolation=cv2.INTER_AREA)
+    wide = cv2.resize(difference, size, interpolation=cv2.INTER_AREA)
+    radius = max(1.1, min(size) * 0.034)
+    near = _skin_mean(local, valid, radius) - local
+    # A compact blemish is visible against both rings. Curved cheek lighting
+    # produces little change on the inner ring, even if the outer one is bright.
+    agreement = near * wide / (wide * wide + np.float32(0.008**2))
+    compact = smoothstep(agreement, 0.16, 0.44) * smoothstep(np.abs(near), 0.004, 0.021)
+
+    # A narrow nose highlight or orbital shadow has a dominant gradient
+    # direction. The normalized determinant of its structure tensor is small.
+    gx = cv2.Sobel(local, cv2.CV_32F, 1, 0, scale=0.125)
+    gy = cv2.Sobel(local, cv2.CV_32F, 0, 1, scale=0.125)
+    xx = cv2.GaussianBlur(gx * gx * valid, (0, 0), radius)
+    yy = cv2.GaussianBlur(gy * gy * valid, (0, 0), radius)
+    xy = cv2.GaussianBlur(gx * gy * valid, (0, 0), radius)
+    isotropy = 4.0 * (xx * yy - xy * xy) / ((xx + yy) ** 2 + 1e-14)
+    # A dark patch with a flat center can fill the inner ring. In that
+    # case rely on strong surrounding edges, still gated by their isotropy.
+    edge_energy = np.sqrt(xx + yy) * radius
+    compact = np.maximum(compact, smoothstep(wide, 0.05, 0.10) * smoothstep(edge_energy, 0.02, 0.046))
+    weight = 0.16 + 0.84 * compact * (0.15 + 0.85 * smoothstep(isotropy, 0.15, 0.75))
+    weight = cv2.GaussianBlur(weight, (0, 0), max(0.7, radius * 0.44))
+    return cv2.resize(weight, (weights.shape[1], weights.shape[0]), interpolation=cv2.INTER_LINEAR)
+
+
 def neutral_gray_layer(
     rgb: FloatRGB,
     skin: Mask,
@@ -133,7 +169,7 @@ def neutral_gray_layer(
         np.clip(difference * 1.65, 0.0, 0.115) * pos_guard,
         np.clip(difference * 1.30, -0.075, 0.0) * neg_guard,
     )
-    analytical_layer = (0.5 + shift).astype(np.float32)
+    unevenness = _local_unevenness(neighborhood, difference, sample_weights)
 
     from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
 
@@ -142,13 +178,43 @@ def neutral_gray_layer(
     nn_sculpt = get_builtin_micro_suite().predict_nafnet_face_sculpt(detrended_rgb, weights, norm_small)
     if nn_sculpt is not None:
         nn_ng, _ = nn_sculpt
-        # Gate by non-planar local unevenness energy so pure linear side-light remains strictly 0.5000,
-        # while genuine blotches/folds get constructive 3D-normal-aware NAFNet sculpting without damping.
+        # Use the same spatial safeguards for learned and analytical corrections.
         planar_gate = smoothstep(np.abs(difference), 0.0020, 0.0120)
         nn_shift = (nn_ng - 0.5) * sample_weights
-        fused = 0.5 + (0.82 * shift + 0.48 * nn_shift) * planar_gate
-        return np.clip(fused, 0.36, 0.64).astype(np.float32)
-    return analytical_layer
+        shift = (0.82 * shift + 0.48 * nn_shift) * planar_gate
+    return np.clip(0.5 + shift * unevenness, 0.36, 0.64).astype(np.float32)
+
+
+# Only original pixels from the intersection of two face crops. The views
+# share the source buffer and can be reused to build the PSD layer.
+GrayReference = tuple[tuple[slice, slice, RGBImage], ...]
+
+
+def gray_reference_for_face(
+    source: RGBImage, boxes: list[tuple[int, int, int, int]], index: int,
+) -> GrayReference:
+    x0, y0, x1, y1 = boxes[index]
+    margins = []
+    for i, (left, top, right, bottom) in enumerate(boxes):
+        if i == index:
+            continue
+        x, y = max(x0, left), max(y0, top)
+        end_x, end_y = min(x1, right), min(y1, bottom)
+        if x < end_x and y < end_y:
+            margins.append((slice(y - y0, end_y - y0), slice(x - x0, end_x - x0), source[y:end_y, x:end_x]))
+    return tuple(margins)
+
+
+def _gray_input(rgb: FloatRGB, skin: Mask, reference: GrayReference) -> FloatRGB:
+    # The learned layer reads outside the skin mask. Use the untouched scene
+    # there so a neighbour's retouch cannot influence the current subject.
+    if not reference:
+        return rgb
+    sample = rgb.copy()
+    for rows, cols, original in reference:
+        outside = (skin[rows, cols] == 0)[..., None]
+        np.divide(original, np.float32(255.0), out=sample[rows, cols], where=outside)
+    return sample
 
 
 def apply_neutral_gray(
@@ -156,12 +222,13 @@ def apply_neutral_gray(
     skin: Mask,
     strength: float,
     *,
+    reference: GrayReference = (),
     normals: NDArray[np.float32] | None = None,
 ) -> FloatRGB:
     """Apply soft light to native-resolution luma, keeping source chroma and fine detail."""
     if strength <= 0 or min(skin.shape) < 16 or not np.any(skin > 127):
         return rgb
-    layer = neutral_gray_layer(rgb, skin, normals=normals)
+    layer = neutral_gray_layer(_gray_input(rgb, skin, reference), skin, normals=normals)
     layer = cv2.resize(layer, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
     luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     # W3C Compositing and Blending, soft-light mode. Use its luma change as a
@@ -177,9 +244,10 @@ def apply_neutral_gray(
 
 def render_neutral_gray_psd_canvas(
     rgb: FloatRGB,
-    skin_crops: list[
+    skin_crops: Sequence[
         tuple[tuple[int, int, int, int], Mask, float]
         | tuple[tuple[int, int, int, int], Mask, float, NDArray[np.float32] | None]
+        | tuple[tuple[int, int, int, int], Mask, float, NDArray[np.float32] | None, GrayReference]
     ],
 ) -> RGBImage | None:
     """Render a 50%-gray Soft Light PSD canvas encoding all active neutral-gray face corrections."""
@@ -188,23 +256,26 @@ def render_neutral_gray_psd_canvas(
     canvas = np.full(rgb.shape[:2], 0.5, dtype=np.float32)
     applied = False
     for item in skin_crops:
-        if len(item) == 4:
-            (left, top, right, bottom), mask, strength, crop_normals = item
-        else:
-            (left, top, right, bottom), mask, strength = item
-            crop_normals = None
+        (left, top, right, bottom), mask, strength = item[:3]
+        crop_normals = item[3] if len(item) >= 4 else None
+        reference = item[4] if len(item) == 5 else ()
         if strength <= 0 or min(mask.shape) < 16 or not np.any(mask > 127):
             continue
-        crop = rgb[top:bottom, left:right]
+        crop = _gray_input(rgb[top:bottom, left:right], mask, reference)
         layer = neutral_gray_layer(crop, mask, normals=crop_normals)
-        layer = cv2.resize(layer, (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_LINEAR)
+        del crop
+        layer = cv2.resize(layer, (right - left, bottom - top), interpolation=cv2.INTER_LINEAR)
         fade = smoothstep(mask.astype(np.float32) / 255.0, 0.08, 0.88)
         canvas[top:bottom, left:right] += (layer - 0.5) * fade * strength
         applied = True
     if not applied:
         return None
-    gray_u8 = np.rint(np.clip(canvas, 0.0, 1.0) * 255.0).astype(np.uint8)
-    return np.repeat(gray_u8[:, :, None], 3, axis=2)
+    np.clip(canvas, 0.0, 1.0, out=canvas)
+    canvas *= 255.0
+    np.rint(canvas, out=canvas)
+    gray = np.empty(rgb.shape, dtype=np.uint8)
+    gray[:] = canvas[..., None]
+    return gray
 
 
 def _face_tone_reference(channels: FloatRGB, mask: Mask) -> NDArray[np.float32] | None:
@@ -257,6 +328,14 @@ def _body_tone_shift(
 
 
 def _add_tone_in_place(rgb: FloatRGB, ycrcb_delta: NDArray[np.float32]) -> None:
+    # The body can occupy most of a full-resolution portrait. Keep the
+    # gamut and channel temporaries local to a strip, even for strided ROIs.
+    rows = max(1, min(160, 256 * 1024 // max(1, rgb.shape[1])))
+    for top in range(0, rgb.shape[0], rows):
+        _add_tone_strip(rgb[top:top + rows], ycrcb_delta[top:top + rows])
+
+
+def _add_tone_strip(rgb: FloatRGB, ycrcb_delta: NDArray[np.float32]) -> None:
     luma_delta = ycrcb_delta[:, :, 0]
     cr_part = 1.403 * ycrcb_delta[:, :, 1]
     cb_part = 1.773 * ycrcb_delta[:, :, 2]
@@ -398,10 +477,12 @@ def match_body_skin_tones(
         )
     else:
         # Estimate face references directly from native cleaned source (faces already post-whitening).
+        normalized = np.empty(source.shape, dtype=np.float32)
+        np.divide(source, np.float32(255.0), out=normalized)
         channels = cv2.cvtColor(
-            cv2.resize(source.astype(np.float32) / 255.0, (width, height), interpolation=cv2.INTER_AREA),
-            cv2.COLOR_RGB2YCrCb,
+            cv2.resize(normalized, (width, height), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2YCrCb,
         )
+        del normalized
     face_mask = np.maximum.reduce([face.skin_mask for face in scaled_faces])
     non_face = 1.0 - face_mask.astype(np.float32) / 255.0
     body_skin = (semantic * non_face) if semantic is not None else np.zeros((height, width), dtype=np.float32)

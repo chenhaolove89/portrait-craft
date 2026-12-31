@@ -111,6 +111,49 @@ class SkinLesionSegMaps:
     oil_shine: FloatMap
 
 
+def _crop_bytes(value: NDArray[Any] | tuple[NDArray[Any], ...]) -> int:
+    return sum(item.nbytes for item in value) if isinstance(value, tuple) else value.nbytes
+
+
+def _expand_map(values: FloatMap, shape: tuple[int, int]) -> FloatMap:
+    """Give each caller private, writable pixels while retaining just the model grid."""
+    if values.shape[:2] == shape:
+        return values.copy()
+    return cv2.resize(values, (shape[1], shape[0]), interpolation=cv2.INTER_LINEAR)
+
+
+def _expand_residual(
+    maps: tuple[FloatMap, FloatMap],
+    shape: tuple[int, int],
+    limits: tuple[float, float] = (0.0, 1.0),
+) -> tuple[FloatMap, FloatMap]:
+    # Clip after interpolation. Clipping the small grid first changes boundary pixels.
+    mask = _expand_map(maps[0], shape)
+    np.clip(mask, limits[0], limits[1], out=mask)
+    return mask, _expand_map(maps[1], shape)
+
+
+def _expand_lesions(probs: FloatMap, mask: FloatMap) -> SkinLesionSegMaps:
+    def masked(index: int) -> FloatMap:
+        channel = _expand_map(probs[index], mask.shape[:2])
+        channel *= mask
+        return channel
+
+    return SkinLesionSegMaps(
+        acne_redness=masked(0),
+        freckle_pigment=masked(1),
+        mole_nevus=masked(2),
+        decal_sequin=masked(3),
+        oil_shine=masked(4),
+    )
+
+
+def _expand_folds(residual: FloatMap, shape: tuple[int, int]) -> FloatMap:
+    out = _expand_map(residual, shape)
+    np.clip(out, -0.20, 0.20, out=out)
+    return out
+
+
 @dataclass(slots=True)
 class DetectedHand:
     """21-point hand skeleton in source pixels with handedness label."""
@@ -614,7 +657,11 @@ class BuiltinMicroModelSuite:
         self._meta_lock = threading.Lock()
         self._crop_cache_lock = threading.Lock()
         self._crop_infer_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        # Retain inference grids, never a full-size set of maps for every face
+        # in a batch. Also bound custom inference sizes independently of count.
         self._crop_cache_max_entries = 48
+        self._crop_cache_max_bytes = 96 * 1024 * 1024
+        self._crop_cache_bytes = 0
 
     @staticmethod
     def _array_digest(arr: NDArray[Any] | None) -> tuple[Any, ...] | None:
@@ -644,12 +691,22 @@ class BuiltinMicroModelSuite:
                 self._crop_infer_cache.move_to_end(key)
             return hit
 
-    def _crop_cache_put(self, key: tuple[Any, ...], value: Any) -> None:
+    def _crop_cache_put(self, key: tuple[Any, ...], value: NDArray[Any] | tuple[NDArray[Any], ...]) -> None:
+        size = _crop_bytes(value)
         with self._crop_cache_lock:
+            previous = self._crop_infer_cache.pop(key, None)
+            if previous is not None:
+                self._crop_cache_bytes -= _crop_bytes(previous)
+            if size > self._crop_cache_max_bytes:
+                return
             self._crop_infer_cache[key] = value
-            self._crop_infer_cache.move_to_end(key)
-            while len(self._crop_infer_cache) > self._crop_cache_max_entries:
-                self._crop_infer_cache.popitem(last=False)
+            self._crop_cache_bytes += size
+            while (
+                len(self._crop_infer_cache) > self._crop_cache_max_entries
+                or self._crop_cache_bytes > self._crop_cache_max_bytes
+            ):
+                _, evicted = self._crop_infer_cache.popitem(last=False)
+                self._crop_cache_bytes -= _crop_bytes(evicted)
 
     def _is_strict_commercial_provenance(self) -> bool:
         if self._strict_commercial_provenance is not None:
@@ -841,7 +898,7 @@ class BuiltinMicroModelSuite:
         cache_key = self._crop_cache_key("pc_skin_unet_v2.onnx", crop_rgb, skin_mask_u8, max_infer_edge)
         cached = self._crop_cache_get(cache_key)
         if cached is not None:
-            return cached[0].copy(), cached[1].copy()
+            return _expand_residual(cached, crop_rgb.shape[:2])
 
         h, w = crop_rgb.shape[:2]
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
@@ -866,13 +923,9 @@ class BuiltinMicroModelSuite:
 
         prob = np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_orig, :iw_orig]
         res = np.asarray(outs[1], dtype=np.float32)[0, :, :ih_orig, :iw_orig].transpose(1, 2, 0)
-        if (ih_orig, iw_orig) != (h, w):
-            prob = cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR)
-            res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
-        prob_out = np.clip(prob, 0.0, 1.0).astype(np.float32)
-        res_out = res.astype(np.float32)
-        self._crop_cache_put(cache_key, (prob_out, res_out))
-        return prob_out.copy(), res_out.copy()
+        result = (prob.copy(), res.copy())
+        self._crop_cache_put(cache_key, result)
+        return _expand_residual(result, (h, w))
 
     def predict_neural_color_lut(
         self,
@@ -914,7 +967,7 @@ class BuiltinMicroModelSuite:
         cache_key = self._crop_cache_key("pc_eyeglass_deglare_v1.onnx", crop_rgb, lens_mask_01, max_infer_edge)
         cached = self._crop_cache_get(cache_key)
         if cached is not None:
-            return cached[0].copy(), cached[1].copy()
+            return _expand_residual(cached, crop_rgb.shape[:2])
 
         h, w = crop_rgb.shape[:2]
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
@@ -939,13 +992,9 @@ class BuiltinMicroModelSuite:
 
         prob = np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_orig, :iw_orig]
         res = np.asarray(outs[1], dtype=np.float32)[0, :, :ih_orig, :iw_orig].transpose(1, 2, 0)
-        if (ih_orig, iw_orig) != (h, w):
-            prob = cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR)
-            res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
-        prob_out = np.clip(prob, 0.0, 1.0).astype(np.float32)
-        res_out = res.astype(np.float32)
-        self._crop_cache_put(cache_key, (prob_out, res_out))
-        return prob_out.copy(), res_out.copy()
+        result = (prob.copy(), res.copy())
+        self._crop_cache_put(cache_key, result)
+        return _expand_residual(result, (h, w))
 
     def predict_portrait_iqa(
         self,
@@ -1073,7 +1122,7 @@ class BuiltinMicroModelSuite:
         )
         cached = self._crop_cache_get(cache_key)
         if cached is not None:
-            return cached[0].copy(), cached[1].copy()
+            return _expand_residual(cached, (h, w), (0.34, 0.66))
 
         rgb_01 = (
             np.clip(rgb, 0.0, 1.0).astype(np.float32)
@@ -1119,12 +1168,9 @@ class BuiltinMicroModelSuite:
 
         ng = np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_o, :iw_o]
         fold = np.asarray(outs[1], dtype=np.float32)[0, :, :ih_o, :iw_o].transpose(1, 2, 0)
-        if (ih_o, iw_o) != (h, w):
-            ng = cv2.resize(ng, (w, h), interpolation=cv2.INTER_LINEAR)
-            fold = cv2.resize(fold, (w, h), interpolation=cv2.INTER_LINEAR)
-        result = (np.clip(ng, 0.34, 0.66).astype(np.float32), fold.astype(np.float32))
+        result = (ng.copy(), fold.copy())
         self._crop_cache_put(cache_key, result)
-        return result[0].copy(), result[1].copy()
+        return _expand_residual(result, (h, w), (0.34, 0.66))
 
     def predict_nafnet_clothing_dewrinkle(
         self,
@@ -1150,7 +1196,7 @@ class BuiltinMicroModelSuite:
         )
         cached = self._crop_cache_get(cache_key)
         if cached is not None:
-            return cached.copy()
+            return _expand_folds(cached, crop_rgb.shape[:2])
 
         h, w = crop_rgb.shape[:2]
         rgb_01 = crop_rgb.astype(np.float32) / 255.0
@@ -1180,11 +1226,9 @@ class BuiltinMicroModelSuite:
         except Exception:
             return None
         res = np.asarray(outs[0], dtype=np.float32)[0, :, :ih_o, :iw_o].transpose(1, 2, 0)
-        if (ih_o, iw_o) != (h, w):
-            res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
-        out = np.clip(res, -0.20, 0.20).astype(np.float32)
-        self._crop_cache_put(cache_key, out)
-        return out.copy()
+        result = res.copy()
+        self._crop_cache_put(cache_key, result)
+        return _expand_folds(result, (h, w))
 
     def predict_skin_lesion_seg(
         self,
@@ -1202,18 +1246,12 @@ class BuiltinMicroModelSuite:
 
         cache_key = self._crop_cache_key("pc_skin_lesion_seg_v1.onnx", crop_rgb, skin_mask_u8, max_infer_edge)
         cached = self._crop_cache_get(cache_key)
+        msk_01 = np.clip(skin_mask_u8.astype(np.float32) / 255.0, 0.0, 1.0)
         if cached is not None:
-            return SkinLesionSegMaps(
-                acne_redness=cached.acne_redness.copy(),
-                freckle_pigment=cached.freckle_pigment.copy(),
-                mole_nevus=cached.mole_nevus.copy(),
-                decal_sequin=cached.decal_sequin.copy(),
-                oil_shine=cached.oil_shine.copy(),
-            )
+            return _expand_lesions(cached, msk_01)
 
         h, w = crop_rgb.shape[:2]
         rgb_01 = crop_rgb.astype(np.float32) / 255.0
-        msk_01 = np.clip(skin_mask_u8.astype(np.float32) / 255.0, 0.0, 1.0)
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
         if scale < 1.0:
             iw, ih = max(16, round(w * scale)), max(16, round(h * scale))
@@ -1231,27 +1269,8 @@ class BuiltinMicroModelSuite:
         except Exception:
             return None
         probs = np.clip(np.asarray(outs[0], dtype=np.float32)[0, :, :ih_o, :iw_o], 0.0, 1.0)
-        channels: list[FloatMap] = []
-        for c_i in range(5):
-            ch = probs[c_i]
-            if (ih_o, iw_o) != (h, w):
-                ch = cv2.resize(ch, (w, h), interpolation=cv2.INTER_LINEAR)
-            channels.append((ch * msk_01).astype(np.float32))
-        result = SkinLesionSegMaps(
-            acne_redness=channels[0],
-            freckle_pigment=channels[1],
-            mole_nevus=channels[2],
-            decal_sequin=channels[3],
-            oil_shine=channels[4],
-        )
-        self._crop_cache_put(cache_key, result)
-        return SkinLesionSegMaps(
-            acne_redness=result.acne_redness.copy(),
-            freckle_pigment=result.freckle_pigment.copy(),
-            mole_nevus=result.mole_nevus.copy(),
-            decal_sequin=result.decal_sequin.copy(),
-            oil_shine=result.oil_shine.copy(),
-        )
+        self._crop_cache_put(cache_key, probs)
+        return _expand_lesions(probs, msk_01)
 
     def predict_pair_parameters(
         self,
@@ -1332,7 +1351,7 @@ class BuiltinMicroModelSuite:
         )
         cached = self._crop_cache_get(cache_key)
         if cached is not None:
-            return cached[0].copy(), cached[1].copy()
+            return _expand_map(cached[0], (h, w)), cached[1].copy()
 
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
         iw, ih = (max(16, round(w * scale)), max(16, round(h * scale))) if scale < 1.0 else (w, h)
@@ -1359,14 +1378,8 @@ class BuiltinMicroModelSuite:
             return None
         t_small = np.clip(np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_o, :iw_o], 0.12, 1.0)
         air = np.clip(np.asarray(outs[1], dtype=np.float32).reshape(3), 0.55, 0.99)
-        t_full = (
-            cv2.resize(t_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-            if (ih_o, iw_o) != (h, w)
-            else t_small.astype(np.float32)
-        )
-        result = (t_full, air.astype(np.float32))
-        self._crop_cache_put(cache_key, result)
-        return result[0].copy(), result[1].copy()
+        self._crop_cache_put(cache_key, (t_small, air))
+        return _expand_map(t_small, (h, w)), air.copy()
 
     def predict_auto_upright(
         self,
@@ -1461,6 +1474,7 @@ class BuiltinMicroModelSuite:
                     del sess
         with self._crop_cache_lock:
             self._crop_infer_cache.clear()
+            self._crop_cache_bytes = 0
         return count
 
     def close(self) -> None:

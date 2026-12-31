@@ -33,7 +33,10 @@ from portrait_craft.core.telemetry import (
     validate_telemetry_endpoint_url,
 )
 from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, FaceAnalyzer
-from portrait_craft.retouch.face_swap import swap_open_eyes_from_donors
+from portrait_craft.retouch.face_swap import (
+    select_best_donor_labels_streaming,
+    swap_open_eyes_from_donors,
+)
 from portrait_craft.retouch.lens_profiles import resolve_auto_lens_profile
 from portrait_craft.runtime import create_container
 
@@ -446,6 +449,505 @@ class _MapFaceAnalyzer(FaceAnalyzer):
     def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
         key = int(image[0, 0, 0])
         return self._mapping[key]
+
+
+def _burst_frame(
+    states: tuple[bool, bool], offset: int, layout: str,
+) -> tuple[np.ndarray, list[AnalyzedFace]]:
+    from dataclasses import replace
+
+    rgb, faces = _build_two_person_group_frame(*states, brightness_offset=offset)
+    width, height, positions = {
+        "group": (880, 260, [(350, 132, 1.0), (530, 132, 1.0)]),
+        "overlap": (360, 260, [(144, 132, 1.0), (216, 145, 1.0)]),
+        "overlap_right": (360, 260, [(144, 132, 1.0), (240, 145, 1.0)]),
+        "rows": (560, 520, [(279, 133, 0.8), (281, 387, 1.16)]),
+        "native": (2048, 740, [(649, 370, 3.0), (1399, 370, 3.0)]),
+    }[layout]
+    canvas = np.full((height, width, 3), rgb[0, 0], dtype=np.uint8)
+    result = []
+    for idx, (cx, cy, scale) in enumerate(positions):
+        face = faces[idx]
+        shift = np.array([cx - scale * (130 + 180 * idx), cy - scale * 132], dtype=np.float32)
+        matrix = np.array([[scale, 0, shift[0]], [0, scale, shift[1]]], dtype=np.float32)
+        mask = cv2.warpAffine(face.skin_mask, matrix, (width, height), flags=cv2.INTER_NEAREST)
+        cv2.copyTo(cv2.warpAffine(rgb, matrix, (width, height)), mask, canvas)
+        x0, y0, x1, y1 = np.rint(np.array(face.bounds) * scale + np.tile(shift, 2)).astype(int)
+        result.append(replace(
+            face, landmarks=face.landmarks * scale + shift, bounds=(x0, y0, x1, y1), skin_mask=mask,
+        ))
+    return canvas, result
+
+
+def test_burst_donor_reserves_closed_and_unrequested_people_in_both_passes() -> None:
+    target, faces = _burst_frame((False, True), 0, "group")
+    donor, refs = _burst_frame((False, True), 8, "group")
+    for detected in (refs, refs[1:]):
+        analyzer = _MapFaceAnalyzer({210: faces, 218: detected})
+        frames = [("ref", donor)]
+        winners, skipped, needed = select_best_donor_labels_streaming(
+            "t", target, iter(frames), analyzer, target_face_indices=[0],
+        )
+        assert needed and not winners and len(skipped) == 1
+        result = swap_open_eyes_from_donors("t", target, frames, analyzer, target_face_indices=[0])
+        assert not result.rescued_faces and result.skipped_reasons == skipped
+        np.testing.assert_array_equal(result.composite_rgb, target)
+
+
+def test_burst_donor_never_reuses_one_person_for_two_blinking_faces() -> None:
+    target, faces = _burst_frame((False, False), 0, "group")
+    first, left = _burst_frame((True, False), 8, "group")
+    second, right = _burst_frame((False, True), -6, "group")
+    analyzer = _MapFaceAnalyzer({210: faces, 218: left[:1], 204: right[1:]})
+    donors = [("a", first), ("b", second)]
+    for count in (1, 2):
+        winners, skipped, needed = select_best_donor_labels_streaming("t", target, iter(donors[:count]), analyzer)
+        assert needed and winners == ["a", "b"][:count] and len(skipped) == 2 - count
+        result = swap_open_eyes_from_donors("t", target, donors[:count], analyzer)
+        assert [(r.target_face_index, r.donor_source) for r in result.rescued_faces] == [(0, "a"), (1, "b")][:count]
+        if count == 1:
+            np.testing.assert_array_equal(result.composite_rgb[:, 440:], target[:, 440:])
+
+
+def test_burst_donor_preserves_native_coordinates_and_face_order() -> None:
+    for layout in ("rows", "native"):
+        target, faces = _burst_frame((False, True), 0, layout)
+        source, refs = _burst_frame((True, True), 8, layout)
+        analyzer = _MapFaceAnalyzer({210: faces[::-1], 218: refs[::-1]})
+        donors = [("source", source)]
+        assert select_best_donor_labels_streaming("t", target, iter(donors), analyzer) == (["source"], [], True)
+        result = swap_open_eyes_from_donors("t", target, donors, analyzer)
+        assert [(r.target_face_index, r.donor_face_index) for r in result.rescued_faces] == [(0, 0)]
+        assert np.any(result.composite_rgb[faces[0].skin_mask > 0] != target[faces[0].skin_mask > 0])
+        np.testing.assert_array_equal(result.composite_rgb[faces[1].skin_mask > 0], target[faces[1].skin_mask > 0])
+
+
+def test_burst_donor_rejects_duplicate_candidates_and_different_embedding_models() -> None:
+    from types import SimpleNamespace
+
+    target, faces = _burst_frame((False, True), 0, "group")
+    source, refs = _burst_frame((True, True), 8, "group")
+    donor = [("s", source)]
+    for detected, models in (([refs[0], refs[0]], ["a", "a"]), (refs, ["a", "b"])):
+        analyzer = _MapFaceAnalyzer({210: faces, 218: detected})
+
+        def feature(image, face, models=models):
+            return np.array([1.0, 0.0], dtype=np.float32), models[int(image[0, 0, 0] == 218)]
+
+        suite = SimpleNamespace(embed_face=feature)
+        assert not select_best_donor_labels_streaming("t", target, iter(donor), analyzer, vision_suite=suite)[0]
+        result = swap_open_eyes_from_donors("t", target, donor, analyzer, vision_suite=suite)
+        assert not result.rescued_faces
+        np.testing.assert_array_equal(result.composite_rgb, target)
+
+
+def test_burst_donor_respects_eyes_only_even_when_mouth_is_awkward() -> None:
+    from types import SimpleNamespace
+
+    target, faces = _build_two_person_group_frame(False, True)
+    source, refs = _build_two_person_group_frame(True, True, brightness_offset=8)
+    assert faces[0].blendshapes is not None
+    faces[0].blendshapes.update(jawOpen=0.87, mouthSmileLeft=0.0, mouthSmileRight=0.0)
+    cv2.ellipse(target, (130, 157), (19, 9), 0, 0, 360, (68, 29, 23), -1)
+
+    def embed(image, face):
+        return np.array([1, 0] if face.bounds[0] < 200 else [0, 1], np.float32), "test"
+
+    suite = SimpleNamespace(embed_face=embed)
+    analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+    donors = [("ref", source)]
+    for mode in ("eyes_only", "full_face"):
+        result = swap_open_eyes_from_donors("t", target, iter(donors), analyzer, region_mode=mode, vision_suite=suite)
+        assert [r.region_mode for r in result.rescued_faces] == [mode]
+        assert np.array_equal(result.composite_rgb[143:172, 105:155], target[143:172, 105:155]) == (mode == "eyes_only")
+
+    # With eyes already open, only an explicit full-face pass should correct the mouth.
+    target, open_faces = _build_two_person_group_frame(True, True)
+    assert open_faces[0].blendshapes is not None
+    open_faces[0].blendshapes.update(jawOpen=0.87, mouthSmileLeft=0.0, mouthSmileRight=0.0)
+    analyzer = _MapFaceAnalyzer({210: open_faces, 218: refs})
+    for mode in ("eyes_only", "full_face"):
+        labels, _, active = select_best_donor_labels_streaming(
+            "t", target, iter(donors), analyzer, region_mode=mode, vision_suite=suite,
+        )
+        assert active == bool(labels) == (mode == "full_face")
+        result = swap_open_eyes_from_donors("t", target, donors, analyzer, region_mode=mode, vision_suite=suite)
+        assert bool(result.rescued_faces) == active
+    assert refs[0].blendshapes is not None
+    refs[0].blendshapes.update(jawOpen=0.87, mouthSmileLeft=0.0, mouthSmileRight=0.0)
+    assert not swap_open_eyes_from_donors(
+        "t", target, donors, analyzer, region_mode="full_face", vision_suite=suite,
+    ).rescued_faces
+
+
+def test_burst_donor_matches_static_faces_when_eyes_and_mouth_change_together() -> None:
+    target, faces = _build_two_person_group_frame(False, True)
+    source, refs = _build_two_person_group_frame(True, True, brightness_offset=8)
+    assert faces[0].blendshapes is not None
+    faces[0].blendshapes.update(jawOpen=0.9, mouthSmileLeft=0.0, mouthSmileRight=0.0)
+    cv2.ellipse(target, (130, 157), (20, 12), 0, 0, 360, (120, 37, 39), -1)
+    cv2.ellipse(target, (130, 157), (16, 7), 0, 0, 360, (72, 28, 32), -1)
+    cv2.line(source, (112, 157), (147, 157), (170, 67, 61), 3)
+    for available in (refs, refs[1:]):
+        analyzer = _MapFaceAnalyzer({210: faces, 218: available})
+        for mode in ("eyes_only", "full_face"):
+            result = swap_open_eyes_from_donors("t", target, [("d", source)], analyzer, region_mode=mode)
+            if len(available) == 1:
+                assert not result.rescued_faces
+                np.testing.assert_array_equal(result.composite_rgb, target)
+                continue
+            assert [(r.target_face_index, r.donor_face_index) for r in result.rescued_faces] == [(0, 0)]
+            assert np.any(result.composite_rgb[116:124, 105:115] != target[116:124, 105:115])
+            assert np.array_equal(result.composite_rgb[143:172], target[143:172]) == (mode == "eyes_only")
+            np.testing.assert_array_equal(result.composite_rgb[:, 220:], target[:, 220:])
+
+
+def test_burst_donor_keeps_foreground_faces_out_of_overlapping_repairs() -> None:
+    from types import SimpleNamespace
+
+    def embedding(image, face):
+        side = int(face.bounds[0] + face.bounds[2] > image.shape[1])
+        return np.eye(2, dtype=np.float32)[side], "fixture"
+
+    suite = SimpleNamespace(embed_face=embedding)
+    for layout in ("overlap", "overlap_right"):
+        target, faces = _burst_frame((False, True), 0, layout)
+        donor, refs = _burst_frame((True, True), 8, "overlap")
+        detector = _MapFaceAnalyzer({210: faces[::-1], 218: refs})
+        guard = faces[1].skin_mask > 0
+        for mode in ("eyes_only", "full_face"):
+            result = swap_open_eyes_from_donors(
+                "t", target, [("d", donor)], detector, target_face_indices=[0], region_mode=mode, vision_suite=suite,
+            )
+            assert [(f.target_face_index, f.donor_face_index) for f in result.rescued_faces] == [(0, 0)]
+            np.testing.assert_array_equal(result.composite_rgb[guard], target[guard])
+            assert np.any(result.composite_rgb[117:124, 123:130] != target[117:124, 123:130])
+            # A different colour on the donor's neighbour must not be transplanted.
+            recoloured = donor.copy()
+            recoloured[refs[1].skin_mask > 0] = (0, 255, 220)
+            repeat = swap_open_eyes_from_donors(
+                "t", target, [("d", recoloured)], detector, target_face_indices=[0], region_mode=mode, vision_suite=suite,
+            )
+            np.testing.assert_array_equal(repeat.composite_rgb, result.composite_rgb)
+
+
+def test_burst_donor_orbit_follows_texture_without_stretching_the_iris() -> None:
+    from portrait_craft.retouch.face_swap import _orbital_correction
+
+    rng = np.random.default_rng(140)
+    noise = rng.integers(0, 256, (156, 156), dtype=np.uint8)
+    texture = cv2.cvtColor(cv2.GaussianBlur(noise, (5, 5), 1.1), cv2.COLOR_GRAY2RGB)
+    angle = np.linspace(-np.pi, np.pi, 16, endpoint=False)
+    lid = np.stack((78 + 26 * np.cos(angle), 78 + 10 * np.sin(angle)), axis=1).astype(np.float32)
+    target = texture.copy()
+    cv2.fillConvexPoly(target, np.rint(lid).astype(np.int32), (60, 45, 45))
+    assert _orbital_correction(target, texture, lid) is None
+    assert _orbital_correction(target, np.full_like(texture, 135), lid) is None
+    motion = cv2.getRotationMatrix2D((78, 78), 1.7, 0.99)
+    motion[:, 2] += [0.7, -0.8]
+    warped = cv2.warpAffine(texture, motion, (156, 156), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT101)
+    current = cv2.transform(lid[None], motion)[0]
+    correction = _orbital_correction(target, warped, current)
+    assert correction is not None and np.linalg.det(correction[:, :2]) > 0.0
+    scales = np.linalg.svd(correction[:, :2], compute_uv=False)
+    assert abs(scales[0] - scales[1]) < 1e-6
+    corrected = cv2.transform(current[None], correction)[0]
+    assert np.linalg.norm(corrected - lid, axis=1).mean() < 0.5
+
+
+def test_burst_donor_preserves_open_lid_pixels_on_aligned_reference() -> None:
+    target, faces = _build_two_person_group_frame(False, True)
+    source, refs = _build_two_person_group_frame(True, True)
+    source[0, 0, 0] = 218
+    analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+    result = swap_open_eyes_from_donors("t", target, [("d", source)], analyzer)
+    assert len(result.rescued_faces) == 1
+    for center in (111, 149):
+        # Include the lower lid outside the originally closed slit.
+        region = np.s_[115:126, center - 5:center + 6]
+        diff = np.abs(result.composite_rgb[region].astype(np.int16) - source[region])
+        assert float(diff.mean()) < 2.0
+    np.testing.assert_array_equal(result.composite_rgb[:, 220:], target[:, 220:])
+
+
+def test_burst_donor_distinguishes_blinks_from_a_smile_on_both_frames() -> None:
+    target, faces = _build_two_person_group_frame(False, True)
+    source, refs = _build_two_person_group_frame(True, True, brightness_offset=8)
+    assert faces[1].blendshapes is not None and refs[0].blendshapes is not None
+    # Person 1 opens both eyes while smiling. Person 2's aperture is
+    # unchanged, but the smile score crosses the squint boundary.
+    for bs in (faces[1].blendshapes, refs[0].blendshapes):
+        bs.update(eyeSquintLeft=0.51, eyeSquintRight=0.50)
+    analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+    for allow in (False, True):
+        donors = [("d", source)]
+        result = swap_open_eyes_from_donors("t", target, donors, analyzer, allow_already_open=allow)
+        assert [(r.target_face_index, r.donor_face_index) for r in result.rescued_faces] == [(0, 0)]
+        assert np.any(result.composite_rgb[116:124, 105:115] != target[116:124, 105:115])
+        np.testing.assert_array_equal(result.composite_rgb[:, 220:], target[:, 220:])
+    # A second blink must not qualify even when the landmark gap looks wide.
+    refs[0].blendshapes.update(eyeBlinkLeft=0.47, eyeBlinkRight=0.47)
+    assert not select_best_donor_labels_streaming("t", target, iter(donors), analyzer)[0]
+    no_match = swap_open_eyes_from_donors("t", target, donors, analyzer)
+    assert not no_match.rescued_faces
+    np.testing.assert_array_equal(no_match.composite_rgb, target)
+
+
+def test_burst_donor_small_aperture_needs_two_independent_signals() -> None:
+    from portrait_craft.culling.scoring import score_native_faces
+    from portrait_craft.retouch.face_swap import _has_clearer_eyes
+
+    frame, faces = _build_two_person_group_frame(True, True)
+    current, reference = faces
+    base = score_native_faces(frame, faces)[0]
+    metric = base.model_copy(update={"ear_left": 0.28, "ear_right": 0.26, "ear_effective": 0.27})
+    improved = base.model_copy(update={"ear_left": 0.34, "ear_right": 0.265, "ear_effective": 0.303})
+    current.blendshapes = dict(eyeBlinkLeft=0.10, eyeBlinkRight=0.09, eyeSquintLeft=0.28, eyeSquintRight=0.19)
+    scores = dict(eyeBlinkLeft=0.02, eyeBlinkRight=0.03, eyeSquintLeft=0.12, eyeSquintRight=0.10)
+    reference.blendshapes = scores
+    assert _has_clearer_eyes(metric, improved, current, reference, "eyes_only", requested=False)
+    # An absent, unchanged or contradictory measurement must keep the original.
+    for key in scores:
+        reference.blendshapes = {k: val for k, val in scores.items() if k != key}
+        assert not _has_clearer_eyes(metric, improved, current, reference, "eyes_only", requested=False)
+        reference.blendshapes[key] = current.blendshapes[key]
+        assert not _has_clearer_eyes(metric, improved, current, reference, "eyes_only", requested=False)
+    reference.blendshapes = scores
+    closing = improved.model_copy(update={"ear_right": 0.25, "ear_effective": 0.295})
+    assert not _has_clearer_eyes(metric, closing, current, reference, "eyes_only", requested=False)
+
+
+def test_burst_donor_already_open_requires_an_improvement_in_automatic_mode() -> None:
+    target, faces = _build_two_person_group_frame(True, True)
+    other, refs = _build_two_person_group_frame(True, True, brightness_offset=8)
+    analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+    copies = [("duplicate", target.copy()), ("flash", other)]
+    chosen, _, _ = select_best_donor_labels_streaming(
+        "t", target, iter(copies), analyzer, allow_already_open=True,
+    )
+    assert not chosen
+    unchanged = swap_open_eyes_from_donors("t", target, copies, analyzer, allow_already_open=True)
+    assert not unchanged.rescued_faces
+    np.testing.assert_array_equal(unchanged.composite_rgb, target)
+
+    # The second person remains a bystander even with the workbench's
+    # group-wide already-open option. Only the first person gains focus.
+    blurred = target.copy()
+    blurred[:, :220] = cv2.GaussianBlur(blurred[:, :220], (0, 0), 1.8)
+    selected, _, _ = select_best_donor_labels_streaming(
+        "t", blurred, iter([("sharp", target)]), analyzer, allow_already_open=True,
+    )
+    assert selected == ["sharp"]
+    improved = swap_open_eyes_from_donors("t", blurred, [("sharp", target)], analyzer, allow_already_open=True)
+    assert [(f.target_face_index, f.donor_face_index) for f in improved.rescued_faces] == [(0, 0)]
+    np.testing.assert_array_equal(improved.composite_rgb[:, 220:], blurred[:, 220:])
+    assert np.any(improved.composite_rgb[116:124, 105:115] != blurred[116:124, 105:115])
+
+
+def test_burst_donor_already_open_keeps_a_single_wink_local() -> None:
+    target, faces = _build_two_person_group_frame(False, True)
+    donor, refs = _build_two_person_group_frame(True, True, brightness_offset=8)
+    other, _ = _build_two_person_group_frame(True, True)
+    target[:, 130:220] = other[:, 130:220]
+    assert faces[0].blendshapes is not None
+    faces[0].blendshapes["eyeBlinkLeft"] = 0.04
+    analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+    result = swap_open_eyes_from_donors("t", target, [("d", donor)], analyzer, allow_already_open=True)
+    assert [r.target_face_index for r in result.rescued_faces] == [0]
+    assert np.any(result.composite_rgb[116:124, 105:115] != target[116:124, 105:115])
+    np.testing.assert_array_equal(result.composite_rgb[:, 136:], target[:, 136:])
+
+
+def test_burst_donor_export_keeps_16_bit_samples_and_a_late_file(tmp_path: Path, monkeypatch: Any) -> None:
+    from fastapi import FastAPI
+
+    from portrait_craft.api import face_swap_routes as routes
+    from portrait_craft.core.color import SRGB_ICC
+
+    target, faces = _build_two_person_group_frame(False, True)
+    source, refs = _build_two_person_group_frame(True, False, brightness_offset=8)
+    analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+    raw = target.astype(np.int32) * 257
+    raw[1:] += np.arange(3, dtype=np.int32) * 62 - 61
+    native = np.clip(raw, 0, 65535).astype(np.uint16)
+    ok, data = cv2.imencode(".png", native[..., ::-1])
+    assert ok
+    photo = tmp_path / "portrait.png"
+    reference = tmp_path / "donor.png"
+    reserved = tmp_path / "portrait_openeyes.png"
+    photo.write_bytes(data.tobytes())
+    Image.fromarray(source).save(reference)
+
+    def finish_late(*args, **kwargs):
+        reserved.write_bytes(b"earlier export")
+        return swap_open_eyes_from_donors(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "swap_open_eyes_from_donors", finish_late)
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path], data_dir=tmp_path / "data")
+    container.local_compute.engine.face_analyzer = analyzer
+    app = FastAPI()
+    routes.register_face_swap_routes(app, container, staging_dir=tmp_path)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/culling/swap-open-eyes",
+            json={"target_path": str(photo), "donor_paths": [str(reference)], "output_dir": str(tmp_path)},
+        )
+    assert response.status_code == 200 and response.json()["rescued_count"] == 1
+    out = Path(response.json()["output_path"])
+    assert out == tmp_path / "portrait_openeyes_2.png"
+    assert reserved.read_bytes() == b"earlier export" and photo.read_bytes() == data.tobytes()
+    with Image.open(out) as im:
+        assert im.info["icc_profile"] == SRGB_ICC
+    result = cv2.imdecode(np.fromfile(out, dtype=np.uint8), cv2.IMREAD_UNCHANGED)[..., ::-1]
+    assert result.shape == native.shape and result.dtype == np.uint16
+    np.testing.assert_array_equal(result[:, 220:], native[:, 220:])
+    np.testing.assert_array_equal(result[151:], native[151:])
+    assert np.any(result[116:124, 105:115] != native[116:124, 105:115])
+
+
+def test_burst_donor_signed_delta_preserves_levels_across_strips() -> None:
+    from portrait_craft.api.face_swap_routes import _apply_open_eye_delta
+
+    frame = np.zeros((521, 1024, 3), dtype=np.uint16)
+    frame[..., :] = (65500, 129, 99)
+    before = np.rint(frame.astype(np.float32) / 257).astype(np.uint8)
+    after = before.copy()
+    after[0, 81] = (0, 0, 255)
+    after[-1, 17] = (87, 102, 97)
+    expected = frame.astype(np.int32) + (after.astype(np.int32) - before) * 257
+    stored = frame[..., ::-1].copy()
+    _apply_open_eye_delta(stored, before, after)
+    np.testing.assert_array_equal(stored[..., ::-1], np.clip(expected, 0, 65535).astype(np.uint16))
+
+
+def test_burst_donor_uses_culling_index_even_for_nearly_aligned_rows() -> None:
+    from types import SimpleNamespace
+
+    from portrait_craft.culling.scoring import analyze_photo_array
+
+    target, faces = _burst_frame((False, True), 0, "rows")
+    donor, refs = _burst_frame((True, True), 8, "rows")
+    detector = _MapFaceAnalyzer({210: faces[::-1], 218: refs})
+    analysis, _ = analyze_photo_array(
+        "group", target, detector, micro_suite=SimpleNamespace(predict_portrait_iqa=lambda _: None),
+    )
+    requested = [f.face_index for f in analysis.faces if f.eye_status == "closed"]
+    assert requested == [0]
+    result = swap_open_eyes_from_donors("group", target, [("ref", donor)], detector, target_face_indices=requested)
+    assert [(r.target_face_index, r.donor_face_index) for r in result.rescued_faces] == [(0, 0)]
+    assert np.any(result.composite_rgb[faces[0].skin_mask > 0] != target[faces[0].skin_mask > 0])
+    np.testing.assert_array_equal(result.composite_rgb[faces[1].skin_mask > 0], target[faces[1].skin_mask > 0])
+
+
+def test_burst_donor_incomplete_mesh_keeps_neighbour_indices() -> None:
+    target, faces = _build_two_person_group_frame(False, False)
+    donor, refs = _build_two_person_group_frame(True, True, brightness_offset=8)
+    faces[0].landmarks = faces[0].landmarks[:132]
+    refs[0].landmarks[33, 0] = np.nan
+    analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+    donors = [("source", donor)]
+    missing = swap_open_eyes_from_donors("t", target, donors, analyzer, target_face_indices=[0])
+    assert not missing.rescued_faces and missing.skipped_reasons
+    np.testing.assert_array_equal(missing.composite_rgb, target)
+    result = swap_open_eyes_from_donors("t", target, donors, analyzer, target_face_indices=[1])
+    assert [(r.target_face_index, r.donor_face_index) for r in result.rescued_faces] == [(1, 1)]
+    np.testing.assert_array_equal(result.composite_rgb[:, :220], target[:, :220])
+
+
+def test_burst_donor_stream_does_not_retain_rejected_frames() -> None:
+    import weakref
+
+    target, faces = _build_two_person_group_frame(False, True)
+    unused, blinking = _build_two_person_group_frame(False, False, brightness_offset=-6)
+    source, refs = _build_two_person_group_frame(True, False, brightness_offset=8)
+    analyzer = _MapFaceAnalyzer({210: faces, 204: blinking, 218: refs})
+
+    def frames():
+        for i in range(3):
+            frame = unused.copy()
+            previous = weakref.ref(frame)
+            yield str(i), frame
+            del frame
+            assert previous() is None
+        yield "win", source
+
+    assert select_best_donor_labels_streaming("t", target, frames(), analyzer) == (["win"], [], True)
+    result = swap_open_eyes_from_donors("t", target, frames(), analyzer)
+    assert [r.donor_source for r in result.rescued_faces] == ["win"]
+
+
+def test_burst_donor_winning_frame_and_mask_are_released_by_the_stream() -> None:
+    import weakref
+
+    target, faces = _build_two_person_group_frame(False, True)
+    source, refs = _build_two_person_group_frame(True, False, brightness_offset=8)
+    analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+
+    def frames():
+        frame = source.copy()
+        saved = weakref.ref(frame)
+        mask = weakref.ref(refs[0].skin_mask)
+        yield "winner", frame
+        del frame
+        refs.clear()
+        assert saved() is None and mask() is None
+
+    result = swap_open_eyes_from_donors("t", target, frames(), analyzer)
+    assert [r.donor_source for r in result.rescued_faces] == ["winner"]
+    assert np.any(target[116:124, 105:115] != result.composite_rgb[116:124, 105:115])
+
+
+def test_burst_donor_only_replaces_closed_side_without_neural_blink_scores() -> None:
+    target, faces = _build_two_person_group_frame(False, True)
+    source, refs = _build_two_person_group_frame(True, True, brightness_offset=8)
+    target[:, 130:220] = source[:, 130:220]
+    left = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398]
+    faces[0].landmarks[left] = refs[0].landmarks[left]
+    faces[0].blendshapes = None
+    analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+    result = swap_open_eyes_from_donors("t", target, [("d", source)], analyzer)
+    assert len(result.rescued_faces) == 1
+    assert np.any(result.composite_rgb[116:124, 105:115] != target[116:124, 105:115])
+    np.testing.assert_array_equal(result.composite_rgb[:, 136:], target[:, 136:])
+
+
+def test_burst_donor_keeps_opaque_frames_and_skips_fully_hidden_eyes(monkeypatch: Any) -> None:
+    from types import SimpleNamespace
+
+    def parse(crop):
+        bar = (crop[..., 2].astype(np.int16) - crop[..., 0] > 100).astype(np.float32)
+        return SimpleNamespace(eyeglass_frame=bar, hair=np.zeros_like(bar), model_id="frames")
+
+    def feature(image, face):
+        return np.array([1, 0] if face.bounds[0] < 200 else [0, 1], np.float32), "test"
+
+    def fail_clone(*args):
+        raise cv2.error("use fallback")
+
+    vision = SimpleNamespace(
+        manager=SimpleNamespace(resolve_slot_candidates=lambda slot: [slot]),
+        face_parsing_crop_bounds=lambda face, shape: face.bounds,
+        predict_face_parsing_for_crop=parse,
+        embed_face=feature,
+    )
+    for fallback in (False, True):
+        if fallback:
+            monkeypatch.setattr(cv2, "seamlessClone", fail_clone)
+        target, faces = _build_two_person_group_frame(False, True)
+        source, refs = _build_two_person_group_frame(True, True, brightness_offset=8)
+        analyzer = _MapFaceAnalyzer({210: faces, 218: refs})
+        bar = np.s_[98:129, 118:122]
+        target[bar] = (12, 165, 195)
+        result = swap_open_eyes_from_donors("t", target, [("d", source)], analyzer, vision_suite=vision)
+        assert len(result.rescued_faces) == 1
+        assert np.any(result.composite_rgb[116:124, 105:115] != target[116:124, 105:115])
+        np.testing.assert_array_equal(result.composite_rgb[bar], target[bar])
+        np.testing.assert_array_equal(result.composite_rgb[:, 220:], target[:, 220:])
+
+        target[88:142, 80:181] = (12, 165, 195)
+        hidden = swap_open_eyes_from_donors("t", target, [("d", source)], analyzer, vision_suite=vision)
+        assert not hidden.rescued_faces and hidden.skipped_reasons
+        np.testing.assert_array_equal(hidden.composite_rgb, target)
 
 
 def test_group_photo_open_eye_swap_rescues_only_blinking_person_with_identity_lock(tmp_path: Path) -> None:

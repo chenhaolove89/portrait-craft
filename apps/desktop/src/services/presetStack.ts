@@ -27,6 +27,7 @@ import {
   defaultDefringe,
   defaultRelightSettings,
   defaultRestoreSettings,
+  effectiveColorMatchStrength,
   neutralFacialDetails,
   normalizeRecipe,
 } from "./recipes";
@@ -240,7 +241,7 @@ function round4(value: number): number {
 export function isRecipeUnretouched(recipe: WorkbenchRecipe): boolean {
   if (VIVID_LEGACY_PRESETS.has(recipe.preset)) return false;
   if (hasAnyEffectiveFaceEdits(recipe)) return false;
-  if (recipe.color_match && recipe.color_match.strength > EPSILON) return false;
+  if (effectiveColorMatchStrength(recipe.color_match) > EPSILON) return false;
   const adj = recipe.adjustments;
   if ((adj.local_adjustments?.length ?? 0) > 0) return false;
   if (adj.ai_skin || adj.ai_color?.strength) return false;
@@ -292,7 +293,7 @@ export function isPortraitDomainNeutral(recipe: WorkbenchRecipe): boolean {
 
 export function isSceneDomainNeutral(recipe: WorkbenchRecipe): boolean {
   if (VIVID_LEGACY_PRESETS.has(recipe.preset)) return false;
-  if (recipe.color_match && recipe.color_match.strength > EPSILON) return false;
+  if (effectiveColorMatchStrength(recipe.color_match) > EPSILON) return false;
   if (recipe.adjustments.ai_color?.strength) return false;
   return !detectChangedScopes(recipe).some((sc) => sc.startsWith("scene."));
 }

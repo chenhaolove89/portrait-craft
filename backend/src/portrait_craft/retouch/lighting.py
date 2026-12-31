@@ -10,6 +10,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
 )
 
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.skin_guards import weighted_blur
 from portrait_craft.retouch.tonal_math import smoothstep
 
 _NOSE_BRIDGE_IDX = (168, 6, 197, 195, 5, 4)
@@ -250,6 +251,33 @@ def _under_eye_mask(shape: tuple[int, int], landmarks: Landmarks) -> Mask:
     return mask
 
 
+def _interior_fill_mask(skin: Mask, rgb: np.ndarray | None = None) -> Mask:
+    """Feather inward at the face contour and meter highlight falloff on the skin surface."""
+    h, w = skin.shape
+    scale = min(1.0, 512.0 / max(h, w))
+    size = (max(1, round(w * scale)), max(1, round(h * scale)))
+    core = cv2.resize(skin, size, interpolation=cv2.INTER_AREA) if scale < 1.0 else skin
+    # Use the support, not a mid-opacity threshold. A gradual taper at
+    # the hairline should pass through without gaining another hard edge.
+    binary = (core > 0).astype(np.uint8)
+    _, _, fw, fh = cv2.boundingRect(binary)
+    # Measure scale on the face, not on any padded crop used by the renderer.
+    distance = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
+    fade = smoothstep(distance, 0.0, max(2.0, min(fw, fh) * 0.036))
+    if rgb is not None:
+        # A per-pixel exposure decision lifts the dark side of every pore
+        # more than its bright side. Meter the broad lighting instead.
+        small = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA) if scale < 1.0 else rgb
+        weights = core.astype(np.float32) / 255.0
+        surface = weighted_blur(_luma_float(small), weights, max(1.6, min(fw, fh) * 0.015))
+        fade = np.minimum(fade, weights)
+        fade *= 1.0 - smoothstep(surface, 0.69, 0.91)
+    matte = np.rint(255.0 * fade).astype(np.uint8)
+    if scale < 1.0:
+        matte = cv2.resize(matte, (w, h), interpolation=cv2.INTER_LINEAR)
+    return cv2.min(matte, skin)
+
+
 def apply_local_lighting(
     image: RGBImage,
     landmarks: Landmarks,
@@ -259,6 +287,8 @@ def apply_local_lighting(
     face_light_strength: float,
     background_luma: float,
     dodge_burn_strength: float = 0.0,
+    portrait_fill: float = 0.0,
+    fill_skin_mask: Mask | None = None,
 ) -> RGBImage:
     """Apply feathered under-eye/backlit gamma lifts and 3D facial dodge-and-burn sculpting."""
     if not np.any(skin_mask):
@@ -293,6 +323,25 @@ def apply_local_lighting(
         output = apply_facial_dodge_burn_3d(output, landmarks, skin_mask, dodge_burn_strength)
 
     changed = skin_mask > 0
+    if portrait_fill > 0 and face_light_strength > 0:
+        # Equal display-RGB offsets preserve local chroma and texture. Mask
+        # highlights, dark accessories and near-saturated skin independently.
+        gain = face_light_strength / (0.14 + 0.86 * face_light_strength)
+        amount = np.float32(min(6.2, portrait_fill) * gain * 0.0105)
+        fill_mask = _interior_fill_mask(skin_mask if fill_skin_mask is None else fill_skin_mask, output)
+        changed |= fill_mask > 0
+        for row in range(0, output.shape[0], 128):
+            strip = output[row:row + 128]
+            light = _luma_float(strip)
+            alpha = smoothstep(light, 0.10, 0.28)
+            alpha *= 1.0 - smoothstep(light, 0.88, 0.975)
+            alpha *= fill_mask[row:row + 128].astype(np.float32) / 255.0
+            peak = np.maximum(np.maximum(strip[..., 0], strip[..., 1]), strip[..., 2])
+            room = np.maximum(1.0 - peak, 0.0)
+            lift = amount * alpha
+            # A soft cap avoids flat red plateaus in warm light.
+            strip += (lift * room / np.sqrt(room * room + lift * lift + 1e-12))[..., None]
+
     result = image.copy()
     result[changed] = np.rint(np.clip(output[changed] * 255.0, 0, 255)).astype(np.uint8)
     return result

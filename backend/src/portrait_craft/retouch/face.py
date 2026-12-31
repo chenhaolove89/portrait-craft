@@ -15,7 +15,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 from mediapipe.python.solution_base import SolutionBase
-from mediapipe.python.solutions import face_mesh
+from mediapipe.python.solutions import face_detection, face_mesh
 from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_EYEBROW,
@@ -95,6 +95,78 @@ class AnalyzedFace:
     @property
     def face_height(self) -> int:
         return self.bounds[3] - self.bounds[1]
+
+
+def _protect_face_features(
+    merged: NDArray[np.float32], face: AnalyzedFace, origin: tuple[int, int],
+) -> None:
+    """Feather a continuous face guard over the eye, brow and lip holes of a smoothing matte."""
+    if len(face.landmarks) <= max(FACE_OVAL):
+        return
+    ring = np.asarray(face.landmarks[list(FACE_OVAL)], dtype=np.float32)
+    axis = face.landmarks[152] - face.landmarks[10]
+    length2 = float(axis @ axis)
+    if length2 < 16.0 or not np.isfinite(ring).all():
+        return
+    # Follow head tilt. The skin retouch mask tapers below the hairline,
+    # whereas the grade should change gradually across the forehead.
+    forehead = np.clip(1.0 - ((ring - face.landmarks[10]) @ axis) / (length2 * 0.45), 0.0, 1.0)
+    ring -= (0.12 * forehead[:, None]) * axis
+    hull = cv2.convexHull(ring)
+    if cv2.contourArea(hull) < 4.0:
+        return
+    x, y, w, h = cv2.boundingRect(hull)
+    radius = max(1, round(math.sqrt(length2) * 0.064))
+    margin = 2 * radius + 2
+    x -= margin
+    y -= margin
+    w += margin * 2
+    h += margin * 2
+    # Work in face-local coordinates even when a crop cuts through the face.
+    left = max(0, x - origin[0])
+    top = max(0, y - origin[1])
+    right = min(merged.shape[1], x + w - origin[0])
+    bottom = min(merged.shape[0], y + h - origin[1])
+    if left >= right or top >= bottom:
+        return
+    # A dyadic scale keeps resampling positions identical for a native crop
+    # and an export. Avoid an additional full-resolution layer for a close-up.
+    stride = 1 << max(0, math.ceil(math.log2(max(w, h) / 512)))
+    patch = np.zeros((math.ceil(h / stride), math.ceil(w / stride)), dtype=np.uint8)
+    points = np.rint((hull - np.array([x, y], dtype=np.float32)) / stride).astype(np.int32)
+    cv2.fillConvexPoly(patch, points, 255)
+    kernel = (2 * max(1, round(radius / stride)) + 1,) * 2
+    for _ in range(2):
+        cv2.blur(patch, kernel, dst=patch, borderType=cv2.BORDER_CONSTANT)
+    dx, dy = left + origin[0] - x, top + origin[1] - y
+    for y0 in range(top, bottom, 192):
+        y1 = min(y0 + 192, bottom)
+        matrix = np.array([[1, 0, dx], [0, 1, dy + y0 - top]], dtype=np.float32) / stride
+        local = cv2.warpAffine(
+            patch, matrix, (right - left, y1 - y0), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        )
+        view = merged[y0:y1, left:right]
+        np.maximum(view, local, out=view)
+
+
+def color_match_skin_mask(
+    faces: Sequence[AnalyzedFace], region: tuple[int, int, int, int] | None = None,
+) -> NDArray[np.float32]:
+    """Combine the supplied faces' protection weights without stacking full-frame masks."""
+    if not faces:
+        raise ValueError("At least one face is required for a skin mask.")
+    window = np.s_[:, :]
+    if region is not None:
+        x0, y0, x1, y1 = region
+        window = np.s_[y0:y1, x0:x1]
+    merged = faces[0].skin_mask[window].astype(np.float32)
+    for face in faces[1:]:
+        np.maximum(merged, face.skin_mask[window], out=merged)
+    origin = (0, 0) if region is None else (region[0], region[1])
+    for face in faces:
+        _protect_face_features(merged, face, origin)
+    merged /= np.float32(255.0)
+    return merged
 
 
 def extract_head_euler_degrees(pose_matrix: NDArray[np.float32] | None) -> tuple[float, float, float] | None:
@@ -283,6 +355,8 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         self._vision_suite = vision_suite
         self._explicit_landmarker_path = landmarker_model_path
         self._mesh: SolutionBase | None = None
+        self._range_detector: SolutionBase | None = None
+        self._range_unavailable = False
         self._landmarker: vision.FaceLandmarker | None = None
         self._landmarker_unavailable = False
         self._lock = threading.Lock()
@@ -370,10 +444,14 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         self,
         image: RGBImage,
         initial: list[Landmarks] | None = None,
+        *,
+        verify: bool = False,
+        wider: bool = False,
     ) -> list[Landmarks]:
         """Recover small faces with overlapping tiles and merge all detections."""
         height, width = image.shape[:2]
-        tile_height, tile_width = max(1, round(height * 0.45)), max(1, round(width * 0.45))
+        scale = 0.55 if wider else 0.45
+        tile_height, tile_width = max(1, round(height * scale)), max(1, round(width * scale))
         groups: list[Landmarks] = []
         boxes: list[tuple[int, int, int, int]] = []
         scores: list[float] = []
@@ -391,6 +469,8 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         tile_area = float(tile_height * tile_width)
         tops = sorted({0, (height - tile_height) // 2, height - tile_height})
         lefts = sorted({0, (width - tile_width) // 2, width - tile_width})
+        if wider:
+            tops, lefts = tops[::2], lefts[::2]
         for top in tops:
             for left in lefts:
                 t_x1, t_y1 = left + tile_width, top + tile_height
@@ -427,7 +507,237 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         if not groups:
             return []
         kept_indices = cv2.dnn.NMSBoxes(boxes, scores, 0.0, 0.4)
-        return [groups[int(index)] for index in kept_indices[: self.max_faces]]
+        kept: list[Landmarks] = []
+        hands = None
+        for index in kept_indices:
+            # A cropped fist or a phone held against skin can produce an entire
+            # mesh. Never veto a full-frame face just because a hand covers it.
+            if index >= len(initial_boxes) and verify:
+                # Text and circular props can yield repeatable boxes but
+                # unstable eyes, mouth and nose in a centred second pass.
+                if not self._confirm_tile_face(image, boxes[index], groups[index]):
+                    continue
+            elif index >= len(initial_boxes) and self._vision_suite is not None:
+                if hands is None:
+                    hands = self._vision_suite._get_hand_analyzer().analyze(image)
+                box = boxes[index]
+                if any(self._overlaps_hand(box, hand.landmarks) for hand in hands) and not self._confirm_tile_face(image, box):
+                    continue
+            kept.append(groups[int(index)])
+            if len(kept) >= self.max_faces:
+                break
+        return kept
+
+    def _compact_face_boxes(
+        self, image: RGBImage,
+    ) -> list[tuple[float, float, float, float]] | None:
+        """Screen small photos with the bundled full-range detector before scanning tiles."""
+        if self._range_unavailable:
+            return None
+        try:
+            if self._range_detector is None:
+                self._range_detector = load_solution(
+                    face_detection._FULL_RANGE_GRAPH_FILE_PATH, side_inputs={}, outputs=["detections"],
+                )
+            result = self._range_detector.process(np.ascontiguousarray(image, dtype=np.uint8))
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            # Some distributions ship only the short-range graph used by FaceMesh.
+            self._range_unavailable = True
+            return None
+        h, w = image.shape[:2]
+        boxes = []
+        for detection in result.detections or []:
+            box = detection.location_data.relative_bounding_box
+            x, y = box.xmin * w, box.ymin * h
+            boxes.append((x, y, x + box.width * w, y + box.height * h))
+        return boxes
+
+    def _recover_small_faces(self, image: RGBImage, initial: list[Landmarks]) -> list[Landmarks]:
+        """Look for small neighbours without replacing a well-supported face."""
+        h, w = image.shape[:2]
+        if min(h, w) < 128 or len(initial) >= self.max_faces:
+            return initial
+        boxes = [cv2.boundingRect(pts[list(FACE_OVAL)]) for pts in initial]
+        if boxes and max(b[3] for b in boxes) > max(w, h) * 0.40:
+            # Use tighter corner crops when a close-up would dominate
+            # the second detector even at half-frame scale.
+            return self._scan_group_gaps(image, initial, scale=0.40)
+        hints = self._compact_face_boxes(image)
+        if hints is not None:
+            covered: set[int] = set()
+            confirmed: list[Landmarks] = []
+            for points, (x, y, width, height) in zip(initial, boxes, strict=True):
+                rect = x, y, x + width, y + height
+                hits = {i for i, hint in enumerate(hints) if self._box_iou(rect, hint) >= 0.25}
+                covered.update(hits)
+                # Keep a lone face even if the full-range detector misses it.
+                # For an unsupported neighbour (e.g. a reflective helmet),
+                # require a stable centred mesh or agreement at two wider scales.
+                if not hits and len(initial) > 1 and hints:
+                    box = x, y, width, height
+                    if not self._confirm_tile_face(image, box, points) and not (
+                        self._confirm_tile_face(image, box, points, extent=1.25)
+                        and self._confirm_tile_face(image, box, points, extent=1.5)
+                    ):
+                        continue
+                confirmed.append(points)
+            if covered:
+                initial = confirmed
+            if not hints or (len(initial) > 1 and len(covered) == len(hints)):
+                return self._scan_group_gaps(image, initial)
+        # A large face can dominate both full-frame passes. Retain the
+        # established faces and use more context for closely spaced groups.
+        found = list(initial)
+        for wider in (False, True):
+            if len(found) >= self.max_faces or (wider and len(found) < 3):
+                break
+            # When every full-frame proposal is already accounted for, skip
+            # the second mesh pass and look only for new, smaller proposals.
+            if wider and hints:
+                seen = []
+                for pts in found:
+                    bx, by, bw, bh = cv2.boundingRect(pts[list(FACE_OVAL)])
+                    seen.append((bx, by, bx + bw, by + bh))
+                if all(any(self._box_iou(hint, rect) >= 0.25 for rect in seen) for hint in hints):
+                    break
+            candidates = self._detect_from_tiles(image, initial=found, verify=True, wider=wider)
+            for points in candidates:
+                if any(points is old for old in found):
+                    continue
+                x, y, width, height = cv2.boundingRect(points[list(FACE_OVAL)])
+                rect = x, y, x + width, y + height
+                if (
+                    hints and not any(self._box_iou(rect, hint) >= 0.25 for hint in hints)
+                    and not self._confirm_tile_face(image, (x, y, width, height), points, extent=1.25)
+                ):
+                    continue
+                found.append(points)
+                if len(found) >= self.max_faces:
+                    break
+        if hints and 1 <= len(found) < self.max_faces:
+            return self._scan_group_gaps(image, found)
+        return found
+
+    def _scan_group_gaps(
+        self, image: RGBImage, initial: list[Landmarks], *, scale: float = 0.55,
+    ) -> list[Landmarks]:
+        """Probe uncovered positions in dense groups, even on a small, compressed JPEG."""
+        h, w = image.shape[:2]
+        found = list(initial)
+        boxes = []
+        for points in found:
+            x, y, width, height = cv2.boundingRect(points[list(FACE_OVAL)])
+            boxes.append((x, y, x + width, y + height))
+        # A neighbouring face can occupy much of a tile. Centre the
+        # individual proposal, then check the mesh again with more context.
+        span_h, span_w = round(h * scale), round(w * scale)
+        dx, dy = w - span_w, h - span_h
+        crops = [(x, y, span_w, span_h) for y in (0, dy) for x in (0, dx)]
+        if boxes:
+            # Corner crops can bisect companions at the middle of an edge.
+            # A square keeps their scale independent of the aspect ratio
+            # and avoids including too much of the dominant face.
+            x0, y0, x1, y1 = max(boxes, key=lambda box: box[3] - box[1])
+            if y1 - y0 > 0.26 * max(w, h):
+                side = round(0.40 * min(w, h))
+                mid_x, mid_y = (w - side) // 2, (h - side) // 2
+                for gap, left, top in (
+                    (x0, 0, mid_y), (w - x1, w - side, mid_y),
+                    (y0, mid_x, 0), (h - y1, mid_x, h - side),
+                ):
+                    if gap > max(24, 0.12 * min(w, h)):
+                        crops.append((left, top, side, side))
+        for left, top, tile_w, tile_h in crops:
+            tile = image[top : top + tile_h, left : left + tile_w]
+            # A flat margin cannot contain a face. Sample the green channel
+            # sparsely to avoid a full-size grayscale allocation.
+            if np.ptp(tile[::4, ::4, 1]) < 8:
+                continue
+            for u, v, r, b in self._compact_face_boxes(tile) or ():
+                hint = (left + u, top + v, left + r, top + b)
+                size = max(r - u, b - v)
+                if size < 12 or any(self._box_iou(hint, box) > 0.22 for box in boxes):
+                    continue
+                cx, cy = left + (u + r) * 0.5, top + (v + b) * 0.5
+                x0, y0 = max(0, round(cx - size)), max(0, round(cy - size))
+                crop = image[y0 : round(cy + size), x0 : round(cx + size)]
+                if min(crop.shape[:2]) < 16:
+                    continue
+                for local in self._detect_landmarks(crop):
+                    points = local + np.array([x0, y0], dtype=np.float32)
+                    x, y, bw, bh = cv2.boundingRect(points[list(FACE_OVAL)])
+                    rect = (x, y, x + bw, y + bh)
+                    if self._box_iou(hint, rect) < 0.45:
+                        continue
+                    if any(self._box_iou(rect, box) > 0.25 for box in boxes):
+                        continue
+                    if not self._confirm_tile_face(image, (x, y, bw, bh), points, extent=1.32):
+                        continue
+                    # A patterned hair clip can look like a second tiny face
+                    # in more than one crop. In the forehead and hair area
+                    # of a much larger subject also require mirror agreement.
+                    on_head = any(
+                        2 * bh < bottom - top_y
+                        and x < right and x + bw > left_x
+                        and y < bottom and y + bh > top_y - 0.25 * (bottom - top_y)
+                        for left_x, top_y, right, bottom in boxes
+                    )
+                    if on_head and not self._confirm_tile_face(
+                        image, (x, y, bw, bh), points, extent=1.32, mirrored=True,
+                    ):
+                        continue
+                    found.append(points)
+                    boxes.append(rect)
+                    if len(found) >= self.max_faces:
+                        return found
+                    break
+        return found if len(found) != len(initial) else initial
+
+    @staticmethod
+    def _overlaps_hand(box: tuple[int, int, int, int], hand: NDArray[np.float32]) -> bool:
+        x, y, w, h = box
+        # Look for a cluster of joints spanning the proposed face, not a
+        # fingertip crossing the chin or the hand's empty bounding rectangle.
+        dx = (hand[:, 0] - x) / max(w, 1)
+        dy = (hand[:, 1] - y) / max(h, 1)
+        inside = (dx >= 0) & (dx <= 1) & (dy >= 0) & (dy <= 1)
+        return bool(
+            np.count_nonzero(inside) >= 6
+            and np.ptp(dx[inside]) >= 0.35
+            and np.ptp(dy[inside]) >= 0.35
+        )
+
+    def _confirm_tile_face(
+        self, image: RGBImage, box: tuple[int, int, int, int], candidate: Landmarks | None = None,
+        *, extent: float = 0.95, mirrored: bool = False,
+    ) -> bool:
+        """Verify a prediction with the face centred in a fresh crop."""
+        x, y, w, h = box
+        cx, cy = x + w * 0.5, y + h * 0.5
+        half = extent * max(w, h)
+        left, top = max(0, int(cx - half)), max(0, int(cy - half))
+        crop = image[top : max(0, int(cy + half)), left : max(0, int(cx + half))]
+        if min(crop.shape[:2]) < 2:
+            return False
+        if mirrored:
+            crop = np.ascontiguousarray(crop[:, ::-1])
+        for points in self._detect_landmarks(crop):
+            if mirrored:
+                points = points.copy()
+                points[:, 0] = crop.shape[1] - 1 - points[:, 0]
+            sx, sy, sw, sh = cv2.boundingRect(points[list(FACE_OVAL)])
+            sx += left
+            sy += top
+            if self._box_iou((x, y, x + w, y + h), (sx, sy, sx + sw, sy + sh)) < 0.4:
+                continue
+            if candidate is not None:
+                anchors = [33, 263, 1, 61, 291]
+                detected = [263, 33, 1, 291, 61] if mirrored else anchors
+                delta = points[detected] + np.array([left, top], dtype=np.float32) - candidate[anchors]
+                if np.median(np.linalg.norm(delta, axis=1)) > max(2.0, max(w, h) * 0.12):
+                    continue
+            return True
+        return False
 
     @staticmethod
     def _is_face_fragment(
@@ -683,6 +993,8 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             groups = self._detect_landmarks(image)
             if max(image.shape[:2]) > self.detection_max_side:
                 groups = self._detect_from_tiles(image, initial=groups)
+            else:
+                groups = self._recover_small_faces(image, groups)
             groups = self._recover_missed_faces_with_detector(image, groups)
             faces = [self.mask_builder.build(image.shape, points) for points in groups]
             self._enrich_faces_with_landmarker(image, faces)
@@ -711,6 +1023,10 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             if self._mesh is not None:
                 self._mesh.close()
                 self._mesh = None
+            if self._range_detector is not None:
+                self._range_detector.close()
+                self._range_detector = None
+            self._range_unavailable = False
             if self._landmarker is not None:
                 self._landmarker.close()
                 self._landmarker = None

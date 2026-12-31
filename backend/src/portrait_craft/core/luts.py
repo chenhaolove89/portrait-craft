@@ -269,26 +269,35 @@ def serialize_cube(lut: CubeLUT) -> str:
     return "\n".join(lines) + "\n"
 
 
+def lut_strip_rows(width: int) -> int:
+    """Bound interpolation buffers for both panorama and normal aspect ratios."""
+    return max(1, min(128, 196_608 // max(1, width)))
+
+
 def apply_lut_float(
     rgb: NDArray[np.float32], lut: CubeLUT, strength: float = 1.0,
 ) -> NDArray[np.float32]:
     """Apply a tiled trilinear LUT in sRGB, blending against exact source samples."""
-    if rgb.ndim != 3 or rgb.shape[2] != 3 or not np.all(np.isfinite(rgb)):
+    if rgb.ndim != 3 or rgb.shape[2] != 3:
         raise ValueError("LUT input must be a finite height × width × RGB float array.")
     if not 0 <= strength <= 1 or not np.isfinite(strength):
         raise ValueError("LUT strength must be between zero and one.")
-    source = np.clip(rgb.astype(np.float32), 0, 1)
-    if strength == 0:
-        return source
-    output = np.empty_like(source)
+    output = np.empty_like(rgb, dtype=np.float32)
     low = np.asarray(lut.domain_min, dtype=np.float32)
     scale = (lut.size - 1) / (np.asarray(lut.domain_max, dtype=np.float32) - low)
     table = lut.table.reshape(-1, 3)
-    for top in range(0, source.shape[0], 128):
-        tile = source[top : top + 128]
+    rows = lut_strip_rows(rgb.shape[1])
+    for top in range(0, rgb.shape[0], rows):
+        band = slice(top, top + rows)
+        if not np.isfinite(rgb[band]).all():
+            raise ValueError("LUT input must be a finite height × width × RGB float array.")
+        tile = output[band]
+        np.clip(rgb[band].astype(np.float32, copy=False), 0, 1, out=tile)
+        if strength == 0:
+            continue
         coordinates = np.clip((tile - low) * scale, 0, lut.size - 1)
-        lower = np.floor(coordinates).astype(np.int32)
-        fraction = (coordinates - lower).astype(np.float32)
+        lower = coordinates.astype(np.int32)
+        fraction = coordinates - lower.astype(np.float32)
         upper = np.minimum(lower + 1, lut.size - 1)
         r, g, b = lower.transpose(2, 0, 1)
         ri, gi, bi = upper.transpose(2, 0, 1)
@@ -298,23 +307,26 @@ def apply_lut_float(
         red_offset = ri - r
         green_offset = (gi - g) * lut.size
         blue_offset = (bi - b) * lut.size * lut.size
-        c000 = table[base]
-        c001 = table[base + blue_offset]
-        c010 = table[base + green_offset]
-        c011 = table[base + green_offset + blue_offset]
-        c100 = table[base + red_offset]
-        c101 = table[base + red_offset + blue_offset]
-        c110 = table[base + red_offset + green_offset]
-        c111 = table[base + red_offset + green_offset + blue_offset]
-        c00 = c000 * (1 - fb) + c001 * fb
-        c01 = c010 * (1 - fb) + c011 * fb
-        c10 = c100 * (1 - fb) + c101 * fb
-        c11 = c110 * (1 - fb) + c111 * fb
-        c0 = c00 * (1 - fg) + c01 * fg
-        c1 = c10 * (1 - fg) + c11 * fg
+        # Interpolate two opposite planes sequentially instead of retaining
+        # all eight corners and the intermediate colours at once.
+        c0 = _lut_plane(table, base, green_offset, blue_offset, fg, fb)
+        c1 = _lut_plane(table, base + red_offset, green_offset, blue_offset, fg, fb)
         mapped = np.clip(c0 * (1 - fr) + c1 * fr, 0, 1)
-        output[top : top + 128] = tile + (mapped - tile) * strength
+        tile[:] = tile + (mapped - tile) * strength
     return output
+
+
+def _lut_plane(
+    table: NDArray[np.float32],
+    start: NDArray[np.int32],
+    green: NDArray[np.int32],
+    blue: NDArray[np.int32],
+    fg: NDArray[np.float32],
+    fb: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    lower = table[start] * (1 - fb) + table[start + blue] * fb
+    upper = table[start + green] * (1 - fb) + table[start + green + blue] * fb
+    return lower * (1 - fg) + upper * fg
 
 
 class LutLibrary:

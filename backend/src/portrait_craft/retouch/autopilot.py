@@ -12,6 +12,8 @@ import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, Field
 
+from portrait_craft.core.precision import analysis_rgb8
+from portrait_craft.retouch.adjustments import lightness_before_tone
 from portrait_craft.retouch.demographics import (
     FaceDemographics,
     VisionSuiteFaceAttributeClassifier,
@@ -19,7 +21,8 @@ from portrait_craft.retouch.demographics import (
 )
 from portrait_craft.retouch.face import AnalyzedFace
 from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite, get_builtin_micro_suite
-from portrait_craft.retouch.tonal_math import rgb_to_lab_float
+from portrait_craft.retouch.skin_tone import _scalar_smoothstep
+from portrait_craft.retouch.tonal_math import rgb_to_lab_float, smoothstep
 
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
@@ -71,28 +74,43 @@ def _lstar_to_linear_y(l_star: float) -> float:
     return float((level * 100.0) / 903.3)
 
 
-def _build_face_skin_mask_small(
-    faces: Sequence[AnalyzedFace],
-    src_h: int,
-    src_w: int,
-    dst_h: int,
-    dst_w: int,
-) -> NDArray[np.bool_]:
-    mask = np.zeros((dst_h, dst_w), dtype=np.uint8)
-    sx = dst_w / max(1.0, float(src_w))
-    sy = dst_h / max(1.0, float(src_h))
+def _meter_faces(
+    faces: Sequence[AnalyzedFace], src_h: int, src_w: int, lab: NDArray[np.float32],
+) -> tuple[NDArray[np.bool_], tuple[float, float, float] | None, float]:
+    """Measure each face independently so a tiny crop change cannot switch subjects."""
+    dst_h, dst_w = lab.shape[:2]
+    sx, sy = dst_w / src_w, dst_h / src_h
+    union = np.zeros((dst_h, dst_w), dtype=np.bool_)
+    samples, weights = [], []
+    skin_weight = 0.0
     for face in faces:
-        if face.skin_mask is not None and face.skin_mask.size > 0 and int(np.count_nonzero(face.skin_mask > 128)) >= 16:
-            resized = cv2.resize(face.skin_mask, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
-            mask = np.maximum(mask, (resized > 128).astype(np.uint8) * 255)
+        if face.skin_mask is not None and face.skin_mask.size:
+            mask = cv2.resize(face.skin_mask, (dst_w, dst_h), interpolation=cv2.INTER_AREA) > 128
         else:
+            mask = np.zeros_like(union)
+        measured_skin = bool(np.any(mask))
+        if not measured_skin:
             x0, y0, x1, y1 = face.bounds
-            bx0 = max(0, min(dst_w - 1, int(round(x0 * sx))))
-            by0 = max(0, min(dst_h - 1, int(round(y0 * sy))))
-            bx1 = max(bx0 + 1, min(dst_w, int(round(x1 * sx))))
-            by1 = max(by0 + 1, min(dst_h, int(round(y1 * sy))))
-            mask[by0:by1, bx0:bx1] = 255
-    return mask > 128
+            left, top = max(0, round(x0 * sx)), max(0, round(y0 * sy))
+            right, bottom = min(dst_w, round(x1 * sx)), min(dst_h, round(y1 * sy))
+            if left >= right or top >= bottom:
+                continue
+            mask[top:bottom, left:right] = True
+        union |= mask
+        pixels = lab[mask]
+        n = len(pixels)
+        # Trim bright glints and shadows. Weight by apparent face width,
+        # discounting tiny detections with little reliable skin.
+        trim = n // 4
+        center = np.sort(pixels, axis=0)[trim:n - trim]
+        samples.append(center.mean(axis=0, dtype=np.float64))
+        weights.append(math.sqrt(n) * min(1.0, n / 64.0))
+        if measured_skin:
+            skin_weight += weights[-1]
+    if np.count_nonzero(union) < 32:
+        return union, None, 0.0
+    light, a, b = np.average(samples, axis=0, weights=weights)
+    return union, (float(light), float(a), float(b)), skin_weight / sum(weights)
 
 
 def _estimate_shades_of_gray_wb(
@@ -106,18 +124,32 @@ def _estimate_shades_of_gray_wb(
     a_ch = lab_small[:, :, 1]
     b_ch = lab_small[:, :, 2]
 
-    valid = (l_ch >= 8.0) & (l_ch <= 94.0) & (np.max(rgb_small, axis=2) < 0.97) & (np.min(rgb_small, axis=2) > 0.02)
-    if exclude_mask is not None and int(np.count_nonzero(valid & (~exclude_mask))) >= 64:
-        sample_mask = valid & (~exclude_mask)
+    # Don't fall back to skin as a gray reference on a clipped white set.
+    # Taper uncertain samples so a small cast change can't flip the illuminant.
+    if exclude_mask is not None:
+        weights = smoothstep(l_ch, 4, 16) * (1.0 - smoothstep(l_ch, 87, 99))
+        weights *= smoothstep(np.min(rgb_small, axis=2), 0.0, 0.06)
+        weights *= 1.0 - smoothstep(np.max(rgb_small, axis=2), 0.91, 1.0)
+        weights[exclude_mask] = 0
+        support = float(weights.sum())
+        if support <= 1e-5:
+            return 0.0, 0.0, 0.0
+        confidence_scale = _scalar_smoothstep(support, 0.0, max(64.0, 0.12 * l_ch.size))
+        weights /= support
+        illuminant = np.sum(np.power(lin, 6) * weights[..., None], axis=(0, 1), dtype=np.float64) ** (1.0 / 6)
+        chroma = np.hypot(a_ch, b_ch)
+        scene_chroma = float(np.sum(chroma * weights))
+        neutral_ratio = float(np.sum((1.0 - smoothstep(chroma, 15, 35)) * weights))
     else:
-        sample_mask = valid
-    if int(np.count_nonzero(sample_mask)) < 32:
-        sample_mask = np.ones(rgb_small.shape[:2], dtype=np.bool_)
-
-    lin_sel = np.clip(lin[sample_mask], 1e-4, 1.0)
-    # Minkowski p=6 norm (Shades-of-Gray)
-    p = 6.0
-    illuminant = np.power(np.mean(np.power(lin_sel, p), axis=0), 1.0 / p)
+        valid = (l_ch >= 8.0) & (l_ch <= 94.0) & (np.max(rgb_small, axis=2) < 0.97) & (np.min(rgb_small, axis=2) > 0.02)
+        if int(np.count_nonzero(valid)) < 32:
+            valid = np.ones(rgb_small.shape[:2], dtype=np.bool_)
+        lin_sel = np.clip(lin[valid], 1e-4, 1.0)
+        illuminant = np.power(np.mean(np.power(lin_sel, 6.0), axis=0), 1.0 / 6.0)
+        chroma_vals = np.hypot(a_ch[valid], b_ch[valid])
+        scene_chroma = float(np.median(chroma_vals))
+        neutral_ratio = float(np.mean(chroma_vals < 26.0))
+        confidence_scale = 1.0
     mean_val = float(np.mean(illuminant))
     if mean_val <= 1e-4 or not np.all(np.isfinite(illuminant)):
         return 0.0, 0.0, 0.0
@@ -135,43 +167,49 @@ def _estimate_shades_of_gray_wb(
     raw_tint = (-ill_a - 2.5 * raw_temp) / 10.0
 
     # Dampen confidence when scene is dominated by highly saturated color (e.g. foliage or red wall)
-    chroma_vals = np.hypot(a_ch[sample_mask], b_ch[sample_mask])
-    chroma_med = float(np.median(chroma_vals))
-    sat_damping = _clamp(1.0 - max(0.0, chroma_med - 18.0) / 36.0, 0.05, 1.0)
-    neutral_ratio = float(np.mean(chroma_vals < 26.0))
+    sat_damping = _clamp(1.0 - max(0.0, scene_chroma - 18.0) / 36.0, 0.05, 1.0)
     confidence = _clamp(sat_damping * (0.25 + 0.75 * neutral_ratio), 0.04, 0.95)
     bounded_temp = _clamp(raw_temp * 0.72, -0.65, 0.65)
     bounded_tint = _clamp(raw_tint * 0.68, -0.45, 0.45)
-    return bounded_temp, bounded_tint, confidence
+    return bounded_temp * confidence_scale, bounded_tint * confidence_scale, confidence * confidence_scale
 
 
-def _estimate_skin_anchor_wb(
-    lab_small: NDArray[np.float32],
-    face_mask: NDArray[np.bool_],
-) -> tuple[float, float, float, float]:
-    """Anchor white balance against natural human skin-tone ridge in CIE Lab."""
-    a_med = float(np.median(lab_small[:, :, 1][face_mask]))
-    b_med = float(np.median(lab_small[:, :, 2][face_mask]))
+def _portrait_balance(
+    red: float, yellow: float, env_temp: float, env_tint: float, confidence: float,
+    fivek_temp: float | None, fivek_tint: float | None,
+) -> tuple[float, float]:
+    """Cross-check the illuminant against skin in Lab before mapping to the two controls."""
+    # A naturally warm complexion can have both high a* and high b*.
+    # Discount the shared warmth when deciding if skin alone suggests a
+    # severe cast. Keep sensitivity to yellow light and green/magenta shifts.
+    a0, b0 = 14.0 - red, 16.0 - yellow
+    warm = min(0.0, max(a0, b0))
+    distance = math.hypot(a0 - warm, b0 - 0.25 * warm)
+    extreme = _scalar_smoothstep(distance, 9, 15)
+    split = _scalar_smoothstep(abs(a0 - b0), 5, 11)
 
-    # Natural portrait skin ridge across skin tones sits around a* in [9, 17], b* in [12, 22].
-    # Keep a soft deadzone so healthy warm/fair skin is not over-neutralized.
-    if b_med > 20.5:
-        delta_b = 18.0 - b_med
-    elif b_med < 11.0:
-        delta_b = 14.0 - b_med
-    else:
-        delta_b = (16.0 - b_med) * 0.35
+    def axis(skin: float, neutral: float, hint: float) -> float:
+        strength = _scalar_smoothstep(abs(skin), 4.5, 11)
+        agree = _scalar_smoothstep(skin * neutral, -4, 16)
+        trust = confidence * _scalar_smoothstep(abs(neutral), 0.25, 2.5)
+        # A large off-skin shift without comparable evidence on the face
+        # is often a colourful background. Avoid neutralising that colour.
+        joint = agree * _scalar_smoothstep(abs(skin) - abs(neutral), -4, 1)
+        primary = 0.72 * extreme + (1 - extreme) * strength * (0.05 + 0.65 * trust * joint)
+        ambient = trust * (0.24 + 0.76 * joint)
+        delta = (primary * skin + ambient * neutral) / max(1.0, 0.95 * (primary + ambient))
+        weight = 0.32 + 0.68 * max(strength, extreme, split)
+        # A creative LUT can reinforce a cast correction but should not
+        # tint a neutral scene by itself.
+        return weight * (delta + 0.12 * hint * _scalar_smoothstep(hint * delta, 0, 4))
 
-    if a_med < 7.5:
-        delta_a = 10.5 - a_med
-    elif a_med > 18.5:
-        delta_a = 15.5 - a_med
-    else:
-        delta_a = (12.5 - a_med) * 0.28
-
-    temp = delta_b / 20.0
-    tint = (delta_a - 2.5 * temp) / 10.0
-    return temp * 0.78, tint * 0.75, a_med, b_med
+    fivek_temp = fivek_temp or 0.0
+    fivek_tint = fivek_tint or 0.0
+    a = axis(a0, 10 * env_tint + 2.5 * env_temp, 10 * fivek_tint + 2.5 * fivek_temp)
+    b = axis(b0, 20 * env_temp, 20 * fivek_temp)
+    # The temperature control also contributes 2.5 a* per unit.
+    temp = _clamp(b / 20.0, -0.55, 0.55)
+    return temp, (a - 2.5 * temp) / 10.0
 
 
 def _recommend_preset(
@@ -193,6 +231,158 @@ def _recommend_preset(
     if len(faces) == 1:
         return "commercial_portrait"
     return "natural_portrait"
+
+
+def _band(values: NDArray[np.float32], low: float, high: float) -> float:
+    """Average a rank interval in a sorted luminance sample."""
+    start = int(low * values.size)
+    stop = max(start + 1, round(high * values.size))
+    return float(np.mean(values[start:stop], dtype=np.float64))
+
+
+def _portrait_scene(light: NDArray[np.float32]) -> tuple[float, ...]:
+    # Use tail means instead of isolated percentiles. A small change in the
+    # area of a white dress can otherwise flip the contrast and white point.
+    sample = np.sort(light, axis=None)
+    return (
+        _band(sample, 0, 0.04), _band(sample, 0, 0.10), _band(sample, 0.35, 0.65),
+        _band(sample, 0.80, 1), _band(sample, 0.90, 1), _band(sample, 0.96, 1),
+    )
+
+
+def _portrait_tone(
+    light: float, *, scene: tuple[float, ...], bg_med: float, bg_p75: float,
+    near_white: float, sky: float, peak: float, backlight_hint: float, exposure_hint: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Meter the portrait separately from the hard thresholds used for scene names."""
+    p02, p05, p50, p90, p95, p98 = scene
+    spread = p95 - p05
+    bright = max(_scalar_smoothstep(p50, 67, 81), _scalar_smoothstep(near_white, 0.04, 0.24) * _scalar_smoothstep(p90, 80, 96))
+    low = 1 - _scalar_smoothstep(light, 35, 57)
+    high = _scalar_smoothstep(light, 70, 90)
+    backlit = (
+        (1 - _scalar_smoothstep(light - backlight_hint, 44, 62))
+        * max(_scalar_smoothstep(bg_p75 - light + backlight_hint, 11, 26), _scalar_smoothstep(bg_med - light, 8, 22))
+        * max(_scalar_smoothstep(bg_p75, 58, 78), _scalar_smoothstep(near_white, 0, 0.12), _scalar_smoothstep(sky, 0.04, 0.24))
+    )
+    pressure = _clamp((p50 - 54) / 24 + near_white, 0, 1)
+    deficit = _clamp((62.0 - light) / 30.0, 0, 1)
+    dark = _clamp((40.0 - light) / 12.0, 0, 1)
+    flat = _clamp((60.0 - spread) * 0.006, 0, 0.20)
+    contrast = (1 - backlit) * (flat * (1.0 - 0.75 * bright) + low * 0.04) + backlit * (0.03 + 0.03 * deficit)
+    shadows = max(0.14 * (1 - _scalar_smoothstep(p05, 5, 16)) * (1 - _scalar_smoothstep(light, 48, 63)),
+                  low * (0.21 + 0.20 * dark), 0.012 * max(59 - light, 0) * bright)
+    shadows = shadows * (1 - backlit) + backlit * (0.055 + 0.08 * deficit + 0.2 * dark + 0.07 * pressure)
+    blacks = -_clamp((p02 - 11) * 0.01, 0, 0.22) * (1 - 0.9 * bright) * (1 - backlit)
+    excess = _clamp((bg_p75 - 66) / 30, 0, 1)
+    recovery = min(0.17, 0.10 + near_white * 0.4) * max(_scalar_smoothstep(p98, 89, 100), _scalar_smoothstep(near_white, 0, 0.15))
+    highlights = -max(recovery, bright * min(0.13, 0.06 + 0.28 * near_white), 0.31 * high)
+    highlights += backlit * (-min(0.64, 0.30 + 0.26 * excess + 0.35 * near_white) - highlights)
+    whites = _clamp((84.0 - p98) * 0.008, 0, 0.20) * (1 - max(bright, low, high))
+    whites -= max(bright * min(0.11, 0.055 + near_white * 0.15), 0.15 * high)
+    whites += backlit * (-(0.205 + 0.27 * excess) - whites)
+
+    # Keep normally exposed skin close to its original value. Lift shadows,
+    # then roll off very bright faces without reversing their lightness order.
+    target = float(np.interp(light, (0, 20, 42, 56, 73, 82, 100), (0, 32, 53, 56.7, 72, 74.7, 78)))
+    target += 4.5 * low * (1 - _scalar_smoothstep(p90, 35, 75))
+    target += backlit * (2.8 - 2.5 * pressure)
+    target += 2.0 * exposure_hint * (1.0 - max(low, bright, high, backlit))
+
+    def exposure_for_target() -> float:
+        level = lightness_before_tone(
+            target, contrast=contrast, shadows=shadows, highlights=highlights, blacks=blacks, whites=whites,
+        )
+        ev = math.log2(max(1e-5, _lstar_to_linear_y(level)) / max(0.002, _lstar_to_linear_y(light)))
+        return _clamp(ev, 0.48 - 1.83 * _scalar_smoothstep(light, 23, 46), 1.55 - 0.85 * pressure)
+
+    exposure = exposure_for_target()
+    if exposure > 0:
+        # In mixed backlight a large EV correction can raise the blacks
+        # twice, especially on hair, pupils and spectacle frames. Reserve
+        # shadow fill for a uniformly dark face. If the face already has
+        # bright accents and the frame spans deep blacks to bright lights,
+        # anchor the toe while keeping the same metered skin midtone.
+        gray = 1.055 * _lstar_to_linear_y(light) ** (1.0 / 2.4) - 0.055
+        anchor = (
+            backlit * _scalar_smoothstep(exposure, 0.40, 1.0)
+            * _scalar_smoothstep(peak - gray, 0.20, 0.44)
+            * _scalar_smoothstep(spread, 56, 78)
+            * (1.0 - _scalar_smoothstep(p05, 3, 16))
+            * _scalar_smoothstep(light, 26, 40)
+        )
+        if anchor > 0.0:
+            shadows += anchor * (-0.15 - shadows)
+            contrast *= 1.0 - 0.5 * anchor
+            exposure = exposure_for_target()
+        # Warm skin may run out of red well before L* clips.
+        risk = _scalar_smoothstep(peak * 2 ** (exposure / 2.4), 0.90, 1.03)
+        highlights = min(highlights, -min(0.14, 1.6 * exposure) * risk)
+        if whites > 0.0:
+            whites *= 1 - risk * _scalar_smoothstep(exposure, 0.0, 0.08)
+        exposure = exposure_for_target()
+    return exposure, contrast, highlights, shadows, whites, blacks
+
+
+def _bright_frame(median: float, p90: float, clip: float) -> bool:
+    return median > 74.0 or (clip >= 0.14 and p90 > 88.0)
+
+
+def _scene_tone(
+    scene: tuple[float, ...], clip_hi: float, fivek_ev_hint: float,
+) -> tuple[SceneKind, float, float, float, float, float, float]:
+    """Keep whole-frame metering for landscapes and insufficient skin samples."""
+    p02, p05, p50, p90, p95, p98 = scene
+    spread = p95 - p05
+    exposure = 0.0
+    contrast = 0.0
+    highlights = 0.0
+    shadows = 0.0
+    whites = 0.0
+    blacks = 0.0
+
+    if p50 > 74.0 or (clip_hi >= 0.14 and p90 > 88.0):
+        scene_kind: SceneKind = "overexposed"
+        target_l = 54.0
+        current_y = max(0.04, _lstar_to_linear_y(p50))
+        target_y = max(0.04, _lstar_to_linear_y(target_l))
+        raw_ev = math.log2(target_y / current_y)
+        exposure = _clamp(raw_ev * 0.78, -1.35, -0.22)
+        highlights = _clamp(-(0.34 + 0.9 * clip_hi + max(0.0, p50 - 75.0) * 0.015), -0.80, -0.28)
+        whites = _clamp(-(0.16 + 0.65 * clip_hi), -0.48, -0.12)
+        blacks = _clamp(-0.08 - max(0.0, p02 - 14.0) * 0.01, -0.24, -0.04)
+        contrast = 0.06 if spread < 60.0 else 0.0
+    elif p50 < 36.0:
+        scene_kind = "underexposed"
+        target_l = 50.0
+        current_y = max(0.012, _lstar_to_linear_y(p50))
+        target_y = max(0.03, _lstar_to_linear_y(target_l))
+        raw_ev = math.log2(target_y / current_y)
+        exposure = _clamp(raw_ev * 0.72, 0.25, 1.55)
+        shadows = _clamp(0.16 + max(0.0, 48.0 - p50) * 0.010, 0.14, 0.45)
+        if p95 > 82.0 or clip_hi > 0.03:
+            highlights = _clamp(-(0.18 + 0.8 * clip_hi), -0.45, -0.10)
+        if p02 > 10.0:
+            blacks = _clamp(-(p02 - 8.0) * 0.012, -0.18, 0.0)
+        contrast = _clamp(0.04 + (0.08 if spread < 45.0 else 0.0), 0.0, 0.16)
+    else:
+        scene_kind = "balanced"
+        target_l = 52.0
+        if abs(target_l - p50) >= 3.5:
+            current_y = max(0.02, _lstar_to_linear_y(p50))
+            target_y = max(0.02, _lstar_to_linear_y(target_l))
+            exposure = _clamp(math.log2(target_y / current_y) * 0.55 + fivek_ev_hint * 0.35, -0.38, 0.42)
+        elif abs(fivek_ev_hint) >= 0.06:
+            exposure = _clamp(fivek_ev_hint * 0.55, -0.25, 0.25)
+        if spread < 56.0:
+            contrast = _clamp((56.0 - spread) * 0.006, 0.05, 0.22)
+        if clip_hi > 0.04 or p98 > 95.0:
+            highlights = _clamp(-(0.14 + 0.9 * clip_hi), -0.42, -0.08)
+        elif p98 < 84.0:
+            whites = _clamp((84.0 - p98) * 0.008, 0.04, 0.20)
+        if p02 > 13.0:
+            blacks = _clamp(-(p02 - 11.0) * 0.010, -0.22, -0.04)
+    return scene_kind, exposure, contrast, highlights, shadows, whites, blacks
 
 
 def compute_autopilot(
@@ -252,14 +442,11 @@ def compute_autopilot(
     a_ch = lab_small[:, :, 1]
     b_ch = lab_small[:, :, 2]
 
-    p02, p05, p50, p90, p95, p98 = (
-        float(v) for v in np.percentile(l_ch, [2.0, 5.0, 50.0, 90.0, 95.0, 98.0])
-    )
+    p02, p05, p50, p90, p95, p98 = np.percentile(l_ch, [2.0, 5.0, 50.0, 90.0, 95.0, 98.0]).tolist()
     clip_hi = float(np.mean(l_ch > 94.0))
-    spread = p95 - p05
 
-    face_mask = _build_face_skin_mask_small(faces, src_h, src_w, dst_h, dst_w) if faces else np.zeros((dst_h, dst_w), dtype=np.bool_)
-    has_face_pixels = int(np.count_nonzero(face_mask)) >= 32
+    face_mask, portrait, skin_support = _meter_faces(faces, src_h, src_w, lab_small)
+    has_face_pixels = portrait is not None
 
     resolved_matte = subject_matte
     if resolved_matte is None and vision_suite is not None:
@@ -303,7 +490,6 @@ def compute_autopilot(
             )
             scene_sky_ratio = float((sky_small > 0.45).mean())
 
-    face_l_med = float(np.median(l_ch[face_mask])) if has_face_pixels else None
     bg_l_med = float(np.median(l_ch[bg_mask])) if has_bg_pixels else p50
     bg_l_p75 = float(np.percentile(l_ch[bg_mask], 75.0)) if has_bg_pixels else p90
     bg_l_std = float(np.std(l_ch[bg_mask])) if has_bg_pixels else float(np.std(l_ch))
@@ -317,129 +503,79 @@ def compute_autopilot(
     is_studio_backdrop = bool((geom_studio or nn_studio) and scene_sky_ratio < 0.08)
 
     # --- 1. Exposure & Tone Solver ---
-    exposure = 0.0
-    contrast = 0.0
-    highlights = 0.0
-    shadows = 0.0
-    whites = 0.0
-    blacks = 0.0
-
-    nn_backlit_boost = 3.0 if (iqa_pred is not None and iqa_pred.backlight_prob >= 0.65) else 0.0
-    is_backlit = (
-        face_l_med is not None
-        and face_l_med < (54.0 + nn_backlit_boost)
-        and (
-            (bg_l_p75 - face_l_med) >= (18.0 - nn_backlit_boost)
-            or (bg_l_med - face_l_med) >= (13.0 - nn_backlit_boost * 0.8)
+    # Portrait recipes should vary continuously across scene labels. A bright
+    # set or a white dress alone is not evidence of overexposed skin.
+    scene_kind: SceneKind
+    if portrait is None:
+        scene_kind, exposure, contrast, highlights, shadows, whites, blacks = _scene_tone(
+            (p02, p05, p50, p90, p95, p98), clip_hi, fivek_ev_hint,
         )
-        and (bg_l_p75 >= 68.0 or clip_hi >= 0.04 or scene_sky_ratio >= 0.15)
-    )
-    is_overexposed = (
-        (face_l_med is not None and face_l_med > 77.5)
-        or p50 > 74.0
-        or (clip_hi >= 0.14 and p90 > 88.0 and not is_backlit)
-    )
-    is_underexposed = (
-        not is_backlit
-        and not is_overexposed
-        and (
-            (face_l_med is not None and face_l_med < 47.0)
-            or (face_l_med is None and p50 < 36.0)
-        )
-    )
-
-    if is_backlit and face_l_med is not None:
-        scene_kind: SceneKind = "backlit"
-        deficit = max(0.0, 62.0 - face_l_med) / 30.0
-        bg_excess = max(0.0, bg_l_p75 - 66.0) / 30.0
-        exposure = _clamp(0.18 + 0.34 * deficit, 0.15, 0.55)
-        shadows = _clamp(0.38 + 0.42 * deficit, 0.35, 0.80)
-        highlights = _clamp(-(0.36 + 0.38 * bg_excess + 0.8 * clip_hi), -0.78, -0.32)
-        whites = _clamp(-(0.12 + 0.25 * bg_excess), -0.35, -0.08)
-        contrast = _clamp(0.06 + 0.06 * deficit, 0.04, 0.14)
-        blacks = -0.04
-    elif is_overexposed:
-        scene_kind = "overexposed"
-        cur_l = face_l_med if face_l_med is not None else p50
-        target_l = 66.0 if face_l_med is not None else 54.0
-        cur_lin = max(0.04, _lstar_to_linear_y(cur_l))
-        tgt_lin = max(0.04, _lstar_to_linear_y(target_l))
-        raw_ev = math.log2(tgt_lin / cur_lin)
-        exposure = _clamp(raw_ev * 0.78, -1.35, -0.22)
-        highlights = _clamp(-(0.34 + 0.9 * clip_hi + max(0.0, cur_l - 75.0) * 0.015), -0.80, -0.28)
-        whites = _clamp(-(0.16 + 0.65 * clip_hi), -0.48, -0.12)
-        blacks = _clamp(-0.08 - max(0.0, p02 - 14.0) * 0.01, -0.24, -0.04)
-        contrast = 0.06 if spread < 60.0 else 0.0
-    elif is_underexposed:
-        scene_kind = "underexposed"
-        cur_l = face_l_med if face_l_med is not None else p50
-        target_l = 62.5 if face_l_med is not None else 50.0
-        cur_lin = max(0.012, _lstar_to_linear_y(cur_l))
-        tgt_lin = max(0.03, _lstar_to_linear_y(target_l))
-        raw_ev = math.log2(tgt_lin / cur_lin)
-        exposure = _clamp(raw_ev * 0.72, 0.25, 1.55)
-        shadows = _clamp(0.16 + max(0.0, 48.0 - cur_l) * 0.010, 0.14, 0.45)
-        if p95 > 82.0 or clip_hi > 0.03:
-            highlights = _clamp(-(0.18 + 0.8 * clip_hi), -0.45, -0.10)
-        if p02 > 10.0:
-            blacks = _clamp(-(p02 - 8.0) * 0.012, -0.18, 0.0)
-        contrast = _clamp(0.04 + (0.08 if spread < 45.0 else 0.0), 0.0, 0.16)
     else:
-        scene_kind = "balanced"
-        cur_l = face_l_med if face_l_med is not None else p50
-        target_l = 64.0 if face_l_med is not None else 52.0
-        if abs(target_l - cur_l) >= 3.5:
-            cur_lin = max(0.02, _lstar_to_linear_y(cur_l))
-            tgt_lin = max(0.02, _lstar_to_linear_y(target_l))
-            exposure = _clamp(math.log2(tgt_lin / cur_lin) * 0.55 + fivek_ev_hint * 0.35, -0.38, 0.42)
-        elif abs(fivek_ev_hint) >= 0.06:
-            exposure = _clamp(fivek_ev_hint * 0.55, -0.25, 0.25)
-        if spread < 56.0:
-            contrast = _clamp((56.0 - spread) * 0.006, 0.05, 0.22)
-        if clip_hi > 0.04 or p98 > 95.0:
-            highlights = _clamp(-(0.14 + 0.9 * clip_hi), -0.42, -0.08)
-        elif p98 < 84.0:
-            whites = _clamp((84.0 - p98) * 0.008, 0.04, 0.20)
-        if p02 > 13.0:
-            blacks = _clamp(-(p02 - 11.0) * 0.010, -0.22, -0.04)
-        elif p05 < 10.0 and face_l_med is not None and face_l_med < 58.0:
-            shadows = 0.14
+        face_light = portrait[0]
+        nn_backlit_boost = 3.0 if (iqa_pred is not None and iqa_pred.backlight_prob >= 0.65) else 0.0
+        is_backlit = (
+            face_light < (54.0 + nn_backlit_boost)
+            and (
+                (bg_l_p75 - face_light) >= (18.0 - nn_backlit_boost)
+                or (bg_l_med - face_light) >= (13.0 - nn_backlit_boost * 0.8)
+            )
+            and (bg_l_p75 >= 68.0 or clip_hi >= 0.04 or scene_sky_ratio >= 0.15)
+        )
+        if is_backlit:
+            scene_kind = "backlit"
+        elif face_light > 77.5:
+            scene_kind = "overexposed"
+        elif face_light < 47.0 and not _bright_frame(p50, p90, clip_hi):
+            scene_kind = "underexposed"
+        else:
+            scene_kind = "balanced"
+        background = np.sort(l_ch[bg_mask] if has_bg_pixels else l_ch.ravel())
+        exposure, contrast, highlights, shadows, whites, blacks = _portrait_tone(
+            face_light, scene=_portrait_scene(l_ch),
+            bg_med=_band(background, 0.35, 0.65), bg_p75=_band(background, 0.60, 0.90), sky=scene_sky_ratio,
+            near_white=float(np.mean(np.clip((l_ch - 90) / 8, 0, 1))),
+            peak=_band(np.sort(np.max(rgb_small[face_mask], axis=1)), 0.98, 1.0),
+            backlight_hint=3 * _scalar_smoothstep(iqa_pred.backlight_prob, 0.45, 0.85) if iqa_pred is not None else 0.0,
+            exposure_hint=fivek_ev_hint,
+        )
 
-    # --- 2. Neural FiveK Expert-C + Skin-Ridge Anchored White Balance ---
+    # --- 2. White balance ---
     env_temp, env_tint, env_conf = _estimate_shades_of_gray_wb(
         rgb_small, lab_small, exclude_mask=face_mask if has_face_pixels else None
     )
-    if fivek_wb_temp is not None and fivek_wb_tint is not None:
-        # Prefer 5,000-photo MIT-Adobe FiveK neural illuminant estimate over legacy p=6 gray-world
-        env_temp = 0.68 * fivek_wb_temp + 0.32 * env_temp
-        env_tint = 0.68 * fivek_wb_tint + 0.32 * env_tint
-        env_conf = max(env_conf, 0.72)
-    if has_face_pixels:
-        skin_temp, skin_tint, _face_a, _face_b = _estimate_skin_anchor_wb(lab_small, face_mask)
-        # Fuse illuminant and skin anchor; if opposite signs (colored backdrop bias), trust skin anchor.
-        if env_temp * skin_temp < 0.0:
-            fused_temp = skin_temp * 0.85 + env_temp * 0.15 * env_conf
-        else:
-            w_env = 0.38 * env_conf
-            fused_temp = skin_temp * (1.0 - w_env) + env_temp * w_env
-
-        if env_tint * skin_tint < 0.0:
-            fused_tint = skin_tint * 0.88 + env_tint * 0.12 * env_conf
-        else:
-            w_env = 0.35 * env_conf
-            fused_tint = skin_tint * (1.0 - w_env) + env_tint * w_env
+    if portrait is not None:
+        fused_temp, fused_tint = _portrait_balance(
+            portrait[1], portrait[2], env_temp, env_tint, env_conf, fivek_wb_temp, fivek_wb_tint,
+        )
     else:
+        if fivek_wb_temp is not None and fivek_wb_tint is not None:
+            env_temp = 0.68 * fivek_wb_temp + 0.32 * env_temp
+            env_tint = 0.68 * fivek_wb_tint + 0.32 * env_tint
+            env_conf = max(env_conf, 0.72)
         fused_temp = env_temp * env_conf
         fused_tint = env_tint * env_conf
 
     temperature = _clamp(fused_temp, -0.55, 0.55)
-    tint = _clamp(fused_tint, -0.40, 0.40)
+    tint_limit = 0.40
+    if portrait is not None and abs(fused_tint) > tint_limit:
+        # Extend the range only for a severe green/magenta cast. Red and yellow
+        # rising together can be a warm complexion. Require independent evidence
+        # outside the face, and discount box-only metering on unsegmented faces.
+        red_shift, yellow_shift = 14.0 - portrait[1], 16.0 - portrait[2]
+        separation = _scalar_smoothstep(abs(red_shift - yellow_shift), 9, 18)
+        ambient_red = 10 * env_tint + 2.5 * env_temp
+        agreement = _scalar_smoothstep(red_shift * ambient_red, 4, 28)
+        tint_limit += 0.40 * separation * agreement * env_conf * skin_support
+    tint = _clamp(fused_tint, -tint_limit, tint_limit)
 
-    # Zero out imperceptible micro-jitter
-    if abs(temperature) < 0.02:
-        temperature = 0.0
-    if abs(tint) < 0.02:
-        tint = 0.0
+    if portrait is not None:
+        temperature *= _scalar_smoothstep(abs(temperature), 0.005, 0.04)
+        tint *= _scalar_smoothstep(abs(tint), 0.005, 0.04)
+    else:
+        if abs(temperature) < 0.02:
+            temperature = 0.0
+        if abs(tint) < 0.02:
+            tint = 0.0
 
     if scene_kind == "balanced":
         if temperature <= -0.14:
@@ -451,7 +587,7 @@ def compute_autopilot(
     demographics: list[FaceDemographics] = []
     attr_cls = VisionSuiteFaceAttributeClassifier(vision_suite) if vision_suite is not None else None
     if faces:
-        u8_img = np.rint(arr * 255.0).astype(np.uint8)
+        u8_img = analysis_rgb8(arr)
         for face in faces:
             with contextlib.suppress(Exception):
                 demo = estimate_face_demographics(u8_img, face, classifier=attr_cls)
@@ -504,7 +640,7 @@ def compute_autopilot(
         scene_kind=scene_kind,
         scene_diagnosis=diagnosis,
         faces_detected=len(faces),
-        face_luma_median=round(face_l_med / 100.0, 4) if face_l_med is not None else None,
+        face_luma_median=round(float(np.median(l_ch[face_mask])) / 100.0, 4) if has_face_pixels else None,
         background_luma_median=round(bg_l_med / 100.0, 4) if has_bg_pixels else None,
         aesthetic_score=iqa_pred.aesthetic_score if iqa_pred is not None else None,
         ai_models_used=ai_models_used,

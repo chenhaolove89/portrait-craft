@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -20,10 +21,65 @@ if TYPE_CHECKING:
 def _healthy_ring(mask: Mask, radius: int, valid_mask: Mask | None = None) -> Mask:
     dilate_r = max(3, min(18, radius + 3))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_r * 2 + 1, dilate_r * 2 + 1))
-    ring = cv2.subtract(cv2.dilate(mask, kernel), mask)
+    ring = cv2.dilate(mask, kernel)
+    cv2.subtract(ring, mask, dst=ring)
     if valid_mask is not None:
-        ring = cv2.bitwise_and(ring, (valid_mask > 127).astype(np.uint8) * 255)
+        ring[valid_mask <= 127] = 0
     return ring
+
+
+def _ring_contrast(image: RGBImage, ring: Mask, sigma: float, rows: int) -> float:
+    """Read just the bands intersecting the donor ring, in row-major order."""
+    contrast = np.empty(cv2.countNonZero(ring), np.float32)
+    if contrast.size < 16:
+        return 0.0
+    pad = math.ceil(sigma * 4)
+    offset = 0
+    height = image.shape[0]
+    for y in range(0, height, rows):
+        end = min(height, y + rows)
+        selected = ring[y:end] != 0
+        count = np.count_nonzero(selected)
+        if not count:
+            continue
+        top, bottom = max(0, y - pad), min(height, end + pad)
+        luma = cv2.cvtColor(image[top:bottom].astype(np.float32), cv2.COLOR_RGB2GRAY)
+        low = cv2.GaussianBlur(luma, (0, 0), sigma)
+        span = slice(y - top, end - top)
+        contrast[offset:offset + count] = luma[span][selected] - low[span][selected]
+        offset += count
+    return float(np.std(contrast))
+
+
+def _masked_grain(
+    mask: Mask, sigma: float, rng: np.random.Generator, rows: int,
+) -> NDArray[np.float32]:
+    """Generate the same noise field as a full raster, retaining only the holes."""
+    height, width = mask.shape
+    fine_sigma, coarse_sigma = max(0.55, sigma * 0.45), sigma * 1.45
+    # Each blur has finite four-sigma support in OpenCV's float path.
+    pad = math.ceil(4 * fine_sigma) + math.ceil(4 * coarse_sigma)
+    noise = np.empty((min(height, rows + 2 * pad), width), dtype=np.float32)
+    grain = np.empty(cv2.countNonZero(mask), dtype=np.float32)
+    old_top = old_end = offset = 0
+    for y in range(0, height, rows):
+        end = min(height, y + rows)
+        top, bottom = max(0, y - pad), min(height, end + pad)
+        overlap = old_end - top
+        if overlap:
+            noise[:overlap] = noise[top - old_top:old_end - old_top]
+        rng.standard_normal(dtype=np.float32, out=noise[overlap:bottom - top])
+        old_top, old_end = top, bottom
+        selected = mask[y:end] != 0
+        count = np.count_nonzero(selected)
+        if not count:
+            continue
+        fine = cv2.GaussianBlur(noise[:bottom - top], (0, 0), fine_sigma)
+        coarse = cv2.GaussianBlur(fine, (0, 0), coarse_sigma)
+        span = slice(y - top, end - top)
+        grain[offset:offset + count] = fine[span][selected] - coarse[span][selected]
+        offset += count
+    return grain
 
 
 def texture_preserving_inpaint(
@@ -49,44 +105,45 @@ def texture_preserving_inpaint(
         return base_fill
 
     ring = _healthy_ring(binary, int(round(inpaint_radius)), reference_mask)
-    ring_pixels = ring > 0
-    if int(np.count_nonzero(ring_pixels)) < 16:
-        return base_fill
-
-    src_f = image.astype(np.float32)
-    fill_f = base_fill.astype(np.float32)
     grain_sigma = float(np.clip(inpaint_radius * 0.24, 0.9, 2.2))
-    src_luma = cv2.cvtColor(src_f, cv2.COLOR_RGB2GRAY)
-    low_luma = cv2.GaussianBlur(src_luma, (0, 0), grain_sigma)
-    high_luma = src_luma - low_luma
-
-    ring_high = high_luma[ring_pixels]
-    ring_std = float(np.std(ring_high))
+    rows = max(64, 256 * 1024 // max(1, binary.shape[1]))
+    ring_std = _ring_contrast(image, ring, grain_sigma, rows)
+    del ring
     if ring_std < 0.35:
         return base_fill
 
     # Deterministic per-mask grain synthesis band-limited to the surrounding pore scale.
-    ys, xs = np.nonzero(binary)
-    seed = int(xs.mean() * 31 + ys.mean() * 97 + binary.size) & 0xFFFFFFFF
+    moments = cv2.moments(binary, binaryImage=True)
+    cx = moments["m10"] / moments["m00"]
+    cy = moments["m01"] / moments["m00"]
+    seed = int(cx * 31 + cy * 97 + binary.size) & 0xFFFFFFFF
     rng = np.random.default_rng(seed)
-    noise = rng.standard_normal(src_luma.shape, dtype=np.float32)
-    fine = cv2.GaussianBlur(noise, (0, 0), max(0.55, grain_sigma * 0.45))
-    coarse = cv2.GaussianBlur(fine, (0, 0), grain_sigma * 1.45)
-    band_grain = fine - coarse
-    band_std = float(np.std(band_grain[binary > 0]))
+    band_grain = _masked_grain(binary, grain_sigma, rng, rows)
+    band_std = float(np.std(band_grain))
     if band_std < 1e-5:
         return base_fill
 
     # Match surrounding pore amplitude conservatively so repaired regions keep crisp texture.
     target_amp = min(ring_std * preserve_grain, 9.0)
-    grain_delta = (band_grain / band_std) * target_amp
-    soft_interior = cv2.GaussianBlur(binary.astype(np.float32) / 255.0, (0, 0), 0.7)
-    soft_interior *= (binary > 0).astype(np.float32)
-    reconstructed = fill_f + (grain_delta * soft_interior)[:, :, None]
-    out = image.copy()
-    hole = binary > 0
-    out[hole] = np.rint(np.clip(reconstructed[hole], 0.0, 255.0)).astype(np.uint8)
-    return out
+    band_grain /= band_std
+    band_grain *= target_amp
+    height = binary.shape[0]
+    offset = 0
+    for y in range(0, height, rows):
+        end = min(height, y + rows)
+        hole = binary[y:end] > 0
+        count = np.count_nonzero(hole)
+        if not count:
+            continue
+        top, bottom = max(0, y - 3), min(height, end + 3)
+        weight = binary[top:bottom].astype(np.float32) / 255.0
+        cv2.GaussianBlur(weight, (0, 0), 0.7, dst=weight)
+        delta = band_grain[offset:offset + count] * weight[y - top:end - top][hole]
+        part = base_fill[y:end]
+        samples = part[hole].astype(np.float32) + delta[:, None]
+        part[hole] = np.rint(np.clip(samples, 0.0, 255.0)).astype(np.uint8)
+        offset += count
+    return base_fill
 
 
 class OptionalOnnxLamaInpainter:

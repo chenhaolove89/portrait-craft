@@ -92,6 +92,72 @@ def test_per_face_smoothing_changes_only_the_selected_person() -> None:
     assert skin_layer.opacity > 0
 
 
+@pytest.mark.parametrize("copy_pixels", [False, True])
+def test_shared_face_inputs_cover_each_intersection_once(copy_pixels: bool) -> None:
+    from portrait_craft.retouch.engine import _shared_face_inputs
+
+    image = _source()
+    before = image.copy()
+    # Includes a fully coincident pair, a disjoint crop, and an excluded ROI.
+    boxes = [(10, 5, 180, 160), (0, 0, 0, 0), (58, 23, 305, 155), (133, 8, 223, 185),
+             (133, 8, 223, 185), (300, 30, 330, 170), (365, 15, 430, 150)]
+    shared = _shared_face_inputs(image, boxes, copy_pixels=copy_pixels)
+    if copy_pixels:
+        image.fill(0)
+    coverage = np.zeros(image.shape[:2], np.uint8)
+    samples = {}
+    for (x0, y0, x1, y1), tiles in zip(boxes, shared, strict=True):
+        region = coverage[y0:y1, x0:x1]
+        seen = np.zeros_like(region)
+        for area, pixels in tiles:
+            seen[area] += 1
+            np.testing.assert_array_equal(pixels, before[y0:y1, x0:x1][area])
+            assert np.shares_memory(image, pixels) != copy_pixels
+            samples[id(pixels)] = pixels
+        np.testing.assert_array_equal(seen, region > 0)
+        region += 1
+    assert sum(a.nbytes for a in samples.values()) == np.count_nonzero(coverage > 1) * 3
+
+
+@pytest.mark.parametrize("subjects", [2, 3])
+def test_overlapping_faces_use_independent_inputs_and_keep_edited_margins(
+    subjects: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.retouch import engine as engine_module
+
+    image = _source()
+    # The first detail lies in every following crop's margin.
+    boxes = [(50, 45, 190, 195), (182, 45, 322, 195), (193, 67, 333, 217)][:subjects]
+    faces = []
+    for x0, y0, x1, y1 in boxes:
+        mask = np.zeros(image.shape[:2], np.uint8)
+        mask[y0 + 14 : y1 - 14, x0 + 14 : x1 - 14] = 255
+        center = np.array([(x0 + x1) / 2, (y0 + y1) / 2], np.float32)
+        faces.append(AnalyzedFace(np.tile(center, (468, 1)), mask, (x0, y0, x1, y1)))
+
+    visited = []
+    expected = image.copy()
+
+    def feature(crop: np.ndarray, landmarks: np.ndarray, strengths: object) -> np.ndarray:
+        i = len(visited)
+        left, top, right, bottom = engine_module.face_crop_bounds(faces[i], image.shape)
+        # A crop-level model must see the same source pixels regardless of preceding edits.
+        np.testing.assert_array_equal(crop, image[top:bottom, left:right])
+        visited.append(i)
+        x, y = ((173, 94), (240, 105), (280, 152))[i]
+        out = crop.copy()
+        out[y - top : y - top + 4, x - left : x - left + 4] = 230 - 10 * i
+        expected[y : y + 4, x : x + 4] = 230 - 10 * i
+        return out
+
+    monkeypatch.setattr(engine_module, "apply_facial_features", feature)
+    engine = LocalRetouchEngine()
+    summary = engine.summarize(faces, image.shape, provider="synthetic")
+    result = engine.retouch(Image.fromarray(image), _preset(), summary, faces=faces[::-1])
+    assert visited == list(range(subjects))
+    np.testing.assert_array_equal(np.asarray(result.image), expected)
+
+
 def test_per_face_zero_light_disables_local_light_for_that_person_only() -> None:
     source = _source() // 2
     left, right = _faces(source.shape)

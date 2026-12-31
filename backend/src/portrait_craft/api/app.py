@@ -79,7 +79,7 @@ from portrait_craft.core.id_photo import (
     get_id_photo_specs_catalog,
 )
 from portrait_craft.core.jobs import JobNotFoundError
-from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, LutAsset
+from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, CubeLUT, LutAsset
 from portrait_craft.core.models import (
     AgentEditContext,
     AgentEvent,
@@ -330,6 +330,7 @@ class ExportColorMatchLutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     color_match: ColorMatchSettings
+    source_recipe: EditRecipe | None = None
     input_path: str | None = Field(default=None, max_length=4096)
     name: str | None = Field(default=None, max_length=100)
     save_to_library: bool = True
@@ -2204,6 +2205,8 @@ def create_app(
                 resolved_input = request.input_path
             if request.color_match is not None and request.color_match.reference_path.strip():
                 _ensure_remote_local_paths_allowed(request.color_match.reference_path)
+            color_luts: list[CubeLUT] = []
+            color_masks: list[Image.Image] = []
             async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="edit_preview"):
                 preview = await deps.pipeline.render_preview_details(
                     resolved_input,
@@ -2216,6 +2219,8 @@ def create_app(
                     freq_sep_view=request.freq_sep_view,
                     include_semantic_mask=include_semantic_mask,
                     include_clothing_mask=include_clothing_mask,
+                    capture_color_lut=color_luts,
+                    capture_color_mask=color_masks,
                 )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2260,49 +2265,31 @@ def create_app(
 
         active_cm_lut_b64: str | None = None
         active_cm_key: str | None = None
-        if request.color_match is not None and request.color_match.reference_path.strip():
-            with contextlib.suppress(Exception):
-                import numpy as _np
-
-                cm_full = request.color_match.model_copy(update={"strength": 1.0})
-                prep_cm = await deps.pipeline.resolve_color_match(
-                    cm_full, include_write_roots=True, allow_zero_strength=True,
-                )
-                if prep_cm is not None:
-                    n_cm = 17
-                    ax = _np.linspace(0.0, 1.0, n_cm, dtype=_np.float32)
-                    bb, gg, rr = _np.meshgrid(ax, ax, ax, indexing="ij")
-                    grid_01 = _np.stack([rr, gg, bb], axis=-1).reshape(n_cm * n_cm, n_cm, 3)
-                    src_stats = (
-                        prep_cm.transform.estimate_source_stats(preview.before)
-                        if hasattr(prep_cm.transform, "estimate_source_stats")
-                        else None
-                    )
-                    mapped_f = prep_cm.apply_float(grid_01, source_stats=src_stats)
-                    if mapped_f is None:
-                        grid_img = Image.fromarray(_np.rint(grid_01 * 255.0).astype(_np.uint8), mode="RGB")
-                        mapped_img = prep_cm.apply(grid_img, source_stats=src_stats)
-                        mapped_f = _np.asarray(mapped_img, dtype=_np.float32) / 255.0
-                    rgba_cm = _np.empty((n_cm * n_cm, n_cm, 4), dtype=_np.uint8)
-                    rgba_cm[..., :3] = _np.rint(_np.clip(mapped_f, 0.0, 1.0) * 255.0).astype(_np.uint8)
-                    rgba_cm[..., 3] = 255
-                    active_cm_lut_b64 = b64encode(_np.ascontiguousarray(rgba_cm).tobytes()).decode("ascii")
-                    cm_req = request.color_match
-                    active_cm_key = (
-                        f"{cm_req.reference_path}|{cm_req.method}|"
-                        f"{int(cm_req.histogram_match)}|{int(cm_req.protect_skin)}|{int(cm_req.region_match)}"
-                    )
+        if color_luts and request.color_match is not None:
+            # Reuse the actual transfer at full strength. The before image
+            # may be an 8-bit crop and lacks exposure and creative grading.
+            active_cm_lut_b64 = _pack_cube_lut_17_rgba_b64(color_luts[-1])
+            cm_req = request.color_match
+            active_cm_key = (
+                f"{cm_req.reference_path}|{cm_req.method}|"
+                f"{int(cm_req.histogram_match)}|{int(cm_req.protect_skin)}|{int(cm_req.region_match)}"
+            )
 
         use_url = delivery == "url"
         if use_url:
+            # A RAW can be developed again without changing its EXIF or file
+            # timestamp. The semantic key includes the actual decoded pixels.
+            raw_revision = preview.semantic_mask_key if resolved_path.suffix.lower() in SUPPORTED_RAW_EXTENSIONS else ""
             before_cache_key: tuple[Any, ...] | None = (
                 (
                     *exif_key,
+                    raw_revision,
                     preset.adjustments.cleanup_id,
                     preset.adjustments.framing.model_dump_json(),
                     bool(request.untrimmed_framing),
                 )
-                if exif_key is not None and not request.full_resolution_roi and request.crop_rect is None
+                if exif_key is not None and raw_revision is not None
+                and not request.full_resolution_roi and request.crop_rect is None
                 else None
             )
             before_val = None
@@ -2393,6 +2380,7 @@ def create_app(
             "active_lut_asset_id": active_lut_asset_id,
             "active_color_match_lut_b64": active_cm_lut_b64,
             "active_color_match_key": active_cm_key,
+            "active_color_match_mask": _deliver_mask(color_masks[-1]) if color_masks else None,
         }
 
     @api.post("/preview/interactive-mask", response_model=InteractiveMaskResponse)
@@ -2575,12 +2563,21 @@ def create_app(
     async def export_color_match_lut(payload: ExportColorMatchLutRequest) -> dict[str, Any]:
         try:
             _ensure_remote_local_paths_allowed(payload.input_path, payload.color_match.reference_path)
-            cube_text, asset = await deps.pipeline.export_color_match_lut(
-                payload.color_match,
-                input_path=payload.input_path,
-                name=payload.name,
-                save_to_library=payload.save_to_library,
+            recipe = payload.source_recipe
+            source_preset = (
+                resolve_preset(
+                    recipe.preset, recipe.strength_overrides,
+                    adjustments=recipe.adjustments, face_edits=recipe.face_edits,
+                ) if recipe is not None else None
             )
+            async with deps.gpu_scheduler.acquire(PriorityLevel.SINGLE_RENDER, label="color_match_lut"):
+                cube_text, asset = await deps.pipeline.export_color_match_lut(
+                    payload.color_match,
+                    input_path=payload.input_path,
+                    source_preset=source_preset,
+                    name=payload.name,
+                    save_to_library=payload.save_to_library,
+                )
             suggested_stem = (
                 (payload.name or "").strip()
                 or f"ai_match_{Path(payload.color_match.reference_path).stem}"

@@ -21,6 +21,7 @@ from PIL import Image
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter, PsdLayerArtifact
 from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.edit_intents import propose_recipe_changes
+from portrait_craft.core.edit_settings import DodgeBurnStroke, ManualLiquifyStroke
 from portrait_craft.core.models import (
     ColorMatchSettings,
     ExportRecipe,
@@ -32,6 +33,10 @@ from portrait_craft.core.models import (
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.presets import get_preset
 from portrait_craft.retouch.color_match import prepare_color_match
+from portrait_craft.retouch.dodge_burn import (
+    apply_manual_dodge_burn,
+    merge_manual_offset_into_psd_gray,
+)
 from portrait_craft.retouch.face import (
     FACE_OVAL,
     AnalyzedFace,
@@ -40,6 +45,7 @@ from portrait_craft.retouch.face import (
 )
 from portrait_craft.retouch.inpaint import texture_preserving_inpaint
 from portrait_craft.retouch.lighting import apply_local_lighting
+from portrait_craft.retouch.liquify import warp_mask_by_displacement
 from portrait_craft.retouch.portrait_specials import (
     LEFT_LOWER_LID,
     LEFT_NASOLABIAL,
@@ -328,6 +334,53 @@ def test_neutral_gray_aligns_with_unwarped_masks_before_face_reshape() -> None:
 
     # Cheek blotch outside the eyes is lifted by neutral gray.
     assert float(both.rgb[172, 150].mean()) > float(only_reshape.rgb[172, 150].mean()) + 0.02
+
+
+def test_exported_gray_follows_liquify_before_manual_dodge_and_burn() -> None:
+    face = LandmarkSkinMaskBuilder().build((300, 300, 3), _rich_landmarks())
+    pixels = np.full((300, 300, 3), (188, 142, 118), dtype=np.uint8)
+    cv2.circle(pixels, (146, 172), 12, (142, 99, 80), -1)
+    image = WorkingImage.from_image(Image.fromarray(pixels))
+    original = image.rgb.copy()
+    provider = LocalComputeProvider(body_analyzer=StaticBodyAnalyzer())
+    summary = provider.engine.summarize([face], pixels.shape, provider="test", bodies=[])
+    preset = get_preset("studio_portrait").model_copy(deep=True)
+    preset.strengths = RetouchStrengths(
+        blemish_removal=0, skin_smoothing=0, under_eye_cleanup=0, dodge_burn=0,
+        shadow_lift=0, highlight_recovery=0, warmth_shift=0, neutral_gray=0.9,
+    )
+
+    def capture(geometry=None):
+        canvas = []
+        out, _ = provider.retouch_precision(
+            image, preset, summary, faces=[face], bodies=[],
+            capture_gray_canvas=canvas, capture_geometry_outputs=geometry,
+        )
+        assert len(canvas) == 1
+        np.testing.assert_array_equal(image.rgb, original)
+        return out.rgb, canvas[0]
+
+    _, before = capture()
+    preset.adjustments.liquify_strokes = [
+        ManualLiquifyStroke(points=[(0.45, 0.57), (0.57, 0.57)], radius=0.19, strength=0.9),
+    ]
+    geometry = {}
+    moved, gray = capture(geometry)
+    expected = warp_mask_by_displacement(before[..., 0], geometry["displacement_patch"])
+    assert np.count_nonzero(expected != before[..., 0]) > 50
+    np.testing.assert_array_equal(gray, np.repeat(expected[..., None], 3, axis=2))
+
+    # The manual stroke is already in output coordinates. Apply it only once,
+    # even when no other caller has requested the displacement field.
+    strokes = [DodgeBurnStroke(points=[(0.51, 0.56)], radius=0.06, flow=0.7)]
+    preset.adjustments.dodge_burn_strokes = strokes
+    painted, combined = capture()
+    target, offset = apply_manual_dodge_burn(moved, strokes)
+    assert offset is not None
+    np.testing.assert_array_equal(painted, target)
+    np.testing.assert_array_equal(combined, merge_manual_offset_into_psd_gray(gray, offset))
+    without_psd, _ = provider.retouch_precision(image, preset, summary, faces=[face], bodies=[])
+    np.testing.assert_array_equal(without_psd.rgb, painted)
 
 
 async def test_preview_cache_reuses_decoded_analysis_and_invalidates_on_change(tmp_path: Path) -> None:

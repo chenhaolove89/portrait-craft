@@ -27,6 +27,7 @@ HAIR_CLASS_INDEX = 1
 BODY_SKIN_CLASS_INDEX = 2
 FACE_SKIN_CLASS_INDEX = 3
 CLOTHING_CLASS_INDEX = 4
+ACCESSORY_CLASS_INDEX = 5
 SEMANTIC_CLASS_COUNT = 6
 _MODEL_FILENAME = "selfie_multiclass_256x256.tflite"
 
@@ -42,6 +43,7 @@ class SemanticMatte:
     hair: NDArray[np.float32] | None = None
     face_skin: NDArray[np.float32] | None = None
     hands_skin: NDArray[np.float32] | None = None
+    accessories: NDArray[np.float32] | None = None
 
 
 class ClothingSegmenter(Protocol):
@@ -89,6 +91,7 @@ def refine_semantic_matte(
     *,
     output_size: tuple[int, int] | None = None,
     include_body_skin: bool = False,
+    include_accessories: bool = False,
 ) -> SemanticMatte:
     """Refine model probabilities without inventing clothing from body landmarks.
 
@@ -131,6 +134,17 @@ def refine_semantic_matte(
         interpolation=cv2.INTER_LINEAR,
     )
     hair_matte = _guided_filter_safe(guide, hair_conf, radius, 0.001)
+    accessories = None
+    if include_accessories:
+        # This class is separate from both clothing and skin. The colour
+        # matcher requests it only on its small, local analysis image.
+        confidence = cv2.resize(
+            np.clip(confidence_masks[ACCESSORY_CLASS_INDEX], 0, 1), size, interpolation=cv2.INTER_LINEAR,
+        )
+        accessories = _guided_filter_safe(guide, confidence, radius, 0.001)
+        np.clip(accessories, 0.0, 1.0, out=accessories)
+        if destination != size:
+            accessories = cv2.resize(accessories, destination, interpolation=cv2.INTER_LINEAR)
     face_skin_conf = cv2.resize(
         np.clip(confidence_masks[FACE_SKIN_CLASS_INDEX], 0, 1),
         size,
@@ -168,6 +182,7 @@ def refine_semantic_matte(
         body_skin=body_skin,
         hair=hair_out,
         face_skin=face_skin_out,
+        accessories=accessories,
     )
 
 
@@ -203,10 +218,13 @@ class MediaPipeClothingSegmenter:
         *,
         include_body_skin: bool = False,
         source_sha256: str | None = None,
+        local_only: bool = False,
+        include_accessories: bool = False,
     ) -> SemanticMatte:
+        """Use only the bundled segmenter when local_only is set, even with a cloud profile."""
         if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("Clothing segmentation expects an RGB uint8 image.")
-        if self._vision_suite is not None:
+        if not local_only and self._vision_suite is not None:
             hp = self._vision_suite.predict_human_parsing(image, source_sha256=source_sha256)
             if hp is not None:
                 body_skin = (
@@ -254,7 +272,7 @@ class MediaPipeClothingSegmenter:
             category = result.category_mask.numpy_view().astype(np.uint8)
         return refine_semantic_matte(
             thumbnail, confidence, category, output_size=(width, height),
-            include_body_skin=include_body_skin,
+            include_body_skin=include_body_skin, include_accessories=include_accessories,
         )
 
     def close(self) -> None:

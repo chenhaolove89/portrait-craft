@@ -195,3 +195,26 @@ def test_lut_api_validates_imports_recipe_references_and_deletion(tmp_path: Path
     assert client.delete("/assets/luts/not-a-digest").status_code == 422
     assert client.delete(f"/assets/luts/{asset['id']}").json() == {"deleted": True}
     assert client.get("/assets/luts").json() == []
+
+
+@pytest.mark.parametrize("strength", [0, 0.75, 1])
+def test_lut_strips_respect_channel_order_clipping_and_non_finite_input(strength: float) -> None:
+    from dataclasses import replace
+
+    values = np.random.default_rng(132).uniform(-0.02, 1.02, (169, 1461, 3)).astype(np.float32)
+    src = values[:, ::-1]
+    src[127:130, 41:44] = (1, 0, 0.5)
+    src.setflags(write=False)
+    lut = parse_cube(IDENTITY_CUBE)
+    shifted = lut.table[..., [1, 2, 0]]
+    transformed = replace(lut, table=shifted)
+    before = src.clip(0, 1)
+    expected = before + (before[..., [1, 2, 0]] - before) * strength
+    result = apply_lut_float(src, transformed, strength=strength)
+    assert result.dtype == np.float32 and not np.shares_memory(result, src)
+    np.testing.assert_allclose(result, expected, atol=3e-7)
+    for invalid in [np.nan, np.inf, -np.inf]:
+        data = src.copy()
+        data[-1, -1, -1] = invalid
+        with pytest.raises(ValueError, match="finite"):
+            apply_lut_float(data, transformed, strength=strength)

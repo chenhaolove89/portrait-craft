@@ -40,8 +40,28 @@ _RIGHT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for e in FACEMESH_RIGHT_E
 _LEFT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for e in FACEMESH_LEFT_EYEBROW for i in e}))
 _RIGHT_IRIS_INDICES: tuple[int, ...] = tuple(sorted({i for e in FACEMESH_RIGHT_IRIS for i in e}))
 _LEFT_IRIS_INDICES: tuple[int, ...] = tuple(sorted({i for e in FACEMESH_LEFT_IRIS for i in e}))
+_EYE_LANDMARK_COUNT = 1 + max(*FACE_OVAL, *_LEFT_EYE_INDICES, *_RIGHT_EYE_INDICES, *_LEFT_BROW_INDICES, *_RIGHT_BROW_INDICES)
 # Lower jaw contour from viewer-left jaw angle through chin tip (152) to viewer-right jaw angle.
 _LOWER_JAW_ARC: tuple[int, ...] = (172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397)
+
+
+def _iris_geometry(
+    landmarks: Landmarks,
+    eye_center: NDArray[np.float32],
+    eye_hull: NDArray[np.int32],
+) -> tuple[NDArray[np.float32], float]:
+    # Use the nearest valid ring even with mirrored landmark conventions.
+    # A tilted head biases the height of an axis-aligned bounding box.
+    if len(landmarks) > max(*_LEFT_IRIS_INDICES, *_RIGHT_IRIS_INDICES):
+        sides = (landmarks[list(_LEFT_IRIS_INDICES)], landmarks[list(_RIGHT_IRIS_INDICES)])
+        points = min(sides, key=lambda pts: float(np.linalg.norm(pts.mean(axis=0) - eye_center)))
+        center = points.mean(axis=0)
+        _, _, width, height = cv2.boundingRect(eye_hull)
+        if float(np.linalg.norm(center - eye_center)) <= max(width, height) * 0.75:
+            radius = float(np.median(np.linalg.norm(points - center, axis=1)))
+            if radius >= 1.0:
+                return center, max(2.0, radius)
+    return eye_center, max(2.0, min(cv2.minAreaRect(eye_hull)[1]) * 0.36)
 
 
 def _iris_catchlight_guard(
@@ -52,10 +72,9 @@ def _iris_catchlight_guard(
     """Protect genuine pinpoint specular catchlights inside the visible iris discs."""
     h, w = shape
     guard = np.zeros((h, w), dtype=np.float32)
-    for ring_indices, eye_indices in (
-        (_LEFT_IRIS_INDICES, _LEFT_EYE_INDICES),
-        (_RIGHT_IRIS_INDICES, _RIGHT_EYE_INDICES),
-    ):
+    if len(landmarks) < _EYE_LANDMARK_COUNT:
+        return guard
+    for eye_indices in (_LEFT_EYE_INDICES, _RIGHT_EYE_INDICES):
         eye_pts = landmarks[list(eye_indices)]
         if len(eye_pts) < 4:
             continue
@@ -65,22 +84,9 @@ def _iris_catchlight_guard(
         if not np.any(eye_mask):
             continue
         eye_center = np.mean(eye_pts, axis=0)
-        x, y, bw, bh = cv2.boundingRect(eye_hull)
-        if len(landmarks) > max(473, *ring_indices):
-            ring_pts = landmarks[list(ring_indices)]
-            ring_center = np.mean(ring_pts, axis=0)
-            if float(np.linalg.norm(ring_center - eye_center)) <= max(bw, bh) * 0.75:
-                center = ring_center
-                radius = max(2.0, float(np.median(np.linalg.norm(ring_pts - center, axis=1))))
-            else:
-                c468, c473 = landmarks[468], landmarks[473]
-                center = c468 if float(np.linalg.norm(c468 - eye_center)) <= float(np.linalg.norm(c473 - eye_center)) else c473
-                radius = max(2.0, min(bw, bh) * 0.34)
-        else:
-            center = np.array([x + bw * 0.5, y + bh * 0.5], dtype=np.float32)
-            radius = max(2.0, min(bw, bh) * 0.34)
+        center, radius = _iris_geometry(landmarks, eye_center, eye_hull)
         iris = np.zeros((h, w), dtype=np.uint8)
-        cv2.circle(iris, (int(round(float(center[0]))), int(round(float(center[1])))), max(2, round(radius * 1.15)), 255, -1)
+        cv2.circle(iris, (int(round(float(center[0]))), int(round(float(center[1])))), max(2, round(radius)), 255, -1)
         iris &= eye_mask
         iris_bool = iris > 0
         if int(np.count_nonzero(iris_bool)) < 4:
@@ -91,8 +97,12 @@ def _iris_catchlight_guard(
         bright = iris_bool & (light > max(58.0, iris_med + 18.0))
         bright_frac = float(np.count_nonzero(bright)) / max(1, int(np.count_nonzero(iris_bool)))
         if 0.0 < bright_frac < 0.42:
-            soft = cv2.GaussianBlur(bright.astype(np.float32), (0, 0), max(0.8, radius * 0.18))
-            guard = np.maximum(guard, np.clip(soft * 1.6, 0.0, 1.0))
+            soft = cv2.GaussianBlur(bright.astype(np.float32), (0, 0), max(0.65, radius * 0.13))
+            # Keep the pinpoint intact without blocking correction of adjacent dark iris pixels.
+            rolloff = smoothstep(light, iris_med, iris_med + 18.0)
+            guard = np.maximum(guard, np.clip(soft * 1.6 * rolloff, 0.0, 1.0))
+            if bright_frac < 0.22:
+                guard[bright] = 1.0
     return guard
 
 
@@ -148,7 +158,7 @@ def _trace_polar_lens_masks(
     h, w = lab.shape[:2]
     empty_u8 = np.zeros((h, w), dtype=np.uint8)
     empty_f = np.zeros((h, w), dtype=np.float32)
-    if len(landmarks) < max(FACE_OVAL) + 1:
+    if len(landmarks) < _EYE_LANDMARK_COUNT:
         return empty_f, empty_f, empty_u8, empty_f, 0
 
     right_eye = np.mean(landmarks[list(_RIGHT_EYE_INDICES)], axis=0)
@@ -326,18 +336,14 @@ def _resolve_lens_interior_mask(
     lens_u8 = np.zeros((h, w), dtype=np.uint8)
     lens_raw: FloatMap | None = None
 
-    has_parsing_glasses = face_parsing is not None and float(face_parsing.eyeglass_region.max()) > 0.25
-    has_shadow_glasses = eyeglass_shadow_mask is not None and float(eyeglass_shadow_mask.max()) > 0.22
-    has_frame_glasses = eyeglass_frame_mask is not None and eyeglass_frame_mask.shape == (h, w) and int(eyeglass_frame_mask.max()) > 60
-
-    if has_parsing_glasses and face_parsing is not None:
+    if face_parsing is not None:
         reg = (face_parsing.eyeglass_region > 0.25).astype(np.uint8) * 255
         if int(np.count_nonzero(reg)) >= max(36, int((face_width * 0.08) ** 2)):
             pad_close = max(3, min(19, round(face_width * 0.018)))
             k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_close * 2 + 1, pad_close * 2 + 1))
             filled = _fill_external_contours(cv2.morphologyEx(reg, cv2.MORPH_CLOSE, k_close))
             frame_bin = (face_parsing.eyeglass_frame > 0.22).astype(np.uint8) * 255
-            if has_frame_glasses and eyeglass_frame_mask is not None:
+            if eyeglass_frame_mask is not None:
                 frame_bin = cv2.bitwise_or(frame_bin, (eyeglass_frame_mask > 80).astype(np.uint8) * 255)
             if np.any(frame_bin):
                 pad_f = max(1, min(10, round(face_width * 0.008)))
@@ -347,10 +353,10 @@ def _resolve_lens_interior_mask(
                 frame_guard = cv2.GaussianBlur(phys_frame, (0, 0), max(0.8, pad_f * 0.55))
             lens_u8 = filled
             lens_raw = np.clip((filled.astype(np.float32) / 255.0) * (1.0 - np.clip(frame_guard * 1.20, 0.0, 1.0)), 0.0, 1.0)
-    elif has_shadow_glasses or has_frame_glasses:
+    else:
         # Without SegFormer: first trace exact convex left/right rims via polar rays when physical rims exist.
         polar_ok = False
-        if lab is not None and len(landmarks) >= max(FACE_OVAL) + 1:
+        if lab is not None and len(landmarks) >= _EYE_LANDMARK_COUNT:
             p_lens, p_fg, p_u8, p_phys, hits = _trace_polar_lens_masks(
                 lab,
                 landmarks,
@@ -366,7 +372,7 @@ def _resolve_lens_interior_mask(
                 phys_frame = p_phys
                 polar_ok = True
 
-        if not polar_ok and eyeglass_shadow_mask is not None and has_shadow_glasses:
+        if not polar_ok and eyeglass_shadow_mask is not None:
             shad = (eyeglass_shadow_mask > 0.20).astype(np.uint8) * 255
             if int(np.count_nonzero(shad)) >= max(36, int((face_width * 0.07) ** 2)):
                 pad_e = max(5, min(28, round(face_width * 0.045)))
@@ -374,7 +380,7 @@ def _resolve_lens_interior_mask(
                 closed = _fill_external_contours(cv2.morphologyEx(shad, cv2.MORPH_CLOSE, ke))
                 lens_u8 = closed
                 lens_raw = cv2.GaussianBlur(closed.astype(np.float32) / 255.0, (0, 0), max(1.2, pad_e * 0.20))
-                if has_frame_glasses and eyeglass_frame_mask is not None:
+                if eyeglass_frame_mask is not None:
                     phys_frame = (eyeglass_frame_mask > 80).astype(np.float32)
                     frame_guard = cv2.GaussianBlur(phys_frame, (0, 0), 0.9)
 
@@ -382,6 +388,218 @@ def _resolve_lens_interior_mask(
         return None
     lens_soft = cv2.GaussianBlur(lens_raw, (0, 0), max(0.85, min(2.2, face_width * 0.005)))
     return np.clip(lens_soft, 0.0, 1.0), np.clip(frame_guard, 0.0, 1.0), lens_u8, phys_frame
+
+
+def _lens_sequin_guard(
+    sticker_mask: Mask,
+    lens: Mask,
+    light: FloatMap,
+    chroma: FloatMap,
+    veil: FloatMap,
+    down: FloatMap,
+    eye_mid: NDArray[np.float32],
+    right_axis: NDArray[np.float32],
+    eye_dist: float,
+) -> FloatMap | None:
+    """Find groups of small, crisp, reflective decals on the same cheek through a lens."""
+    x0, y0, width, height = cv2.boundingRect(lens)
+    if min(width, height) < 5:
+        return None
+    roi = np.s_[y0 : y0 + height, x0 : x0 + width]
+    marked = sticker_mask[roi] > 80
+    below = (down[roi] > eye_dist * 0.095) & (down[roi] < eye_dist * 0.52) & (lens[roi] > 0)
+    if not np.any(marked & below):
+        return None
+
+    # A star can be missed at one scale or split by a frame. Allow its local contrast
+    # to complete a group, but always require independent sticker evidence nearby.
+    luma = light[roi]
+    contrast = luma - _fast_gaussian_blur(luma, max(1.5, eye_dist * 0.043))
+    peaks = below & (luma > 70.0) & (chroma[roi] < 25.0) & (contrast > 7.5)
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(peaks.astype(np.uint8), connectivity=8)
+    if count < 3:
+        return None
+    groups: dict[bool, list[tuple[int, float, float, bool]]] = {False: [], True: []}
+    for i in range(1, count):
+        x, y, w, h, area = stats[i]
+        if area < max(4, (eye_dist * 0.022) ** 2) or max(w, h) > eye_dist * 0.17 or min(w, h) < max(w, h) * 0.3:
+            continue
+        box = np.s_[y : y + h, x : x + w]
+        pixels = labels[box] == i
+        if luma[box][pixels].max() < 80.0 or contrast[box][pixels].max() < 13.0:
+            continue
+        cx, cy = np.rint(centres[i]).astype(int)
+        along = float(np.dot(centres[i] + (x0, y0) - eye_mid, right_axis)) / eye_dist
+        if 0.30 < abs(along) < 1.20:
+            groups[along > 0].append((i, along, float(down[roi][cy, cx]) / eye_dist, bool(marked[box][pixels].any())))
+
+    keep = np.zeros(count, dtype=np.uint8)
+    yy, xx = np.ogrid[y0 : y0 + height, x0 : x0 + width]
+    is_left = (xx - eye_mid[0]) * right_axis[0] + (yy - eye_mid[1]) * right_axis[1] > 0
+    for side, group in groups.items():
+        if not 2 <= len(group) <= 10:
+            continue
+        # Judge the whole lower lens, not the tiny white patch itself. Dense reflected
+        # scenes remain glare even at their boundary with clear parts of the glass.
+        cheek = below & (is_left == side)
+        haze = (veil[roi] > 0.44) & (luma > 66.0) & (chroma[roi] < 19.0)
+        if np.count_nonzero(haze & cheek) > np.count_nonzero(cheek) * 0.32:
+            continue
+        for idx, (i, u, v, anchor) in enumerate(group):
+            for j, uu, vv, other in group[idx + 1 :]:
+                if (anchor or other) and 0.055 < abs(u - uu) < 0.22 and abs(v - vv) < 0.11:
+                    keep[i] = keep[j] = 1
+    if not np.any(keep):
+        return None
+    radius = max(1, min(6, round(eye_dist * 0.013)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    solid = cv2.dilate(keep[labels], kernel).astype(np.float32)
+    soft = cv2.GaussianBlur(solid, (0, 0), max(0.75, radius * 0.78))
+    guard = np.zeros_like(light)
+    guard[roi] = np.maximum(solid, soft)
+    return guard
+
+
+def _remove_eye_veil(
+    image: RGBImage,
+    landmarks: Landmarks,
+    light: FloatMap,
+    eye_dist: float,
+    safe_lens: FloatMap,
+    eye_open_soft: FloatMap,
+    catch_guard: FloatMap,
+    brow_soft: FloatMap,
+    s_eff: float,
+) -> tuple[RGBImage | None, FloatMap]:
+    """Return no replacement if neither lens lifts the eye's black point."""
+    h, w = image.shape[:2]
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    xx = np.arange(w, dtype=np.float32)[None, :]
+    dehazed_f: FloatMap | None = None
+    eye_veil = np.zeros((h, w), dtype=np.float32)
+    for e_idx in (_RIGHT_EYE_INDICES, _LEFT_EYE_INDICES):
+        ep_arr = landmarks[list(e_idx)]
+        ehull = cv2.convexHull(np.rint(ep_arr).astype(np.int32))
+        em = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillConvexPoly(em, ehull, 255)
+        e_bool = (em > 0) & (safe_lens > 0.35)
+        if int(np.count_nonzero(e_bool)) < 16:
+            continue
+        samples = image[e_bool].astype(np.float32) / 255.0
+        p08 = np.percentile(samples, 8, axis=0).astype(np.float32)
+        # Natural un-veiled dark pupil/lash floor sits around ~0.07..0.11; only invert genuine milky haze above 0.115.
+        target_black = np.float32(0.115)
+        veil_rgb = np.maximum(np.float32(0.0), p08 - target_black)
+        veil_luma = float(np.mean(veil_rgb))
+        if veil_luma <= 0.03:
+            continue
+        # Near the dark-floor threshold a tint can be ordinary iris colour.
+        confidence = float(np.clip((veil_luma - 0.03) / 0.06, 0.0, 1.0))
+        confidence = confidence * confidence * (3.0 - 2.0 * confidence)
+        v_est = float(np.clip(veil_luma / 0.90, 0.0, 0.44))
+        ec = np.mean(ep_arr, axis=0)
+        # Outside the radial falloff the blend is identically zero. Include
+        # the entire eye hull and a margin so blurring the iris sees its
+        # original neighbourhood even on oblique or partly clipped faces.
+        ex, ey, ew, eh = cv2.boundingRect(ehull)
+        ic, ir_r = _iris_geometry(landmarks, ec, ehull)
+        margin = max(6, int(np.ceil(4.0 * ir_r * 0.16)) + 1)
+        radius = int(np.ceil(eye_dist * 0.62)) + 2
+        cx, cy = np.rint(ec).astype(int)
+        area = np.s_[
+            max(0, min(ey - margin, cy - radius)):min(h, max(ey + eh + margin, cy + radius)),
+            max(0, min(ex - margin, cx - radius)):min(w, max(ex + ew + margin, cx + radius)),
+        ]
+        d_eye = np.hypot(xx[:, area[1]] - ec[0], yy[area[0]] - ec[1])
+        local_w = (1.0 - smoothstep(d_eye, eye_dist * 0.44, eye_dist * 0.62)) * confidence
+        np.maximum(eye_veil[area], local_w, out=eye_veil[area])
+        local_w *= safe_lens[area]
+        brow_atten = 1.0 - 0.55 * brow_soft[area]
+        eye_vs_lid = 0.62 + 0.38 * eye_open_soft[area]
+        w_eff = np.clip(local_w * s_eff * brow_atten * eye_vs_lid * (1.0 - catch_guard[area] * 0.85), 0.0, 0.92)
+        # Estimate the incoming light and transmission together. Treating
+        # only the subtracted term as weaker on white sclera clips highlights.
+        scatter = veil_rgb + np.float32(v_est) * target_black
+        scatter = scatter * np.float32(0.76) + np.mean(scatter) * np.float32(0.24)
+        transmission = np.float32(v_est * 1.075)
+        w_eff *= 1.0 - 0.35 * eye_open_soft[area] * smoothstep(light[area], 70.0, 92.0)
+        denom = np.maximum(np.float32(0.54), np.float32(1.0) - transmission * w_eff)
+        sub_vec = scatter[None, None, :] * w_eff[:, :, None]
+        src = image[area].astype(np.float32) / 255.0
+        dehazed_i = np.clip((src - sub_vec) / denom[:, :, None], 0.0, 1.0)
+
+        # Softly clean broad cloudy glare patches sitting directly on top of the iris while preserving pinpoint glints.
+        if len(landmarks) > max(*_LEFT_IRIS_INDICES, *_RIGHT_IRIS_INDICES):
+            iris_m = np.zeros((h, w), dtype=np.uint8)
+            cv2.circle(
+                iris_m,
+                (int(round(float(ic[0]))), int(round(float(ic[1])))),
+                max(2, round(ir_r * 1.05)),
+                255,
+                -1,
+            )
+            iris_m &= em
+            iris_m = iris_m[area]
+            ib = iris_m > 0
+            if int(np.count_nonzero(ib)) >= 12:
+                d_luma = 0.299 * dehazed_i[:, :, 0] + 0.587 * dehazed_i[:, :, 1] + 0.114 * dehazed_i[:, :, 2]
+                ir_p25 = float(np.percentile(d_luma[ib], 25))
+                broad_iris_glare = ib & (d_luma > max(0.32, ir_p25 + 0.14))
+                glare_frac = float(np.count_nonzero(broad_iris_glare)) / max(1, int(np.count_nonzero(ib)))
+                if glare_frac > 0.16:
+                    peak_l = float(np.max(d_luma[ib]))
+                    pinpoint = ib & (d_luma > max(0.70, peak_l - 0.10))
+                    if float(np.count_nonzero(pinpoint)) / max(1, int(np.count_nonzero(ib))) < 0.12:
+                        pin_soft = cv2.GaussianBlur(pinpoint.astype(np.float32), (0, 0), 0.85)
+                    else:
+                        pin_soft = np.zeros_like(d_luma)
+                    ir_dark_rgb = np.percentile(dehazed_i[ib], 22, axis=0).astype(np.float32)
+                    haze_w = (
+                        cv2.GaussianBlur(broad_iris_glare.astype(np.float32), (0, 0), max(0.9, ir_r * 0.16))
+                        * (iris_m.astype(np.float32) / 255.0)
+                        * (1.0 - np.clip(pin_soft * 1.5, 0.0, 1.0))
+                        * s_eff
+                        * 0.58
+                    )
+                    dehazed_i = dehazed_i * (1.0 - haze_w[:, :, None]) + ir_dark_rgb[None, None, :] * haze_w[:, :, None]
+
+        half_w = np.clip(local_w, 0.0, 1.0)[:, :, None]
+        if dehazed_f is None:
+            dehazed_f = image.astype(np.float32) / 255.0
+        dehazed_f[area] = dehazed_f[area] * (1.0 - half_w) + dehazed_i * half_w
+
+    if dehazed_f is None:
+        return None, eye_veil
+    np.multiply(dehazed_f, 255.0, out=dehazed_f)
+    np.clip(dehazed_f, 0.0, 255.0, out=dehazed_f)
+    return np.rint(dehazed_f, out=dehazed_f).astype(np.uint8), eye_veil
+
+
+def _lens_grain(shape: tuple[int, int], seed: int, fine_sigma: float, pore_std: float) -> FloatMap:
+    h, w = shape
+    rng = np.random.default_rng(seed)
+    noise = rng.standard_normal((h, w), dtype=np.float32)
+    fine = cv2.GaussianBlur(noise, (0, 0), max(0.55, fine_sigma * 0.45))
+    del noise
+    mid = cv2.GaussianBlur(fine, (0, 0), fine_sigma * 1.55)
+    fine -= mid
+    mid -= cv2.GaussianBlur(mid, (0, 0), fine_sigma * 3.4)
+    for band, scale in ((fine, 0.90), (mid, 0.38)):
+        band /= max(float(np.std(band)), 1e-5)
+        band *= pore_std * scale
+    fine += mid
+    return fine
+
+
+def _lens_rgb(light: FloatMap, a: FloatMap, b: FloatMap) -> RGBImage:
+    """Convert planes in strips so the Lab stack never duplicates an entire native face."""
+    h, w = light.shape
+    rgb = np.empty((h, w, 3), dtype=np.uint8)
+    for y in range(0, h, 128):
+        rows = slice(y, y + 128)
+        tile = np.stack((np.clip(light[rows], 0.0, 100.0), a[rows], b[rows]), axis=-1)
+        rgb[rows] = lab_to_rgb(tile)
+    return rgb
 
 
 def remove_eyeglass_glare(
@@ -407,9 +625,29 @@ def remove_eyeglass_glare(
     s = float(np.clip(strength, 0.0, 1.0))
     if s <= 0.0 or not np.any(skin_mask):
         return image.copy()
-
     h, w = image.shape[:2]
-    face_width = effective_face_width(landmarks, skin_mask)
+    # Most callers supply guard arrays even on bare faces. Reject empty or
+    # mismatched detections before converting the entire face to Lab.
+    def detected(mask: FloatMap | None, threshold: float) -> bool:
+        return mask is not None and mask.shape == (h, w) and float(mask.max()) > threshold
+
+    lens_parsing = None
+    if (
+        face_parsing is not None
+        and detected(face_parsing.eyeglass_region, 0.25)
+        and face_parsing.eyeglass_frame.shape == (h, w)
+    ):
+        lens_parsing = face_parsing
+    if not detected(eyeglass_shadow_mask, 0.22):
+        eyeglass_shadow_mask = None
+    if eyeglass_frame_mask is not None and eyeglass_frame_mask.shape != (h, w):
+        eyeglass_frame_mask = None
+    if lens_parsing is None and eyeglass_shadow_mask is None and (
+        eyeglass_frame_mask is None or int(eyeglass_frame_mask.max()) <= 60
+    ):
+        return image.copy()
+    has_full_landmarks = len(landmarks) >= _EYE_LANDMARK_COUNT
+    face_width = effective_face_width(landmarks if has_full_landmarks else None, skin_mask)
     if face_width < 24.0:
         return image.copy()
 
@@ -417,14 +655,14 @@ def remove_eyeglass_glare(
     light, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
     chroma = np.hypot(a_ch, b_ch)
 
-    has_full_landmarks = len(landmarks) >= max(FACE_OVAL) + 1
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    xx = np.arange(w, dtype=np.float32)[None, :]
     if has_full_landmarks:
         right_eye = np.mean(landmarks[list(_RIGHT_EYE_INDICES)], axis=0)
         left_eye = np.mean(landmarks[list(_LEFT_EYE_INDICES)], axis=0)
         eye_dist = max(14.0, float(np.linalg.norm(left_eye - right_eye)))
         right_axis, down_axis, _ = face_axes(landmarks)
         eye_mid = (right_eye + left_eye) * 0.5
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
         down = (xx - eye_mid[0]) * down_axis[0] + (yy - eye_mid[1]) * down_axis[1]
         cheek_samp = (skin_mask > 150) & (down > eye_dist * 0.72)
     else:
@@ -432,8 +670,7 @@ def remove_eyeglass_glare(
         right_axis = np.array([1.0, 0.0], dtype=np.float32)
         down_axis = np.array([0.0, 1.0], dtype=np.float32)
         eye_mid = np.array([w * 0.5, h * 0.42], dtype=np.float32)
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        down = yy - eye_mid[1]
+        down = np.broadcast_to(yy - eye_mid[1], (h, w))
         cheek_samp = skin_mask > 150
 
     if int(np.count_nonzero(cheek_samp)) < 32:
@@ -449,7 +686,7 @@ def remove_eyeglass_glare(
         (h, w),
         landmarks,
         face_width,
-        face_parsing,
+        lens_parsing,
         eyeglass_shadow_mask,
         lab=lab,
         eyeglass_frame_mask=eyeglass_frame_mask,
@@ -461,7 +698,7 @@ def remove_eyeglass_glare(
 
     s_eff = float(s**0.78)
     catch_guard = _iris_catchlight_guard((h, w), landmarks, light)
-    # Stickers outside glasses stay untouched; inside a lens, only vivid colored decals (not white glare sparkles) are shielded.
+    # Vivid decals are protected immediately. Silver details need the veil estimate below.
     vivid_decal = np.zeros((h, w), dtype=np.float32)
     if sticker_mask is not None and np.any(sticker_mask > 16):
         cheek_ref_c_init = max(6.0, float(np.hypot(cheek_ref_a, cheek_ref_b)))
@@ -514,7 +751,9 @@ def remove_eyeglass_glare(
     dil_r = max(3, round(eye_dist * 0.045))
     lens_dil = cv2.dilate(lens_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_r * 2 + 1,) * 2))
     near_r = max(12, round(eye_dist * 0.42))
-    near_ring = cv2.dilate(lens_dil, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (near_r * 2 + 1,) * 2))
+    # Computing proximity once avoids a disk kernel hundreds of pixels across
+    # on native-resolution faces. The tiny guard band still uses the exact rim.
+    near_ring = cv2.distanceTransform((lens_dil == 0).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE) <= near_r
     sticker_out = ((sticker_mask > 16) & (lens_dil == 0)) if sticker_mask is not None else np.zeros((h, w), dtype=bool)
     base_clean = (
         (skin_mask > 150).astype(np.float32)
@@ -533,99 +772,26 @@ def remove_eyeglass_glare(
     if int(np.count_nonzero(base_clean > 0.20)) < 16:
         base_clean = (skin_mask > 140).astype(np.float32)
 
-    near_face_skin = base_clean * np.where(near_ring > 0, np.float32(1.0), np.float32(0.22))
-    clean_l = _push_pull_skin_fill(light, near_face_skin, levels=4)
-    clean_a = _push_pull_skin_fill(a_ch, near_face_skin, levels=4)
-    clean_b = _push_pull_skin_fill(b_ch, near_face_skin, levels=4)
+    near_face_skin = base_clean * np.where(near_ring, np.float32(1.0), np.float32(0.22))
+    # Keep the sampling footprint relative to the face. A fixed four-level fill
+    # leaves the centre of native-resolution lenses without a local colour anchor.
+    levels = max(4, int(np.ceil(np.log2(eye_dist * 0.40))))
+    # Native crops can exceed 2 MP. Drop full-size intermediates at stage
+    # boundaries rather than keeping every mask until the RGB blend.
+    del resolved, vivid_decal, near_ring, sticker_out, lens_dil, upper_socket, brow_bin
+    clean_l = _push_pull_skin_fill(light, near_face_skin, levels=levels)
+    clean_a = _push_pull_skin_fill(a_ch, near_face_skin, levels=levels)
+    clean_b = _push_pull_skin_fill(b_ch, near_face_skin, levels=levels)
     clean_c = np.maximum(np.float32(6.0), np.hypot(clean_a, clean_b))
+    del near_face_skin
 
-    # 2) Physical veiling-glare inversion across eyes, double eyelids, eye sockets, brows & outer lens hair.
-    src_f = image.astype(np.float32) / 255.0
-    dehazed_f = src_f.copy()
-    has_eye_veil = False
+    # 2) Physical veiling-glare inversion across eyes, lids and brows.
     if has_full_landmarks:
-        for e_idx, iris_idx in (
-            (_RIGHT_EYE_INDICES, _RIGHT_IRIS_INDICES),
-            (_LEFT_EYE_INDICES, _LEFT_IRIS_INDICES),
-        ):
-            ep_arr = landmarks[list(e_idx)]
-            ehull = cv2.convexHull(np.rint(ep_arr).astype(np.int32))
-            em = np.zeros((h, w), dtype=np.uint8)
-            cv2.fillConvexPoly(em, ehull, 255)
-            e_bool = (em > 0) & (safe_lens > 0.35)
-            if int(np.count_nonzero(e_bool)) < 16:
-                continue
-            p08 = np.percentile(src_f[e_bool], 8, axis=0).astype(np.float32)
-            # Natural un-veiled dark pupil/lash floor sits around ~0.07..0.11; only invert genuine milky haze above 0.115.
-            target_black = np.float32(0.115)
-            veil_rgb = np.maximum(np.float32(0.0), p08 - target_black)
-            veil_luma = float(np.mean(veil_rgb))
-            if veil_luma <= 0.03:
-                continue
-            has_eye_veil = True
-            v_est = float(np.clip(veil_luma / 0.90, 0.0, 0.44))
-            ec = np.mean(ep_arr, axis=0)
-            d_eye = np.hypot(xx - ec[0], yy - ec[1])
-            local_w = (1.0 - smoothstep(d_eye, eye_dist * 0.44, eye_dist * 0.74)) * safe_lens
-            brow_atten = 1.0 - 0.55 * brow_soft
-            eye_vs_lid = 0.62 + 0.38 * eye_open_soft
-            w_eff = np.clip(local_w * s_eff * brow_atten * eye_vs_lid * (1.0 - catch_guard * 0.85), 0.0, 0.92)
-            denom = np.maximum(np.float32(0.54), np.float32(1.0) - np.float32(v_est * 0.85) * w_eff)
-            luma_src = 0.299 * src_f[:, :, 0] + 0.587 * src_f[:, :, 1] + 0.114 * src_f[:, :, 2]
-            sclera_keep = smoothstep(luma_src, 0.74, 0.94)
-            sub_vec = veil_rgb[None, None, :] * (w_eff * (1.0 - 0.45 * sclera_keep))[:, :, None]
-            dehazed_i = np.clip((src_f - sub_vec) / denom[:, :, None], 0.0, 1.0)
-
-            # Softly clean broad cloudy glare patches sitting directly on top of the iris while preserving pinpoint glints.
-            if len(landmarks) > max(473, *iris_idx):
-                ring_pts = landmarks[list(iris_idx)]
-                ring_c = np.mean(ring_pts, axis=0)
-                _, _, ebw, ebh = cv2.boundingRect(ehull)
-                if float(np.linalg.norm(ring_c - ec)) <= max(ebw, ebh) * 0.75:
-                    ic = ring_c
-                    ir_r = max(2.5, float(np.median(np.linalg.norm(ring_pts - ic, axis=1))))
-                else:
-                    c468, c473 = landmarks[468], landmarks[473]
-                    ic = c468 if float(np.linalg.norm(c468 - ec)) <= float(np.linalg.norm(c473 - ec)) else c473
-                    ir_r = max(2.5, min(ebw, ebh) * 0.36)
-                iris_m = np.zeros((h, w), dtype=np.uint8)
-                cv2.circle(
-                    iris_m,
-                    (int(round(float(ic[0]))), int(round(float(ic[1])))),
-                    max(2, round(ir_r * 1.05)),
-                    255,
-                    -1,
-                )
-                iris_m &= em
-                ib = iris_m > 0
-                if int(np.count_nonzero(ib)) >= 12:
-                    d_luma = 0.299 * dehazed_i[:, :, 0] + 0.587 * dehazed_i[:, :, 1] + 0.114 * dehazed_i[:, :, 2]
-                    ir_p25 = float(np.percentile(d_luma[ib], 25))
-                    broad_iris_glare = ib & (d_luma > max(0.32, ir_p25 + 0.14))
-                    glare_frac = float(np.count_nonzero(broad_iris_glare)) / max(1, int(np.count_nonzero(ib)))
-                    if glare_frac > 0.16:
-                        peak_l = float(np.max(d_luma[ib]))
-                        pinpoint = ib & (d_luma > max(0.70, peak_l - 0.10))
-                        if float(np.count_nonzero(pinpoint)) / max(1, int(np.count_nonzero(ib))) < 0.12:
-                            pin_soft = cv2.GaussianBlur(pinpoint.astype(np.float32), (0, 0), 0.85)
-                        else:
-                            pin_soft = np.zeros((h, w), dtype=np.float32)
-                        ir_dark_rgb = np.percentile(dehazed_i[ib], 22, axis=0).astype(np.float32)
-                        haze_w = (
-                            cv2.GaussianBlur(broad_iris_glare.astype(np.float32), (0, 0), max(0.9, ir_r * 0.16))
-                            * (iris_m.astype(np.float32) / 255.0)
-                            * (1.0 - np.clip(pin_soft * 1.5, 0.0, 1.0))
-                            * s_eff
-                            * 0.58
-                        )
-                        dehazed_i = dehazed_i * (1.0 - haze_w[:, :, None]) + ir_dark_rgb[None, None, :] * haze_w[:, :, None]
-
-            half_w = np.clip(local_w, 0.0, 1.0)[:, :, None]
-            dehazed_f = dehazed_f * (1.0 - half_w) + dehazed_i * half_w
-
-    dehazed_u8 = np.rint(np.clip(dehazed_f * 255.0, 0.0, 255.0)).astype(np.uint8)
-    d_lab = rgb_to_lab(dehazed_u8)
-    d_l, d_a, d_b = d_lab[:, :, 0], d_lab[:, :, 1], d_lab[:, :, 2]
+        dehazed_u8, eye_veil = _remove_eye_veil(
+            image, landmarks, light, eye_dist, safe_lens, eye_open_soft, catch_guard, brow_soft, s_eff,
+        )
+    else:
+        dehazed_u8, eye_veil = None, np.zeros((h, w), dtype=np.float32)
 
     # 3) Protect true dark hair/background behind oversized outer rims (strictly inside lens, never bleeding from frame).
     strict_inside = (lens_u8 > 0) & (phys_frame < 0.25)
@@ -658,6 +824,12 @@ def remove_eyeglass_glare(
     # Require L near/above clean_l so naturally cooler/darker upper eye-socket shadows are not misread as white veil.
     milky_veil = smoothstep(c_drop, 0.16, 0.46) * smoothstep(l_excess, -6.5, 1.5) * smoothstep(light, 38.0, 56.0)
     veil_raw = np.clip(np.maximum(bright_veil, milky_veil), 0.0, 1.0)
+    del green_tint, blue_tint, tint_luma_gate, milky_veil, bright_veil, outer_hair_raw, strict_inside
+
+    if has_full_landmarks and sticker_mask is not None:
+        sequins = _lens_sequin_guard(sticker_mask, lens_u8, light, chroma, veil_raw, down, eye_mid, right_axis, eye_dist)
+        if sequins is not None:
+            safe_lens *= 1.0 - sequins
 
     from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
 
@@ -676,8 +848,15 @@ def remove_eyeglass_glare(
         0.0,
         1.0,
     )
-    lower_cheek_region = smoothstep(down, eye_dist * 0.01, eye_dist * 0.11)
-    lower_lash_prot = cv2.GaussianBlur(eye_open.astype(np.float32) / 255.0, (0, 0), max(1.4, eye_dist * 0.018))
+    # Blend around the actual lid contour. Avoid cutting horizontally from
+    # one side of the lens to the other at a fixed distance below the pupils.
+    dist_from_eye = (
+        cv2.distanceTransform((eye_open == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        if np.any(eye_open) else np.full_like(light, eye_dist)
+    )
+    lower_cheek_region = smoothstep(down, -eye_dist * 0.08, eye_dist * 0.14)
+    lower_cheek_region *= 0.8 + 0.2 * smoothstep(dist_from_eye, 0.0, eye_dist * 0.14)
+    lower_lash_prot = cv2.GaussianBlur(eye_open.astype(np.float32) / 255.0, (0, 0), max(1.4, eye_dist * 0.019))
     effective_eye_prot = anat_protect * (1.0 - lower_cheek_region) + lower_lash_prot * lower_cheek_region
 
     skin_zone = np.clip(
@@ -690,11 +869,25 @@ def remove_eyeglass_glare(
         if nn_prob is not None
         else np.zeros((h, w), dtype=np.float32)
     )
+    del anat_protect, socket_soft, effective_eye_prot, lower_lash_prot, extreme_white_streak
     dense_seed = np.clip(np.maximum(veil_raw, nn_gated), 0.0, 1.0) * skin_zone
     close_r = max(3, min(11, round(eye_dist * 0.055)))
     ck = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
     dense_closed = cv2.morphologyEx((dense_seed > 0.28).astype(np.uint8) * 255, cv2.MORPH_CLOSE, ck)
     dense_env = cv2.GaussianBlur(dense_closed.astype(np.float32) / 255.0, (0, 0), max(1.8, eye_dist * 0.022))
+    del dense_closed, dense_seed
+
+    # Reflections of a detailed scene have dark gaps. Recover a continuous
+    # transition under the lids only where a veil covers the surrounding glass.
+    spread = _fast_gaussian_blur(dense_env * safe_lens, max(2.4, eye_dist * 0.135))
+    broad_veil = smoothstep(spread, 0.15, 0.42)
+    del spread
+    broad_veil *= smoothstep(down, -0.08 * eye_dist, 0.12 * eye_dist)
+    broad_veil *= 0.54 + 0.46 * smoothstep(dist_from_eye, 0.0, eye_dist * 0.13)
+    broad_veil *= smoothstep(light, 30.0, 49.0) * (1.0 - eye_open_soft)
+    broad_veil *= (1.0 - outer_hair_soft) * safe_lens
+    broad_veil *= 1.0 - 0.92 * smoothstep(chroma / clean_c, 0.62, 1.0)
+    del outer_hair_soft
 
     opaque_raw = np.clip(
         np.maximum(
@@ -707,11 +900,87 @@ def remove_eyeglass_glare(
         1.0,
     )
     opaque_soft = np.clip(cv2.GaussianBlur(opaque_raw, (0, 0), max(1.0, eye_dist * 0.012)) * skin_zone, 0.0, 1.0)
-    glare_raw = np.maximum.reduce([coating_raw, veil_raw, opaque_raw, nn_gated])
+    glare_raw = np.maximum(coating_raw, np.maximum(opaque_raw, nn_gated))
     glare_soft = np.clip(cv2.GaussianBlur(glare_raw, (0, 0), max(0.9, eye_dist * 0.010)) * skin_zone, 0.0, 1.0)
+    del dense_env, nn_gated, opaque_raw, glare_raw
+    # A highlight on the cheek can show through clear glass. Retain it
+    # when the original skin colour is still present, with no coating
+    # reflection and no scatter lifting the black point of the eye.
+    transmitted = (1.0 - smoothstep(c_drop, 0.06, 0.32)) * (1.0 - eye_veil)
+    transmitted *= (1.0 - coating_raw) * smoothstep(np.minimum(a_ch, b_ch), 4.0, 11.0)
+    transmitted *= -0.72
+    transmitted += 1.0
+    glare_soft *= transmitted
+    opaque_soft *= transmitted
+    del transmitted, c_drop, chroma
 
-    if float(glare_soft.max()) < 0.04 and not has_eye_veil:
+    if float(glare_soft.max()) < 0.04 and not np.any(eye_veil):
         return image.copy()
+
+    d_lab = rgb_to_lab(dehazed_u8) if dehazed_u8 is not None else lab
+    del dehazed_u8
+    d_l, d_a, d_b = d_lab[:, :, 0], d_lab[:, :, 1], d_lab[:, :, 2]
+
+    # At the temple wide lenses can cover hair and the background. Use
+    # adjacent transmitted colours where the cheek is a poor reference.
+    support = _fast_gaussian_blur(skin_mask.astype(np.float32) / 255.0, max(1.5, eye_dist * 0.10))
+    outer = np.abs((xx - eye_mid[0]) * right_axis[0] + (yy - eye_mid[1]) * right_axis[1])
+    overhang = smoothstep(outer, eye_dist * 0.52, eye_dist * 0.77) * (1.0 - smoothstep(support, 0.18, 0.87))
+    del support, outer
+    if float((overhang * skin_zone).max()) > 0.02:
+        # Dark hair can guide the fill even though it must never be painted.
+        clear = safe_lens * (1.0 - eye_open_soft) * (1.0 - brow_soft)
+        clear *= (1.0 - smoothstep(l_excess, -3.0, 6.0)) * (1.0 - opaque_soft)
+        clear *= smoothstep(dist_from_eye, 0.0, eye_dist * 0.075)
+        sigma = max(1.5, eye_dist * 0.12)
+        total = _fast_gaussian_blur(clear, sigma)
+        opacity = overhang * smoothstep(total, 0.012, 0.13) * np.float32(0.94)
+        np.maximum(total, np.float32(1e-5), out=total)
+        for target, channel in ((clean_a, d_a), (clean_b, d_b), (clean_l, d_l)):
+            local = _fast_gaussian_blur(channel * clear, sigma) / total
+            target += (local - target) * opacity
+        del clear, total, opacity, local, target, channel
+    del overhang
+
+    # Follow only broad, transmitted shadows between the lashes and the lower
+    # rim. A positive residual can be part of the reflection itself.
+    shade_weight = (
+        skin_zone
+        * smoothstep(d_l, 16.0, 36.0)
+        * (1.0 - smoothstep(light, 82.0, 95.0))
+    )
+    depth = np.clip(d_l - clean_l, -16.0, 0.0)
+    shade = weighted_blur(depth, shade_weight, max(2.0, eye_dist * 0.085))
+    natural_shade_offset = np.clip(shade * np.float32(0.64), -8.5, 0.0)
+    del shade, depth, shade_weight
+
+    # A white reflection in one lens does not imply haze on the other lid.
+    # Only use the cheek colour on a veiled lid, keeping natural orbital shade.
+    upper_cool_fix = (1.0 - lower_cheek_region) * (1.0 - eye_open_soft) * (1.0 - brow_soft)
+    upper_cool_fix *= eye_veil * safe_lens * s_eff * 0.55
+    base_a = d_a + np.maximum(np.float32(0.0), clean_a - d_a) * upper_cool_fix
+    base_b = d_b + np.maximum(np.float32(0.0), clean_b - d_b) * upper_cool_fix
+    del upper_cool_fix
+    cast = smoothstep(-np.minimum(a_ch, b_ch), -0.5, 5.5)
+    cast = np.maximum(cast, skin_zone * (1.0 - eye_open_soft))
+    eye_coat_w = np.clip(coating_raw * safe_lens * s_eff * 0.85 * (1.0 - eye_open_soft * 0.7), 0.0, 0.85)
+    eye_coat_w *= (0.2 + 0.8 * cast) * smoothstep(light, 17.0, 46.0) * (1.0 - eye_veil)
+    target_eye = 1.0 - eye_open_soft * 0.72
+    base_a += (clean_a * target_eye - base_a) * eye_coat_w
+    base_b += (clean_b * target_eye - base_b) * eye_coat_w
+    del target_eye, cast, eye_coat_w, lower_cheek_region, brow_soft
+    base_rgb = _lens_rgb(d_l, base_a, base_b)
+    del d_lab, d_l, d_a, d_b, base_a, base_b
+
+    alpha_skin_full = np.clip(glare_soft * 0.96, 0.0, 0.96)
+    alpha_opaque_full = np.clip(opaque_soft * 0.95, 0.0, 0.95)
+
+    # Broad glare needs one coverage floor. Do this in Lab, avoiding a third
+    # colour conversion or a second texture replacement on affected cheeks.
+    veil_floor = np.minimum(broad_veil * 0.91, skin_zone)
+    alpha_skin_full = np.maximum(alpha_skin_full, veil_floor)
+    alpha_opaque_full = np.maximum(alpha_opaque_full, veil_floor)
+    del veil_floor, broad_veil, glare_soft
 
     # 5) Reconstruct clean skin over glare zones with subject-matched natural pore micro-texture & orbital depth.
     fine_sigma = max(0.9, min(2.0, face_width * 0.0055))
@@ -723,23 +992,13 @@ def remove_eyeglass_glare(
         clean_cheek_bool = base_clean > 0.5
     pore_std = float(np.std(l_high[clean_cheek_bool])) if np.any(clean_cheek_bool) else 1.2
     pore_std = float(np.clip(pore_std, 0.55, 3.2))
+    del clean_cheek_bool
 
     seed = int(round(float(eye_mid[0]) * 37.0 + float(eye_mid[1]) * 91.0 + h * 13 + w * 7)) & 0xFFFFFFFF
-    rng = np.random.default_rng(seed)
-    noise = rng.standard_normal((h, w), dtype=np.float32)
-    n1 = cv2.GaussianBlur(noise, (0, 0), max(0.55, fine_sigma * 0.45))
-    n2 = cv2.GaussianBlur(n1, (0, 0), fine_sigma * 1.55)
-    n3 = cv2.GaussianBlur(n2, (0, 0), fine_sigma * 3.4)
-    band_fine = n1 - n2
-    band_mid = n2 - n3
-    pore_synth = (
-        (band_fine / max(float(np.std(band_fine)), 1e-5)) * (pore_std * 0.90)
-        + (band_mid / max(float(np.std(band_mid)), 1e-5)) * (pore_std * 0.38)
-    )
+    pore_synth = _lens_grain((h, w), seed, fine_sigma, pore_std)
 
     # Subtle authentic aegyo-sal cushion + orbital groove right below lower lashes so eyes stay grounded in 3D.
     if np.any(eye_open):
-        dist_from_eye = cv2.distanceTransform((eye_open == 0).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
         below_eye = smoothstep(down, eye_dist * 0.02, eye_dist * 0.12)
         aegyo_hi = (
             np.exp(-((dist_from_eye - eye_dist * 0.045) ** 2) / (2.0 * (eye_dist * 0.025) ** 2))
@@ -753,58 +1012,65 @@ def remove_eyeglass_glare(
             * skin_zone
             * np.float32(2.4)
         )
+        del below_eye
     else:
         aegyo_hi = np.zeros((h, w), dtype=np.float32)
         aegyo_sh = np.zeros((h, w), dtype=np.float32)
 
-    dl_broad = _fast_gaussian_blur(d_l, max(5.0, face_width * 0.075))
-    natural_shade_offset = np.clip(dl_broad - clean_l, -2.5, 2.2) * np.float32(0.30)
-
-    alpha_skin_full = np.clip(glare_soft * 0.96, 0.0, 0.96)
-    alpha_opaque_full = np.clip(opaque_soft * 0.95, 0.0, 0.95)
-
-    # Warm any residual cool milky tint on the upper eyelid / orbital socket when milky eye veil was present.
-    base_a = d_a
-    base_b = d_b
-    if has_eye_veil:
-        upper_cool_fix = np.clip(
-            (1.0 - lower_cheek_region) * (1.0 - eye_open_soft) * (1.0 - brow_soft) * safe_lens * s_eff * 0.55,
-            0.0,
-            0.65,
-        )
-        base_a = base_a + np.maximum(np.float32(0.0), clean_a - base_a) * upper_cool_fix
-        base_b = base_b + np.maximum(np.float32(0.0), clean_b - base_b) * upper_cool_fix
-    else:
-        # Still gently neutralize AR coating color cast over eyes/sockets if present without white milky veil.
-        eye_coat_w = np.clip(coating_raw * safe_lens * s_eff * 0.85 * (1.0 - eye_open_soft * 0.45), 0.0, 0.85)
-        target_eye_a = clean_a * (1.0 - eye_open_soft * 0.72)
-        target_eye_b = clean_b * (1.0 - eye_open_soft * 0.72)
-        base_a = base_a + (target_eye_a - base_a) * eye_coat_w
-        base_b = base_b + (target_eye_b - base_b) * eye_coat_w
-    base_rgb_f = lab_to_rgb(np.stack((np.clip(d_l, 0.0, 100.0), base_a, base_b), axis=-1)).astype(np.float32)
-
+    # Preserve detail on lightly tinted glass. Green reflections have a
+    # much stronger luminance component than a blue coating at equal chroma.
+    # Infer this locally so a bright strip on a tinted lens is still removed.
+    white_lift = _fast_gaussian_blur(light - clean_l, max(1.1, eye_dist * 0.020))
+    veil_light = np.maximum(eye_veil, smoothstep(white_lift, 0.5, 6.0))
+    veil_light = np.maximum(veil_light, smoothstep(light - clean_l, 2.5, 9.0))
+    green_lift = smoothstep((clean_a - a_ch) - (clean_b - b_ch), 1.5, 7.0)
+    np.maximum(veil_light, green_lift, out=veil_light)
+    del eye_veil, white_lift, green_lift
     target_l_trans = np.minimum(l_low, np.maximum(clean_l + 0.8, l_low - 28.0))
     l_trans = l_low + (target_l_trans - l_low) * alpha_skin_full + l_high * (1.0 - 0.55 * alpha_skin_full)
+    del l_low, l_high, target_l_trans
     target_l_opaque = clean_l + natural_shade_offset + aegyo_hi - aegyo_sh + pore_synth
+    del aegyo_hi, aegyo_sh, pore_synth, natural_shade_offset
     new_l = l_trans * (1.0 - alpha_opaque_full) + target_l_opaque * alpha_opaque_full
+    new_l = light + (new_l - light) * (0.08 + 0.92 * veil_light)
+    del veil_light, target_l_opaque, l_trans
 
     ab_alpha_full = np.clip(
-        np.maximum(coating_raw * skin_zone * 0.96, np.maximum(alpha_skin_full * 0.92, alpha_opaque_full * 0.96)),
+        np.maximum(coating_raw * skin_zone, np.maximum(alpha_skin_full, alpha_opaque_full)),
         0.0,
-        0.97,
+        0.99,
     )
+    # Keep a real warm highlight from turning into solid orange. Preserve the
+    # full correction on bleached patches and green/blue coating reflections.
+    warm_highlight = smoothstep(clean_c, 24.0, 33.0) * smoothstep(a_ch, 7.0, 19.0) * smoothstep(b_ch, 6.0, 15.0)
+    warm_highlight *= smoothstep(light, 66.0, 82.0)
+    shadow = 1.0 - smoothstep(light, 22.0, 47.0)
+    ab_alpha_full *= 1.0 - 0.48 * np.maximum(warm_highlight, shadow)
     new_a = a_ch + (clean_a - a_ch) * ab_alpha_full
     new_b = b_ch + (clean_b - b_ch) * ab_alpha_full
-    skin_rgb = lab_to_rgb(np.stack((np.clip(new_l, 0.0, 100.0), new_a, new_b), axis=-1)).astype(np.float32)
+    del clean_a, clean_b, clean_c, clean_l, warm_highlight, shadow
+    skin_rgb = _lens_rgb(new_l, new_a, new_b).astype(np.float32)
+    del new_l, new_a, new_b
 
     # Gently blend neural micro-model residual only on non-opaque translucent glare regions where NN output refines color.
     if nn_res is not None and nn_prob is not None:
-        nn_clean_rgb = np.clip(image.astype(np.float32) + nn_res * 255.0, 0.0, 255.0)
+        nn_clean_rgb = nn_res * 255.0
+        nn_clean_rgb += image
+        np.clip(nn_clean_rgb, 0.0, 255.0, out=nn_clean_rgb)
         nn_w = np.clip(nn_prob * skin_zone * 0.35 * (1.0 - alpha_opaque_full), 0.0, 0.40)[:, :, None]
-        skin_rgb = skin_rgb * (1.0 - nn_w) + nn_clean_rgb * nn_w
+        skin_rgb *= 1.0 - nn_w
+        nn_clean_rgb *= nn_w
+        skin_rgb += nn_clean_rgb
+        del nn_clean_rgb, nn_w
+    del nn_deglare, nn_prob, nn_res
 
     zone_a_w = np.clip(skin_zone * np.maximum(alpha_skin_full, np.maximum(alpha_opaque_full, ab_alpha_full)) * s_eff, 0.0, 0.97)
-    lens_out = base_rgb_f * (1.0 - zone_a_w[:, :, None]) + skin_rgb * zone_a_w[:, :, None]
+    lens_out = base_rgb.astype(np.float32)
+    del base_rgb
+    lens_out *= 1.0 - zone_a_w[:, :, None]
+    skin_rgb *= zone_a_w[:, :, None]
+    lens_out += skin_rgb
+    del skin_rgb, zone_a_w, alpha_skin_full, alpha_opaque_full, ab_alpha_full
 
     # When a true neural LaMa / MI-GAN ONNX inpainter is installed, apply gentle generative refinement on clipped cores.
     if inpainter is not None and bool(getattr(inpainter, "available", False)):
@@ -828,10 +1094,15 @@ def remove_eyeglass_glare(
             inp_w = (cv2.GaussianBlur(inpaint_m.astype(np.float32) / 255.0, (0, 0), 1.4) * skin_zone * s_eff * 0.50)[:, :, None]
             lens_out = lens_out * (1.0 - inp_w) + inp_rgb.astype(np.float32) * inp_w
 
-    out_f = image.astype(np.float32) * (1.0 - safe_lens[:, :, None]) + lens_out * safe_lens[:, :, None]
-    fg_keep = np.clip(frame_guard, 0.0, 1.0)[:, :, None]
-    out_f = out_f * (1.0 - fg_keep) + image.astype(np.float32) * fg_keep
-    return np.rint(np.clip(out_f, 0.0, 255.0)).astype(np.uint8)
+    fg_keep = np.maximum(frame_guard, phys_frame)[:, :, None]
+    lens_out *= safe_lens[:, :, None]
+    lens_out += image * (1.0 - safe_lens[:, :, None])
+    lens_out *= 1.0 - fg_keep
+    lens_out += image * fg_keep
+    np.clip(lens_out, 0.0, 255.0, out=lens_out)
+    result = np.rint(lens_out, out=lens_out).astype(np.uint8)
+    np.copyto(result, image, where=(lens_u8 == 0)[:, :, None])
+    return result
 
 
 def _build_neck_skin_mask(

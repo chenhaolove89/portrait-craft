@@ -41,6 +41,7 @@ from portrait_craft.retouch.identity import (
     cluster_session_identities,
     extract_photo_identities,
     remap_face_edits_by_identity,
+    remap_session_tone_targets,
 )
 from portrait_craft.retouch.skin_tone import compute_ita_metrics
 from portrait_craft.retouch.tonal_math import rgb_to_lab
@@ -200,6 +201,181 @@ def test_cross_photo_identity_clustering_and_swapped_position_face_edit_remappin
     assert remapped[0].overrides.skin_whitening == 0.22
     assert remapped[1].overrides.skin_whitening == 0.82
     assert remapped[1].overrides.jaw_slim == 0.4
+
+
+@pytest.mark.parametrize("modes", [("main", None), (None, None), ("main", "second"), ("main", "small")])
+def test_session_handles_mixed_embeddings_and_incomplete_landmarks(modes: tuple[str | None, ...]) -> None:
+    from portrait_craft.retouch.identity import VisionSuiteFaceEmbedder, align_face_112
+
+    # Equal coordinates from different models must not be mistaken for a match.
+    def collect(photo_id: str, swap: bool):
+        picture = np.full((320, 480, 3), (45, 52, 64), dtype=np.uint8)
+        people = ["narrow_a", "round_b"]
+        if swap:
+            people.reverse()
+        faces = [_draw_person(picture, 130.0 + 220.0 * i, 160.0, variant=p) for i, p in enumerate(people)]
+        if modes == (None, None):
+            partial = faces[int(swap)]
+            partial.landmarks = partial.landmarks[:466 if swap else 455]
+            aligned = align_face_112(picture, partial)
+            assert aligned is not None and aligned.shape == (112, 112, 3)
+
+        first = faces[int(swap)]
+
+        def embed(image, face):
+            model = modes[0] if face is first else modes[1]
+            if model is None:
+                return None
+            vector = np.zeros(128 if model == "small" else 512, np.float32)
+            vector[0] = 1.0
+            return vector, model
+
+        embedder = VisionSuiteFaceEmbedder(SimpleNamespace(embed_face=embed))
+        return extract_photo_identities(photo_id, picture, faces, embedder=embedder)
+
+    clustered = cluster_session_identities([collect("first", False), collect("second", True)])
+    left, right = clustered.assignments["first"]
+    assert left.person_id != right.person_id
+    swapped = clustered.assignments["second"]
+    assert [f.person_id for f in swapped] == [right.person_id, left.person_id]
+    remapped = remap_face_edits_by_identity(
+        [left, right], [FaceEdit(face_index=0, overrides=FaceRetouchOverrides(skin_whitening=0.68))], swapped,
+    )
+    assert [edit.face_index for edit in remapped] == [1]
+    targets = build_session_tone_targets(clustered)
+    assert all(len(targets[key]) == 2 for key in ("first", "second"))
+
+
+def test_incompatible_embedding_does_not_receive_another_persons_tone_or_edits() -> None:
+    picture = np.full((320, 320, 3), (45, 52, 64), dtype=np.uint8)
+    face = _draw_person(picture, 160.0, 160.0, variant="narrow_a")
+    local = extract_photo_identities("local", picture, [face])
+    # Deliberately return a deep vector identical to the local descriptor.
+    provider = SimpleNamespace(name="other-model", embed=lambda *_: local.faces[0].embedding.copy())
+    middle = extract_photo_identities("other", picture, [face], embedder=provider)
+    repeated = extract_photo_identities("repeat", picture, [face])
+    cluster = cluster_session_identities([local, middle, repeated])
+    assert cluster.assignments["local"][0].person_id == cluster.assignments["repeat"][0].person_id
+    assert cluster.assignments["other"][0].person_id != cluster.assignments["local"][0].person_id
+    assert not build_session_tone_targets(cluster).get("other")
+    edits = [FaceEdit(face_index=0, overrides=FaceRetouchOverrides(jaw_slim=0.35))]
+    assert not remap_face_edits_by_identity(cluster.assignments["local"], edits, cluster.assignments["other"])
+
+
+@pytest.mark.parametrize("landmarks", [True, False])
+def test_local_matching_rejects_a_missing_person_and_recovers_after_mirroring(landmarks: bool) -> None:
+    def frame(key: str, variant: str, mirror: bool = False):
+        pic = np.full((261, 261, 3), (38, 42, 48), dtype=np.uint8)
+        person = _draw_person(pic, 130.0, 130.0, variant=variant)
+        # Off-centre shading is reversed in the second exposure.
+        pic[:, :110] = (pic[:, :110] * 0.65).astype(np.uint8)
+        if not landmarks:
+            person.landmarks = person.landmarks[:0]
+        if mirror:
+            pic = cv2.convertScaleAbs(cv2.flip(pic, 1), alpha=0.79)
+        return extract_photo_identities(key, pic, [person])
+
+    first = frame("first", "narrow_a")
+    stranger = frame("other", "round_b")
+    repeat = frame("repeat", "narrow_a", mirror=True)
+    person = first.faces[0]
+    assert person.local_signature is not None and person.local_signature.nbytes <= 1024
+    result = cluster_session_identities([first, stranger, repeat])
+    assert len(result.clusters) == 2
+    items = result.assignments
+    assert items["first"][0].person_id == items["repeat"][0].person_id != items["other"][0].person_id
+    edits = [FaceEdit(face_index=0, overrides=FaceRetouchOverrides(skin_whitening=0.63))]
+    assert not remap_face_edits_by_identity(items["first"], edits, items["other"])
+    assert remap_face_edits_by_identity(items["first"], edits, items["repeat"]) == edits
+    assert set(build_session_tone_targets(result)) == {"first", "repeat"}
+
+
+def test_local_matching_skips_blank_faces_without_changing_model_scores() -> None:
+    pic = np.full((260, 260, 3), 176, dtype=np.uint8)
+    face = _draw_person(pic, 130.0, 130.0, variant="narrow_a")
+    pic.fill(176)
+    local = [extract_photo_identities(key, pic, [face]) for key in ("a", "b")]
+    assert len(cluster_session_identities(local, similarity_threshold=0.2).clusters) == 2
+    # The local fallback must not alter third party embeddings or their explicit threshold.
+    model = SimpleNamespace(name="fixed", embed=lambda *_: np.array([1, 0], np.float32))
+    first = extract_photo_identities("a", pic, [face], embedder=model)
+    model.embed = lambda *_: np.array([0.8, 0.6], np.float32)
+    second = extract_photo_identities("b", pic, [face], embedder=model)
+    assert first.faces[0].local_signature is None
+    assert cluster_session_identities([first, second]).assignments["b"][0].similarity == 0.8
+    assert len(cluster_session_identities([first, second], similarity_threshold=0.85).clusters) == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_local_matching_does_not_break_ties_by_face_order(reverse: bool) -> None:
+    pic = np.full((260, 260, 3), 52, dtype=np.uint8)
+    face = _draw_person(pic, 130.0, 130.0, variant="round_b")
+    one = extract_photo_identities("solo", pic, [face])
+    pair = extract_photo_identities("both", pic, [face, face])
+    result = cluster_session_identities([one, pair] if reverse else [pair, one])
+    assert len(result.clusters) == 3
+    assert not build_session_tone_targets(result)
+
+
+def test_local_matching_finds_late_references_without_retaining_images() -> None:
+    from dataclasses import replace
+
+    from portrait_craft.retouch.identity import SessionPhotoFaces
+
+    pic = np.full((260, 260, 3), 52, dtype=np.uint8)
+    face = _draw_person(pic, 130.0, 130.0, variant="round_b")
+    template = extract_photo_identities("ref", pic, [face]).faces[0]
+    signature = template.local_signature
+    assert signature is not None and not np.shares_memory(pic, signature)
+    rng = np.random.default_rng(42)
+    # Identical coarse features keep all candidates active across the block boundary.
+    refs = []
+    for i in range(520):
+        pattern = rng.standard_normal(signature.shape, dtype=np.float32)
+        pattern /= np.linalg.norm(pattern, axis=(-2, -1), keepdims=True)
+        refs.append(replace(template, face_index=i, local_signature=pattern.astype(signature.dtype)))
+    selected = [replace(refs[i], face_index=j) for j, i in enumerate([518, 0, 512])]
+    result = cluster_session_identities([SessionPhotoFaces("first", refs), SessionPhotoFaces("last", selected)])
+    source = result.assignments["first"]
+    assert [a.person_id for a in result.assignments["last"]] == [source[i].person_id for i in (518, 0, 512)]
+
+
+def test_local_matching_samples_all_feathered_skin_without_converting_the_whole_frame(monkeypatch) -> None:
+    from portrait_craft.retouch import identity
+
+    pic = np.random.default_rng(11).integers(20, 210, size=(419, 733, 3), dtype=np.uint8)
+    face = _draw_person(pic, 256.0, 188.0, variant="narrow_a")
+    face.skin_mask[148:235, 130:190] = 196  # Outside the landmark box
+    face.skin_mask[50:60, 200:214] = 28
+    reference = identity.extract_face_identity(pic, face, lab_image=rgb_to_lab(pic))
+    converted = []
+
+    def measure(crop):
+        converted.append(crop.shape[:2])
+        return rgb_to_lab(crop)
+
+    monkeypatch.setattr(identity, "rgb_to_lab", measure)
+    sample = extract_photo_identities("portrait", pic, [face]).faces[0]
+    assert converted and all(h * w < pic.shape[0] * pic.shape[1] // 4 for h, w in converted)
+    assert sample.skin_metrics == reference.skin_metrics
+    np.testing.assert_array_equal(sample.embedding, reference.embedding)
+    np.testing.assert_array_equal(sample.local_signature, reference.local_signature)
+
+
+def test_empty_face_crop_never_samples_the_opposite_image_edge() -> None:
+    from portrait_craft.retouch.identity import align_face_112
+
+    picture = np.full((80, 120, 3), (45, 52, 64), dtype=np.uint8)
+    invalid = AnalyzedFace(
+        landmarks=np.zeros((0, 2), dtype=np.float32),
+        skin_mask=np.zeros(picture.shape[:2], dtype=np.uint8),
+        bounds=(-60, 10, -8, 50),
+    )
+    assert align_face_112(picture, invalid) is None
+    first = extract_photo_identities("first", picture, [invalid])
+    last = extract_photo_identities("last", picture, [invalid])
+    assert not np.any(first.faces[0].embedding)
+    assert len(cluster_session_identities([first, last], similarity_threshold=0.0).clusters) == 2
 
 
 def test_session_tone_consistency_reduces_skin_tone_drift_across_backlit_and_normal_shots() -> None:
@@ -421,6 +597,55 @@ async def test_mixed_session_export_and_single_item_delivery_match_separate_ligh
         output_dir=str(tmp_path / "chunk"), session_source_paths=paths[::-1], **session,
     )))
     np.testing.assert_array_equal(chunk[paths[2]], separate[paths[2]])
+
+
+def _tone_point(idx: int, x: float | None, y: float | None) -> SessionToneTarget:
+    return SessionToneTarget(
+        person_id=f"id_{idx}", face_index=idx, target_l_med=72.0, target_a_med=10.0,
+        target_b_med=13.0, target_ita_deg=58.0, norm_cx=x, norm_cy=y,
+    )
+
+
+@pytest.mark.parametrize("x,y", [(0.32, 0.5), (0.5, 0.33), (0.57, 0.56)])
+def test_missing_session_face_does_not_retarget_a_nearby_person(x: float, y: float) -> None:
+    # All these centers are within the global search radius of the remaining
+    # face, but none lies inside it. Index zero used to select the bystander.
+    regions = [{"x": 450, "y": 215, "width": 100, "height": 70}]
+    missing = _tone_point(0, x, y)
+    present = _tone_point(1, 0.49, 0.51)
+    assert remap_session_tone_targets([missing], regions, (1000, 500)) == []
+    aligned = remap_session_tone_targets([missing, present], regions, (1000, 500))
+    assert aligned == [present.model_copy(update={"face_index": 0})]
+    assert present.face_index == 1
+
+
+def test_session_remap_preserves_known_faces_after_reordering_and_an_omission() -> None:
+    faces = [_tone_point(i, x, 0.5) for i, x in enumerate((0.32, 0.5, 0.68))]
+    regions = [{"x": x, "y": 210, "width": 92, "height": 96} for x in (625, 283)]
+    mapped = remap_session_tone_targets(faces, regions, (1000, 500))
+    assert mapped is not None
+    assert [(t.face_index, t.person_id) for t in mapped] == [(0, "id_2"), (1, "id_0")]
+
+
+def test_session_remap_skips_ambiguous_or_incomplete_spatial_matches() -> None:
+    regions = [{"x": x, "y": 200, "width": 100, "height": 100} for x in (420, 480)]
+    center = _tone_point(0, 0.5, 0.5)
+    for order in (regions, regions[::-1]):
+        assert remap_session_tone_targets([center], order, (1000, 500)) == []
+        assert remap_session_tone_targets([_tone_point(0, 0.5, None)], order, (1000, 500)) == []
+    clash = [_tone_point(i, x, 0.5) for i, x in enumerate((0.45, 0.49))]
+    assert remap_session_tone_targets(clash, regions[:1], (1000, 500)) == []
+    assert remap_session_tone_targets([center], [{}], (1000, 500)) == []
+    legacy = _tone_point(1, None, None)
+    assert remap_session_tone_targets([legacy], regions, (1000, 500)) == [legacy]
+
+
+def test_session_remap_still_respects_the_distance_limit_on_large_faces() -> None:
+    regions = [{"x": 100, "y": 100, "width": 800, "height": 300}]
+    far = _tone_point(0, 0.8, 0.5)
+    exact = _tone_point(0, 0.5, 0.5)
+    assert remap_session_tone_targets([far], regions, (1000, 500)) == []
+    assert remap_session_tone_targets([exact], regions, (1000, 500), max_center_distance=0) == [exact]
 
 
 async def test_process_image_remaps_session_tone_targets_when_export_finds_extra_left_face(

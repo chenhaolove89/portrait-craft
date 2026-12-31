@@ -12,9 +12,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from portrait_craft.core.color import SRGB_ICC
 from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, RetouchPipeline
+from portrait_craft.core.precision import save_portrait_jpeg
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.review_models import (
     ReviewAdminGallery,
@@ -174,9 +174,7 @@ class ReviewShareStore:
                 if (await file_fingerprint(source))[1] != source_digest:
                     raise ValueError(f"The source changed while preparing {source.name}; try again.")
                 target = images_dir / f"{image_id}.jpg"
-                preview.after.convert("RGB").save(
-                    target, format="JPEG", quality=90, subsampling=0, optimize=True, icc_profile=SRGB_ICC,
-                )
+                save_portrait_jpeg(preview.after.convert("RGB"), target, quality=90)
                 images.append(ReviewImage(
                     image_id=image_id,
                     filename=source.name,

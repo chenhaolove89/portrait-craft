@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import struct
 import zlib
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import cv2
 import numpy as np
@@ -23,6 +24,8 @@ from portrait_craft.core.color import SRGB_ICC, ensure_heif_registered, read_srg
 from portrait_craft.core.framing import Frame
 
 FloatRGB = NDArray[np.float32]
+RGBPixels = NDArray[np.uint8] | NDArray[np.uint16]
+
 
 # Linear RGB conversion matrices (3x3, row-major RGB -> RGB, D65 working white point)
 _DISPLAY_P3_TO_SRGB_MAT = np.array(
@@ -312,6 +315,46 @@ def _profile_name(icc: bytes) -> str:
     return ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(BytesIO(icc))).casefold()
 
 
+def _pixel_strips(width: int, height: int) -> Iterator[tuple[int, int]]:
+    """Keep each temporary float RGB plane around six MiB on large originals."""
+    rows = max(1, (512 * 1024 // max(1, width)) // 16 * 16)
+    for top in range(0, height, rows):
+        yield top, min(top + rows, height)
+
+
+def _rgb_rows(image: Image.Image, top: int, bottom: int) -> NDArray[np.uint8]:
+    band = image if top == 0 and bottom == image.height else image.crop((0, top, image.width, bottom))
+    return np.asarray(band if band.mode == "RGB" else band.convert("RGB"), dtype=np.uint8)
+
+
+def _quantize_rgb(
+    rgb: FloatRGB, bit_depth: int = 8, color_space: str = "srgb", *, bgr: bool = False,
+) -> NDArray[np.uint8] | NDArray[np.uint16]:
+    """Convert and round in strips without a second full floating-point canvas."""
+    height, width = rgb.shape[:2]
+    maximum = np.float32(65535 if bit_depth == 16 else 255)
+    pixels = np.empty(rgb.shape, dtype=np.uint16 if bit_depth == 16 else np.uint8)
+    target = pixels[..., ::-1] if bgr else pixels
+    for top, bottom in _pixel_strips(width, height):
+        src = rgb[top:bottom]
+        if color_space == "display_p3":
+            src = _srgb_to_display_p3(src)
+        elif color_space == "adobe_rgb":
+            src = _srgb_to_adobe_rgb(src)
+        band = np.clip(src, 0.0, 1.0)
+        band *= maximum
+        np.rint(band, out=band)
+        target[top:bottom] = band
+    return pixels
+
+
+def analysis_rgb8(rgb: FloatRGB | NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """Share existing RGB8 pixels or quantize normalized float RGB in bounded strips."""
+    if rgb.dtype == np.uint8:
+        return rgb
+    return cast(NDArray[np.uint8], _quantize_rgb(rgb))
+
+
 @dataclass(slots=True)
 class WorkingImage:
     """Source dimensions with display-referred, floating-point sRGB values."""
@@ -321,9 +364,15 @@ class WorkingImage:
     def __post_init__(self) -> None:
         if self.rgb.ndim != 3 or self.rgb.shape[2] != 3 or self.rgb.dtype != np.float32:
             raise ValueError("WorkingImage requires an H x W x 3 float32 RGB array.")
-        if not np.all(np.isfinite(self.rgb)):
-            np.nan_to_num(self.rgb, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
-        np.clip(self.rgb, 0, 1, out=self.rgb)
+        # A borrowed preview or memory-mapped source may be immutable.
+        # Keep the zero-copy path for owned, editable working buffers.
+        if not self.rgb.flags.writeable:
+            self.rgb = self.rgb.copy()
+        for top, bottom in _pixel_strips(*self.size):
+            band = self.rgb[top:bottom]
+            if not np.all(np.isfinite(band)):
+                np.nan_to_num(band, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
+            np.clip(band, 0, 1, out=band)
 
     @property
     def size(self) -> tuple[int, int]:
@@ -331,11 +380,14 @@ class WorkingImage:
 
     @classmethod
     def from_image(cls, image: Image.Image) -> WorkingImage:
-        return cls(np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0)
+        rgb = np.empty((image.height, image.width, 3), dtype=np.float32)
+        for top, bottom in _pixel_strips(*image.size):
+            np.divide(_rgb_rows(image, top, bottom), np.float32(255), out=rgb[top:bottom])
+        return cls(rgb)
 
     def to_image(self) -> Image.Image:
         """Create an 8-bit view for ML analysis, proofs, PSD compatibility, or JPEG."""
-        return Image.fromarray(np.rint(self.rgb * 255).astype(np.uint8), mode="RGB")
+        return Image.fromarray(_quantize_rgb(self.rgb), mode="RGB")
 
     def resized(self, max_edge: int | None = None) -> WorkingImage:
         if not max_edge or max(self.size) <= max_edge:
@@ -348,9 +400,20 @@ class WorkingImage:
         """Preserve source sub-8-bit levels outside and between localized ML corrections."""
         if before.size != self.size or after.size != self.size:
             raise ValueError("ML edit views must match the working-image dimensions.")
-        original = np.asarray(before.convert("RGB"), dtype=np.float32) / 255.0
-        edited = np.asarray(after.convert("RGB"), dtype=np.float32) / 255.0
-        return WorkingImage(self.rgb + (edited - original))
+        result = np.empty_like(self.rgb, order="C")
+        for top, bottom in _pixel_strips(*self.size):
+            original = _rgb_rows(before, top, bottom)
+            edited = _rgb_rows(after, top, bottom)
+            dest = result[top:bottom]
+            if np.array_equal(original, edited):
+                dest[:] = self.rgb[top:bottom]
+                continue
+            # Preserve both rounding steps. Subtracting bytes first would
+            # change sub-8-bit values in a 16-bit export.
+            np.divide(edited, np.float32(255), out=dest)
+            dest -= original / np.float32(255)
+            dest += self.rgb[top:bottom]
+        return WorkingImage(result)
 
     def framed(self, frame: Frame) -> WorkingImage:
         array = self.rgb
@@ -393,8 +456,63 @@ class WorkingImage:
         return WorkingImage(np.ascontiguousarray(np.clip(warped, 0.0, 1.0).astype(np.float32)))
 
 
+@dataclass(frozen=True, slots=True)
+class DecodedRGB:
+    """Native channel values. Only the requested rows are converted to float sRGB."""
+
+    pixels: RGBPixels
+    maximum: float
+    convert: Callable[[FloatRGB], FloatRGB] | None = None
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return self.pixels.shape[1], self.pixels.shape[0]
+
+    def rows(self, top: int, bottom: int) -> FloatRGB:
+        band = np.divide(self.pixels[top:bottom], np.float32(self.maximum), dtype=np.float32, order="C")
+        if self.maximum in (1023, 4095):
+            np.clip(band, 0.0, 1.0, out=band)
+        return self.convert(band) if self.convert is not None else band
+
+
 def read_working_srgb(path: Path) -> WorkingImage:
     """Decode 8/16-bit raster data without discarding valid source precision."""
+    source = read_srgb_pixels(path)
+    if isinstance(source, Image.Image):
+        return WorkingImage.from_image(source)
+    if source.convert is None:
+        return WorkingImage(source.rows(0, source.size[1]))
+    rgb = np.empty(source.pixels.shape, dtype=np.float32)
+    for top, bottom in _pixel_strips(*source.size):
+        rgb[top:bottom] = source.rows(top, bottom)
+    return WorkingImage(rgb)
+
+
+def _profile_converter(
+    path: Path, icc: bytes | None, interop_adobe: bool,
+) -> Callable[[FloatRGB], FloatRGB] | None:
+    if not icc:
+        return _adobe_rgb_to_srgb if interop_adobe else None
+    try:
+        profile_name = _profile_name(icc)
+    except (ImageCms.PyCMSError, OSError):
+        return None
+    if not profile_name or "srgb" in profile_name or "iec 61966" in profile_name:
+        return None
+    if "adobe rgb" in profile_name:
+        return _adobe_rgb_to_srgb
+    if "p3" in profile_name:
+        return _display_p3_to_srgb
+    if "prophoto" in profile_name or "romm" in profile_name:
+        return _prophoto_rgb_to_srgb
+    raise ValueError(
+        "High-depth input needs an sRGB, Display P3, Adobe RGB, or ProPhoto RGB profile; "
+        f"unsupported ICC profile in {path.name}."
+    )
+
+
+def read_srgb_pixels(path: Path) -> Image.Image | DecodedRGB:
+    """Retain native samples and profile for both the full editor and the reference meter."""
     ensure_heif_registered()
     try:
         with Image.open(path) as opened:
@@ -403,8 +521,9 @@ def read_working_srgb(path: Path) -> WorkingImage:
             orientation = exif.get(ExifTags.Base.Orientation, 1)
             interop_adobe = exif.get_ifd(ExifTags.IFD.Interop).get(1) == "R03"
             opened_format = (opened.format or "").upper()
+            mode = opened.mode
     except (UnidentifiedImageError, OSError):
-        return WorkingImage.from_image(read_srgb(path))
+        return read_srgb(path)
 
     precision_16 = opened_format in {"TIFF", "PNG"}
     is_heif_input = opened_format in {"HEIF", "HEIC"} or path.suffix.lower() in {".heic", ".heif"}
@@ -425,84 +544,66 @@ def read_working_srgb(path: Path) -> WorkingImage:
                         denom = 4095.0
                     else:
                         denom = 65535.0
-                    rgb = np.clip(heif_arr[:, :, :3].astype(np.float32) / denom, 0.0, 1.0)
-                    heif_icc = heif_file.info.get("icc_profile") or icc
-                    if heif_icc:
-                        try:
-                            profile_name = _profile_name(heif_icc)
-                        except (ImageCms.PyCMSError, OSError):
-                            profile_name = ""
-                        if profile_name and "srgb" not in profile_name and "iec 61966" not in profile_name:
-                            if "adobe rgb" in profile_name:
-                                rgb = _adobe_rgb_to_srgb(rgb)
-                            elif "display p3" in profile_name or "dci-p3" in profile_name or "p3" in profile_name:
-                                rgb = _display_p3_to_srgb(rgb)
-                            elif "prophoto" in profile_name or "romm" in profile_name:
-                                rgb = _prophoto_rgb_to_srgb(rgb)
-                    return WorkingImage(np.ascontiguousarray(rgb))
-        except Exception:
-            pass
+                    return DecodedRGB(
+                        heif_arr[:, :, :3], denom,
+                        _profile_converter(path, heif_file.info.get("icc_profile") or icc, interop_adobe),
+                    )
+        except (ImportError, OSError, RuntimeError):
+            return read_srgb(path)
 
     # Pillow's RGB CMS transforms are 8-bit; retain them for already 8-bit input,
     # but do not silently quantize 16-bit input during profile conversion.
     if not precision_16:
-        return WorkingImage.from_image(read_srgb(path))
+        return read_srgb(path)
 
     if opened_format == "TIFF":
-        array = tifffile.imread(path)
+        # Palette indices and CMYK samples are not RGB channel values.
+        if mode in {"P", "CMYK", "LAB", "YCbCr"}:
+            return read_srgb(path)
+        with tifffile.TiffFile(path) as tif:
+            page = tif.pages[0]
+            if page.dtype == np.uint8 and icc:
+                return read_srgb(path)
+            array = page.asarray()
+            if array.ndim == 3 and page.planarconfig == 2:
+                array = np.moveaxis(array, 0, 2)
+            if page.photometric == 0 and array.dtype in (np.uint8, np.uint16):
+                array = np.bitwise_not(array)
     else:
         array = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         if array is None:
-            return WorkingImage.from_image(read_srgb(path))
+            return read_srgb(path)
         if array.ndim == 3:
-            array = cv2.cvtColor(array, cv2.COLOR_BGR2RGB if array.shape[2] == 3 else cv2.COLOR_BGRA2RGBA)
+            # BGR(A) -> RGB as a view. Each float strip becomes contiguous.
+            array = array[:, :, 2::-1]
     if array.ndim == 2:
-        array = np.repeat(array[:, :, None], 3, axis=2)
+        array = np.broadcast_to(array[:, :, None], (*array.shape, 3))
     if array.ndim != 3 or array.shape[2] not in {3, 4}:
         raise ValueError(f"Expected RGB working data, got shape {array.shape}: {path}")
-    array = _orient(array[:, :, :3], orientation)
     if array.dtype == np.uint8 and icc:
-        return WorkingImage.from_image(read_srgb(path))
-    if array.dtype == np.uint16:
-        rgb = array.astype(np.float32) / 65535.0
-    elif array.dtype == np.uint8:
-        rgb = array.astype(np.float32) / 255.0
-    else:
+        return read_srgb(path)
+    if array.dtype not in (np.uint8, np.uint16):
         raise ValueError(f"Only 8/16-bit integer RGB working files are supported: {path}")
-
-    if icc:
-        try:
-            profile_name = _profile_name(icc)
-        except (ImageCms.PyCMSError, OSError):
-            profile_name = ""
-        if profile_name and "srgb" not in profile_name and "iec 61966" not in profile_name:
-            if "adobe rgb" in profile_name:
-                rgb = _adobe_rgb_to_srgb(rgb)
-            elif "display p3" in profile_name or "dci-p3" in profile_name or "p3" in profile_name:
-                rgb = _display_p3_to_srgb(rgb)
-            elif "prophoto" in profile_name or "romm" in profile_name:
-                rgb = _prophoto_rgb_to_srgb(rgb)
-            else:
-                raise ValueError(
-                    "High-depth input needs an sRGB, Display P3, Adobe RGB, or ProPhoto RGB profile; "
-                    f"unsupported ICC profile in {path.name}."
-                )
-    elif interop_adobe:
-        rgb = _adobe_rgb_to_srgb(rgb)
-    return WorkingImage(np.ascontiguousarray(rgb))
+    pixels = _orient(array[:, :, :3], orientation)
+    return DecodedRGB(
+        cast(RGBPixels, pixels), 65535 if pixels.dtype == np.uint16 else 255,
+        _profile_converter(path, icc, interop_adobe),
+    )
 
 
 def _png_chunk(kind: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
 
 
-def _png_with_metadata(
-    encoded: bytes,
+def _write_png_with_metadata(
+    path: Path,
+    buffer: NDArray[np.uint8],
     icc: bytes,
     *,
     profile_name: str = "sRGB",
     exif_bytes: bytes | None = None,
-) -> bytes:
+) -> None:
+    encoded = memoryview(buffer).cast("B")
     if encoded[:8] != b"\x89PNG\r\n\x1a\n" or encoded[12:16] != b"IHDR":
         raise ValueError("Invalid encoded PNG.")
     profile = zlib.compress(icc, level=6)
@@ -513,7 +614,12 @@ def _png_with_metadata(
         tiff_exif = exif_bytes[6:] if exif_bytes.startswith(b"Exif\x00\x00") else exif_bytes
         if tiff_exif[:2] in (b"II", b"MM"):
             chunks.append(_png_chunk(b"eXIf", tiff_exif))
-    return encoded[:33] + b"".join(chunks) + encoded[33:]
+    # The IDAT payload can exceed 100 MiB for a camera original.
+    # Insert metadata after IHDR without joining full copies in memory.
+    with path.open("wb") as stream:
+        stream.write(encoded[:33])
+        stream.writelines(chunks)
+        stream.write(encoded[33:])
 
 
 def _tiff_exif_extratags(exif_bytes: bytes | None) -> list[tuple[int, int | str, int, Any, bool]]:
@@ -537,6 +643,37 @@ def _tiff_exif_extratags(exif_bytes: bytes | None) -> list[tuple[int, int | str,
     return extras
 
 
+def save_portrait_jpeg(
+    image: Image.Image,
+    path: Path,
+    *,
+    quality: int,
+    icc_profile: bytes = SRGB_ICC,
+    exif_bytes: bytes | None = None,
+) -> None:
+    """Use full chroma resolution at portrait quality for both delivery and review."""
+    options: dict[str, Any] = {
+        "format": "JPEG",
+        "quality": quality,
+        "subsampling": 0 if quality >= 90 else (1 if quality >= 80 else 2),
+        "optimize": True,
+        "icc_profile": icc_profile,
+    }
+    if exif_bytes:
+        options["exif"] = exif_bytes
+    try:
+        image.save(path, **options)
+    except OSError as exc:
+        # Pillow's optimized JPEG encoder requires the whole result to
+        # fit a guessed buffer. Detailed 4:4:4 images can exceed it.
+        # Stream standard Huffman codes without changing quantization,
+        # sampling or metadata. Filesystem errors must still propagate.
+        if exc.errno is not None or "broken data stream" not in str(exc):
+            raise
+        options["optimize"] = False
+        image.save(path, **options)
+
+
 def save_working_image(
     image: WorkingImage,
     path: Path,
@@ -553,35 +690,16 @@ def save_working_image(
     if export_color_space not in _EXPORT_COLOR_PROFILES:
         raise ValueError(f"Unsupported export color space: {export_color_space}")
     profile_name, icc_bytes = _EXPORT_COLOR_PROFILES[export_color_space]
-    if export_color_space == "display_p3":
-        export_rgb = _srgb_to_display_p3(image.rgb)
-    elif export_color_space == "adobe_rgb":
-        export_rgb = _srgb_to_adobe_rgb(image.rgb)
-    else:
-        export_rgb = image.rgb
-
     if export_format == "jpg":
         if bit_depth != 8:
             raise ValueError("JPEG supports only 8-bit export; select 16-bit PNG or TIFF instead.")
-        out_img = Image.fromarray(np.rint(np.clip(export_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
-        # Preserve full 4:4:4 chroma resolution for commercial portrait quality >= 90
-        # so lip edges, makeup, hair strands, and skin transitions never suffer 4:2:0 chroma smear.
-        subsampling = 0 if quality >= 90 else (1 if quality >= 80 else 2)
-        save_kwargs: dict[str, Any] = {
-            "format": "JPEG",
-            "quality": quality,
-            "subsampling": subsampling,
-            "optimize": True,
-            "icc_profile": icc_bytes,
-        }
-        if exif_bytes:
-            save_kwargs["exif"] = exif_bytes
-        out_img.save(path, **save_kwargs)
+        out_img = Image.fromarray(_quantize_rgb(image.rgb, 8, export_color_space), mode="RGB")
+        save_portrait_jpeg(out_img, path, quality=quality, icc_profile=icc_bytes, exif_bytes=exif_bytes)
         return
     if export_format == "webp":
         if bit_depth != 8:
             raise ValueError("WebP supports only 8-bit export; select 16-bit PNG or TIFF instead.")
-        out_img = Image.fromarray(np.rint(np.clip(export_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
+        out_img = Image.fromarray(_quantize_rgb(image.rgb, 8, export_color_space), mode="RGB")
         webp_kwargs: dict[str, Any] = {
             "format": "WEBP",
             "quality": int(quality),
@@ -595,21 +713,13 @@ def save_working_image(
         return
     if bit_depth not in {8, 16}:
         raise ValueError("PNG and TIFF export support 8 or 16 bits per channel.")
-    dtype = np.uint16 if bit_depth == 16 else np.uint8
-    maximum = 65535 if bit_depth == 16 else 255
-    pixels = np.rint(np.clip(export_rgb, 0.0, 1.0) * maximum).astype(dtype)
+    pixels = _quantize_rgb(image.rgb, bit_depth, export_color_space, bgr=export_format == "png")
     if export_format == "png":
-        ok, encoded = cv2.imencode(".png", cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR))
+        ok, encoded = cv2.imencode(".png", pixels)
         if not ok:
             raise OSError(f"Could not encode PNG export: {path}")
-        path.write_bytes(
-            _png_with_metadata(
-                encoded.tobytes(),
-                icc_bytes,
-                profile_name=profile_name,
-                exif_bytes=exif_bytes,
-            )
-        )
+        del pixels
+        _write_png_with_metadata(path, encoded, icc_bytes, profile_name=profile_name, exif_bytes=exif_bytes)
         return
     if export_format == "tiff":
         if compression not in {"none", "lzw", "deflate"}:

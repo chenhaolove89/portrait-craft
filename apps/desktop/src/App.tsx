@@ -26,7 +26,6 @@ import { DeliveryInspector, GalleryInspector, WorkbenchHeader } from "./componen
 import type { WorkbenchMode } from "./components/WorkbenchPanels";
 import { RightAgentDrawer } from "./components/RightAgentDrawer";
 import {
-  analyzeAutoPilot,
   fetchAccelerationStatus,
   fetchAIModels,
   fetchHealth,
@@ -57,7 +56,7 @@ import { selectFaceEditsForSync, syncRecipeFields } from "./services/recipeSync"
 import type { SyncField } from "./services/recipeSync";
 import { normalizeFraming } from "./services/framing";
 import { presetVirtualLights } from "./services/parameterRegistry";
-import { createNeutralRecipe, defaultRelightSettings, fromPreset, localizePresetName } from "./services/recipes";
+import { createNeutralRecipe, defaultRelightSettings, effectiveColorMatchStrength, fromPreset, localizePresetName } from "./services/recipes";
 import {
   createVirtualCopy,
   deleteVirtualCopy,
@@ -86,6 +85,7 @@ import { isPreviewMaskPending, mergeRoiPreviewMetadata } from "./services/viewpo
 import type { ZoomMode } from "./services/viewport";
 import type { SoftProofMode } from "./services/softProof";
 import { useSharedWorkspace } from "./services/useSharedWorkspace";
+import { applyAutoPilot, useAutoPilot } from "./services/useAutoPilot";
 import { useEditHistory } from "./services/useEditHistory";
 import { resolveWorkspaceRestoreAction, selectInspectedPreview } from "./services/workspace";
 import type { PersistedWorkspace } from "./services/workspace";
@@ -301,7 +301,6 @@ export function App({
   const persistenceErrorShown = useRef(false);
   const persistenceTrimShown = useRef(false);
   const previewSource = previewPath;
-  const [autoPilotBusy, setAutoPilotBusy] = useState(false);
   const [relightGizmoVisible, setRelightGizmoVisible] = useState(false);
   const images = inspection?.images;
   const clearSelection = useCallback(() => setSelection(null), []);
@@ -1385,95 +1384,6 @@ export function App({
     }
   }, [freqSepState.soloView, localMaskTargetId, maskTarget, modelKey, previewSource, recipe, setCropMode, setCulling, setDraftFraming]);
 
-  const autoPilotAbortRef = useRef<AbortController | null>(null);
-  const autoPilotLatestRef = useRef({
-    previewSource,
-    recipe,
-    commit,
-    isTrialActive,
-    presetStack,
-    setTrialPreview,
-  });
-  autoPilotLatestRef.current = {
-    previewSource,
-    recipe,
-    commit,
-    isTrialActive,
-    presetStack,
-    setTrialPreview,
-  };
-
-  useEffect(() => {
-    return () => {
-      if (autoPilotAbortRef.current) {
-        autoPilotAbortRef.current.abort();
-        autoPilotAbortRef.current = null;
-        setAutoPilotBusy(false);
-      }
-    };
-  }, [previewSource, recipe.adjustments.cleanup_id]);
-
-  const handleRunAutoPilot = useCallback(async () => {
-    if (!previewSource || autoPilotBusy) return;
-    const reqSource = previewSource;
-    const reqCleanupId = recipe.adjustments.cleanup_id;
-    autoPilotAbortRef.current?.abort();
-    const controller = new AbortController();
-    autoPilotAbortRef.current = controller;
-    setAutoPilotBusy(true);
-    try {
-      const res = await analyzeAutoPilot(reqSource, controller.signal, reqCleanupId);
-      const current = autoPilotLatestRef.current;
-      if (
-        controller.signal.aborted ||
-        current.previewSource !== reqSource ||
-        current.recipe.adjustments.cleanup_id !== reqCleanupId
-      ) {
-        return;
-      }
-      const nextRecipe: WorkbenchRecipe = {
-        ...current.recipe,
-        strength_overrides: {
-          ...current.recipe.strength_overrides,
-          auto_subject_adaptation: res.auto_subject_adaptation,
-        },
-        adjustments: {
-          ...current.recipe.adjustments,
-          ai_color: undefined,
-          color: {
-            ...current.recipe.adjustments.color,
-            exposure: res.exposure,
-            contrast: res.contrast,
-            highlights: res.highlights,
-            shadows: res.shadows,
-            whites: res.whites,
-            blacks: res.blacks,
-            temperature: res.temperature,
-            tint: res.tint,
-          },
-        },
-      };
-      if (current.isTrialActive) {
-        current.setTrialPreview(
-          nextRecipe,
-          reconcileManualEdit(current.recipe, nextRecipe, current.presetStack),
-          "AI 智能初修",
-        );
-      } else {
-        current.commit(nextRecipe, "AI 智能初修");
-      }
-      setEditorFeedback(res.scene_diagnosis);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      setEditorFeedback(err instanceof Error ? err.message : "AI 智能初修分析失败，请重试。");
-    } finally {
-      if (autoPilotAbortRef.current === controller) {
-        autoPilotAbortRef.current = null;
-        setAutoPilotBusy(false);
-      }
-    }
-  }, [autoPilotBusy, previewSource, recipe.adjustments.cleanup_id]);
-
   const applyAgentEdit = useCallback((proposal: AgentEditProposal) => {
     if (proposal.sourcePath !== previewSource || stagedPreview?.id !== proposal.id) {
       setEditorFeedback("The AI preview is stale. Select its source photo and request the edit again.");
@@ -1761,6 +1671,22 @@ export function App({
     }
   }, [commit, previewSource, virtualCopiesStore]);
 
+  const autoPilotScope = {
+    projectId: activeProject?.project_id,
+    copyId: displayedActiveCopyId,
+    mode,
+    isTrialActive,
+    presetStack,
+  };
+  const { autoPilotBusy, handleRunAutoPilot } = useAutoPilot(
+    { ...autoPilotScope, source: previewSource, recipe },
+    (result) => {
+      commitOrTrial(applyAutoPilot(recipe, result), "AI 智能初修", false);
+      setEditorFeedback(result.scene_diagnosis);
+    },
+    setEditorFeedback,
+  );
+
   const handleModelsSync = useCallback((syncedModels: Parameters<typeof summarizeModelDownloads>[0]) => {
     const visibleModels = syncedModels.filter(isModelAvailableInEditor);
     setAiModels(visibleModels);
@@ -1773,7 +1699,7 @@ export function App({
   const headerResolutionLabel = activePreview?.source_size
     ? `${activePreview.source_size[0]}×${activePreview.source_size[1]}`
     : undefined;
-  const headerColorLabel = recipe.color_match?.reference_path ? "仿色激活 · sRGB" : headerResolutionLabel ? "sRGB 16-bit" : undefined;
+  const headerColorLabel = effectiveColorMatchStrength(recipe.color_match) > 0 ? "仿色激活 · sRGB" : headerResolutionLabel ? "sRGB 16-bit" : undefined;
   const headerFacesCount = activePreview?.faces ?? faceRegions.length ?? 0;
   const isHighZoom = zoomMode === "100" || zoomMode === "200";
   const roiStatusTone: "idle" | "hd" | "loading" = activePreview?.full_resolution_roi
@@ -2328,6 +2254,7 @@ export function App({
               wbEyedropperActive={wbEyedropperActive}
               onToggleWbEyedropper={() => handleQuickToolAction("eyedropper")}
               autoPilotBusy={autoPilotBusy}
+              autoPilotScope={autoPilotScope}
               onRunAutoPilot={previewSource ? () => void handleRunAutoPilot() : undefined}
               cropMode={cropMode}
               draftFraming={draftFraming}

@@ -839,6 +839,7 @@ export async function previewEdits(
     clothing_mask: resolvePreviewMediaUrl(res.clothing_mask) ?? null,
     portrait_mask: resolvePreviewMediaUrl(res.portrait_mask) ?? null,
     local_mask: resolvePreviewMediaUrl(res.local_mask) ?? null,
+    active_color_match_mask: resolvePreviewMediaUrl(res.active_color_match_mask) ?? null,
   };
 }
 
@@ -930,15 +931,23 @@ export function analyzeAutoUpright(
 
 export function exportColorMatchLut(params: {
   color_match: ColorMatchSettings;
+  source_recipe?: Pick<WorkbenchRecipe, "preset" | "strength_overrides" | "adjustments" | "face_edits">;
   input_path?: string | null;
   name?: string;
   save_to_library?: boolean;
 }): Promise<ExportColorMatchLutResponse> {
+  const source = params.input_path?.trim() ? params.source_recipe : undefined;
   return requestJson<ExportColorMatchLutResponse>("/api/color-match/export-lut", {
     method: "POST",
     body: JSON.stringify({
       color_match: params.color_match,
       input_path: params.input_path ?? null,
+      source_recipe: source ? {
+        preset: source.preset,
+        strength_overrides: source.strength_overrides,
+        adjustments: source.adjustments,
+        face_edits: source.face_edits,
+      } : undefined,
       name: params.name,
       save_to_library: params.save_to_library ?? true,
     }),

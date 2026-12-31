@@ -13,6 +13,7 @@ import type {
   CatchlightStyle,
   ColorAdjustments,
   ColorGradingSettings,
+  ColorMatchSettings,
   ColorWheelSettings,
   DefringeSettings,
   DodgeBurnStroke,
@@ -1050,6 +1051,25 @@ function normalizeAutoColorMix(value: unknown): EditSettings["ai_color"] {
   };
 }
 
+export function effectiveColorMatchStrength(match: ColorMatchSettings | null | undefined): number {
+  if (!match?.reference_path.trim()) return 0;
+  return Math.max(match.tone_strength ?? match.strength, match.color_strength ?? match.strength);
+}
+
+export function setColorMatchStrengths(
+  match: ColorMatchSettings,
+  { tone, color, split }: { tone: number; color: number; split: boolean },
+): ColorMatchSettings {
+  // Keep a linked value for older readers. Equal axes must round-trip exactly.
+  const average = (tone + color) / 2;
+  const strength = tone === color || average < 0.005 ? average : Math.round((average + Number.EPSILON) * 100) / 100;
+  if (split) return { ...match, strength, tone_strength: tone, color_strength: color };
+  const linked = { ...match, strength };
+  delete linked.tone_strength;
+  delete linked.color_strength;
+  return linked;
+}
+
 export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
   const rawAdj = (record(recipe.adjustments) ? recipe.adjustments : neutralEdits()) as Partial<EditSettings>;
   const exportFormat: ExportFormat = (VALID_EXPORT_FORMATS as readonly string[]).includes(
@@ -1150,12 +1170,19 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       if (!cm || typeof cm.reference_path !== "string") return null;
       const refPath = cm.reference_path.trim().replace(/^"(.*)"$/, "$1").trim();
       if (!refPath || isNetworkOrDevicePath(refPath)) return null;
+      const area = cm.match_area;
+      // Never expand an unsupported local scope to a whole-photo transfer.
+      if (area != null && area !== "all" && area !== "subject" && area !== "background") return null;
       return {
         reference_path: refPath,
-        strength: Math.max(0, Math.min(1, finiteNumber(cm.strength, 0.75))),
+        strength: clampNum(cm.strength, 0.75, 0, 1),
+        ...(Number.isFinite(cm.tone_strength) ? { tone_strength: clampNum(cm.tone_strength, 0, 0, 1) } : {}),
+        ...(Number.isFinite(cm.color_strength) ? { color_strength: clampNum(cm.color_strength, 0, 0, 1) } : {}),
         histogram_match: cm.histogram_match === true,
         protect_skin: cm.protect_skin !== false,
-        ...(typeof cm.region_match === "boolean" ? { region_match: cm.region_match } : {}),
+        ...(area === "subject" || area === "background"
+          ? { region_match: true, match_area: area }
+          : typeof cm.region_match === "boolean" ? { region_match: cm.region_match } : {}),
         method:
           cm.method === "lut_3d" || cm.method === "neural_lut"
             ? cm.method

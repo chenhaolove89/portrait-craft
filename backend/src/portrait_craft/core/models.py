@@ -428,6 +428,9 @@ class PreviewCropRect(BaseModel):
     height: float = Field(gt=0.0, le=1.0, allow_inf_nan=False)
 
 
+ColorMatchArea = Literal["all", "subject", "background"]
+
+
 class ColorMatchSettings(BaseModel):
     """Reference-image color transfer settings shared by CLI, API, and desktop."""
 
@@ -436,7 +439,27 @@ class ColorMatchSettings(BaseModel):
     histogram_match: bool = False
     protect_skin: bool = True
     region_match: bool = False
+    match_area: ColorMatchArea = "all"
     method: Literal["reinhard", "lut_3d", "neural_lut"] = "reinhard"
+    # Legacy recipes use one linked strength. An explicit zero on either
+    # axis must survive loading, syncing, reopening and exporting.
+    tone_strength: float | None = Field(default=None, ge=0.0, le=1.0)
+    color_strength: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @property
+    def uses_regions(self) -> bool:
+        return self.region_match or self.match_area != "all"
+
+    @property
+    def channel_strengths(self) -> tuple[float, float]:
+        return (
+            self.strength if self.tone_strength is None else self.tone_strength,
+            self.strength if self.color_strength is None else self.color_strength,
+        )
+
+    @property
+    def effective_strength(self) -> float:
+        return max(self.channel_strengths)
 
 
 class InteractiveMaskRequest(InteractiveMaskPrompt):

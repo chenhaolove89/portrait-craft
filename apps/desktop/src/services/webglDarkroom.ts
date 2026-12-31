@@ -4,6 +4,7 @@ import type {
   ColorGradingSettings,
   ColorMatchSettings,
   DefringeSettings,
+  EditSettings,
   Hue,
   LocalAdjustment,
   LocalToneAdjustments,
@@ -16,7 +17,7 @@ import {
   resolveLocalSpatialSigmas,
 } from "./localSpatialMath";
 import { BODY_GEOMETRY_FIELDS, FACE_GEOMETRY_FIELDS } from "./parameterRegistry";
-import { defaultColorGrading } from "./recipes";
+import { createNeutralRecipe, defaultColorGrading, effectiveColorMatchStrength } from "./recipes";
 import { GPU_RETOUCH_SMOOTH_WEIGHTS, GPU_RETOUCH_WHITEN_WEIGHTS, isGpuLiveRetouchKey } from "./retouchPreview";
 
 const IDENTITY_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
@@ -48,10 +49,12 @@ interface ScopeGpuParams {
   hasWbDelta: boolean;
   hasSatDelta: boolean;
   hasHslDelta: boolean;
-  hasUnsupportedSatLimitDelta: boolean;
+  requiresBandReplay: boolean;
   /** 8 x vec4: [dHueDeg, dSat, dLight, satLimit] */
   hslDeltaVec4: Float32Array;
-  toneLut: Uint8Array | null;
+  oldTone: Float32Array | null;
+  newTone: Float32Array | null;
+  toneLut: Float32Array | null;
   redLut: Uint8Array | null;
   greenLut: Uint8Array | null;
   blueLut: Uint8Array | null;
@@ -104,6 +107,10 @@ export interface DarkroomGpuDelta {
   lutRgba256: Uint8Array;
   /** 256x4 RGBA8 LUT texture: Row 0=Global, 1=Subject, 2=Background, 3=Clothing. */
   lutRgba256x4: Uint8Array;
+  displayLut: Float32Array | null;
+  highlightRolloff: [number, number, number, number];
+  oldRolloff: [number, number, number, number];
+  priorBalance: Float32Array;
   dExposure: number;
   dTemp: number;
   dTint: number;
@@ -117,6 +124,7 @@ export interface DarkroomGpuDelta {
   newVignette: [number, number, number];
   /** Global 8-band HSL delta: 8 x [dHueDeg, dSat, dLight, satLimit] */
   globalHslDelta: Float32Array;
+  replayHsl: { old: Float32Array; next: Float32Array } | null;
   /** Active semantic scope 8-band HSL delta (0=none, 1=subject, 2=background, 3=clothing) */
   scopeHslChannel: number;
   scopeHslDelta: Float32Array;
@@ -154,8 +162,17 @@ export interface DarkroomGpuDelta {
   needsSemanticMask: boolean;
   localDelta: LocalLayerGpuDelta | null;
   needsLocalMask: boolean;
+  usesColorMatchMask?: boolean;
   retouchDelta: RetouchGpuDelta | null;
   needsBeforeImage: boolean;
+  /** Exact source grades are restricted to otherwise neutral recipes. */
+  useOriginalForColor: boolean;
+  useOriginalForMask: boolean;
+  /** Preserve the rendered portrait and add only the predicted change in global color. */
+  useColorDifference: boolean;
+  preserveSpotRepairs: boolean;
+  originalResidual: number;
+  replayMotion: number;
   /** Live Camera Calibration delta: column-major 3x3 M_new * M_old^-1 + dShadowTint (-1..1). */
   hasCalibrationDelta: boolean;
   calibMatrix3x3: Float32Array;
@@ -279,29 +296,55 @@ function sampleLut(lut: Float32Array, x: number): number {
   return lut[lo] + (lut[lo + 1] - lut[lo]) * frac;
 }
 
+// These samples depend only on the live table resolution, never on a photo.
+const LINEAR_LIGHT = Float64Array.from({ length: LUT_SIZE }, (_, i) => {
+  const x = i / (LUT_SIZE - 1);
+  return x > 0.08 ? Math.pow((x + 0.16) / 1.16, 3) : x * 100 / 903.3;
+});
+const LINEAR_CURVE = buildPchipCurveLut(IDENTITY_CURVE);
+const IDENTITY_ROW = Uint8Array.from({ length: LUT_SIZE * 4 }, (_, i) => i >> 2);
+const IDENTITY_FLOAT_ROW = Float32Array.from(IDENTITY_ROW, (v) => v / 255);
+
 /**
- * Exact 256-point Lab L* transfer curve matching backend `_tone_lut`.
+ * Sample the backend Lab L* transfer (_tone_lut) at the live preview resolution.
  */
 export function buildToneLut256(color: ColorAdjustments): Float32Array {
   const out = new Float32Array(LUT_SIZE);
-  const curveLut = buildPchipCurveLut(resolveCurve(color.curve), LUT_SIZE);
+  const curve = resolveCurve(color.curve);
+  const curveLut = isIdentityCurve(curve) ? LINEAR_CURVE : buildPchipCurveLut(curve);
   const expGain = Math.pow(2, color.exposure);
   const contrastGain = Math.pow(2, color.contrast);
   const invSpan = 1 / Math.max(1e-4, color.white_point - color.black_point);
   const invGamma = 1 / Math.max(0.1, color.gamma);
+  const recovery = -0.27 * Math.min(0, color.highlights) - 0.17 * Math.min(0, color.whites);
+  const overflow = color.exposure > 0 && recovery > 0 ? new Float32Array(LUT_SIZE) : null;
+  let shadowPeak = -Infinity;
 
   for (let i = 0; i < LUT_SIZE; i += 1) {
-    const level0 = i / (LUT_SIZE - 1);
-    const light = level0 * 100;
-    const linear = level0 > 0.08 ? Math.pow((level0 + 0.16) / 1.16, 3) : light / 903.3;
-    const exposed = clamp01(linear * expGain);
+    const exposed = LINEAR_LIGHT[i] * expGain;
     let level = exposed > 0.008856 ? 1.16 * Math.cbrt(exposed) - 0.16 : exposed * 9.033;
-    level = (level - 0.5) * contrastGain + 0.5;
+    if (overflow) overflow[i] = Math.max(level - 1, 0) * contrastGain;
+    level = (Math.min(level, 1) - 0.5) * contrastGain + 0.5;
     const shadowBell = smoothstep(level, 0.015, 0.14) * (1 - smoothstep(level, 0.12, 0.68));
-    level += 0.32 * color.shadows * shadowBell;
+    let shadowShift = 0.32 * color.shadows * shadowBell;
+    if (color.shadows < 0) {
+      // The backend reserves 15% of the incoming slope through the toe.
+      const freeSlope = 0.85 * level + shadowShift;
+      shadowPeak = Math.max(shadowPeak, freeSlope);
+      shadowShift += shadowPeak - freeSlope;
+    }
+    level += shadowShift;
     level += 0.27 * color.highlights * smoothstep(level, 0.37, 0.98);
     level += 0.17 * color.blacks * (1 - smoothstep(level, 0.0, 0.28));
     level += 0.17 * color.whites * smoothstep(level, 0.71, 1.0);
+    out[i] = level;
+  }
+
+  // Reuse the headroom left by the recovery sliders before points, gamma and curves.
+  const room = Math.min(recovery, 1 - out[LUT_SIZE - 1]);
+  for (let i = 0; i < LUT_SIZE; i += 1) {
+    let level = out[i];
+    if (overflow && room > 0) level += room * overflow[i] / (room + overflow[i]);
     const normalized = Math.pow(clamp01((level - color.black_point) * invSpan), invGamma);
     out[i] = sampleLut(curveLut, normalized);
   }
@@ -309,52 +352,53 @@ export function buildToneLut256(color: ColorAdjustments): Float32Array {
 }
 
 /**
- * Compose `newLut(oldLut^-1(y))` so the GPU shader transforms the already-rendered base frame
- * into the live slider target without double-applying the old adjustments.
+ * The preview already includes the old transfer. Estimate the change at each
+ * displayed value, keeping both sides of a folded or clipped curve. A small
+ * movement then stays bounded by the largest change in the original table.
  */
-export function buildInverseCompositionLut256(
-  oldLut: Float32Array,
-  newLut: Float32Array,
-  fallbackExposureDelta = 0,
-): Uint8Array {
+function composeLevels(oldLut: Float32Array, newLut: Float32Array): Float32Array {
   const n = LUT_SIZE;
-  const monoOld = new Float32Array(n);
-  monoOld[0] = oldLut[0];
-  for (let i = 1; i < n; i += 1) {
-    monoOld[i] = Math.max(monoOld[i - 1], oldLut[i]);
+  const changes = new Float32Array(n);
+  const weights = new Float32Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const x = clamp01(oldLut[i]) * (n - 1);
+    const lo = Math.min(n - 2, Math.floor(x));
+    const t = x - lo;
+    const delta = newLut[i] - oldLut[i];
+    changes[lo] += (1 - t) * delta;
+    changes[lo + 1] += t * delta;
+    weights[lo] += 1 - t;
+    weights[lo + 1] += t;
   }
 
-  const out = new Uint8Array(n);
-  const expFallbackScale = Math.pow(2, fallbackExposureDelta * 0.45);
+  // Interpolate across skipped levels. Outside the old range, extend the
+  // endpoint change rather than clamping partially masked pixels to it.
+  let prior = -1;
   for (let i = 0; i < n; i += 1) {
-    const y = i / (n - 1);
-    let mapped: number;
-    if (y <= monoOld[0] + 1e-6) {
-      mapped = newLut[0];
-      if (fallbackExposureDelta < 0) {
-        mapped = clamp01(Math.min(mapped, y * expFallbackScale));
-      }
-    } else if (y >= monoOld[n - 1] - 1e-6) {
-      mapped = newLut[n - 1];
-      if (fallbackExposureDelta > 0) {
-        mapped = clamp01(Math.max(mapped, y * expFallbackScale));
-      }
-    } else {
-      let lo = 0;
-      let hi = n - 1;
-      while (lo + 1 < hi) {
-        const mid = (lo + hi) >> 1;
-        if (monoOld[mid] <= y) lo = mid;
-        else hi = mid;
-      }
-      const span = monoOld[hi] - monoOld[lo];
-      const frac = span > 1e-6 ? (y - monoOld[lo]) / span : 0;
-      const x = (lo + clamp01(frac)) / (n - 1);
-      mapped = sampleLut(newLut, x);
+    if (weights[i] < 1e-5) continue;
+    changes[i] /= weights[i];
+    for (let k = prior + 1; k < i; k += 1) {
+      changes[k] = prior < 0
+        ? changes[i]
+        : changes[prior] + (changes[i] - changes[prior]) * ((k - prior) / (i - prior));
     }
-    out[i] = Math.max(0, Math.min(255, Math.round(clamp01(mapped) * 255)));
+    prior = i;
   }
-  return out;
+  if (prior >= 0) changes.fill(changes[prior], prior + 1);
+  for (let i = 0; i < n; i += 1) {
+    changes[i] = clamp01(i / (n - 1) + changes[i]);
+  }
+  return changes;
+}
+
+/** Exposure is already represented in the tables. Accept the old argument for existing callers. */
+export function buildInverseCompositionLut256(
+  oldLut: Float32Array, newLut: Float32Array, _fallbackExposureDelta = 0,
+): Uint8Array {
+  const mapped = composeLevels(oldLut, newLut);
+  const table = new Uint8Array(LUT_SIZE);
+  for (let i = 0; i < LUT_SIZE; ++i) table[i] = Math.round(mapped[i] * 255);
+  return table;
 }
 
 function srgbToLinear(c: number): number {
@@ -465,7 +509,7 @@ function computeScopeParams(cur: ColorAdjustments, old: ColorAdjustments): Scope
 
   const hslDeltaVec4 = new Float32Array(HUE_ORDER.length * 4);
   let hasHslDelta = false;
-  let hasUnsupportedSatLimitDelta = false;
+  let requiresBandReplay = false;
   for (let i = 0; i < HUE_ORDER.length; i += 1) {
     const key = HUE_ORDER[i];
     const nb = cur.hsl?.[key];
@@ -485,9 +529,9 @@ function computeScopeParams(cur: ColorAdjustments, old: ColorAdjustments): Scope
       Math.abs(dSat) > FLOAT_EPS ||
       Math.abs(dLight) > FLOAT_EPS;
     if (satLimitChanged && oldBandActive) {
-      hasUnsupportedSatLimitDelta = true;
+      requiresBandReplay = true;
     }
-    if (hasShiftDelta) {
+    if (hasShiftDelta || (satLimitChanged && oldBandActive)) {
       hasHslDelta = true;
     }
     hslDeltaVec4[i * 4] = dHue;
@@ -496,10 +540,9 @@ function computeScopeParams(cur: ColorAdjustments, old: ColorAdjustments): Scope
     hslDeltaVec4[i * 4 + 3] = curSatLimit;
   }
 
-  const dExposure = cur.exposure - old.exposure;
-  const toneLut = hasToneDelta
-    ? buildInverseCompositionLut256(buildToneLut256(old), buildToneLut256(cur), dExposure)
-    : null;
+  const oldTone = hasToneDelta ? buildToneLut256(old) : null;
+  const newTone = hasToneDelta ? buildToneLut256(cur) : null;
+  const toneLut = oldTone && newTone ? composeLevels(oldTone, newTone) : null;
   const redLut = !curvesEqual(cur.curve_red, old.curve_red)
     ? buildInverseCompositionLut256(
         buildPchipCurveLut(resolveCurve(old.curve_red)),
@@ -531,8 +574,10 @@ function computeScopeParams(cur: ColorAdjustments, old: ColorAdjustments): Scope
     hasWbDelta,
     hasSatDelta,
     hasHslDelta,
-    hasUnsupportedSatLimitDelta,
+    requiresBandReplay,
     hslDeltaVec4,
+    oldTone,
+    newTone,
     toneLut,
     redLut,
     greenLut,
@@ -540,19 +585,82 @@ function computeScopeParams(cur: ColorAdjustments, old: ColorAdjustments): Scope
   };
 }
 
+function highlightRolloff(color: ColorAdjustments): number {
+  return clamp01(Math.min(color.exposure * 6, -Math.min(color.highlights, color.whites) * 8));
+}
+
 function scopeHasAnyDelta(s: ScopeGpuParams): boolean {
   return s.hasToneDelta || s.hasChannelCurveDelta || s.hasWbDelta || s.hasSatDelta || s.hasHslDelta;
 }
 
-function writeLutRow(dst: Uint8Array, row: number, s: ScopeGpuParams): void {
+function writeLutRow(
+  dst: Uint8Array, row: number, s: ScopeGpuParams, display: Float32Array | null,
+): void {
   const rowOffset = row * LUT_SIZE * 4;
+  if (!s.toneLut && !s.redLut && !s.greenLut && !s.blueLut) {
+    dst.set(IDENTITY_ROW, rowOffset);
+    display?.set(IDENTITY_FLOAT_ROW, rowOffset);
+    return;
+  }
   for (let i = 0; i < LUT_SIZE; i += 1) {
     const idx = rowOffset + i * 4;
-    dst[idx] = s.toneLut ? s.toneLut[i] : i;
+    dst[idx] = s.toneLut ? Math.round(s.toneLut[i] * 255) : i;
     dst[idx + 1] = s.redLut ? s.redLut[i] : i;
     dst[idx + 2] = s.greenLut ? s.greenLut[i] : i;
     dst[idx + 3] = s.blueLut ? s.blueLut[i] : i;
+    if (display) {
+      display[idx] = s.toneLut ? s.toneLut[i] : i / 255;
+      display[idx + 1] = dst[idx + 1] / 255;
+      display[idx + 2] = dst[idx + 2] / 255;
+      display[idx + 3] = dst[idx + 3] / 255;
+    }
   }
+}
+
+function writeAbsoluteRow(
+  dst: Float32Array, row: number, color: ColorAdjustments, levels: Float32Array | null,
+): void {
+  const channel = (curve: ToneCurve | undefined) =>
+    curve && !isIdentityCurve(curve) ? buildPchipCurveLut(curve) : null;
+  const tone = levels ?? buildToneLut256(color);
+  const red = channel(color.curve_red) ?? LINEAR_CURVE;
+  const green = channel(color.curve_green) ?? LINEAR_CURVE;
+  const blue = channel(color.curve_blue) ?? LINEAR_CURVE;
+  for (let i = 0; i < LUT_SIZE; i += 1) {
+    const offset = 4 * (row * LUT_SIZE + i);
+    dst[offset] = tone[i];
+    dst[offset + 1] = red[i];
+    dst[offset + 2] = green[i];
+    dst[offset + 3] = blue[i];
+  }
+}
+
+// Recipes contain normalized JSON data. Comparing a pair of long brush
+// paths must not allocate a multi-megabyte string on every slider tick.
+function sameEditValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i] && !sameEditValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+
+  // As in the saved recipe, an omitted optional field matches undefined.
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  for (const key in left) {
+    if (!Object.hasOwn(left, key) || left[key] === undefined) continue;
+    if (!Object.hasOwn(right, key) || !sameEditValue(left[key], right[key])) return false;
+  }
+  for (const key in right) {
+    if (!Object.hasOwn(right, key) || right[key] === undefined) continue;
+    if (!Object.hasOwn(left, key) || left[key] === undefined) return false;
+  }
+  return true;
 }
 
 function localLayerGeometryEqual(a: LocalAdjustment, b: LocalAdjustment): boolean {
@@ -562,12 +670,12 @@ function localLayerGeometryEqual(a: LocalAdjustment, b: LocalAdjustment): boolea
     (a.mask_type ?? "brush") === (b.mask_type ?? "brush") &&
     Math.abs((a.feather ?? 0) - (b.feather ?? 0)) <= FLOAT_EPS &&
     Boolean(a.invert) === Boolean(b.invert) &&
-    JSON.stringify(a.strokes) === JSON.stringify(b.strokes) &&
-    JSON.stringify(a.linear_gradient ?? null) === JSON.stringify(b.linear_gradient ?? null) &&
-    JSON.stringify(a.radial_gradient ?? null) === JSON.stringify(b.radial_gradient ?? null) &&
-    JSON.stringify(a.modifiers ?? []) === JSON.stringify(b.modifiers ?? []) &&
-    JSON.stringify(a.range_mask ?? null) === JSON.stringify(b.range_mask ?? null) &&
-    JSON.stringify(a.interactive_prompt ?? null) === JSON.stringify(b.interactive_prompt ?? null)
+    sameEditValue(a.strokes, b.strokes) &&
+    sameEditValue(a.linear_gradient ?? null, b.linear_gradient ?? null) &&
+    sameEditValue(a.radial_gradient ?? null, b.radial_gradient ?? null) &&
+    sameEditValue(a.modifiers ?? [], b.modifiers ?? []) &&
+    sameEditValue(a.range_mask ?? null, b.range_mask ?? null) &&
+    sameEditValue(a.interactive_prompt ?? null, b.interactive_prompt ?? null)
   );
 }
 
@@ -576,7 +684,7 @@ function resolveSingleLocalLayerGpuDelta(
   renLayers: LocalAdjustment[],
   activeMaskLayerId?: string | null,
 ): { ok: boolean; delta: LocalLayerGpuDelta | null } {
-  if (JSON.stringify(curLayers) === JSON.stringify(renLayers)) {
+  if (sameEditValue(curLayers, renLayers)) {
     return { ok: true, delta: null };
   }
   if (!activeMaskLayerId || curLayers.length !== renLayers.length) {
@@ -586,7 +694,7 @@ function resolveSingleLocalLayerGpuDelta(
   for (let i = 0; i < curLayers.length; i += 1) {
     const c = curLayers[i];
     const r = renLayers[i];
-    if (JSON.stringify(c) === JSON.stringify(r)) continue;
+    if (sameEditValue(c, r)) continue;
     if (c.id !== activeMaskLayerId || !c.visible || !localLayerGeometryEqual(c, r)) {
       return { ok: false, delta: null };
     }
@@ -676,7 +784,7 @@ function resolveRetouchGpuDelta(
     const cv = curObj[key];
     const rv = renObj[key];
     if (cv === rv) continue;
-    if (!isGpuLiveRetouchKey(key)) {
+    if (Object.hasOwn(Object.prototype, key) || !isGpuLiveRetouchKey(key)) {
       return { ok: false, delta: null, needsBeforeImage: false };
     }
     const cNum = typeof cv === "number" && Number.isFinite(cv) ? cv : 0;
@@ -753,7 +861,10 @@ export function decodeLut3dRgba17B64(b64: string | null | undefined): Uint8Array
 
 export function buildColorMatchGpuKey(cm: ColorMatchSettings | null | undefined): string | null {
   if (!cm || !cm.reference_path.trim()) return null;
-  return `${cm.reference_path}|${cm.method}|${cm.histogram_match ? 1 : 0}|${cm.protect_skin ? 1 : 0}|${cm.region_match ? 1 : 0}`;
+  // A single RGB lookup and a scalar delta cannot represent regions or two axes.
+  if (cm.region_match || (cm.match_area && cm.match_area !== "all") ||
+      cm.tone_strength != null || cm.color_strength != null) return null;
+  return `${cm.reference_path}|${cm.method}|${cm.histogram_match ? 1 : 0}|${cm.protect_skin ? 1 : 0}|0`;
 }
 
 /**
@@ -831,28 +942,28 @@ function multiplyColMajor3x3(a: Float32Array, b: Float32Array): Float32Array {
 
 function nonGpuFieldsMatch(current: WorkbenchRecipe, rendered: WorkbenchRecipe): boolean {
   if (current.preset !== rendered.preset) return false;
-  if (JSON.stringify(current.face_edits) !== JSON.stringify(rendered.face_edits)) return false;
+  if (!sameEditValue(current.face_edits, rendered.face_edits)) return false;
 
   const ca = current.adjustments;
   const ra = rendered.adjustments;
   if ((ca.ai_skin ?? 0) !== (ra.ai_skin ?? 0)) return false;
-  if (JSON.stringify(ca.ai_color ?? null) !== JSON.stringify(ra.ai_color ?? null)) return false;
+  if (!sameEditValue(ca.ai_color ?? null, ra.ai_color ?? null)) return false;
   if ((ca.cleanup_id ?? null) !== (ra.cleanup_id ?? null)) return false;
-  if (JSON.stringify(ca.framing) !== JSON.stringify(ra.framing)) return false;
-  if (JSON.stringify(ca.backdrop ?? null) !== JSON.stringify(ra.backdrop ?? null)) return false;
+  if (!sameEditValue(ca.framing, ra.framing)) return false;
+  if (!sameEditValue(ca.backdrop ?? null, ra.backdrop ?? null)) return false;
   if ((ca.background_blur_mode ?? "depth_3d") !== (ra.background_blur_mode ?? "depth_3d")) return false;
   if (Math.abs((ca.depth_focal_plane ?? 0.78) - (ra.depth_focal_plane ?? 0.78)) > FLOAT_EPS) return false;
   if ((ca.depth_auto_focus ?? true) !== (ra.depth_auto_focus ?? true)) return false;
   if (Math.abs((ca.depth_aperture ?? 0.65) - (ra.depth_aperture ?? 0.65)) > FLOAT_EPS) return false;
-  if (JSON.stringify(ca.relight ?? null) !== JSON.stringify(ra.relight ?? null)) return false;
-  if (JSON.stringify(ca.restore ?? null) !== JSON.stringify(ra.restore ?? null)) return false;
-  if (JSON.stringify(ca.facial_details) !== JSON.stringify(ra.facial_details)) return false;
-  if (JSON.stringify(ca.repairs) !== JSON.stringify(ra.repairs)) return false;
-  if (JSON.stringify(ca.mask_corrections) !== JSON.stringify(ra.mask_corrections)) return false;
-  if (JSON.stringify(ca.dodge_burn_strokes ?? []) !== JSON.stringify(ra.dodge_burn_strokes ?? [])) return false;
-  if (JSON.stringify(ca.frequency_separation ?? null) !== JSON.stringify(ra.frequency_separation ?? null)) return false;
-  if (JSON.stringify(ca.liquify_strokes ?? []) !== JSON.stringify(ra.liquify_strokes ?? [])) return false;
-  if (JSON.stringify(ca.liquify_freeze_strokes ?? []) !== JSON.stringify(ra.liquify_freeze_strokes ?? [])) return false;
+  if (!sameEditValue(ca.relight ?? null, ra.relight ?? null)) return false;
+  if (!sameEditValue(ca.restore ?? null, ra.restore ?? null)) return false;
+  if (!sameEditValue(ca.facial_details, ra.facial_details)) return false;
+  if (!sameEditValue(ca.repairs, ra.repairs)) return false;
+  if (!sameEditValue(ca.mask_corrections, ra.mask_corrections)) return false;
+  if (!sameEditValue(ca.dodge_burn_strokes ?? [], ra.dodge_burn_strokes ?? [])) return false;
+  if (!sameEditValue(ca.frequency_separation ?? null, ra.frequency_separation ?? null)) return false;
+  if (!sameEditValue(ca.liquify_strokes ?? [], ra.liquify_strokes ?? [])) return false;
+  if (!sameEditValue(ca.liquify_freeze_strokes ?? [], ra.liquify_freeze_strokes ?? [])) return false;
   return true;
 }
 
@@ -923,7 +1034,7 @@ function hasNonNeutralBakedBackgroundColor(rendered: WorkbenchRecipe): boolean {
     return true;
   }
   if (ra.lut?.asset_id && (ra.lut.strength ?? 0) > FLOAT_EPS) return true;
-  if (rendered.color_match?.reference_path?.trim() && (rendered.color_match.strength ?? 0) > FLOAT_EPS) {
+  if (effectiveColorMatchStrength(rendered.color_match) > FLOAT_EPS) {
     return true;
   }
   if (Math.abs(ra.dehaze ?? 0) > FLOAT_EPS) return true;
@@ -934,6 +1045,168 @@ function hasNonNeutralBakedBackgroundColor(rendered: WorkbenchRecipe): boolean {
   if (Math.abs(ra.vignette_amount ?? 0) > VIGNETTE_EPS) return true;
   if (ra.local_adjustments?.some((l) => l.visible && l.opacity > FLOAT_EPS)) return true;
   return false;
+}
+
+function absoluteHsl(color: ColorAdjustments): Float32Array {
+  const out = new Float32Array(HUE_ORDER.length * 4);
+  HUE_ORDER.forEach((hue, i) => {
+    const band = color.hsl?.[hue];
+    out[i * 4] = band?.hue ?? 0;
+    out[i * 4 + 1] = band?.saturation ?? 0;
+    out[i * 4 + 2] = band?.lightness ?? 0;
+    out[i * 4 + 3] = band?.saturation_limit ?? 1;
+  });
+  return out;
+}
+
+function otherEdits(edits: EditSettings, maskedSaturation: boolean): EditSettings {
+  if (maskedSaturation) {
+    const omit = (scope: ColorAdjustments) => ({ ...scope, saturation: 0, vibrance: 0 });
+    return {
+      ...edits, subject: omit(edits.subject), background: omit(edits.background), clothing: omit(edits.clothing),
+    };
+  }
+  const color = {
+    ...edits.color,
+    exposure: 0, contrast: 0, highlights: 0, shadows: 0, blacks: 0, whites: 0,
+    saturation: 0, vibrance: 0, hsl: {},
+    temperature: 0, tint: 0, black_point: 0, white_point: 1, gamma: 1,
+    curve: IDENTITY_CURVE, curve_red: IDENTITY_CURVE, curve_green: IDENTITY_CURVE, curve_blue: IDENTITY_CURVE,
+  };
+  return { ...edits, color };
+}
+
+type ColorSource = "rendered" | "original" | "masked" | "difference";
+
+// The original is safe to replay only when every other stage is neutral.
+// Cache just the neutral fields, never a reference to the user's recipe.
+let neutralColorBase: {
+  preset: string;
+  strengths: WorkbenchRecipe["strength_overrides"];
+  edits: EditSettings;
+} | undefined;
+
+const ALIGNED_SKIN_FIELDS = new Set([
+  "blemish_removal", "freckle_reduction", "mole_removal", "under_eye_cleanup", "dodge_burn", "skin_tone_unify", "shine_removal",
+  "eye_bag_removal", "nasolabial_fold", "fine_wrinkle_removal", "smile_line_sculpt",
+]);
+
+function hasSpotRepair(edits: { freckle_reduction?: number; mole_removal?: number }): boolean {
+  return (edits.freckle_reduction ?? 0) > FLOAT_EPS || (edits.mole_removal ?? 0) > FLOAT_EPS;
+}
+
+function selectColorSource(
+  current: WorkbenchRecipe,
+  rendered: WorkbenchRecipe,
+  global: ScopeGpuParams,
+  masked: boolean,
+): ColorSource {
+  if (rendered.color_match || current.color_match) return "rendered";
+  // nonGpuFieldsMatch already required the same people and overrides.
+  // Only unchanged skin edits can use a colour difference on the
+  // retouched frame. Geometry, make-up and unknown fields stay baked.
+  for (const face of rendered.face_edits) {
+    if (!face.overrides || Object.keys(face.overrides).some((key) =>
+      !Object.hasOwn(rendered.strength_overrides, key) ||
+      (!ALIGNED_SKIN_FIELDS.has(key) && !isGpuLiveRetouchKey(key)))) return "rendered";
+  }
+  if (!masked && !isNonNeutralColorAdjustments(rendered.adjustments.color)) return "rendered";
+  if (!neutralColorBase) {
+    const neutral = createNeutralRecipe(rendered);
+    neutralColorBase = {
+      preset: neutral.preset,
+      strengths: neutral.strength_overrides,
+      edits: neutral.adjustments,
+    };
+  }
+  const base = neutralColorBase;
+  if (rendered.preset !== base.preset) return "rendered";
+
+  // resolveRetouchGpuDelta has already excluded simultaneous changes.
+  // Be conservative about any new or missing strength field.
+  const strengths = rendered.strength_overrides;
+  const keys = Object.keys(strengths) as (keyof typeof strengths)[];
+  if (keys.length !== Object.keys(base.strengths).length) return "rendered";
+  let retouched = rendered.face_edits.length > 0;
+  for (const field of keys) {
+    if (!Object.hasOwn(base.strengths, field)) return "rendered";
+    if (strengths[field] === base.strengths[field]) continue;
+    if (!isGpuLiveRetouchKey(field) && !ALIGNED_SKIN_FIELDS.has(field)) return "rendered";
+    retouched = true;
+  }
+
+  let expected = base.edits;
+  const flyaway = rendered.adjustments.facial_details.flyaway_removal;
+  if (!sameEditValue(flyaway, base.edits.facial_details.flyaway_removal)) {
+    expected = {
+      ...base.edits,
+      facial_details: { ...base.edits.facial_details, flyaway_removal: flyaway },
+    };
+    retouched = true;
+  }
+
+  // A channel curve alone is already composed on the edited pixels, even
+  // when reversed. A mixed HSL change also needs the *prior* hue.
+  if (retouched && (masked || (global.hasChannelCurveDelta && !global.hasHslDelta))) return "rendered";
+  if (!sameEditValue(otherEdits(rendered.adjustments, masked), expected) ||
+      !sameEditValue(otherEdits(current.adjustments, masked), expected)) return "rendered";
+  if (retouched) return "difference";
+  return masked ? "masked" : "original";
+}
+
+function replayDistance(
+  scope: ScopeGpuParams,
+  lut: Float32Array,
+  bands: DarkroomGpuDelta["replayHsl"],
+): number {
+  let distance = Math.max(
+    Math.abs(scope.dTemp) * 0.2,
+    Math.abs(scope.dTint) * 0.1,
+    Math.abs(scope.newSaturation - scope.oldSaturation),
+    Math.abs(scope.newVibrance - scope.oldVibrance) * 0.7,
+  );
+  if (scope.hasHslDelta) {
+    const band = scope.hslDeltaVec4;
+    for (let i = 0; i < band.length; i += 4) {
+      distance = Math.max(
+        distance, Math.abs(band[i]) / 60,
+        0.65 * Math.abs(band[i + 1]), 0.32 * Math.abs(band[i + 2]),
+      );
+    }
+  }
+  for (let i = 0; i < 4 * LUT_SIZE; i += 1) {
+    distance = Math.max(distance, Math.abs(lut[i + 4 * LUT_SIZE] - lut[i]));
+  }
+  if (bands && scope.requiresBandReplay) {
+    for (let i = 3; i < bands.old.length; i += 4) {
+      distance = Math.max(distance, Math.abs(bands.old[i] - bands.next[i]));
+    }
+  }
+  return distance;
+}
+
+function residualWeight(
+  scope: ScopeGpuParams,
+  color: ColorAdjustments,
+  motion: number,
+): number {
+  // An isolated HSL edit should leave the JPEG outside its bands alone.
+  const onlyBands = scope.hasHslDelta && !scope.hasToneDelta && !scope.hasChannelCurveDelta &&
+    !scope.hasWbDelta && !scope.hasSatDelta;
+  let bandWeight = 0;
+  if (onlyBands) {
+    if (isNonNeutralColorAdjustments({ ...color, hsl: {} })) return 1;
+    // Cross-fade to the unedited source as the last active band reaches zero.
+    for (const hue of HUE_ORDER) {
+      const band = color.hsl?.[hue];
+      if (!band) continue;
+      bandWeight = Math.max(
+        bandWeight, Math.abs(band.hue) / 60, 0.65 * Math.abs(band.saturation), 0.32 * Math.abs(band.lightness),
+      );
+    }
+  }
+
+  return Math.max(smoothstep(bandWeight, 0.004, 0.052), 1 - motion);
 }
 
 function hasBakedGeometricWarp(recipe: WorkbenchRecipe): boolean {
@@ -969,7 +1242,7 @@ function hasBakedGeometricWarp(recipe: WorkbenchRecipe): boolean {
  * Compute GPU shader delta between the live `current` recipe and the recipe baked into
  * the most recently returned backend preview frame (`rendered`).
  * Supports Global tone/curves/WB/Sat/8-HSL, 3-way Color Grading, Vignette,
- * semantic-masked Subject / Background / Clothing real-time 60fps grading, and
+ * semantic-masked Subject / Background / Clothing grading, and
  * scale-normalized local texture/tone delta preview.
  */
 export function computeDarkroomGpuDelta(
@@ -984,6 +1257,7 @@ export function computeDarkroomGpuDelta(
     hasCreativeLut3D?: boolean;
     creativeLutAssetId?: string | null;
     hasColorMatchLut3D?: boolean;
+    hasColorMatchMask?: boolean;
     colorMatchKey?: string | null;
   },
 ): DarkroomGpuDelta | null {
@@ -1122,21 +1396,21 @@ export function computeDarkroomGpuDelta(
   );
   if (!localCheck.ok) return null;
   const localDelta = localCheck.delta;
-  const needsLocalMask = localDelta !== null;
-  if (needsLocalMask && !options?.hasLocalMask) {
-    return null;
-  }
+  // Both single-layer masks use full-frame UVs and can share texture unit 3.
+  // A combined undo that changes both layers needs the server render.
+  const usesColorMatchMask = Boolean(colorMatchLutParams?.[2] && options?.hasColorMatchMask);
+  if (localDelta && (usesColorMatchMask || !options?.hasLocalMask)) return null;
+  const needsLocalMask = localDelta !== null || usesColorMatchMask;
 
-  const globalScope = computeScopeParams(current.adjustments.color, rendered.adjustments.color);
-  const subjectScope = computeScopeParams(current.adjustments.subject, rendered.adjustments.subject);
-  const backgroundScope = computeScopeParams(current.adjustments.background, rendered.adjustments.background);
-  const clothingScope = computeScopeParams(current.adjustments.clothing, rendered.adjustments.clothing);
+  const globalScope = computeScopeParams(ca.color, ra.color);
+  const subjectScope = computeScopeParams(ca.subject, ra.subject);
+  const backgroundScope = computeScopeParams(ca.background, ra.background);
+  const clothingScope = computeScopeParams(ca.clothing, ra.clothing);
 
   if (
-    globalScope.hasUnsupportedSatLimitDelta ||
-    subjectScope.hasUnsupportedSatLimitDelta ||
-    backgroundScope.hasUnsupportedSatLimitDelta ||
-    clothingScope.hasUnsupportedSatLimitDelta
+    subjectScope.requiresBandReplay ||
+    backgroundScope.requiresBandReplay ||
+    clothingScope.requiresBandReplay
   ) {
     return null;
   }
@@ -1205,10 +1479,41 @@ export function computeDarkroomGpuDelta(
   }
 
   const lutRgba256x4 = new Uint8Array(LUT_SIZE * LUT_ROWS * 4);
-  writeLutRow(lutRgba256x4, 0, globalScope);
-  writeLutRow(lutRgba256x4, 1, subjectScope);
-  writeLutRow(lutRgba256x4, 2, backgroundScope);
-  writeLutRow(lutRgba256x4, 3, clothingScope);
+  // Keep the fractional part of L* until the final sRGB quantization.
+  const rows = [globalScope, subjectScope, backgroundScope, clothingScope];
+  const maskedSaturation = !hasAnyGlobal &&
+    rows.some((s) => s.hasSatDelta && (s.oldSaturation !== 0 || s.oldVibrance !== 0));
+  const source = effectiveHasBeforeImage && !retouchDelta && (hasAnyGlobal || maskedSaturation)
+    ? selectColorSource(current, rendered, globalScope, maskedSaturation)
+    : "rendered";
+  const useOriginalForColor = source === "original";
+  const useOriginalForMask = source === "masked";
+  const useColorDifference = source === "difference";
+  const replay = useOriginalForColor || useColorDifference;
+  // The previous saturation limit was applied to the hue before
+  // grading. A limit change can only be evaluated on the same source.
+  if (globalScope.requiresBandReplay && !replay) return null;
+  const displayLut = replay || rows.some((s) => s.toneLut)
+    ? new Float32Array(lutRgba256x4.length)
+    : null;
+  rows.forEach((s, i) => writeLutRow(lutRgba256x4, i, s, replay ? null : displayLut));
+  let originalResidual = 0;
+  let replayMotion = 0;
+  let replayHsl: DarkroomGpuDelta["replayHsl"] = null;
+  if (displayLut && replay) {
+    // The subject row is unused in this mode. Keep the old and new full
+    // transforms side-by-side to recover clipped areas without an inverse.
+    writeAbsoluteRow(displayLut, 0, ra.color, globalScope.oldTone);
+    writeAbsoluteRow(displayLut, 1, ca.color, globalScope.newTone);
+    if (Object.keys(ra.color.hsl ?? {}).length || Object.keys(ca.color.hsl ?? {}).length) {
+      replayHsl = { old: absoluteHsl(ra.color), next: absoluteHsl(ca.color) };
+    }
+    // A strong band can amplify tiny hue errors from the input JPEG.
+    // Fade its residual over a longer part of the drag to avoid flicker.
+    const distance = replayDistance(globalScope, displayLut, replayHsl);
+    replayMotion = replayHsl ? smoothstep(distance, 0.008, 0.24) : smoothstep(distance, 0.004, 0.052);
+    originalResidual = useColorDifference ? 1 : residualWeight(globalScope, ca.color, replayMotion);
+  }
 
   const activeScopeHslCount =
     Number(subjectScope.hasHslDelta) +
@@ -1234,6 +1539,15 @@ export function computeDarkroomGpuDelta(
   return {
     lutRgba256: lutRgba256x4.subarray(0, LUT_SIZE * 4),
     lutRgba256x4,
+    displayLut,
+    highlightRolloff: [highlightRolloff(ca.color), highlightRolloff(ca.subject), highlightRolloff(ca.background), highlightRolloff(ca.clothing)],
+    oldRolloff: [highlightRolloff(ra.color), highlightRolloff(ra.subject), highlightRolloff(ra.background), highlightRolloff(ra.clothing)],
+    priorBalance: new Float32Array([
+      ra.color.temperature, ra.color.tint,
+      ra.subject.temperature, ra.subject.tint,
+      ra.background.temperature, ra.background.tint,
+      ra.clothing.temperature, ra.clothing.tint,
+    ]),
     dExposure: current.adjustments.color.exposure - rendered.adjustments.color.exposure,
     dTemp: globalScope.dTemp,
     dTint: globalScope.dTint,
@@ -1252,6 +1566,7 @@ export function computeDarkroomGpuDelta(
       clamp01(curVigFea / 100),
     ],
     globalHslDelta: globalScope.hslDeltaVec4,
+    replayHsl,
     scopeHslChannel,
     scopeHslDelta,
     oldGrading: packColorGrading(rendered.adjustments.color_grading),
@@ -1318,8 +1633,18 @@ export function computeDarkroomGpuDelta(
     needsSemanticMask,
     localDelta,
     needsLocalMask,
+    usesColorMatchMask,
     retouchDelta,
-    needsBeforeImage,
+    needsBeforeImage: source !== "rendered" || needsBeforeImage,
+    useColorDifference,
+    preserveSpotRepairs: useColorDifference && (
+      hasSpotRepair(rendered.strength_overrides) ||
+      rendered.face_edits.some((face) => hasSpotRepair(face.overrides))
+    ),
+    useOriginalForColor,
+    useOriginalForMask,
+    originalResidual,
+    replayMotion,
     hasCalibrationDelta,
     calibMatrix3x3,
     dShadowTint,
@@ -1348,10 +1673,16 @@ const FRAGMENT_SHADER_SRC = `#version 300 es
 precision highp float;
 
 uniform sampler2D u_baseTex;
-uniform sampler2D u_lutTex;
+uniform highp sampler2D u_lutTex;
 uniform sampler2D u_maskTex;
 uniform sampler2D u_localMaskTex;
 uniform sampler2D u_beforeTex;
+uniform float u_originalResidual;
+uniform float u_replayMotion;
+uniform bool u_keepRetouch;
+uniform bool u_preserveSpots;
+uniform bool u_inputsReady;
+uniform bool u_useOriginalForMask;
 uniform highp sampler3D u_creativeLut3dTex;
 uniform highp sampler3D u_cmLut3dTex;
 uniform vec4 u_uvRect;
@@ -1363,14 +1694,16 @@ uniform vec4 u_defringeHues;      // x=pLow, y=pHigh, z=gLow, w=gHigh
 uniform vec4 u_globalDetail;      // x=dClarity, y=dSharpness, z=dNoiseRed, w=dGrain
 uniform vec3 u_globalSpatial;     // x=dDehaze, y=dBgBlur, z=hasBeforeForBg
 uniform vec2 u_creativeLutParams; // x=oldStrength, y=newStrength
-uniform vec4 u_cmLutParams;       // x=oldStrength, y=newStrength, z=protectSkin, w=activeFlag
+uniform vec4 u_cmLutParams;       // x=oldStrength, y=newStrength, z=use frame mask, w=activeFlag
 uniform vec4 u_retouchParams;      // x=blendFactor, y=smoothLift, z=whitenLift, w=activeFlag
 uniform vec4 u_retouchToneParams;  // x=warmthLift, y=shadowLift, z=highlightRec, w=flags (bit0=hasBefore, bit1=hasSem)
 uniform vec3 u_localSigmas;       // x=claritySigma, y=sharpnessSigma, z=dehazeSigma (ref px)
 uniform vec4 u_localTexParams;    // x=dClarity, y=dSharpness, z=dDehaze, w=dHueShift
 uniform vec4 u_localToneParams;   // x=dExposure, y=dContrast, z=dTemp, w=dTint
 uniform vec2 u_localSatOpacity;   // x=dSat, y=localActiveFlag
-uniform vec2 u_wbDelta;
+uniform vec4 u_wbDelta;
+uniform vec4 u_highlightRolloff;
+uniform vec4 u_oldRolloff;
 uniform vec4 u_satParams;
 uniform vec3 u_oldVig;
 uniform vec3 u_newVig;
@@ -1387,13 +1720,13 @@ uniform vec3 u_cgNewS;
 uniform vec3 u_cgNewM;
 uniform vec3 u_cgNewH;
 uniform vec2 u_cgNewBB;
-uniform vec2 u_subjWb;
+uniform vec4 u_subjWb;
 uniform vec4 u_subjSat;
 uniform vec4 u_subjFlags;
-uniform vec2 u_bgWb;
+uniform vec4 u_bgWb;
 uniform vec4 u_bgSat;
 uniform vec4 u_bgFlags;
-uniform vec2 u_clothWb;
+uniform vec4 u_clothWb;
 uniform vec4 u_clothSat;
 uniform vec4 u_clothFlags;
 
@@ -1418,12 +1751,29 @@ float linearToSrgbChannel(float c) {
   return (v <= 0.0031308) ? (v * 12.92) : (1.055 * pow(v, 1.0 / 2.4) - 0.055);
 }
 
-vec3 srgbToLab(vec3 rgb) {
+// Estimate the old shoulder in linear light. Its peak lost the entire
+// compression and its luminance half the relative amount. Regularise the
+// inverse by three sRGB codes near white so JPEG noise cannot blow up.
+vec3 undoRolloff(vec3 linear, float strength) {
+  float peak = max(max(linear.r, linear.g), linear.b);
+  float y = dot(linear, vec3(0.2126729, 0.7151522, 0.0721750));
+  float span = clamp((1.0 - y) * 0.65, 0.0, 0.18);
+  float excess = peak - 1.0 + span;
+  if (excess <= 0.0) return linear;
+  float t = excess / (span + 0.027);
+  float loss = strength * excess * (inversesqrt(1.0 - strength * t * t) - 1.0);
+  float p = peak + loss;
+  float light = 2.0 * p * y / (p + peak);
+  return vec3(light) + (linear - y) * ((p - light) / max(peak - y, 1e-6));
+}
+
+vec3 srgbToLab(vec3 rgb, float oldRolloff) {
   vec3 lin = vec3(
     srgbToLinearChannel(rgb.r),
     srgbToLinearChannel(rgb.g),
     srgbToLinearChannel(rgb.b)
   );
+  if (oldRolloff > 0.0) lin = undoRolloff(lin, oldRolloff);
   float x = (0.4124564 * lin.r + 0.3575761 * lin.g + 0.1804375 * lin.b) / 0.95047;
   float y = (0.2126729 * lin.r + 0.7151522 * lin.g + 0.0721750 * lin.b);
   float z = (0.0193339 * lin.r + 0.1191920 * lin.g + 0.9503041 * lin.b) / 1.08883;
@@ -1435,7 +1785,11 @@ vec3 srgbToLab(vec3 rgb) {
   return vec3(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
 }
 
-vec3 labToSrgb(vec3 lab) {
+vec3 srgbToLab(vec3 rgb) {
+  return srgbToLab(rgb, 0.0);
+}
+
+vec3 labToDisplay(vec3 lab, float rolloff) {
   float fy = (lab.x + 16.0) / 116.0;
   float fx = lab.y / 500.0 + fy;
   float fz = fy - lab.z / 200.0;
@@ -1452,11 +1806,56 @@ vec3 labToSrgb(vec3 lab) {
   float g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
   float b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
 
+  vec3 linear = vec3(r, g, b);
+  if (rolloff > 0.0) {
+    // Same linear-light compression as tonal_math._compress_highlights.
+    float peak = max(max(r, g), b);
+    float span = clamp((1.0 - y) * 0.65, 0.0, 0.18);
+    float excess = max(peak - (1.0 - span), 0.0);
+    float compressed = excess * span * inversesqrt(span * span + excess * excess + 1e-12);
+    float loss = (excess - compressed) * rolloff;
+    float white = 0.5 * loss / max(peak - y, 1e-6);
+    float scale = 1.0 - white - 0.5 * loss / max(peak, 1e-6);
+    linear = linear * scale + vec3(white * y);
+  }
   return vec3(
-    linearToSrgbChannel(r),
-    linearToSrgbChannel(g),
-    linearToSrgbChannel(b)
+    linearToSrgbChannel(linear.r),
+    linearToSrgbChannel(linear.g),
+    linearToSrgbChannel(linear.b)
   );
+}
+
+vec3 labToSrgb(vec3 lab) {
+  return labToDisplay(lab, 0.0);
+}
+
+// Account for the white balance already baked into a rendered midtone.
+// With changing exposure the same temperature slider has a different weight.
+float balanceWeight(float l) {
+  return smoothstep(2.0, 22.0, l) * (1.0 - 0.50 * smoothstep(90.0, 100.0, l));
+}
+
+void balanceLab(inout vec3 lab, float sourceLight, vec4 wb) {
+  float weight = balanceWeight(lab.x);
+  vec2 change = weight * wb.xy + (weight - balanceWeight(sourceLight)) * wb.zw;
+  vec2 shift = vec2(10.0 * change.y + 2.5 * change.x, 20.0 * change.x);
+  float strength = dot(shift, shift);
+  if (sourceLight > 91.0 && strength > 1e-10) {
+    float guard = smoothstep(91.0, 99.5, sourceLight) * (1.0 - smoothstep(4.0, 81.0, dot(lab.yz, lab.yz)));
+    float neutral = clamp(-dot(shift, lab.yz) / strength, 0.0, 1.0);
+    shift *= mix(1.0, neutral, guard);
+  }
+  lab.yz += shift;
+}
+
+vec3 updateTone(vec3 rgb, vec3 graded, vec3 prior, vec2 rolloff) {
+  vec3 target = labToDisplay(graded, rolloff.y);
+  if (rolloff.x > 0.0) {
+    // Apply only the change in the shoulder. Another complete pass would
+    // fade a bright accent even for a one-step slider movement.
+    target += rgb - labToDisplay(prior, rolloff.x);
+  }
+  return clamp(target, 0.0, 1.0);
 }
 
 vec3 rgbToHls(vec3 rgb) {
@@ -1530,12 +1929,11 @@ vec3 evalColorGradingDelta(float lNorm, vec3 ws, vec3 wm, vec3 wh, vec2 bb) {
   return vec3(dL, dA, dB);
 }
 
-vec3 applyHslBands(vec3 rgb, vec4 bands[8]) {
-  vec3 hls = rgbToHls(rgb);
+vec3 shiftBands(vec3 hls, vec4 bands[8]) {
   float origHueDeg = hls.x * 360.0;
   float origSat = hls.z;
   float chroma = smoothstep(0.025, 0.18, origSat);
-  if (chroma <= 1e-5) return rgb;
+  if (chroma <= 1e-5) return hls;
 
   float hueDeg = origHueDeg;
   float l = hls.y;
@@ -1545,7 +1943,7 @@ vec3 applyHslBands(vec3 rgb, vec4 bands[8]) {
     if (abs(band.x) + abs(band.y) + abs(band.z) < 1e-4) continue;
     float dist = abs(mod(origHueDeg - HUE_CENTERS[i] + 180.0, 360.0) - 180.0);
     float inf = (1.0 - smoothstep(0.0, HUE_WIDTHS[i], dist)) * chroma;
-    if (band.w < 0.999) {
+    if (band.w < 1.0) {
       inf *= 1.0 - smoothstep(band.w - 0.15, band.w, origSat);
     }
     hueDeg += inf * band.x;
@@ -1555,41 +1953,77 @@ vec3 applyHslBands(vec3 rgb, vec4 bands[8]) {
   hls.x = mod(hueDeg, 360.0) / 360.0;
   if (hls.x < 0.0) hls.x += 1.0;
   hls.y = clamp(l, 0.0, 1.0);
-  hls.z = clamp(s, 0.0, 1.0);
+  hls.z = s;
+  return hls;
+}
+
+float saturationValue(float s, vec2 params) {
+  return s * (1.0 + params.y + 0.7 * params.x * (1.0 - s));
+}
+
+float priorSaturation(float s, vec2 params) {
+  // Invert s * (a - b*s) on the continuous branch. Bound the inverse
+  // gain so that a nearly grey JPEG cannot amplify quantization noise.
+  float b = 0.7 * params.x;
+  float a = 1.0 + params.y + b;
+  float root = sqrt(max(0.0, a * a - 4.0 * b * s));
+  return clamp(2.0 * s / max(0.30, a + root), 0.0, 1.0);
+}
+
+float saturationChange(float prior, vec4 sat) {
+  return clamp(saturationValue(prior, sat.zw), 0.0, 1.0)
+       - clamp(saturationValue(prior, sat.xy), 0.0, 1.0);
+}
+
+float adjustSaturation(float s, vec4 sat) {
+  if (sat.x == 0.0 && sat.y == 0.0) return saturationValue(s, sat.zw);
+  return s + saturationChange(priorSaturation(s, sat.xy), sat);
+}
+
+// At soft edges, the rendered pixel already contains a mixture. For a
+// saturation-only edit H and L are fixed, so the mask weights also blend S.
+vec3 adjustMaskedSaturation(vec3 rgb, vec4 background, vec4 foreground, float alpha) {
+  vec3 hls = rgbToHls(rgb);
+  float prior = priorSaturation(hls.z, mix(background.xy, foreground.xy, alpha));
+  float change = mix(saturationChange(prior, background), saturationChange(prior, foreground), alpha);
+  hls.z = clamp(hls.z + change, 0.0, 1.0);
+  return hlsToRgb(hls);
+}
+
+bool saturationOnly(vec4 flags) {
+  return flags.x + flags.y + flags.w < 0.5;
+}
+
+vec3 applyColorBands(vec3 rgb, vec4 bands[8], bool activeBands, vec4 sat) {
+  vec3 hls = rgbToHls(rgb);
+  if (activeBands) hls = shiftBands(hls, bands);
+  // As in _adjust_hsl, vibrance sees the band adjustment before clipping.
+  if (any(notEqual(sat.xy, sat.zw))) hls.z = adjustSaturation(hls.z, sat);
+  hls.z = clamp(hls.z, 0.0, 1.0);
   return hlsToRgb(hls);
 }
 
 vec3 applyScopeTransform(
   vec3 rgb,
   float lutRowV,
-  vec2 wbDelta,
+  vec2 rolloff,
+  vec4 wbDelta,
   vec4 satParams,
   vec4 scopeFlags, // tone, wb, sat, chCurve
   bool useScopeHsl
 ) {
   if (scopeFlags.x > 0.5 || scopeFlags.y > 0.5) {
     vec3 lab = srgbToLab(rgb);
+    vec3 prior = lab;
     if (scopeFlags.x > 0.5) {
       float mappedL = texture(u_lutTex, vec2(lutCoord(lab.x / 100.0), lutRowV)).r;
       lab.x = mappedL * 100.0;
     }
-    if (scopeFlags.y > 0.5) {
-      float weight = smoothstep(2.0, 22.0, lab.x) * (1.0 - 0.50 * smoothstep(90.0, 100.0, lab.x));
-      lab.y += (10.0 * wbDelta.y + 2.5 * wbDelta.x) * weight;
-      lab.z += 20.0 * wbDelta.x * weight;
-    }
-    rgb = labToSrgb(lab);
+    balanceLab(lab, prior.x, wbDelta);
+    rgb = updateTone(rgb, lab, prior, rolloff);
   }
-  if (useScopeHsl) {
-    rgb = applyHslBands(rgb, u_scopeHsl);
-  }
-  if (scopeFlags.z > 0.5) {
-    vec3 hls = rgbToHls(rgb);
-    float s = hls.z;
-    float fOld = max(0.15, 1.0 + satParams.y + 0.7 * satParams.x * (1.0 - s));
-    float fNew = max(0.0, 1.0 + satParams.w + 0.7 * satParams.z * (1.0 - s));
-    hls.z = clamp(s * (fNew / fOld), 0.0, 1.0);
-    rgb = hlsToRgb(hls);
+  if (useScopeHsl || scopeFlags.z > 0.5) {
+    rgb = applyColorBands(rgb, u_scopeHsl, useScopeHsl, satParams);
   }
   if (scopeFlags.w > 0.5) {
     rgb = vec3(
@@ -2072,10 +2506,191 @@ vec3 applyBackgroundBlurGpu(vec3 rgb, vec2 uv, vec2 fullUv, float dBlur) {
   return mix(rgb, blurred, bgW);
 }
 
+vec3 absoluteGrade(vec3 raw, float row, vec2 wb, float rolloff, vec4 bands[8], vec2 sat) {
+  float l = texture(u_lutTex, vec2(lutCoord(raw.x / 100.0), row)).r;
+  vec3 target = vec3(l * 100.0, raw.yz);
+  balanceLab(target, raw.x, vec4(wb, 0.0, 0.0));
+  vec3 rgb = labToDisplay(target, rolloff);
+  if (u_flags2.x > 0.5 || any(notEqual(sat, vec2(0.0)))) {
+    rgb = applyColorBands(rgb, bands, u_flags2.x > 0.5, vec4(0.0, 0.0, sat));
+  }
+  return vec3(
+    texture(u_lutTex, vec2(lutCoord(rgb.r), row)).g,
+    texture(u_lutTex, vec2(lutCoord(rgb.g), row)).b,
+    texture(u_lutTex, vec2(lutCoord(rgb.b), row)).a
+  );
+}
+
+// Estimate the colour change on the retouched portrait. For a visible
+// discrepancy, check nearby edited pixels for a removed detail. Carry the
+// remaining difference through unchanged to preserve local contrast.
+vec3 portraitCorrection(vec3 delta, float noise) {
+  float luma = dot(delta, vec3(0.2126, 0.7152, 0.0722));
+  vec3 chroma = abs(delta - luma);
+  float excess = smoothstep(0.017, 0.064, max(max(chroma.r, chroma.g), chroma.b));
+  return mix(delta, vec3(luma * (1.0 - excess)), noise);
+}
+
+// At full size a healed spot may cover every immediate neighbour.
+// Estimate its correction from a wider ring only if multiple pixels
+// have matching edited colours and agree about the missing detail.
+vec4 broadCorrection(vec3 source, vec3 rendered, vec2 size, float discrepancy) {
+  if (!u_preserveSpots || discrepancy < 0.018) return vec4(0.0);
+  vec2 extent = max(vec2(1.0), u_refSize * u_uvRect.zw);
+  vec2 scale = clamp(20.0 * size / extent, 5.0, 20.0) / size;
+  vec3 sum = vec3(0.0);
+  float weight = 0.0;
+  float energy = 0.0;
+  const float c = 0.70710678118;
+  const vec2 ring[8] = vec2[8](
+    vec2(1, 0), vec2(c, c), vec2(0, 1), vec2(-c, c),
+    vec2(-1, 0), vec2(-c, -c), vec2(0, -1), vec2(c, -c)
+  );
+  for (int i = 0; i < 8; i++) {
+    vec2 uv = v_uv + scale * ring[i];
+    vec3 nearby = texture(u_baseTex, uv).rgb - rendered;
+    float w = 1.0 - smoothstep(0.003, 0.043, dot(nearby, nearby));
+    vec3 correction = texture(u_beforeTex, uv).rgb - source - nearby;
+    sum += w * correction;
+    energy += w * dot(correction, correction);
+    weight += w;
+  }
+  vec3 shift = sum / max(1.0, weight);
+  float strength = dot(shift, shift);
+  float variance = energy / max(1.0, weight) - strength;
+  float agreement = smoothstep(1.65, 4.25, weight) *
+    smoothstep(0.0012, 0.006, strength) * smoothstep(0.018, 0.065, discrepancy) *
+    (1.0 - smoothstep(0.28, 1.35, variance / max(strength, 0.001)));
+  return vec4(shift, agreement);
+}
+
+vec3 updatePortrait(vec3 source, vec3 rendered, vec3 next, vec3 old) {
+  vec3 residual = rendered - old;
+  float d = max(max(abs(residual.r), abs(residual.g)), abs(residual.b));
+  float trust = smoothstep(0.018, 0.085, d);
+  float denoise = 0.0;
+  float travel = 0.0;
+  float textureLevel = 0.0;
+  if (u_flags2.x > 0.5 && u_replayMotion > 0.0) {
+    vec3 left = textureOffset(u_baseTex, v_uv, ivec2(-1, 0)).rgb - rendered;
+    vec3 right = textureOffset(u_baseTex, v_uv, ivec2(1, 0)).rgb - rendered;
+    vec3 up = textureOffset(u_baseTex, v_uv, ivec2(0, -1)).rgb - rendered;
+    vec3 down = textureOffset(u_baseTex, v_uv, ivec2(0, 1)).rgb - rendered;
+    textureLevel = min(dot(left, left) + dot(right, right), dot(up, up) + dot(down, down));
+    travel = u_replayMotion * smoothstep(0.00025, 0.005, dot(next - old, next - old));
+    denoise = travel * smoothstep(0.00015, 0.003, textureLevel);
+  }
+  if (trust == 0.0 && (d < 0.003 || travel == 0.0)) return next + residual;
+  float support = 0.0;
+  vec3 localBase = vec3(0.0);
+  vec3 localRaw = vec3(0.0);
+  vec2 size = vec2(textureSize(u_baseTex, 0));
+  // Use texel distances here. An identical patch may be displayed in
+  // different-sized crops without changing its sampling density.
+  vec2 stepUv = 2.5 / size;
+  vec3 sum = vec3(0.0);
+  float weight = 0.0;
+  float energy = 0.0;
+  for (int i = 0; i < 4; i++) {
+    vec2 offset = vec2(i < 2 ? -1.0 : 1.0, (i & 1) == 0 ? -1.0 : 1.0);
+    vec2 uv = v_uv + offset * stepUv;
+    vec3 nearby = texture(u_baseTex, uv).rgb - rendered;
+    vec3 rawStep = texture(u_beforeTex, uv).rgb - source;
+    float w = 1.0 - smoothstep(0.0008, 0.014, dot(nearby, nearby));
+    if (travel > 0.0) {
+      float similar = 1.0 - smoothstep(.0012, .014, max(dot(nearby, nearby), dot(rawStep, rawStep)));
+      localBase += similar * nearby;
+      localRaw += similar * rawStep;
+      support += similar;
+    }
+    vec3 correction = rawStep - nearby;
+    sum += w * correction;
+    energy += w * dot(correction, correction);
+    weight += w;
+  }
+  vec3 shift = sum / max(1.0, weight);
+  // A single agreeing neighbour on a sharp edge is not evidence of
+  // a removed blemish. Require multiple similar colour differences.
+  float strength = dot(shift, shift);
+  float variance = energy / max(1.0, weight) - strength;
+  float consensus = smoothstep(1.15, 2.8, weight) * (1.0 - smoothstep(0.0002, 0.003, variance));
+  vec3 candidate = source + mix(clamp(residual, -0.16, 0.16), shift, consensus * smoothstep(0.0005, 0.006, strength));
+  vec4 broad = broadCorrection(source, rendered, size, d);
+  candidate = mix(candidate, source + broad.xyz, broad.w);
+  vec3 estimate = srgbToLab(clamp(candidate, 0.0, 1.0));
+  vec3 error = rendered - absoluteGrade(estimate, 0.125, u_wbDelta.zw, u_oldRolloff.x, u_scopeHsl, u_satParams.xy);
+  vec3 refined = absoluteGrade(estimate, 0.375, u_wbDelta.xy + u_wbDelta.zw, u_highlightRolloff.x, u_globalHsl, u_satParams.zw);
+  float gain = clamp(1.0 - dot(error, error) / max(1e-6, dot(residual, residual)), 0.0, 1.0);
+  float recovered = broad.w * smoothstep(0.04, 0.55, gain);
+  vec3 estimateDelta = mix(residual, refined + error - next, max(trust * gain, recovered));
+  vec3 corrected = portraitCorrection(estimateDelta, denoise * (1.0 - recovered));
+  float blend = travel * smoothstep(0.003, 0.016, d) * smoothstep(0.000002, 0.000075, textureLevel) * smoothstep(0.35, 1.9, support) * (1.0 - smoothstep(.075, .19, d));
+  if (blend > 0.0) {
+    float scale = 1.0 / (support + 0.9);
+    vec3 mean = srgbToLab(source + localRaw * scale);
+    vec3 expected = absoluteGrade(mean, 0.125, u_wbDelta.zw, u_oldRolloff.x, u_scopeHsl, u_satParams.xy);
+    vec3 offset = rendered + localBase * scale - expected;
+    float allowed = 1.0 - smoothstep(.055, .16, length(offset - estimateDelta));
+    float lum = dot(offset, vec3(0.2126, 0.7152, 0.0722));
+    float tint = 0.75 * (1.0 - smoothstep(0.06, 0.16, length(offset - lum)));
+    corrected = mix(corrected, mix(offset, vec3(lum), tint), blend * allowed * (1.0 - recovered));
+  }
+  return next + corrected;
+}
+
+// For a pure global grade the original still has information that may
+// have clipped in the preview. Preserve the current JPEG residual near
+// the start of a drag so a small nudge stays small.
+vec3 gradeOriginal(vec3 source, vec3 rendered) {
+  vec3 raw = srgbToLab(source);
+  vec3 rgb = absoluteGrade(raw, 0.375, u_wbDelta.xy + u_wbDelta.zw, u_highlightRolloff.x, u_globalHsl, u_satParams.zw);
+  if (u_originalResidual > 0.0) {
+    vec3 old = absoluteGrade(raw, 0.125, u_wbDelta.zw, u_oldRolloff.x, u_scopeHsl, u_satParams.xy);
+    rgb = u_keepRetouch ? updatePortrait(source, rendered, rgb, old) : rgb + u_originalResidual * (rendered - old);
+  }
+  return clamp(rgb, 0.0, 1.0);
+}
+
+// A complete desaturation destroys the hue in the rendered preview.
+// In a saturation-only split the same hue and lightness run through
+// the subject/background blend, then the clothing blend.
+float scopedSaturation(float s, vec2 mask, vec2 subject, vec2 background, vec2 clothing) {
+  float split = mix(clamp(saturationValue(s, background), 0.0, 1.0),
+                    clamp(saturationValue(s, subject), 0.0, 1.0), mask.x);
+  return mix(split, clamp(saturationValue(split, clothing), 0.0, 1.0), mask.y);
+}
+
+vec3 replayMaskedSaturation(vec3 source, vec3 rendered, vec2 mask) {
+  vec3 hls = rgbToHls(source);
+  float old = scopedSaturation(hls.z, mask, u_subjSat.xy, u_bgSat.xy, u_clothSat.xy);
+  float next = scopedSaturation(hls.z, mask, u_subjSat.zw, u_bgSat.zw, u_clothSat.zw);
+  vec3 after = hlsToRgb(vec3(hls.xy, next));
+  vec3 before = hlsToRgb(vec3(hls.xy, old));
+  float keep = 1.0 - smoothstep(0.01, 0.10, abs(next - old));
+  return clamp(after + keep * (rendered - before), 0.0, 1.0);
+}
+
 void main() {
   vec3 baseRgb = texture(u_baseTex, v_uv).rgb;
+  // A failed replacement can leave a previous photo bound. Display
+  // the baked preview until all inputs for this adjustment are ready.
+  bool replay = u_originalResidual >= 0.0 || u_useOriginalForMask;
+  if (!u_inputsReady ||
+      (replay && any(notEqual(textureSize(u_beforeTex, 0), textureSize(u_baseTex, 0))))) {
+    fragColor = vec4(baseRgb, 1.0);
+    return;
+  }
+  if (u_originalResidual >= 0.0) {
+    fragColor = vec4(gradeOriginal(texture(u_beforeTex, v_uv).rgb, baseRgb), 1.0);
+    return;
+  }
   vec3 rgb = baseRgb;
   vec2 fullUv = u_uvRect.xy + v_uv * u_uvRect.zw;
+  if (u_useOriginalForMask) {
+    vec2 mask = texture(u_maskTex, fullUv).rg;
+    fragColor = vec4(replayMaskedSaturation(texture(u_beforeTex, v_uv).rgb, baseRgb, mask), 1.0);
+    return;
+  }
 
   if (u_retouchParams.w > 0.5) {
     rgb = applyLiveRetouchDelta(rgb, v_uv, fullUv);
@@ -2094,21 +2709,18 @@ void main() {
 
   // 1) Global Tone, WB & 3-way Color Grading in CIE Lab
   if (u_flags.x > 0.5 || u_flags.y > 0.5 || u_flags2.y > 0.5) {
-    vec3 lab = srgbToLab(rgb);
+    vec3 lab = srgbToLab(rgb, u_flags2.y > 0.5 ? 0.0 : u_oldRolloff.x);
     if (u_flags2.y > 0.5) {
       float oldL = clamp(lab.x / 100.0, 0.0, 1.0);
       lab -= evalColorGradingDelta(oldL, u_cgOldS, u_cgOldM, u_cgOldH, u_cgOldBB);
       lab.x = clamp(lab.x, 0.0, 100.0);
     }
+    vec3 prior = lab;
     if (u_flags.x > 0.5) {
       float mappedL = texture(u_lutTex, vec2(lutCoord(lab.x / 100.0), 0.125)).r;
       lab.x = mappedL * 100.0;
     }
-    if (u_flags.y > 0.5) {
-      float weight = smoothstep(2.0, 22.0, lab.x) * (1.0 - 0.50 * smoothstep(90.0, 100.0, lab.x));
-      lab.y += (10.0 * u_wbDelta.y + 2.5 * u_wbDelta.x) * weight;
-      lab.z += 20.0 * u_wbDelta.x * weight;
-    }
+    if (u_flags.x > 0.5 || u_flags.y > 0.5) balanceLab(lab, prior.x, u_wbDelta);
     if (u_flags2.y > 0.5) {
       float newL = clamp(lab.x / 100.0, 0.0, 1.0);
       lab += evalColorGradingDelta(newL, u_cgNewS, u_cgNewM, u_cgNewH, u_cgNewBB);
@@ -2116,20 +2728,12 @@ void main() {
       lab.y = clamp(lab.y, -127.0, 127.0);
       lab.z = clamp(lab.z, -127.0, 127.0);
     }
-    rgb = labToSrgb(lab);
+    rgb = u_flags2.y > 0.5 ? labToSrgb(lab) : updateTone(rgb, lab, prior, vec2(u_oldRolloff.x, u_highlightRolloff.x));
   }
 
   // 2) Global 8-band HSL & Saturation/Vibrance
-  if (u_flags2.x > 0.5) {
-    rgb = applyHslBands(rgb, u_globalHsl);
-  }
-  if (u_flags.z > 0.5) {
-    vec3 hls = rgbToHls(rgb);
-    float s = hls.z;
-    float fOld = max(0.15, 1.0 + u_satParams.y + 0.7 * u_satParams.x * (1.0 - s));
-    float fNew = max(0.0, 1.0 + u_satParams.w + 0.7 * u_satParams.z * (1.0 - s));
-    hls.z = clamp(s * (fNew / fOld), 0.0, 1.0);
-    rgb = hlsToRgb(hls);
+  if (u_flags2.x > 0.5 || u_flags.z > 0.5) {
+    rgb = applyColorBands(rgb, u_globalHsl, u_flags2.x > 0.5, u_satParams);
   }
 
   // 3) Global RGB channel curves (Row 0)
@@ -2144,16 +2748,25 @@ void main() {
     vec3 sem = texture(u_maskTex, fullUv).rgb;
     if (u_flags2.z > 0.5) {
       float alpha = sem.r;
-      bool subjOn = (u_subjFlags.x + u_subjFlags.y + u_subjFlags.z + u_subjFlags.w > 0.5) || abs(u_scopeHslChannel - 1.0) < 0.2;
-      bool bgOn = (u_bgFlags.x + u_bgFlags.y + u_bgFlags.z + u_bgFlags.w > 0.5) || abs(u_scopeHslChannel - 2.0) < 0.2;
-      vec3 fg = subjOn ? applyScopeTransform(rgb, 0.375, u_subjWb, u_subjSat, u_subjFlags, abs(u_scopeHslChannel - 1.0) < 0.2) : rgb;
-      vec3 bg = bgOn ? applyScopeTransform(rgb, 0.625, u_bgWb, u_bgSat, u_bgFlags, abs(u_scopeHslChannel - 2.0) < 0.2) : rgb;
-      rgb = mix(bg, fg, alpha);
+      if (saturationOnly(u_subjFlags) && saturationOnly(u_bgFlags) &&
+          (u_scopeHslChannel < 0.5 || u_scopeHslChannel > 2.5)) {
+        rgb = adjustMaskedSaturation(rgb, u_bgSat, u_subjSat, alpha);
+      } else {
+        bool subjOn = (u_subjFlags.x + u_subjFlags.y + u_subjFlags.z + u_subjFlags.w > 0.5) || abs(u_scopeHslChannel - 1.0) < 0.2;
+        bool bgOn = (u_bgFlags.x + u_bgFlags.y + u_bgFlags.z + u_bgFlags.w > 0.5) || abs(u_scopeHslChannel - 2.0) < 0.2;
+        vec3 fg = subjOn ? applyScopeTransform(rgb, 0.375, vec2(u_oldRolloff.y, u_highlightRolloff.y), u_subjWb, u_subjSat, u_subjFlags, abs(u_scopeHslChannel - 1.0) < 0.2) : rgb;
+        vec3 bg = bgOn ? applyScopeTransform(rgb, 0.625, vec2(u_oldRolloff.z, u_highlightRolloff.z), u_bgWb, u_bgSat, u_bgFlags, abs(u_scopeHslChannel - 2.0) < 0.2) : rgb;
+        rgb = mix(bg, fg, alpha);
+      }
     }
     if (u_flags2.w > 0.5) {
       float cMask = sem.g;
-      vec3 clothed = applyScopeTransform(rgb, 0.875, u_clothWb, u_clothSat, u_clothFlags, abs(u_scopeHslChannel - 3.0) < 0.2);
-      rgb = mix(rgb, clothed, cMask);
+      if (saturationOnly(u_clothFlags) && u_scopeHslChannel < 2.5) {
+        rgb = adjustMaskedSaturation(rgb, vec4(0.0), u_clothSat, cMask);
+      } else {
+        vec3 clothed = applyScopeTransform(rgb, 0.875, vec2(u_oldRolloff.w, u_highlightRolloff.w), u_clothWb, u_clothSat, u_clothFlags, abs(u_scopeHslChannel - 3.0) < 0.2);
+        rgb = mix(rgb, clothed, cMask);
+      }
     }
   }
 
@@ -2180,8 +2793,9 @@ void main() {
   if (u_cmLutParams.w > 0.5) {
     float cmWeight = 1.0;
     if (u_cmLutParams.z > 0.5) {
-      vec3 cmLab = srgbToLab(rgb);
-      cmWeight = 1.0 - 0.65 * estimateSkinProbability(rgb, cmLab, fullUv, u_flags2.z > 0.5);
+      // The LUT already contains its colour-based limits. Only the
+      // photographed subject's mask may attenuate the result a second time.
+      cmWeight = 1.0 - texture(u_localMaskTex, fullUv).r;
     }
     rgb = apply3dLutStrengthDelta(rgb, u_cmLut3dTex, u_cmLutParams.x, u_cmLutParams.y, cmWeight);
   }
@@ -2262,8 +2876,17 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   const beforeTex = gl.createTexture();
   const creativeLut3dTex = gl.createTexture();
   const cmLut3dTex = gl.createTexture();
-  if (!vao || !vbo || !baseTex || !lutTex || !maskTex || !localMaskTex || !beforeTex || !creativeLut3dTex || !cmLut3dTex) {
+  const releaseResources = () => {
+    if (!gl) return;
+    for (const tex of [baseTex, lutTex, maskTex, localMaskTex, beforeTex, creativeLut3dTex, cmLut3dTex]) {
+      if (tex) gl.deleteTexture(tex);
+    }
+    if (vao) gl.deleteVertexArray(vao);
+    if (vbo) gl.deleteBuffer(vbo);
     gl.deleteProgram(program);
+  };
+  if (!vao || !vbo || !baseTex || !lutTex || !maskTex || !localMaskTex || !beforeTex || !creativeLut3dTex || !cmLut3dTex) {
+    releaseResources();
     return null;
   }
 
@@ -2327,6 +2950,12 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   };
   init3dTex(gl.TEXTURE5, creativeLut3dTex);
   init3dTex(gl.TEXTURE6, cmLut3dTex);
+  // Some drivers defer allocation until the texture receives its first
+  // pixels. Do not clear that failure at the start of the next upload.
+  if (typeof gl.getError === "function" && gl.getError() !== gl.NO_ERROR) {
+    releaseResources();
+    return null;
+  }
 
   const loc = (name: string) => gl!.getUniformLocation(program, name);
   const uniforms = {
@@ -2335,6 +2964,12 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
     maskTex: loc("u_maskTex"),
     localMaskTex: loc("u_localMaskTex"),
     beforeTex: loc("u_beforeTex"),
+    originalResidual: loc("u_originalResidual"),
+    replayMotion: loc("u_replayMotion"),
+    keepRetouch: loc("u_keepRetouch"),
+    preserveSpots: loc("u_preserveSpots"),
+    inputsReady: loc("u_inputsReady"),
+    useOriginalForMask: loc("u_useOriginalForMask"),
     creativeLut3dTex: loc("u_creativeLut3dTex"),
     cmLut3dTex: loc("u_cmLut3dTex"),
     uvRect: loc("u_uvRect"),
@@ -2354,6 +2989,8 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
     localToneParams: loc("u_localToneParams"),
     localSatOpacity: loc("u_localSatOpacity"),
     wbDelta: loc("u_wbDelta"),
+    highlightRolloff: loc("u_highlightRolloff"),
+    oldRolloff: loc("u_oldRolloff"),
     satParams: loc("u_satParams"),
     oldVig: loc("u_oldVig"),
     newVig: loc("u_newVig"),
@@ -2383,6 +3020,11 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
 
   let disposed = false;
   let hasBase = false;
+  let hasBefore = false;
+  let hasSemanticMask = false;
+  let hasLocalMask = false;
+  let hasCreativeLut = false;
+  let hasMatchLut = false;
   const drainGlErrors = () => {
     if (!gl || typeof gl.getError !== "function") return;
     for (let i = 0; i < 8; i += 1) {
@@ -2395,85 +3037,78 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
     return gl.getError() === gl.NO_ERROR;
   };
 
+  // Check each replacement before the next upload or draw drains GL
+  // errors. Both a rejected source and an allocation failure invalidate
+  // only this input. Other adjustments can still use the renderer.
+  function uploadImage(
+    unit: number,
+    texture: WebGLTexture,
+    source: TexImageSource | null,
+    empty: Uint8Array,
+  ): boolean {
+    if (disposed || !gl || gl.isContextLost()) return false;
+    drainGlErrors();
+    try {
+      gl.activeTexture(unit);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      if (source) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, empty);
+      }
+      return checkGlHealthy() && Boolean(source);
+    } catch {
+      return false;
+    }
+  }
+
+  function uploadLut(unit: number, texture: WebGLTexture, rgba17: Uint8Array | null): boolean {
+    if (disposed || !gl || gl.isContextLost()) return false;
+    drainGlErrors();
+    try {
+      gl.activeTexture(unit);
+      gl.bindTexture(gl.TEXTURE_3D, texture);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      const valid = rgba17?.length === 17 * 17 * 17 * 4;
+      const side = valid ? 17 : 1;
+      gl.texImage3D(
+        gl.TEXTURE_3D, 0, gl.RGBA, side, side, side, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+        valid ? rgba17 : new Uint8Array([128, 128, 128, 255]),
+      );
+      return checkGlHealthy() && valid;
+    } catch {
+      return false;
+    }
+  }
+
+  const opaqueBlack = new Uint8Array([0, 0, 0, 255]);
+  const transparentBlack = new Uint8Array(4);
   return {
     supported: true,
     uploadBaseImage(source: TexImageSource, width: number, height: number): boolean {
       if (disposed || !gl || gl.isContextLost()) return false;
-      drainGlErrors();
       if (width > 0 && height > 0) {
         if (canvas.width !== width) canvas.width = width;
         if (canvas.height !== height) canvas.height = height;
       }
-      try {
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, baseTex);
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-      } catch {
-        hasBase = false;
-        return false;
-      }
-      if (!checkGlHealthy()) {
-        hasBase = false;
-        return false;
-      }
-      hasBase = true;
-      return true;
+      hasBase = uploadImage(gl.TEXTURE0, baseTex, source, opaqueBlack);
+      return hasBase;
     },
     uploadBeforeImage(source: TexImageSource | null) {
-      if (disposed || !gl || gl.isContextLost()) return;
-      gl.activeTexture(gl.TEXTURE4);
-      gl.bindTexture(gl.TEXTURE_2D, beforeTex);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-      if (source) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-      } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
-      }
+      hasBefore = uploadImage(gl!.TEXTURE4, beforeTex, source, opaqueBlack);
     },
     uploadSemanticMask(source: TexImageSource | null) {
-      if (disposed || !gl || gl.isContextLost()) return;
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, maskTex);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-      if (source) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-      } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
-      }
+      hasSemanticMask = uploadImage(gl!.TEXTURE2, maskTex, source, opaqueBlack);
     },
     uploadLocalMask(source: TexImageSource | null) {
-      if (disposed || !gl || gl.isContextLost()) return;
-      gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, localMaskTex);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-      if (source) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-      } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
-      }
+      hasLocalMask = uploadImage(gl!.TEXTURE3, localMaskTex, source, transparentBlack);
     },
     uploadCreativeLut3D(rgba17: Uint8Array | null) {
-      if (disposed || !gl || gl.isContextLost()) return;
-      gl.activeTexture(gl.TEXTURE5);
-      gl.bindTexture(gl.TEXTURE_3D, creativeLut3dTex);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      if (rgba17 && rgba17.length === 17 * 17 * 17 * 4) {
-        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 17, 17, 17, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba17);
-      } else {
-        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 255]));
-      }
+      hasCreativeLut = uploadLut(gl!.TEXTURE5, creativeLut3dTex, rgba17);
     },
     uploadColorMatchLut3D(rgba17: Uint8Array | null) {
-      if (disposed || !gl || gl.isContextLost()) return;
-      gl.activeTexture(gl.TEXTURE6);
-      gl.bindTexture(gl.TEXTURE_3D, cmLut3dTex);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      if (rgba17 && rgba17.length === 17 * 17 * 17 * 4) {
-        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 17, 17, 17, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba17);
-      } else {
-        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 255]));
-      }
+      hasMatchLut = uploadLut(gl!.TEXTURE6, cmLut3dTex, rgba17);
     },
     render(
       delta: DarkroomGpuDelta,
@@ -2495,13 +3130,13 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.texImage2D(
         gl.TEXTURE_2D,
         0,
-        gl.RGBA,
+        delta.displayLut ? gl.RGBA16F : gl.RGBA,
         LUT_SIZE,
         LUT_ROWS,
         0,
         gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        delta.lutRgba256x4,
+        delta.displayLut ? gl.FLOAT : gl.UNSIGNED_BYTE,
+        delta.displayLut ?? delta.lutRgba256x4,
       );
       gl.uniform1i(uniforms.lutTex, 1);
 
@@ -2516,6 +3151,17 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.activeTexture(gl.TEXTURE4);
       gl.bindTexture(gl.TEXTURE_2D, beforeTex);
       gl.uniform1i(uniforms.beforeTex, 4);
+      gl.uniform1f(uniforms.replayMotion, delta.replayMotion);
+      const ready = (!delta.needsBeforeImage || hasBefore) &&
+        (!delta.needsSemanticMask || hasSemanticMask) &&
+        (!delta.needsLocalMask || hasLocalMask) &&
+        (!delta.creativeLutStrengths || hasCreativeLut) &&
+        (!delta.colorMatchLutParams || hasMatchLut);
+      gl.uniform1i(uniforms.inputsReady, ready ? 1 : 0);
+      gl.uniform1i(uniforms.useOriginalForMask, delta.useOriginalForMask ? 1 : 0);
+      gl.uniform1i(uniforms.keepRetouch, delta.useColorDifference ? 1 : 0);
+      gl.uniform1i(uniforms.preserveSpots, delta.preserveSpotRepairs ? 1 : 0);
+      gl.uniform1f(uniforms.originalResidual, (delta.useOriginalForColor || delta.useColorDifference) ? delta.originalResidual : -1);
 
       gl.activeTexture(gl.TEXTURE5);
       gl.bindTexture(gl.TEXTURE_3D, creativeLut3dTex);
@@ -2563,7 +3209,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
           uniforms.cmLutParams,
           delta.colorMatchLutParams[0],
           delta.colorMatchLutParams[1],
-          delta.colorMatchLutParams[2],
+          delta.usesColorMatchMask ? 1 : 0,
           1,
         );
       } else {
@@ -2607,7 +3253,10 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
         gl.uniform4f(uniforms.localToneParams, 0, 0, 0, 0);
         gl.uniform2f(uniforms.localSatOpacity, 1, 0);
       }
-      gl.uniform2f(uniforms.wbDelta, delta.dTemp, delta.dTint);
+      const previous = delta.priorBalance;
+      gl.uniform4f(uniforms.wbDelta, delta.dTemp, delta.dTint, previous[0], previous[1]);
+      gl.uniform4fv(uniforms.oldRolloff, delta.oldRolloff);
+      gl.uniform4fv(uniforms.highlightRolloff, delta.highlightRolloff);
       gl.uniform4f(
         uniforms.satParams,
         delta.oldVibrance,
@@ -2626,14 +3275,15 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       );
       gl.uniform4f(
         uniforms.flags2,
-        delta.hasGlobalHslDelta ? 1 : 0,
+        delta.hasGlobalHslDelta || delta.replayHsl ? 1 : 0,
         delta.hasColorGradingDelta ? 1 : 0,
         delta.hasSubjectDelta || delta.hasBackgroundDelta ? 1 : 0,
         delta.hasClothingDelta ? 1 : 0,
       );
-      gl.uniform4fv(uniforms.globalHsl, delta.globalHslDelta);
+      // A replay has no local scope. Its two band tables hold the target and prior grades.
+      gl.uniform4fv(uniforms.globalHsl, delta.replayHsl?.next ?? delta.globalHslDelta);
       gl.uniform1f(uniforms.scopeHslChannel, delta.scopeHslChannel);
-      gl.uniform4fv(uniforms.scopeHsl, delta.scopeHslDelta);
+      gl.uniform4fv(uniforms.scopeHsl, delta.replayHsl?.old ?? delta.scopeHslDelta);
 
       gl.uniform3fv(uniforms.cgOldS, delta.oldGrading.shadows);
       gl.uniform3fv(uniforms.cgOldM, delta.oldGrading.midtones);
@@ -2644,13 +3294,13 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.uniform3fv(uniforms.cgNewH, delta.newGrading.highlights);
       gl.uniform2f(uniforms.cgNewBB, delta.newGrading.blending, delta.newGrading.balance);
 
-      gl.uniform2f(uniforms.subjWb, delta.subjectParams.dTemp, delta.subjectParams.dTint);
+      gl.uniform4f(uniforms.subjWb, delta.subjectParams.dTemp, delta.subjectParams.dTint, previous[2], previous[3]);
       gl.uniform4fv(uniforms.subjSat, delta.subjectParams.sat);
       gl.uniform4fv(uniforms.subjFlags, delta.subjectParams.flags);
-      gl.uniform2f(uniforms.bgWb, delta.backgroundParams.dTemp, delta.backgroundParams.dTint);
+      gl.uniform4f(uniforms.bgWb, delta.backgroundParams.dTemp, delta.backgroundParams.dTint, previous[4], previous[5]);
       gl.uniform4fv(uniforms.bgSat, delta.backgroundParams.sat);
       gl.uniform4fv(uniforms.bgFlags, delta.backgroundParams.flags);
-      gl.uniform2f(uniforms.clothWb, delta.clothingParams.dTemp, delta.clothingParams.dTint);
+      gl.uniform4f(uniforms.clothWb, delta.clothingParams.dTemp, delta.clothingParams.dTint, previous[6], previous[7]);
       gl.uniform4fv(uniforms.clothSat, delta.clothingParams.sat);
       gl.uniform4fv(uniforms.clothFlags, delta.clothingParams.flags);
 
@@ -2662,16 +3312,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
     dispose() {
       if (disposed || !gl) return;
       disposed = true;
-      gl.deleteTexture(baseTex);
-      gl.deleteTexture(lutTex);
-      gl.deleteTexture(maskTex);
-      gl.deleteTexture(localMaskTex);
-      gl.deleteTexture(beforeTex);
-      gl.deleteTexture(creativeLut3dTex);
-      gl.deleteTexture(cmLut3dTex);
-      gl.deleteBuffer(vbo);
-      gl.deleteVertexArray(vao);
-      gl.deleteProgram(program);
+      releaseResources();
     },
   };
 }

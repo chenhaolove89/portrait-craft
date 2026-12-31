@@ -11,6 +11,7 @@ import {
   SCENE_SCOPES,
 } from "../services/presetStack";
 import { createNeutralRecipe, localizePresetName } from "../services/recipes";
+import type { AutoPilotScope } from "../services/useAutoPilot";
 import type { VirtualCopy } from "../services/virtualCopies";
 import type { EditHistoryEntry } from "../services/workspace";
 import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
@@ -185,6 +186,7 @@ export interface EditWorkbenchProps {
   wbEyedropperActive?: boolean;
   onToggleWbEyedropper?: () => void;
   autoPilotBusy?: boolean;
+  autoPilotScope?: AutoPilotScope;
   onRunAutoPilot?: () => void;
   cropMode?: boolean;
   draftFraming?: Framing | null;
@@ -269,6 +271,7 @@ export function EditWorkbench({
   wbEyedropperActive = false,
   onToggleWbEyedropper,
   autoPilotBusy = false,
+  autoPilotScope,
   onRunAutoPilot,
   cropMode = false,
   draftFraming = null,
@@ -880,6 +883,7 @@ export function EditWorkbench({
                 <>
                   <AiAdjustmentPanel
                     key={keys.quick}
+                    autoPilotBusy={autoPilotBusy} autoPilotScope={autoPilotScope}
                     inputPath={inputPath} recipe={recipe} disabled={cleanupDisabled} onChange={onChange}
                   />
                   {allowExperimentalGenerativeUi() && (

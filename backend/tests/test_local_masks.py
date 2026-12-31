@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 from PIL import Image
@@ -51,6 +52,34 @@ def test_inverse_remapping_uses_the_same_sampling_phase_at_any_roi_origin() -> N
     full = apply_displacement_single_remap(pixels, dx, dy, affected, bounds=(0, 27, 48, 367))
     window = apply_displacement_single_remap(pixels[27:367], dx, dy, affected)
     np.testing.assert_array_equal(full[37:357], window[10:-10])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.uint8])
+def test_remap_strips_read_across_seams_and_clip_mask_bounds(dtype) -> None:
+    rng = np.random.default_rng(81929)
+    h, w = 589, 223
+    rgb = rng.random((h, w, 3), dtype=np.float32)
+    if dtype == np.uint8:
+        rgb = np.rint(rgb * 255).astype(dtype)
+    rgb.setflags(write=False)
+    # Translate in both directions across many strip boundaries. The patch
+    # extends outside the canvas on two sides, with an inactive central band.
+    x, y = np.meshgrid(np.arange(-5, w), np.arange(h + 7))
+    dx = (x % 11 - 5).astype(np.float32) * 1.25
+    dy = (y % 17 - 8).astype(np.float32) * 2.375
+    active = (np.abs(y - 270) > 50).astype(np.float32)
+    patch = DisplacementPatch((-5, 0, w, h + 7), dx, dy, active)
+    region = np.s_[:h, 5:]
+    mx = (x + dx)[region].astype(np.float32)
+    my = (y + dy)[region].astype(np.float32)
+    keep = active[region] == 0
+    expected = cv2.remap(rgb, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
+    expected[keep] = rgb[keep]
+    output = apply_displacement_single_remap(rgb, dx, dy, active, bounds=patch.bounds)
+    np.testing.assert_array_equal(output, expected)
+    expected_mask = cv2.remap(rgb[..., 0], mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    expected_mask[keep] = rgb[..., 0][keep]
+    np.testing.assert_array_equal(warp_mask_by_displacement(rgb[..., 0], patch), expected_mask)
 
 
 def test_face_semantics_warp_once_before_roi_slicing_and_preserve_metadata() -> None:

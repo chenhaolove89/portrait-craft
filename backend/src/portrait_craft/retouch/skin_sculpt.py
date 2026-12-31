@@ -108,6 +108,59 @@ def _band_limited_pore_grain(
     return band / max(std, 1e-5)
 
 
+def _sculpt_pores(
+    band_h_l: FloatMap,
+    core: np.ndarray,
+    ridge_map: FloatMap,
+    erase_w: FloatMap,
+    local_valley: FloatMap,
+    s_mid: float,
+    tex_keep: float,
+    face_width: float,
+    sigma_h: float,
+) -> FloatMap:
+    """Keep fine-band intermediates out of the later tone and color passes."""
+    shape = band_h_l.shape
+    # --- Band H: Preserve fine micro-pores cleanly (no reverse noise amplification > 100%) ---
+    clean_non_ridge = core & (ridge_map < 0.20)
+    sample_pool = band_h_l[clean_non_ridge] if int(np.count_nonzero(clean_non_ridge)) >= 32 else band_h_l[core]
+    mad_h = float(np.median(np.abs(sample_pool - float(np.median(sample_pool)))))
+    tau_h = float(np.clip(1.4826 * mad_h, 0.25, 3.2))
+
+    neg_val = np.maximum(0.0, -band_h_l)
+    valley_thresh = tau_h * (1.90 - 1.55 * erase_w)
+    excess_neg = np.maximum(0.0, neg_val - valley_thresh)
+    clamp_ratio = np.clip(0.92 * erase_w, 0.0, 0.97)
+    direct_ridge_damp = np.clip(erase_w * (0.35 + 0.65 * ridge_map) * 0.88, 0.0, 0.94)
+    new_neg = (neg_val - excess_neg * clamp_ratio) * (1.0 - direct_ridge_damp)
+
+    pore_active = np.clip(
+        np.maximum(erase_w * 0.85, np.maximum(local_valley * 0.40, s_mid * 0.85)),
+        0.0,
+        1.0,
+    )
+    eff_tex_keep = 1.0 - (1.0 - tex_keep) * pore_active
+    new_h_l = np.where(band_h_l < 0.0, -new_neg * eff_tex_keep, band_h_l * eff_tex_keep)
+
+    # Strictly bounded micro-grain infill ONLY where deep linear creases were heavily suppressed,
+    # never amplifying healthy skin HF_std above source noise floor.
+    suppressed_amount = np.maximum(0.0, new_h_l - band_h_l)
+    if tau_h > 0.65 and float(np.max(suppressed_amount)) > 0.85:
+        seed = int(round(face_width * 17.0) + shape[0] * 31 + shape[1] * 97)
+        grain = _band_limited_pore_grain(shape, sigma_h, seed)
+        fill_weight = (
+            smoothstep(suppressed_amount, 0.85, 2.6)
+            * smoothstep(erase_w, 0.42, 0.85)
+            * eff_tex_keep
+        )
+        new_h_l = np.clip(
+            new_h_l + grain * (tau_h * 0.24) * fill_weight,
+            -np.maximum(np.abs(band_h_l), tau_h * 1.2),
+            np.maximum(np.abs(band_h_l), tau_h * 1.2),
+        )
+    return new_h_l
+
+
 def sculpt_skin_bands(
     image: RGBImage,
     clean_skin_mask: Mask,
@@ -205,12 +258,13 @@ def sculpt_skin_bands(
 
     # Detect linear creases first so non-crease skin envelopes aren't pulled down by parallel wrinkles.
     ridge_map = detect_linear_wrinkles(l_fill, weight, face_width)
-    zone_w = np.clip(wrinkle_zone_map, 0.0, 1.0) if wrinkle_zone_map is not None else np.zeros(shape, dtype=np.float32)
-    valley_w = np.clip(valley_lift_map, 0.0, 1.0) if valley_lift_map is not None else np.zeros(shape, dtype=np.float32)
-    aegyo_prot = np.clip(aegyo_sal_protect, 0.0, 1.0) if aegyo_sal_protect is not None else np.zeros(shape, dtype=np.float32)
-    anat_prot = np.clip(anatomy_protect_map, 0.0, 1.0) if anatomy_protect_map is not None else np.zeros(shape, dtype=np.float32)
-    dimple_prot = np.clip(dimple_protect_map, 0.0, 1.0) if dimple_protect_map is not None else np.zeros(shape, dtype=np.float32)
-    makeup_prot = np.clip(makeup_protect_map, 0.0, 1.0) if makeup_protect_map is not None else np.zeros(shape, dtype=np.float32)
+    empty = np.zeros(shape, dtype=np.float32)
+    zone_w = np.clip(wrinkle_zone_map, 0.0, 1.0) if wrinkle_zone_map is not None else empty
+    valley_w = np.clip(valley_lift_map, 0.0, 1.0) if valley_lift_map is not None else empty
+    aegyo_prot = np.clip(aegyo_sal_protect, 0.0, 1.0) if aegyo_sal_protect is not None else empty
+    anat_prot = np.clip(anatomy_protect_map, 0.0, 1.0) if anatomy_protect_map is not None else empty
+    dimple_prot = np.clip(dimple_protect_map, 0.0, 1.0) if dimple_protect_map is not None else empty
+    makeup_prot = np.clip(makeup_protect_map, 0.0, 1.0) if makeup_protect_map is not None else empty
 
     if float(dimple_prot.max()) > 0.01:
         dimple_att = 1.0 - 0.88 * dimple_prot
@@ -235,7 +289,9 @@ def sculpt_skin_bands(
     sigma_m1 = max(2.0, face_width * 0.0110)
     sigma_m2 = max(6.0, face_width * 0.052)
 
-    def _decompose(ch: FloatMap, ch_fallback: FloatMap) -> tuple[FloatMap, FloatMap, FloatMap, FloatMap]:
+    def _decompose(
+        ch: FloatMap, ch_fallback: FloatMap, sample_w: FloatMap, clean_surface_w: FloatMap,
+    ) -> tuple[FloatMap, FloatMap, FloatMap, FloatMap]:
         h_low = _normalized_gauss(ch, sample_w, sigma_h, ch_fallback)
         m1_low = _normalized_gauss(h_low, clean_surface_w, sigma_m1, ch_fallback)
         m2_low = _normalized_gauss(m1_low, clean_surface_w, sigma_m2, m1_low)
@@ -243,9 +299,13 @@ def sculpt_skin_bands(
 
     a_fill = infill_masked_channel(red, sample_w, sigma_infill)
     b_fill = infill_masked_channel(yellow, sample_w, sigma_infill)
-    band_h_l, m_fine_l, m_struct_l, l_m2 = _decompose(light, l_fill)
-    band_h_a, m_fine_a, m_struct_a, a_m2 = _decompose(red, a_fill)
-    band_h_b, m_fine_b, m_struct_b, b_m2 = _decompose(yellow, b_fill)
+    band_h_l, m_fine_l, m_struct_l, l_m2 = _decompose(light, l_fill, sample_w, clean_surface_w)
+    band_h_a, m_fine_a, m_struct_a, a_m2 = _decompose(red, a_fill, sample_w, clean_surface_w)
+    band_h_b, m_fine_b, m_struct_b, b_m2 = _decompose(yellow, b_fill, sample_w, clean_surface_w)
+    # A full-size face can span millions of pixels. Release the support
+    # maps before the high-frequency and color passes allocate their own.
+    del l_fill, a_fill, b_fill, sample_w, clean_surface_w
+    del pure_skin_w, non_dark_artifact, weight, fade_edge
     l_m1 = l_m2 + m_struct_l
 
     # Guard stray dark lashes/eyeliner & dark rim edges without blocking normal wrinkles or backlit skin shadows.
@@ -253,6 +313,7 @@ def sculpt_skin_bands(
         smoothstep(skin_l_med - light, 34.0, 44.0) * smoothstep(28.0 - light, 0.0, 10.0),
         smoothstep(l_m1 - light, 18.0, 28.0) * smoothstep(45.0 - light, 0.0, 12.0),
     )
+    del l_m1
     anat_prot = np.clip(np.maximum(anat_prot, feature_keep), 0.0, 1.0)
 
     # Within localized corridors (nasolabial / under-eye), keep Band H & M_fine pore attenuation
@@ -279,48 +340,29 @@ def sculpt_skin_bands(
         0.97,
     ) * (1.0 - 0.97 * anat_prot) * (1.0 - 0.88 * dimple_prot) * aegyo_shadow_guard
 
-    # --- Band H: Preserve fine micro-pores cleanly (no reverse noise amplification > 100%) ---
-    clean_non_ridge = core & (ridge_map < 0.20)
-    sample_pool = band_h_l[clean_non_ridge] if int(np.count_nonzero(clean_non_ridge)) >= 32 else band_h_l[core]
-    mad_h = float(np.median(np.abs(sample_pool - float(np.median(sample_pool)))))
-    tau_h = float(np.clip(1.4826 * mad_h, 0.25, 3.2))
-
-    neg_val = np.maximum(0.0, -band_h_l)
-    valley_thresh = tau_h * (1.90 - 1.55 * erase_w)
-    excess_neg = np.maximum(0.0, neg_val - valley_thresh)
-    clamp_ratio = np.clip(0.92 * erase_w, 0.0, 0.97)
-    direct_ridge_damp = np.clip(erase_w * (0.35 + 0.65 * ridge_map) * 0.88, 0.0, 0.94)
-    new_neg = (neg_val - excess_neg * clamp_ratio) * (1.0 - direct_ridge_damp)
-
-    pore_active = np.clip(
-        np.maximum(erase_w * 0.85, np.maximum(local_valley * 0.40, s_mid * 0.85)),
-        0.0,
-        1.0,
+    new_h_l = _sculpt_pores(
+        band_h_l, core, ridge_map, erase_w, local_valley,
+        s_mid, tex_keep, face_width, sigma_h,
     )
-    eff_tex_keep = 1.0 - (1.0 - tex_keep) * pore_active
-    new_h_l = np.where(band_h_l < 0.0, -new_neg * eff_tex_keep, band_h_l * eff_tex_keep)
-
-    # Strictly bounded micro-grain infill ONLY where deep linear creases were heavily suppressed,
-    # never amplifying healthy skin HF_std above source noise floor.
-    suppressed_amount = np.maximum(0.0, new_h_l - band_h_l)
-    if tau_h > 0.65 and float(np.max(suppressed_amount)) > 0.85:
-        seed = int(round(face_width * 17.0) + shape[0] * 31 + shape[1] * 97)
-        grain = _band_limited_pore_grain(shape, sigma_h, seed)
-        fill_weight = (
-            smoothstep(suppressed_amount, 0.85, 2.6)
-            * smoothstep(erase_w, 0.42, 0.85)
-            * eff_tex_keep
-        )
-        new_h_l = np.clip(
-            new_h_l + grain * (tau_h * 0.24) * fill_weight,
-            -np.maximum(np.abs(band_h_l), tau_h * 1.2),
-            np.maximum(np.abs(band_h_l), tau_h * 1.2),
-        )
+    del band_h_l
 
     # --- Band M_fine: Smooth mid-frequency bumps & patchiness without flattening micro-relief ---
     damp_protect = np.clip((1.0 - 0.96 * anat_prot) * (1.0 - 0.86 * dimple_prot), 0.04, 1.0)
     fine_texture_room = 0.68 + 0.32 * np.clip(ridge_map * 1.35 + zone_w * 0.85, 0.0, 1.0)
-    eff_mid_fine = s_mid * fine_texture_room
+    # A high texture setting should also retain visible relief between the
+    # pore band and broad facial shading. Keep full smoothing on colored
+    # patches and creases, and leave targeted under-eye / smile-line work alone.
+    luma_mid: float | FloatMap = s_mid
+    if active_region_mask is None and s_mid > 0 and tex_keep > 0.72:
+        color_detail = np.maximum(
+            np.hypot(m_fine_a, m_fine_b), 0.65 * np.hypot(m_struct_a, m_struct_b),
+        )
+        patch = smoothstep(color_detail, 0.9, 3.6) * (1.0 - makeup_prot)
+        repair = np.maximum(patch, ridge_map)
+        protect = 0.78 * ((tex_keep - 0.72) / 0.28) * (1.0 - 0.55 * s_mid)
+        luma_mid = s_mid * (1.0 - protect * (1.0 - repair))
+        del color_detail, patch, repair
+    eff_mid_fine = luma_mid * fine_texture_room
     att_fine_neg = np.clip(
         (0.56 * eff_mid_fine + 0.80 * local_valley + 0.56 * erase_w) * damp_protect * aegyo_shadow_guard,
         0.0,
@@ -338,20 +380,20 @@ def sculpt_skin_bands(
     )
     # Decouple chroma from luma wrinkle smoothing and strictly shield blush/eyeshadow regions.
     chroma_protect = damp_protect * (1.0 - np.clip(makeup_prot * 1.25, 0.0, 1.0))
-    att_fine_chroma = np.clip((0.28 * eff_mid_fine + 0.36 * local_valley) * chroma_protect, 0.0, 0.50)
+    att_fine_chroma = np.clip((0.28 * (s_mid * fine_texture_room) + 0.36 * local_valley) * chroma_protect, 0.0, 0.50)
     new_m_fine_a = m_fine_a * (1.0 - att_fine_chroma)
     new_m_fine_b = m_fine_b * (1.0 - att_fine_chroma)
 
     # --- Band M_struct: Preserve 3D cheek/jaw/nose shading; target only narrow folds & subtle mottle ---
     contour_guard = 1.0 - smoothstep(np.abs(m_struct_l), 4.2, 10.5) * (1.0 - np.clip(valley_w * 1.05, 0.0, 1.0))
     att_struct_neg = np.clip(
-        (0.50 * s_mid * contour_guard + 0.78 * valley_w + 0.42 * s_wrinkle * ridge_map)
+        (0.50 * luma_mid * contour_guard + 0.78 * valley_w + 0.42 * s_wrinkle * ridge_map)
         * damp_protect
         * aegyo_shadow_guard,
         0.0,
         0.84,
     )
-    att_struct_pos = np.clip(0.40 * s_mid * contour_guard * damp_protect, 0.0, 0.46) * (1.0 - 0.85 * aegyo_prot)
+    att_struct_pos = np.clip(0.40 * luma_mid * contour_guard * damp_protect, 0.0, 0.46) * (1.0 - 0.85 * aegyo_prot)
     new_m_struct_l = np.where(
         m_struct_l < 0.0,
         m_struct_l * (1.0 - att_struct_neg),
@@ -377,10 +419,16 @@ def sculpt_skin_bands(
     out_a = a_m2 + new_m_struct_a + new_m_fine_a + band_h_a
     out_b = b_m2 + new_m_struct_b + new_m_fine_b + band_h_b
 
-    converted = lab_to_rgb(np.stack((out_l, out_a, out_b), axis=-1))
-    alpha = (region_alpha * (1.0 - 0.90 * feature_keep))[..., None]
-    blended = image.astype(np.float32) * (1.0 - alpha) + converted.astype(np.float32) * alpha
+    # These last operations are pointwise. Convert a few rows at a time so
+    # the stacked Lab, RGB and blending buffers never coexist at face size.
     out = image.copy()
-    changed = region_alpha > 0.002
-    out[changed] = np.rint(np.clip(blended[changed], 0.0, 255.0)).astype(np.uint8)
+    for top in range(0, shape[0], 128):
+        rows = slice(top, top + 128)
+        changed = region_alpha[rows] > 0.002
+        if not np.any(changed):
+            continue
+        converted = lab_to_rgb(np.stack((out_l[rows], out_a[rows], out_b[rows]), axis=-1))
+        alpha = (region_alpha[rows] * (1.0 - 0.90 * feature_keep[rows]))[..., None]
+        blended = image[rows].astype(np.float32) * (1.0 - alpha) + converted.astype(np.float32) * alpha
+        out[rows][changed] = np.rint(np.clip(blended[changed], 0.0, 255.0)).astype(np.uint8)
     return out

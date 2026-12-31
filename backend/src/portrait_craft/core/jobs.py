@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import logging
 import os
 import sqlite3
+import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
+from PIL import Image
 
 from portrait_craft.ai_runtime.orchestrator import (
     determine_batch_perception_slots,
@@ -49,7 +52,7 @@ from portrait_craft.core.pipeline import (
     RetouchPipeline,
     inspect_directory,
 )
-from portrait_craft.core.precision import read_working_srgb
+from portrait_craft.core.precision import analysis_rgb8, read_working_srgb
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.preview_cache import _PreviewCacheEntry
 from portrait_craft.core.security import PathGuard
@@ -100,7 +103,7 @@ def _resolve_batch_concurrency(explicit: int | None) -> int:
 
 
 def _resolve_heavy_high_mp_concurrency() -> int:
-    """Cap simultaneous >=28MB RAW / 16-bit full-res exports to prevent 50MP-100MP RAM swap thrashing."""
+    """Limit concurrent high-resolution, RAW and 16-bit exports by available memory."""
     try:
         from portrait_craft.ai_runtime.hardware import _default_ram_probe
 
@@ -110,6 +113,65 @@ def _resolve_heavy_high_mp_concurrency() -> int:
         return 1
 
 
+class _HeavyFrameSlots:
+    """Recheck headroom before overlapping full-resolution decodes."""
+
+    def __init__(self) -> None:
+        self._ceiling = _resolve_heavy_high_mp_concurrency()
+        self._active = 0
+        self._turn = asyncio.Lock()
+        self._released = asyncio.Event()
+
+    async def __aenter__(self) -> None:
+        # Queue in arrival order. Only the next request probes RAM. An
+        # existing worker can finish while the probe runs, so clear the
+        # event *before* checking the count and never lock the release path.
+        async with self._turn:
+            while self._active:
+                self._released.clear()
+                if self._active < self._ceiling:
+                    # The macOS probe estimates free memory from installed
+                    # capacity. Repeating sysctl would not refresh that estimate.
+                    if sys.platform == "darwin":
+                        break
+                    available = await asyncio.to_thread(_resolve_heavy_high_mp_concurrency)
+                    if self._active < available:
+                        break
+                await self._released.wait()
+            # Never stall a lone export when the machine is low on memory.
+            self._active += 1
+
+    async def __aexit__(self, *exc: object) -> None:
+        self._active -= 1
+        self._released.set()
+
+
+def _large_source(path: Path, source_bytes: int | None = None) -> bool:
+    """Estimate the working set without decoding the image or its RAW preview."""
+    if path.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
+        return True
+    try:
+        if (source_bytes if source_bytes is not None else path.stat().st_size) >= 28 * 1024 * 1024:
+            return True
+        # At 12 MP just one linear RGB buffer is already over 128 MiB.
+        # File size alone misses highly compressed JPEGs and phone HEIFs.
+        with Image.open(path) as image:
+            return image.width * image.height >= 12_000_000
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        # The normal decoder may still handle this file. Let it report any error.
+        return True
+
+
+def _session_whitening(presets: Iterable[PresetConfig]) -> float:
+    """Preserve the same reference level on the first export and subset retries."""
+    levels = [
+        min(0.25, preset.strengths.skin_whitening) if preset.child_safe else preset.strengths.skin_whitening
+        for preset in presets
+    ]
+    return sum(levels) / len(levels) if levels else 0.0
+
+
+_SessionCacheKey = tuple[tuple[tuple[str, int, int], ...], float, float, float]
 _SessionAdjustments = tuple[dict[str, list[SessionToneTarget]], dict[str, FrameBalanceDelta]]
 
 
@@ -128,8 +190,13 @@ class JobManager:
         self.pipeline = pipeline
         self.path_guard = path_guard
         self.telemetry = telemetry
-        self._workers = asyncio.Semaphore(_resolve_batch_concurrency(max_concurrency))
-        self._heavy_frame_workers = asyncio.Semaphore(_resolve_heavy_high_mp_concurrency())
+        self._worker_count = _resolve_batch_concurrency(max_concurrency)
+        self._workers = asyncio.Semaphore(self._worker_count)
+        self._waiting_workers: dict[str, set[asyncio.Task[None]]] = {}
+        self._heavy_frame_workers: contextlib.AbstractAsyncContextManager[object] = _HeavyFrameSlots()
+        # Serial prewarm unloads models between stages. A second batch must
+        # not evict the first batch's model while it is still in use.
+        self._serial_prewarms = asyncio.Semaphore(1)
         self._state_db_path = Path(state_db_path) if state_db_path is not None else None
         self._jobs: dict[str, BatchJobStatus] = {}
         # Immutable retry payloads may contain hundreds of independent edit recipes.
@@ -138,9 +205,10 @@ class JobManager:
         self._cancelled: set[str] = set()
         self._subscribers: dict[str, set[asyncio.Queue[None]]] = {}
         self._active_outputs: set[str] = set()
-        self._session_adjustment_cache: dict[
-            tuple[tuple[tuple[str, int, int], ...], float, float, float], _SessionAdjustments
-        ] = {}
+        self._planning_outputs = asyncio.Lock()
+        self._session_adjustment_cache: dict[_SessionCacheKey, _SessionAdjustments] = {}
+        self._session_ready = asyncio.Condition()
+        self._measuring_sessions: set[_SessionCacheKey] = set()
         if self._state_db_path is not None:
             self._init_state_db()
             self._load_persisted_jobs()
@@ -376,7 +444,8 @@ class JobManager:
                     request.source_root_dir,
                     request.output_dir,
                 )
-            image_paths, dst_dir = self._validate_explicit_image_paths(
+            image_paths, dst_dir = await asyncio.to_thread(
+                self._validate_explicit_image_paths,
                 request.input_paths,
                 request.output_dir,
                 allow_duplicate_stems=preset.filename_template.enabled or preferred_stems is not None,
@@ -388,7 +457,7 @@ class JobManager:
                 request.input_dir,
                 request.output_dir,
             )
-            inspection = inspect_directory(src_dir, recursive=request.recursive)
+            inspection = await asyncio.to_thread(inspect_directory, src_dir, recursive=request.recursive)
             image_paths = [Path(item.path) for item in inspection.images]
             input_target = str(src_dir)
 
@@ -429,9 +498,13 @@ class JobManager:
                 "mask corrections, and coordinate-bound local masks require a recipe for each photo."
             )
         color_match = await self._prepare_color_match(request.color_match)
-        session_sources = self._validate_session_source_paths(request.session_source_paths)
+        session_sources = None
+        if request.session_source_paths:
+            session_sources = await asyncio.to_thread(
+                self._validate_session_source_paths, request.session_source_paths,
+            )
 
-        return self._enqueue(
+        return await self._enqueue(
             kind="batch",
             input_target=input_target,
             output_dir=dst_dir,
@@ -455,7 +528,8 @@ class JobManager:
         any_template_enabled = any(
             item.recipe.filename_template.enabled for item in request.items
         )
-        sources, output_dir = self._validate_explicit_image_paths(
+        sources, output_dir = await asyncio.to_thread(
+            self._validate_explicit_image_paths,
             [item.input_path for item in request.items],
             request.output_dir,
             allow_duplicate_stems=any_template_enabled or preferred_stems is not None,
@@ -489,9 +563,13 @@ class JobManager:
             await self._prepare_color_match(recipe.color_match)
             prepared.append(PreparedDeliveryItem(source, preset, item))
 
-        session_sources = self._validate_session_source_paths(request.session_source_paths)
+        session_sources = None
+        if request.session_source_paths:
+            session_sources = await asyncio.to_thread(
+                self._validate_session_source_paths, request.session_source_paths,
+            )
 
-        return self._enqueue(
+        return await self._enqueue(
             kind="selection",
             input_target=f"{len(prepared)} explicitly selected photos",
             output_dir=output_dir,
@@ -548,7 +626,7 @@ class JobManager:
         )
         self.pipeline.validate_export_preset(preset)
         color_match = await self._prepare_color_match(request.color_match)
-        return self._enqueue(
+        return await self._enqueue(
             kind="single",
             input_target=str(src_file),
             output_dir=dst_dir,
@@ -564,8 +642,9 @@ class JobManager:
         self,
         entries: list[tuple[Path, PresetConfig, str]],
         source_keys: frozenset[str],
+        active_outputs: frozenset[str],
     ) -> tuple[list[tuple[Path, str]], set[str]]:
-        """Choose free artifact names before the task can yield to another submission."""
+        """Choose free artifact names against a snapshot of in-flight reservations."""
         planned: list[tuple[Path, str]] = []
         reserved: set[str] = set()
         used_stems: dict[Path, set[str]] = {}
@@ -594,7 +673,7 @@ class JobManager:
                 if (
                     len(keys) == len(targets)
                     and keys.isdisjoint(reserved)
-                    and keys.isdisjoint(self._active_outputs)
+                    and keys.isdisjoint(active_outputs)
                     and not any(path.exists() for path in resolved)
                     and not any(path.is_symlink() for path in targets)
                 ):
@@ -603,7 +682,7 @@ class JobManager:
                     break
         return planned, reserved
 
-    def _enqueue(
+    async def _enqueue(
         self,
         *,
         kind: str,
@@ -648,32 +727,37 @@ class JobManager:
                         preset_name=item_preset.name, rating=item.request.rating if item else 0,
                     )
             entries.append((directory, item_preset, stem))
-        source_keys = self.path_guard.resolve_source_keys(image_paths)
-        planned, reserved = self._plan_outputs(entries, source_keys)
-
-        job_id = uuid4().hex[:12]
-        now = datetime.now(UTC)
-        job = BatchJobStatus(
-            job_id=job_id,
-            kind=kind,
-            status="queued",
-            preset=preset.name,
-            compute_mode=request.compute_mode,
-            color_match=color_match.settings if color_match else None,
-            input_target=input_target,
-            output_dir=str(output_dir),
-            total_images=len(image_paths),
-            results=[
-                ImageTaskResult(source_path=str(path), planned_output_stem=stem)
-                for path, (_, stem) in zip(image_paths, planned, strict=True)
-            ],
-            created_at=now,
-            updated_at=now,
-        )
-        self._jobs[job_id] = job
-        self._requests[job_id] = (kind, request.model_dump_json())
-        self._prune_inactive_jobs()
-        self._persist_job(job)
+        source_keys = await asyncio.to_thread(self.path_guard.resolve_source_keys, image_paths)
+        # Only submissions compete for names. Existing jobs can finish while
+        # the worker checks the filesystem, so pass an immutable reservation set.
+        async with self._planning_outputs:
+            planned, reserved = await asyncio.to_thread(
+                self._plan_outputs, entries, source_keys, frozenset(self._active_outputs),
+            )
+            job_id = uuid4().hex[:12]
+            now = datetime.now(UTC)
+            job = BatchJobStatus(
+                job_id=job_id,
+                kind=kind,
+                status="queued",
+                preset=preset.name,
+                compute_mode=request.compute_mode,
+                color_match=color_match.settings if color_match else None,
+                input_target=input_target,
+                output_dir=str(output_dir),
+                total_images=len(image_paths),
+                results=[
+                    ImageTaskResult(source_path=str(path), planned_output_stem=stem)
+                    for path, (_, stem) in zip(image_paths, planned, strict=True)
+                ],
+                created_at=now,
+                updated_at=now,
+            )
+            self._jobs[job_id] = job
+            self._requests[job_id] = (kind, request.model_dump_json())
+            self._prune_inactive_jobs()
+            self._persist_job(job)
+            self._active_outputs.update(reserved)
 
         async def run() -> None:
             try:
@@ -716,7 +800,6 @@ class JobManager:
                 self._cancelled.discard(job_id)
                 self._prune_inactive_jobs()
 
-        self._active_outputs.update(reserved)
         task = asyncio.create_task(run(), name=f"portrait-craft-job-{job_id}")
         self._tasks[job_id] = task
         return job.model_copy(deep=True)
@@ -761,15 +844,42 @@ class JobManager:
             except OSError:
                 return (str(path), -1, -1)
 
+        # A delivery selection can reference thousands of originals. Keep file
+        # metadata reads off the loop that handles progress and cancellation.
+        versions = await asyncio.to_thread(lambda: tuple(_path_version(path) for path in paths))
+        if job_id in self._cancelled:
+            return {}, {}
         cache_key = (
-            tuple(_path_version(path) for path in paths),
+            versions,
             whitening_strength if tone_strength > 0 else 0.0,
             tone_strength,
             balance_strength,
         )
-        cached = self._session_adjustment_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        # The desktop submits a long selection in multiple jobs. A later
+        # chunk can arrive before the first one has populated the cache.
+        # Wait only for identical inputs. A failed or cancelled analysis
+        # wakes the next chunk to start a fresh, complete pass.
+        async with self._session_ready:
+            await self._session_ready.wait_for(
+                lambda: cache_key not in self._measuring_sessions or job_id in self._cancelled,
+            )
+            if job_id in self._cancelled:
+                return {}, {}
+            cached = self._session_adjustment_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            self._measuring_sessions.add(cache_key)
+        try:
+            return await self._analyze_session(paths, cache_key, job_id)
+        finally:
+            async with self._session_ready:
+                self._measuring_sessions.discard(cache_key)
+                self._session_ready.notify_all()
+
+    async def _analyze_session(
+        self, paths: list[Path], cache_key: _SessionCacheKey, job_id: str,
+    ) -> _SessionAdjustments:
+        _, whitening_strength, tone_strength, balance_strength = cache_key
 
         embedder = VisionSuiteFaceEmbedder(self.pipeline.local_compute.vision_suite) if tone_strength > 0 else None
         measure_light = balance_strength > 0 or len(paths) >= 4
@@ -792,9 +902,18 @@ class JobManager:
             if job_id in self._cancelled:
                 return {}, {}
             try:
-                entry = await self.pipeline._get_or_build_preview_entry(path)
-                stats, faces = await asyncio.to_thread(_measure, str(path), entry)
-                del entry
+                # A fit preview starts with a full-resolution decode. Limit
+                # different albums as well as identical shared analyses.
+                async with self._worker_slot(job_id, self._workers, self._heavy_frame_workers) as ready:
+                    if not ready:
+                        return {}, {}
+                    entry = await self.pipeline._get_or_build_preview_entry(path)
+                    try:
+                        if job_id in self._cancelled:
+                            return {}, {}
+                        stats, faces = await asyncio.to_thread(_measure, str(path), entry)
+                    finally:
+                        del entry
                 if stats is not None:
                     frame_stats.append(stats)
                 if faces is not None:
@@ -806,21 +925,30 @@ class JobManager:
         if job_id in self._cancelled:
             return {}, {}
 
-        lighting = session_lighting_groups(frame_stats)
+        lighting = await asyncio.to_thread(session_lighting_groups, frame_stats)
+        if job_id in self._cancelled:
+            return {}, {}
         targets: dict[str, list[SessionToneTarget]] = {}
         if len(photo_faces) >= 2:
             clustered = await asyncio.to_thread(cluster_session_identities, photo_faces)
             if job_id in self._cancelled:
                 return {}, {}
-            targets = build_session_tone_targets(
+            targets = await asyncio.to_thread(
+                build_session_tone_targets,
                 clustered,
                 strength=tone_strength,
                 whitening_strength=whitening_strength,
                 lighting_groups=lighting,
             )
-        deltas = compute_session_exposure_wb_deltas(
-            frame_stats, strength=balance_strength, lighting_groups=lighting,
+            if job_id in self._cancelled:
+                return {}, {}
+        deltas = await asyncio.to_thread(
+            compute_session_exposure_wb_deltas, frame_stats, strength=balance_strength, lighting_groups=lighting,
         )
+        # Cancellation can arrive while the solver is working. Do not make
+        # a cancelled computation the cache entry for a later delivery.
+        if job_id in self._cancelled:
+            return {}, {}
         if complete:
             if len(self._session_adjustment_cache) >= 16:
                 self._session_adjustment_cache.pop(next(iter(self._session_adjustment_cache)))
@@ -833,6 +961,11 @@ class JobManager:
             raise JobNotFoundError(f"Unknown job_id: {job_id}")
         if job.status not in TERMINAL_JOB_STATUSES:
             self._cancelled.add(job_id)
+            for worker in self._waiting_workers.get(job_id, ()):
+                worker.cancel()
+            # A waiting delivery can leave without waiting for the owner's analysis.
+            async with self._session_ready:
+                self._session_ready.notify_all()
             if job.status == "queued":
                 job.status = "cancelled"
                 job.updated_at = datetime.now(UTC)
@@ -900,21 +1033,18 @@ class JobManager:
                 delivery_updates["session_source_paths"] = [
                     orig_item.input_path for orig_item in original.items
                 ]
-                if (
-                    original.session_tone_consistency
-                    and original.session_whitening_strength is None
-                ):
-                    whitening_values: list[float] = []
-                    for orig_item in original.items:
-                        resolved_item_preset = resolve_preset(
-                            orig_item.recipe.preset,
-                            orig_item.recipe.strength_overrides,
-                        )
-                        raw_w = resolved_item_preset.strengths.skin_whitening
-                        whitening_values.append(
-                            min(0.25, raw_w) if resolved_item_preset.child_safe else raw_w
-                        )
-                    delivery_updates["session_whitening_strength"] = sum(whitening_values) / len(whitening_values)
+            # The full set of reference paths may already have been supplied.
+            # A retry still needs the original chunk's whitening average, even
+            # if the failed photo was the only one with a strong setting.
+            if (
+                original.session_tone_consistency
+                and original.session_whitening_strength is None
+                and len(original.items) >= 2
+            ):
+                delivery_updates["session_whitening_strength"] = await asyncio.to_thread(
+                    _session_whitening,
+                    (resolve_preset(item.recipe.preset, item.recipe.strength_overrides) for item in original.items),
+                )
             return await self.submit_delivery(
                 original.model_copy(update=delivery_updates),
                 preferred_stems=retry_stems if len(job.results) == len(original.items) else None,
@@ -1001,6 +1131,72 @@ class JobManager:
             if not queue.full():
                 queue.put_nowait(None)
 
+    @contextlib.asynccontextmanager
+    async def _worker_slot(
+        self, job_id: str, *slots: contextlib.AbstractAsyncContextManager[object] | None,
+    ) -> AsyncIterator[bool]:
+        """Wait in a consistent order and release partially acquired slots on cancellation."""
+        if job_id in self._cancelled:
+            yield False
+            return
+
+        task = asyncio.current_task()
+        assert task is not None
+        async with contextlib.AsyncExitStack() as acquired:
+            waiting = self._waiting_workers.setdefault(job_id, set())
+            waiting.add(task)
+            try:
+                for slot in slots:
+                    if slot is not None:
+                        await acquired.enter_async_context(slot)
+            except asyncio.CancelledError:
+                if job_id not in self._cancelled:
+                    raise
+            finally:
+                # Only the wait is interruptible. Never cancel a decode,
+                # model invocation or file write running on a worker thread.
+                waiting.remove(task)
+                if not waiting:
+                    del self._waiting_workers[job_id]
+            yield job_id not in self._cancelled
+
+    @contextlib.asynccontextmanager
+    async def _frame_slot(
+        self, job_id: str, path: Path, preset: PresetConfig, source_bytes: int | None = None,
+    ) -> AsyncIterator[bool]:
+        """Share the high-resolution limit across folder, selection and single exports."""
+        if job_id in self._cancelled:
+            yield False
+            return
+        heavy = preset.export_bit_depth == 16 or await asyncio.to_thread(_large_source, path, source_bytes)
+        async with self._worker_slot(job_id, self._heavy_frame_workers if heavy else None) as ready:
+            yield ready
+        if heavy and ready:
+            await asyncio.to_thread(gc.collect)
+
+    async def _dispatch_images(
+        self, job_id: str, count: int, process: Callable[[int], Awaitable[None]],
+    ) -> None:
+        """Limit queued coroutines as well as active exports, even for a 10,000-photo batch."""
+        if job_id in self._cancelled or not count:
+            return
+        remaining = iter(range(count))
+
+        async def drain() -> None:
+            for index in remaining:
+                async with self._worker_slot(job_id, self._workers) as ready:
+                    if not ready:
+                        return
+                    await process(index)
+
+        outcomes = await asyncio.gather(
+            *(drain() for _ in range(min(count, self._worker_count))),
+            return_exceptions=True,
+        )
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+
     async def _execute_delivery_job(
         self,
         job_id: str,
@@ -1050,13 +1246,7 @@ class JobManager:
             avg_whiten = (
                 session_whitening_override
                 if session_whitening_override is not None
-                else sum(
-                    min(0.25, item.preset.strengths.skin_whitening)
-                    if item.preset.child_safe
-                    else item.preset.strengths.skin_whitening
-                    for item in items
-                )
-                / max(1, len(items))
+                else _session_whitening(item.preset for item in items)
             )
         session_targets, session_balance_deltas = await self._compute_session_adjustments(
             target_sources,
@@ -1086,93 +1276,70 @@ class JobManager:
                     slots_override=union_slots,
                 )
 
-        async def _process_delivery_item(index: int, item: PreparedDeliveryItem, resolved_stem: str) -> None:
-            async with self._workers:
-                if job_id in self._cancelled:
-                    return
-                job.current_file = str(item.source_path)
-                job.results[index].status = "running"
-                manifest.items[index].status = "running"
-                job.updated_at = datetime.now(UTC)
-                self._notify(job, persist=False)
-                try:
-                    size, original_digest = await file_fingerprint(item.source_path)
-                    manifest.items[index].source_size_bytes = size
-                    manifest.items[index].source_sha256 = original_digest
-                    color_match = await self._prepare_color_match(item.request.recipe.color_match)
-                    effective_preset = apply_balance_delta_to_preset(
-                        item.preset,
-                        session_balance_deltas.get(str(item.source_path)),
+        async def _process_delivery_item(index: int) -> None:
+            item = items[index]
+            resolved_stem = planned[index][1]
+            job.current_file = str(item.source_path)
+            job.results[index].status = "running"
+            manifest.items[index].status = "running"
+            job.updated_at = datetime.now(UTC)
+            self._notify(job, persist=False)
+            try:
+                size, original_digest = await file_fingerprint(item.source_path)
+                manifest.items[index].source_size_bytes = size
+                manifest.items[index].source_sha256 = original_digest
+                color_match = await self._prepare_color_match(item.request.recipe.color_match)
+                effective_preset = apply_balance_delta_to_preset(
+                    item.preset,
+                    session_balance_deltas.get(str(item.source_path)),
+                )
+                async with self._frame_slot(job_id, item.source_path, effective_preset, size) as ready:
+                    if not ready:
+                        job.results[index].status = "pending"
+                        manifest.items[index].status = "pending"
+                        return
+                    result = await self.pipeline.process_image(
+                        source_path=item.source_path,
+                        output_dir=output_dir,
+                        preset=effective_preset,
+                        compute_mode=compute_mode,
+                        color_match=color_match,
+                        session_tone_targets=session_targets.get(str(item.source_path)),
+                        output_stem_override=resolved_stem,
+                        protected_source_keys=source_keys,
                     )
-                    is_heavy_frame = size >= 28 * 1024 * 1024 or effective_preset.export_bit_depth == 16
-                    if is_heavy_frame:
-                        async with self._heavy_frame_workers:
-                            result = await self.pipeline.process_image(
-                                source_path=item.source_path,
-                                output_dir=output_dir,
-                                preset=effective_preset,
-                                compute_mode=compute_mode,
-                                color_match=color_match,
-                                session_tone_targets=session_targets.get(str(item.source_path)),
-                                output_stem_override=resolved_stem,
-                                protected_source_keys=source_keys,
-                            )
-                        import gc
-
-                        gc.collect()
-                    else:
-                        result = await self.pipeline.process_image(
-                            source_path=item.source_path,
-                            output_dir=output_dir,
-                            preset=effective_preset,
-                            compute_mode=compute_mode,
-                            color_match=color_match,
-                            session_tone_targets=session_targets.get(str(item.source_path)),
-                            output_stem_override=resolved_stem,
-                            protected_source_keys=source_keys,
-                        )
-                    if await file_fingerprint(item.source_path) != (size, original_digest):
-                        raise ValueError("Source changed during delivery; its outputs are not certified.")
-                    if not result.output_export_path:
-                        raise ValueError("The export pipeline returned no deliverable image.")
-                    manifest.items[index].outputs = await result_files(
-                        result, output_dir, sources, self.path_guard, source_keys=source_keys,
-                    )
-                    manifest.items[index].status = "succeeded"
-                    result.planned_output_stem = resolved_stem
-                    job.results[index] = result
-                    job.succeeded_images += 1
-                    self._schedule_telemetry_capture(item.source_path, result, effective_preset)
-                except Exception as exc:
-                    message = str(exc)
-                    job.results[index] = ImageTaskResult(
-                        source_path=str(item.source_path), status="failed", error=message,
-                        planned_output_stem=resolved_stem,
-                    )
-                    manifest.items[index].status = "failed"
-                    manifest.items[index].error = message
-                    manifest.items[index].outputs = []
-                    job.failed_images += 1
-                finally:
-                    job.completed_images += 1
-                    job.updated_at = datetime.now(UTC)
-                    async with save_lock:
-                        await asyncio.to_thread(
-                            record_manifest_item, progress, index, manifest.items[index],
-                        )
-                    await self._notify_result(job, index)
+                if await file_fingerprint(item.source_path) != (size, original_digest):
+                    raise ValueError("Source changed during delivery; its outputs are not certified.")
+                if not result.output_export_path:
+                    raise ValueError("The export pipeline returned no deliverable image.")
+                manifest.items[index].outputs = await result_files(
+                    result, output_dir, sources, self.path_guard, source_keys=source_keys,
+                )
+                manifest.items[index].status = "succeeded"
+                result.planned_output_stem = resolved_stem
+                job.results[index] = result
+                job.succeeded_images += 1
+                self._schedule_telemetry_capture(item.source_path, result, effective_preset)
+            except Exception as exc:
+                message = str(exc)
+                job.results[index] = ImageTaskResult(
+                    source_path=str(item.source_path), status="failed", error=message,
+                    planned_output_stem=resolved_stem,
+                )
+                manifest.items[index].status = "failed"
+                manifest.items[index].error = message
+                manifest.items[index].outputs = []
+                job.failed_images += 1
+            job.completed_images += 1
+            job.updated_at = datetime.now(UTC)
+            async with save_lock:
+                await asyncio.to_thread(
+                    record_manifest_item, progress, index, manifest.items[index],
+                )
+            await self._notify_result(job, index)
 
         with manifest_progress(manifest_path, sources, self.path_guard, source_keys) as progress:
-            outcomes = await asyncio.gather(
-                *(
-                    _process_delivery_item(index, item, planned[index][1])
-                    for index, item in enumerate(items)
-                ),
-                return_exceptions=True,
-            )
-            for outcome in outcomes:
-                if isinstance(outcome, BaseException):
-                    raise outcome
+            await self._dispatch_images(job_id, len(items), _process_delivery_item)
 
             job.current_file = None
             if job_id in self._cancelled:
@@ -1228,19 +1395,26 @@ class JobManager:
                 working = self.pipeline.raw_decoder.decode_to_working_srgb(path, half_size=False)
             else:
                 working = read_working_srgb(path)
-            return np.asarray(working.to_image(), dtype=np.uint8)
+            # Keep the exact export cache key without allocating a full Pillow
+            # image and a second RGB copy for every stage of a large batch.
+            return analysis_rgb8(working.rgb)
 
         try:
-            report = await asyncio.to_thread(
-                prewarm_batch_stage_first,
-                prewarm_paths,
-                preset,
-                vision_suite,
-                _load_rgb,
-                color_match=color_match.settings if color_match is not None else None,
-                slots_override=slots_override,
-                cancel_check=lambda: job_id in self._cancelled,
-            )
+            async with self._worker_slot(
+                job_id, self._serial_prewarms, self._workers, self._heavy_frame_workers,
+            ) as ready:
+                if not ready:
+                    return
+                report = await asyncio.to_thread(
+                    prewarm_batch_stage_first,
+                    prewarm_paths,
+                    preset,
+                    vision_suite,
+                    _load_rgb,
+                    color_match=color_match.settings if color_match is not None else None,
+                    slots_override=slots_override,
+                    cancel_check=lambda: job_id in self._cancelled,
+                )
             if report.stages:
                 summary = ", ".join(
                     f"{stage.slot}:{stage.model_id}({stage.processed}/{report.images_total})"
@@ -1346,83 +1520,50 @@ class JobManager:
             color_match=color_match,
         )
 
-        async def _process_batch_item(
-            idx: int,
-            img_path: Path,
-            item_output_dir: Path,
-            resolved_stem: str,
-        ) -> None:
-            async with self._workers:
-                if job_id in self._cancelled:
-                    return
-                job.current_file = str(img_path)
-                job.results[idx].status = "running"
-                job.updated_at = datetime.now(UTC)
-                self._notify(job, persist=False)
-                try:
-                    effective_preset = apply_balance_delta_to_preset(
-                        preset,
-                        session_balance_deltas.get(str(img_path)),
+        async def _process_batch_item(idx: int) -> None:
+            img_path = image_paths[idx]
+            item_output_dir, resolved_stem = planned[idx]
+            job.current_file = str(img_path)
+            job.results[idx].status = "running"
+            job.updated_at = datetime.now(UTC)
+            self._notify(job, persist=False)
+            try:
+                effective_preset = apply_balance_delta_to_preset(
+                    preset,
+                    session_balance_deltas.get(str(img_path)),
+                )
+                async with self._frame_slot(job_id, img_path, effective_preset) as ready:
+                    if not ready:
+                        job.results[idx].status = "pending"
+                        return
+                    result = await self.pipeline.process_image(
+                        source_path=img_path,
+                        output_dir=item_output_dir,
+                        preset=effective_preset,
+                        compute_mode=compute_mode,
+                        color_match=color_match,
+                        session_tone_targets=session_targets.get(str(img_path)),
+                        output_stem_override=resolved_stem,
+                        protected_source_keys=source_keys,
                     )
-                    try:
-                        src_bytes = img_path.stat().st_size
-                    except OSError:
-                        src_bytes = 0
-                    is_heavy_batch_frame = src_bytes >= 28 * 1024 * 1024 or effective_preset.export_bit_depth == 16
-                    if is_heavy_batch_frame:
-                        async with self._heavy_frame_workers:
-                            result = await self.pipeline.process_image(
-                                source_path=img_path,
-                                output_dir=item_output_dir,
-                                preset=effective_preset,
-                                compute_mode=compute_mode,
-                                color_match=color_match,
-                                session_tone_targets=session_targets.get(str(img_path)),
-                                output_stem_override=resolved_stem,
-                                protected_source_keys=source_keys,
-                            )
-                        import gc
+                result.planned_output_stem = resolved_stem
+                job.results[idx] = result
+                job.succeeded_images += 1
+                self._schedule_telemetry_capture(img_path, result, effective_preset)
+            except Exception as exc:
+                # Per-image fault isolation: keep processing remaining images.
+                job.results[idx] = ImageTaskResult(
+                    source_path=str(img_path),
+                    status="failed",
+                    error=str(exc),
+                    planned_output_stem=resolved_stem,
+                )
+                job.failed_images += 1
+            job.completed_images += 1
+            job.updated_at = datetime.now(UTC)
+            await self._notify_result(job, idx)
 
-                        gc.collect()
-                    else:
-                        result = await self.pipeline.process_image(
-                            source_path=img_path,
-                            output_dir=item_output_dir,
-                            preset=effective_preset,
-                            compute_mode=compute_mode,
-                            color_match=color_match,
-                            session_tone_targets=session_targets.get(str(img_path)),
-                            output_stem_override=resolved_stem,
-                            protected_source_keys=source_keys,
-                        )
-                    result.planned_output_stem = resolved_stem
-                    job.results[idx] = result
-                    job.succeeded_images += 1
-                    self._schedule_telemetry_capture(img_path, result, effective_preset)
-                except Exception as exc:
-                    # Per-image fault isolation: keep processing remaining images.
-                    job.results[idx] = ImageTaskResult(
-                        source_path=str(img_path),
-                        status="failed",
-                        error=str(exc),
-                        planned_output_stem=resolved_stem,
-                    )
-                    job.failed_images += 1
-                finally:
-                    job.completed_images += 1
-                    job.updated_at = datetime.now(UTC)
-                    await self._notify_result(job, idx)
-
-        outcomes = await asyncio.gather(
-            *(
-                _process_batch_item(idx, img_path, *planned[idx])
-                for idx, img_path in enumerate(image_paths)
-            ),
-            return_exceptions=True,
-        )
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                raise outcome
+        await self._dispatch_images(job_id, len(image_paths), _process_batch_item)
 
         job.current_file = None
         if job_id in self._cancelled:

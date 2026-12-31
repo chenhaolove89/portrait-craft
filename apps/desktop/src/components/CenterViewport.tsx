@@ -850,6 +850,8 @@ export function CenterViewport({
   const creativeLutAssetId = basePreview?.active_lut_asset_id ?? fitPreview?.active_lut_asset_id ?? null;
   const cmLutB64 = basePreview?.active_color_match_lut_b64 ?? fitPreview?.active_color_match_lut_b64 ?? null;
   const cmLutKey = basePreview?.active_color_match_key ?? fitPreview?.active_color_match_key ?? null;
+  const cmMaskSrc = basePreview?.active_color_match_mask ?? null;
+  const needsPhotoSkin = Boolean(renderedRecipe?.color_match?.protect_skin && basePreview?.faces);
   const desiredGpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {
@@ -864,7 +866,8 @@ export function CenterViewport({
         localMaskLayerId: activeLocalMaskLayerId,
         hasCreativeLut3D: Boolean(creativeLutB64),
         creativeLutAssetId,
-        hasColorMatchLut3D: Boolean(cmLutB64),
+        hasColorMatchLut3D: Boolean(cmLutB64 && (!needsPhotoSkin || cmMaskSrc)),
+        hasColorMatchMask: Boolean(cmMaskSrc),
         colorMatchKey: cmLutKey,
       }),
     [
@@ -874,6 +877,8 @@ export function CenterViewport({
       canRequestSemanticMask,
       cmLutB64,
       cmLutKey,
+      cmMaskSrc,
+      needsPhotoSkin,
       creativeLutAssetId,
       creativeLutB64,
       cropActive,
@@ -888,6 +893,7 @@ export function CenterViewport({
   const waitingForSemanticMask = !semanticMaskSrc && canRequestSemanticMask &&
     Boolean(desiredGpuDelta?.needsSemanticMask || desiredGpuDelta?.retouchDelta?.useSemanticMask);
   const gpuDelta = waitingForSemanticMask ? null : desiredGpuDelta;
+  const gpuMaskSrc = gpuDelta?.usesColorMatchMask ? cmMaskSrc : activeLocalMaskSrc ?? cmMaskSrc;
   useEffect(() => {
     if (waitingForSemanticMask) onRequestSemanticMask?.();
   }, [onRequestSemanticMask, waitingForSemanticMask]);
@@ -1314,7 +1320,7 @@ export function CenterViewport({
             baseSrc={baseSrc}
             beforeSrc={baseBeforeSrc}
             semanticMaskSrc={semanticMaskSrc}
-            localMaskSrc={activeLocalMaskSrc}
+            localMaskSrc={gpuMaskSrc}
             creativeLut3dB64={creativeLutB64}
             colorMatchLut3dB64={cmLutB64}
             delta={gpuDelta}
@@ -1338,7 +1344,7 @@ export function CenterViewport({
                 baseSrc={roiSrc}
                 beforeSrc={editPreview?.before ?? null}
                 semanticMaskSrc={semanticMaskSrc}
-                localMaskSrc={activeLocalMaskSrc}
+                localMaskSrc={gpuMaskSrc}
                 creativeLut3dB64={creativeLutB64}
                 colorMatchLut3dB64={cmLutB64}
                 delta={gpuDelta}
