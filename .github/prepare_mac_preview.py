@@ -1,4 +1,4 @@
-"""Select the exact, verified Apple Silicon DMG for the four packaged tests."""
+"""Select the verified Apple Silicon DMG for this checkout and workflow attempt."""
 
 from __future__ import annotations
 
@@ -42,9 +42,13 @@ def candidate(ref: str, *, allow_source: bool) -> tuple[str, int, int] | None:
         ref = "codex/mac-mlx-interactive"
     pinned = ref in PINNED
     optional = allow_source and not pinned
-    branch = ref if pinned else "codex/mac-mlx-preview"
+    branch = ref if pinned else "main"
     if pinned:
         rev = Path(".github/mac-preview-revision").read_text().strip()
+    elif ref == "main":
+        # A new push while a test is queued must not change the build under test.
+        rev = output("git", "rev-parse", "--verify", "HEAD")
+        require(rev == os.environ["GITHUB_SHA"], "Checkout does not match the workflow revision")
     else:
         rev = output("git", "for-each-ref", "--format=%(objectname)", f"refs/remotes/origin/{branch}")
         if not rev and optional:
@@ -57,7 +61,8 @@ def candidate(ref: str, *, allow_source: bool) -> tuple[str, int, int] | None:
         return None
     diff.check_returncode()
     runs = json.loads(output(
-        "gh", "run", "list", "--branch", branch, "--commit", rev, "--status", "success",
+        "gh", "run", "list", "--workflow", "mac-preview.yml", "--branch", branch,
+        "--commit", rev, "--status", "success",
         "--json", "databaseId,attempt,name,headSha,headBranch,event",
     ))
     verified = next((r for r in runs if r["name"] == "Apple Silicon Preview" and r["headSha"] == rev
@@ -84,6 +89,12 @@ def verify_image(root: Path, rev: str) -> tuple[Path, str]:
     build = json.loads((root / "reference/packaged-builtin.json").read_text())["build"]
     require(build["revision"] == rev and re.fullmatch("[0-9a-f]{64}", build["engine_sha256"]),
             "Reference is for a different build")
+    # Keep the independent checksums when replaying the original interactive beta.
+    if rev == "b7b9d2e4545e5bce961288fd231db7db1618cc2e":
+        require(checksum == "7b0d13618a34d35455e13a62fe145a98a59ac6404367478d4ed8fe5c99ce2316",
+                "Unexpected interactive beta disk image")
+        require(build["engine_sha256"] == "c1ea70b49e5fe3edc52ad3906cf932a019a66781b7e388c2b68280bb5e628561",
+                "Unexpected interactive beta engine")
     return image, build["engine_sha256"]
 
 

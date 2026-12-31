@@ -1,14 +1,6 @@
 name: Apple Silicon Preview
 
 on:
-  push:
-    branches: [codex/apple-silicon-gpu, codex/mac-mlx-preview, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive]
-    paths:
-      - '.github/workflows/mac-preview.yml'
-      - 'apps/desktop/**'
-      - 'backend/**'
-      - 'native/**'
-      - 'scripts/**'
   workflow_dispatch:
 
 permissions:
@@ -16,8 +8,7 @@ permissions:
 
 jobs:
   preview:
-    # The interactive branch also tests on macOS 15 in the separate editor check.
-    runs-on: ${{ github.ref_name == 'codex/mac-mlx-interactive' && 'macos-latest' || 'macos-15' }}
+    runs-on: macos-latest
     timeout-minutes: 280
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.5"

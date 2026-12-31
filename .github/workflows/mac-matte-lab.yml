@@ -1,13 +1,6 @@
 name: Mac portrait matte comparison
 
 on:
-  push:
-    branches: [codex/mac-model-lab]
-    paths:
-      - '.github/workflows/mac-matte-lab.yml'
-      - 'scripts/apple_matte_lab.py'
-      - 'scripts/apple_matte_head_lab.py'
-      - 'backend/tests/test_apple_matte_head_lab.py'
   workflow_dispatch:
 
 permissions:

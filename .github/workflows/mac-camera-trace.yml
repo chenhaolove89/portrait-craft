@@ -1,12 +1,6 @@
 name: Mac Pro concurrent camera source trace
 
 on:
-  push:
-    branches: [codex/mac-mlx-verify]
-    paths:
-      - '.github/mac-preview-revision'
-      - '.github/workflows/mac-camera-trace.yml'
-      - 'scripts/apple_camera_trace.py'
   workflow_dispatch:
 
 permissions:

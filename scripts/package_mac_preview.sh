@@ -26,9 +26,8 @@ ln -s /Applications "$stage/Applications"
 install -m 755 "$root/scripts/check_mac_models.command" "$stage/Check AI Models.command"
 install -m 644 "$root/docs/mac-preview-test.txt" "$stage/README.zh-CN.txt"
 install -m 644 "$root/docs/mac-preview-test.txt" "$out/README.zh-CN.txt"
-if [[ "${GITHUB_REF_NAME:-}" == codex/mac-mlx-* ]]; then
-  version="$version-metal-$(git rev-parse --short=8 HEAD)"
-fi
+revision=$(git rev-parse --verify HEAD)
+version="$version-metal-${revision:0:8}"
 name="Portrait-Craft-Preview-${version}-arm64.dmg"
 # Disk Arbitration can transiently reject creation on clean hosted runners.
 # Each attempt uses a new path. Only verify and expose the completed image.

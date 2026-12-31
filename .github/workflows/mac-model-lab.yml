@@ -1,15 +1,6 @@
 name: Apple Silicon model validation
 
 on:
-  push:
-    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive, codex/mac-mlx-verify]
-    paths:
-      - '.github/mac-preview-revision'
-      - '.github/prepare_mac_preview.py'
-      - '.github/test_prepare_mac_preview.py'
-      - '.github/workflows/mac-model-lab.yml'
-      - 'scripts/apple_model_probe.py'
-      - 'scripts/apple_vision_smoke.py'
   workflow_dispatch:
 
 permissions:
@@ -122,18 +113,16 @@ jobs:
               print(tier, result)
               if set(result["limitations"]) - allowed or result["mlx_slots"] != 12:
                   raise ValueError("Packaged model check failed")
-              if os.environ["GITHUB_REF_NAME"] in ("codex/mac-mlx-rc", "codex/mac-mlx-zoom", "codex/mac-mlx-interactive", "codex/mac-mlx-verify"):
-                  repairs = [c for r in report["results"] if r["slot"] == "inpaint" for c in r["calls"]]
-                  if len(repairs) != 2 or any(c["first_kernel_calls"] != {"MLXExecutionProvider": 1} for c in repairs):
-                      raise ValueError("Unexpected LaMa execution on the packaged engine")
-              if os.environ["GITHUB_REF_NAME"] in ("codex/mac-mlx-zoom", "codex/mac-mlx-interactive", "codex/mac-mlx-verify"):
-                  normals = [c for r in report["results"] if r["slot"] == "relight" for c in r["calls"]]
-                  backbone = "vits" if tier == "pro" else "vitl"
-                  if len(normals) != 2 or any(
-                      c["graph"] != f"metric3d_v2_{backbone}_fp16.onnx" or
-                      c["first_kernel_calls"] != {"MLXExecutionProvider": 1} for c in normals
-                  ):
-                      raise ValueError("Metric3D used an unexpected model or CPU partition")
+              repairs = [c for r in report["results"] if r["slot"] == "inpaint" for c in r["calls"]]
+              if len(repairs) != 2 or any(c["first_kernel_calls"] != {"MLXExecutionProvider": 1} for c in repairs):
+                  raise ValueError("Unexpected LaMa execution on the packaged engine")
+              normals = [c for r in report["results"] if r["slot"] == "relight" for c in r["calls"]]
+              backbone = "vits" if tier == "pro" else "vitl"
+              if len(normals) != 2 or any(
+                  c["graph"] != f"metric3d_v2_{backbone}_fp16.onnx" or
+                  c["first_kernel_calls"] != {"MLXExecutionProvider": 1} for c in normals
+              ):
+                  raise ValueError("Metric3D used an unexpected model or CPU partition")
           PY
       - name: Measure pro-tile-384
         if: ${{ !cancelled() }}

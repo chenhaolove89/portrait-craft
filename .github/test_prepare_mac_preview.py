@@ -65,6 +65,27 @@ class TestSelection(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 preview.candidate("codex/mac-model-lab", allow_source=False)
 
+    def test_main_uses_only_the_exact_workflow_checkout_and_preview_run(self):
+        run = {**RUN, "headBranch": "main", "event": "workflow_dispatch"}
+        env = {"GITHUB_REPOSITORY": "user/project", "GITHUB_SHA": REV}
+        with (
+            patch.object(preview.os, "environ", env),
+            patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 0)),
+            patch.object(preview, "output") as output,
+        ):
+            output.side_effect = [REV, json.dumps([run]), artifacts()]
+            self.assertEqual(preview.candidate("main", allow_source=False), (REV, 123, 2))
+            self.assertIn("mac-preview.yml", output.call_args_list[1].args)
+            for bad in (RUN, {**run, "headSha": "f" * 40}, {**run, "event": "pull_request"}):
+                output.side_effect = [REV, json.dumps([bad])]
+                with self.assertRaisesRegex(ValueError, "No verified package"):
+                    preview.candidate("main", allow_source=False)
+            output.side_effect = [REV, "[]"]
+            self.assertIsNone(preview.candidate("main", allow_source=True))
+            output.side_effect = ["f" * 40]
+            with self.assertRaisesRegex(ValueError, "Checkout does not match"):
+                preview.candidate("main", allow_source=True)
+
     def test_verify_both_digests_and_revision(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

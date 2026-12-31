@@ -1,18 +1,13 @@
 name: Mac preview reuse, portrait adjustment and 24 MP export
 
 on:
-  push:
-    branches: [codex/mac-matte-reuse, codex/mac-mlx-verify]
-    paths:
-      - '.github/workflows/mac-preview-profile.yml'
-      - 'scripts/apple_matte_reuse_lab.py'
-      - 'scripts/apple_retouch_profile.py'
-      - 'backend/tests/test_apple_retouch_profile.py'
-      - 'backend/src/portrait_craft/**'
-      - 'scripts/apple_preview_profile.py'
-      - 'backend/tests/test_apple_matte_reuse.py'
-      - 'backend/tests/test_apple_face_planes.py'
   workflow_dispatch:
+    inputs:
+      sample:
+        type: choice
+        description: Measurement
+        default: matte
+        options: [matte, masks, pro, ultra, both]
 
 permissions:
   contents: read
@@ -23,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' && '["pro","ultra"]' || '["matte"]') }}
+        sample: ${{ fromJSON(inputs.sample == 'both' && '["pro","ultra"]' || format('["{0}"]', inputs.sample)) }}
     runs-on: macos-latest
     timeout-minutes: 345
     env:
@@ -77,7 +72,9 @@ jobs:
           PY
           backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_profile.py backend/tests/test_apple_matte_reuse.py backend/tests/test_apple_face_planes.py
           tiers="pro ultra"
-          if [[ "${{ matrix.sample }}" != matte ]]; then
+          if [[ "${{ matrix.sample }}" == masks ]]; then
+            backend/.venv/bin/python -m pytest -q backend/tests/test_apple_mask_ops.py
+          elif [[ "${{ matrix.sample }}" != matte ]]; then
             tiers="${{ matrix.sample }}"
             backend/.venv/bin/python -m pytest -q backend/tests/test_apple_retouch_profile.py
           fi
@@ -85,20 +82,17 @@ jobs:
             backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
           done
       - name: Verify source and packaged engine match the Mac candidate
-        if: matrix.sample != 'matte'
+        if: matrix.sample != 'matte' && matrix.sample != 'masks'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/prepare_mac_preview.py
       - name: Check the exact candidate before comparing model calls
-        if: matrix.sample != 'matte'
+        if: matrix.sample != 'matte' && matrix.sample != 'masks'
         id: product
         run: |
-          test "$PREVIEW_REV" = b7b9d2e4545e5bce961288fd231db7db1618cc2e
-          test "$ENGINE_SHA" = c1ea70b49e5fe3edc52ad3906cf932a019a66781b7e388c2b68280bb5e628561
-          printf '%s  %s\n' 7b0d13618a34d35455e13a62fe145a98a59ac6404367478d4ed8fe5c99ce2316 \
-            "$RUNNER_TEMP"/package/*.dmg | shasum -a 256 -c -
+          test "$PREVIEW_REV" = "$GITHUB_SHA"
       - name: Count model loads, inference and analysis on the same portrait
-        if: matrix.sample != 'matte'
+        if: matrix.sample != 'matte' && matrix.sample != 'masks'
         run: |
           rc=0
           for size in fit large; do
@@ -120,7 +114,7 @@ jobs:
           done
           exit "$rc"
       - name: Verify the previous Mac release before timing either package
-        if: matrix.sample != 'matte' && success()
+        if: matrix.sample != 'matte' && matrix.sample != 'masks' && success()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -135,7 +129,7 @@ jobs:
           ditto "$mount/Portrait Craft Preview.app" "$RUNNER_TEMP/previous.app"
           codesign --verify --strict --deep "$RUNNER_TEMP/previous.app"
       - name: Compare both installed engines in reverse order on the same runner
-        if: matrix.sample != 'matte' && success()
+        if: matrix.sample != 'matte' && matrix.sample != 'masks' && success()
         env:
           PREVIOUS_REV: 071e6ea160be01f3ad7014295818823fa5a54722
           PREVIOUS_SHA: f63939363c06d4257e421905b3f0de82f4ac7452fbfcce11b948d6f5c50a817a
@@ -156,7 +150,7 @@ jobs:
               --tier "${{ matrix.sample }}" --packaged --pair-leg "$leg"
           done
       - name: Keep portrait timings and the three whitening frames
-        if: ${{ always() && matrix.sample != 'matte' }}
+        if: ${{ always() && matrix.sample != 'matte' && matrix.sample != 'masks' }}
         uses: actions/upload-artifact@v4
         with:
           name: retouch-reuse-${{ matrix.sample }}-${{ github.run_attempt }}
@@ -187,5 +181,20 @@ jobs:
         with:
           name: matte-reuse-ultra-${{ github.run_attempt }}
           path: backend/build/apple-lab/reports/matte-reuse/ultra-*
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Compare each mask and the six final frames
+        if: matrix.sample == 'masks'
+        timeout-minutes: 190
+        run: |
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_mask_lab.py --recipe "$RUNNER_TEMP/starter.json" --tier "$tier"
+          done
+      - name: Save mask timings and digests
+        if: ${{ always() && matrix.sample == 'masks' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-masks-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/editor-masks/*.json
           if-no-files-found: warn
           retention-days: 14

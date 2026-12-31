@@ -1,9 +1,6 @@
 name: SeedVR2 Metal runtime comparison
 
 on:
-  push:
-    branches: [codex/mac-seedvr-runtime]
-    paths: ['.github/workflows/mac-gguf.yml', 'scripts/build_sdcpp_metal.sh', 'scripts/apple_gguf_smoke.py']
   workflow_dispatch:
 
 permissions:

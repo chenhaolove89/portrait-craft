@@ -1,13 +1,6 @@
 name: Mac face parsing and surface normals
 
 on:
-  push:
-    branches: [codex/mac-model-lab]
-    paths:
-      - '.github/workflows/mac-resize-lab.yml'
-      - 'scripts/apple_resize_lab.py'
-      - 'scripts/apple_segformer_lab.py'
-      - 'backend/tests/test_apple_resize_lab.py'
   workflow_dispatch:
 
 permissions:

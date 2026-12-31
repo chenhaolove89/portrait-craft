@@ -1,18 +1,6 @@
 name: Mac full-resolution editor check
 
 on:
-  push:
-    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive, codex/mac-mlx-verify]
-    paths:
-      - '.github/mac-preview-revision'
-      - '.github/prepare_mac_preview.py'
-      - '.github/compare_mac_starter.py'
-      - '.github/workflows/mac-export-lab.yml'
-      - 'scripts/apple_export_lab.py'
-      - 'scripts/compare_mac_exports.py'
-      - 'scripts/apple_webview_preview.swift'
-      - 'scripts/apple_webview_delay.py'
-      - 'apps/desktop/src/services/macPreviewTransport.ts'
   workflow_dispatch:
 
 permissions:

@@ -1,13 +1,6 @@
 name: Mac 24 MP editor target tile comparison
 
 on:
-  push:
-    branches: [codex/mac-mlx-verify]
-    paths:
-      - '.github/mac-preview-revision'
-      - '.github/workflows/mac-target-export-lab.yml'
-      - 'scripts/apple_target_export_lab.py'
-      - 'scripts/apple_sidd_pairs.py'
   workflow_dispatch:
 
 permissions:

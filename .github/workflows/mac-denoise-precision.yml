@@ -1,11 +1,6 @@
 name: Apple Silicon denoiser precision comparison
 
 on:
-  push:
-    branches: [codex/mac-denoise-precision]
-    paths:
-      - '.github/workflows/mac-denoise-precision.yml'
-      - 'scripts/apple_denoise_precision.py'
   workflow_dispatch:
 
 permissions:

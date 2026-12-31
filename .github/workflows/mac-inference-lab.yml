@@ -1,11 +1,6 @@
 name: Apple Silicon inference experiments
 
 on:
-  push:
-    branches: [codex/mac-model-lab]
-    paths:
-      - '.github/workflows/mac-inference-lab.yml'
-      - 'scripts/apple_inference_lab.py'
   workflow_dispatch:
 
 permissions:

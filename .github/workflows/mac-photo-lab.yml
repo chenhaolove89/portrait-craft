@@ -1,11 +1,6 @@
 name: Apple Silicon full photo comparison
 
 on:
-  push:
-    branches: [codex/mac-denoise-precision]
-    paths:
-      - '.github/workflows/mac-photo-lab.yml'
-      - 'scripts/compare_mac_denoise.py'
   workflow_dispatch:
 
 permissions:

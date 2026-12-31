@@ -1,19 +1,6 @@
 name: Mac face and body model comparison
 
 on:
-  push:
-    branches: [codex/mac-model-lab]
-    paths:
-      - '.github/workflows/mac-parsing-lab.yml'
-      - 'scripts/apple_parsing_lab.py'
-      - 'scripts/apple_schp_lab.py'
-      - 'scripts/apple_schp_grid_lab.py'
-      - 'scripts/apple_schp_head.py'
-      - 'scripts/apple_schp_head.mm'
-      - 'scripts/apple_schp_probe.py'
-      - 'scripts/apple_yunet_lab.py'
-      - 'backend/tests/test_apple_parsing_lab.py'
-      - 'backend/tests/test_apple_schp_lab.py'
   workflow_dispatch:
     inputs:
       model:

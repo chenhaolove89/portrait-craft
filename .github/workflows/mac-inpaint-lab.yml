@@ -1,15 +1,6 @@
 name: Mac local repair and optional face restoration
 
 on:
-  push:
-    branches: [codex/mac-model-lab, codex/mac-mlx-rc]
-    paths:
-      - '.github/workflows/mac-inpaint-lab.yml'
-      - 'scripts/apple_inpaint_lab.py'
-      - 'backend/src/portrait_craft/ai_runtime/mlx_provider.py'
-      - 'backend/tests/test_apple_inpaint_lab.py'
-      - 'scripts/apple_codeformer_lab.py'
-      - 'backend/tests/test_apple_codeformer_lab.py'
   workflow_dispatch:
 
 permissions:

@@ -1,22 +1,13 @@
 name: Mac desktop model center, culling and preview
 
 on:
-  push:
-    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive, codex/mac-mlx-verify]
-    paths:
-      - '.github/mac-preview-revision'
-      - '.github/prepare_mac_preview.py'
-      - '.github/workflows/mac-client-lab.yml'
-      - 'scripts/apple_client_lab.py'
-      - 'scripts/apple_client_lab.ts'
-      - 'scripts/apple_client_lab.swift'
-      - 'scripts/apple_workbench_lab.*'
-      - 'scripts/apple_slider_lab.*'
-      - 'scripts/apple_portrait_ui.*'
-      - 'scripts/apple_slider_drag.ts'
-      - 'scripts/apple_portrait_canvas.js'
-      - 'backend/tests/test_apple_workbench_lab.py'
   workflow_dispatch:
+    inputs:
+      scenario:
+        type: choice
+        description: Desktop checks
+        default: standard
+        options: [standard, live, 24mp, sliders, all]
 
 permissions:
   contents: read
@@ -27,11 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A focused retry of the live canvas check does not need three more full model downloads.
-        photo: >-
-          ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' &&
-              (startsWith(github.event.head_commit.message, '[人像快览]') &&
-              '["live"]' || '["live","standard","24mp","sliders"]') || '["standard"]') }}
+        photo: ${{ fromJSON(inputs.scenario == 'all' && '["live","standard","24mp","sliders"]' || format('["{0}"]', inputs.scenario)) }}
     # Each size starts from its own empty model and photo cache.
     runs-on: ${{ matrix.photo == '24mp' && 'macos-15' || 'macos-latest' }}
     timeout-minutes: 150
@@ -111,13 +98,7 @@ jobs:
           if [[ "${{ matrix.photo }}" == sliders || "${{ matrix.photo }}" == live ]]; then
             extra+=("--${{ matrix.photo }}")
           fi
-          if [[ "$GITHUB_REF_NAME" == codex/mac-mlx-verify ]]; then
-            # Pin all four workbench scenarios to the same tested build.
-            test "$PREVIEW_REV" = b7b9d2e4545e5bce961288fd231db7db1618cc2e
-            test "$ENGINE_SHA" = c1ea70b49e5fe3edc52ad3906cf932a019a66781b7e388c2b68280bb5e628561
-            printf '%s  %s\n' 7b0d13618a34d35455e13a62fe145a98a59ac6404367478d4ed8fe5c99ce2316 \
-              "$RUNNER_TEMP"/package/*.dmg | shasum -a 256 -c -
-          fi
+          test "$PREVIEW_REV" = "$GITHUB_SHA"
           backend/.venv/bin/python scripts/apple_workbench_lab.py "${extra[@]}" --app "$RUNNER_TEMP/preview.app" \
             --client "$RUNNER_TEMP/webkit-workbench" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
       - name: Save only UI observations and WebView snapshots of the project fixtures

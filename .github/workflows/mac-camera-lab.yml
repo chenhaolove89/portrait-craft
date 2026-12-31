@@ -1,14 +1,6 @@
 name: Mac HEIC, DNG and Display P3 batch
 
 on:
-  push:
-    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive, codex/mac-mlx-verify]
-    paths:
-      - '.github/mac-preview-revision'
-      - '.github/prepare_mac_preview.py'
-      - '.github/workflows/mac-camera-lab.yml'
-      - 'scripts/apple_camera_lab.py'
-      - 'scripts/apple_export_lab.py'
   workflow_dispatch:
 
 permissions:
