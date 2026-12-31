@@ -125,6 +125,47 @@ function makeAcceleration(overrides?: Partial<AccelerationStatus>): Acceleration
 }
 
 describe("First-run GPU-matched model setup", () => {
+  it("shows total unified memory and the Mac tier during initial setup", () => {
+    const accel = makeAcceleration();
+    accel.hardware.ram_total_mb = 16384;
+    Object.assign(accel.hardware.gpu, {
+      name: "Apple M2", vendor: "apple", backend: "coreml", vram_total_mb: 10649,
+    });
+    Object.assign(accel.hardware.active_profile, {
+      tier: "pro", tier_code: "T2", label: "T2 · 专业档", summary: "建议 16 GB 统一内存",
+    });
+    accel.hardware.effective_tier = "pro";
+    const noop = () => {};
+    const html = renderToStaticMarkup(
+      <FirstRunModelSetupDialog
+        open models={[makeModel({recommended_tiers: ["pro"]})]} acceleration={accel}
+        selectedMirror="official" onChangeMirror={noop} onStartDownload={noop}
+        onPauseDownload={noop} onRetryFailed={noop} onContinueInBackground={noop}
+        onSkip={noop} onCompleteClose={noop} onOpenModelCenter={noop}
+      />,
+    );
+    expect(html).toContain("统一内存 16 GB");
+    expect(html).toContain("T2 · 专业档");
+    expect(html).not.toContain("10 GB");
+  });
+
+  it.each([
+    ["pro", "codeformer-fp16"],
+    ["ultra", "codeformer-fp32"],
+  ] as const)("finishes the %s editor pack without downloading optional face restoration", (tier, id) => {
+    const models = [
+      makeModel({ id: "matte", tier, slot: "matte", installed: true }),
+      makeModel({ id: "restore", tier, slot: "restore", installed: true }),
+      makeModel({ id, tier, slot: "face_restore", installed: false }),
+    ];
+    const stats = resolveRecommendedPackStats(models, tier);
+    expect(stats.models.map((item) => item.id)).toEqual(["matte", "restore"]);
+    expect(stats.allInstalled).toBe(true);
+    expect(stats.overallProgress).toBe(1);
+    expect(stats.pendingModels).toHaveLength(0);
+    expect(stats.totalBytes).toBe(200 * 1024 * 1024);
+  });
+
   it("excludes cloud_slot and sdcpp_gguf from first-run recommended pack and aggregates progress smoothly", () => {
     const models: AIModelSpec[] = [
       makeModel({
@@ -323,6 +364,7 @@ describe("First-run GPU-matched model setup", () => {
       />,
     );
     expect(doneHtml).toContain("AI 修图引擎已就绪");
+    expect(doneHtml).toContain("推荐模型已校验通过，可离线修图");
     expect(doneHtml).toContain("开始使用");
   });
 

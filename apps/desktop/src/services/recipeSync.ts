@@ -9,6 +9,7 @@ import {
   SKIN_WHITENING_GROUP_KEYS,
   WRINKLE_DETAIL_GROUP_KEYS,
 } from "./parameterRegistry";
+import { uniqueFaces } from "./sessionFaces";
 import type {
   ColorAdjustments,
   FaceEdit,
@@ -45,11 +46,11 @@ export function remapFaceEditsByIdentity(
 ): FaceEdit[] {
   if (!sourceFaceEdits.length) return [];
   const sourceByIndex = new Map<number, string>();
-  for (const face of sourceFaces) {
+  for (const face of uniqueFaces(sourceFaces)) {
     sourceByIndex.set(face.face_index, face.person_id);
   }
   const targetByPerson = new Map<string, number>();
-  for (const face of targetFaces) {
+  for (const face of uniqueFaces(targetFaces)) {
     targetByPerson.set(face.person_id, face.face_index);
   }
   const mapped = new Map<number, FaceEdit>();
@@ -176,6 +177,28 @@ export const SYNC_CATEGORIES = [
 
 export type SyncField = typeof SYNC_FIELDS[number][0];
 
+const FACE_SYNC_KEYS: Partial<Record<SyncField, readonly string[]>> = {
+  skin: SKIN_KEYS,
+  skinAndWhitening: SKIN_WHITENING_GROUP_KEYS,
+  wrinklesAndDetails: WRINKLE_DETAIL_GROUP_KEYS,
+  reshape: RESHAPE_GROUP_KEYS,
+  portraitDetails: ["teeth_whitening"],
+};
+
+/** With no categories selected, the identity checkbox explicitly requests per-person edits alone. */
+export function selectFaceEditsForSync(edits: readonly FaceEdit[], fields: readonly SyncField[]): FaceEdit[] {
+  const all = fields.length === 0 || fields.includes("portrait");
+  const keys = new Set(fields.flatMap((field) => FACE_SYNC_KEYS[field] ?? []));
+  if (!all && !keys.size) return [];
+  const selected: FaceEdit[] = [];
+  for (const { face_index, overrides } of edits) {
+    const entries = Object.entries(overrides).filter(([key, value]) =>
+      value != null && (all || keys.has(key)));
+    if (entries.length) selected.push({ face_index, overrides: Object.fromEntries(entries) });
+  }
+  return selected;
+}
+
 export interface RecipeSyncBatch {
   sourcePath: string;
   fields: SyncField[];
@@ -283,6 +306,16 @@ export function syncRecipeFields(
     }
   };
 
+  const syncAiSkin = () => {
+    if (!expectedAdjustments || equalValue(before.ai_skin ?? undefined, expectedAdjustments.ai_skin ?? undefined)) {
+      if (from.ai_skin !== undefined && from.ai_skin !== null) {
+        patches.ai_skin = structuredClone(from.ai_skin);
+      } else if ("ai_skin" in before) {
+        deletions.add("ai_skin");
+      }
+    }
+  };
+
   for (const field of fields) {
     switch (field) {
       case "presetBase":
@@ -301,12 +334,15 @@ export function syncRecipeFields(
         break;
       case "skin":
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, SKIN_KEYS, expected?.strength_overrides);
+        syncAiSkin();
         break;
       case "skinAndWhitening":
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, SKIN_WHITENING_GROUP_KEYS, expected?.strength_overrides);
+        syncAiSkin();
         break;
       case "portrait":
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, PORTRAIT_KEYS, expected?.strength_overrides);
+        syncAiSkin();
         break;
       case "wrinklesAndDetails": {
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, WRINKLE_DETAIL_GROUP_KEYS, expected?.strength_overrides);
@@ -414,7 +450,7 @@ export function syncRecipeFields(
   ) {
     const remapped = remapFaceEditsByIdentity(
       options.sourceFaceIdentities,
-      source.face_edits,
+      selectFaceEditsForSync(source.face_edits, fields),
       options.targetFaceIdentities,
     );
     if (remapped.length > 0) {
@@ -423,7 +459,11 @@ export function syncRecipeFields(
         merged.set(existing.face_index, existing);
       }
       for (const item of remapped) {
-        merged.set(item.face_index, item);
+        const previous = merged.get(item.face_index);
+        merged.set(item.face_index, {
+          face_index: item.face_index,
+          overrides: { ...previous?.overrides, ...item.overrides },
+        });
       }
       rawFaceEdits = [...merged.values()].sort((left, right) => left.face_index - right.face_index);
     }
@@ -474,18 +514,22 @@ export function syncRecipeFields(
   for (const key of deletions) {
     delete (adjustments as Record<string, unknown>)[key];
   }
-  if (
-    reconciled.isChildSafe &&
-    adjustments.facial_details?.outer_flyaway_removal &&
-    adjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
-  ) {
-    adjustments.facial_details = {
-      ...adjustments.facial_details,
-      outer_flyaway_removal: {
-        ...adjustments.facial_details.outer_flyaway_removal,
-        strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
-      },
-    };
+  if (reconciled.isChildSafe) {
+    if (
+      adjustments.facial_details?.outer_flyaway_removal &&
+      adjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
+    ) {
+      adjustments.facial_details = {
+        ...adjustments.facial_details,
+        outer_flyaway_removal: {
+          ...adjustments.facial_details.outer_flyaway_removal,
+          strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+        },
+      };
+    }
+    if (adjustments.ai_skin !== undefined) {
+      delete adjustments.ai_skin;
+    }
   }
   return (
     presetName === target.preset &&
@@ -577,6 +621,22 @@ export function undoSelectiveRecipeSync(
       },
     };
   }
+  const beforeAiSkin = before.adjustments.ai_skin;
+  const appliedAiSkin = applied.adjustments.ai_skin;
+  const activeAiSkin = active.adjustments.ai_skin;
+  const restoredAiSkin = nextAdjustments.ai_skin;
+  if (
+    beforeAiSkin !== undefined &&
+    beforeAiSkin !== null &&
+    !equalValue(beforeAiSkin, appliedAiSkin) &&
+    equalValue(activeAiSkin, appliedAiSkin) &&
+    !equalValue(restoredAiSkin, beforeAiSkin)
+  ) {
+    nextAdjustments = {
+      ...nextAdjustments,
+      ai_skin: structuredClone(beforeAiSkin),
+    };
+  }
 
   const reconciled = enforceChildSafeConstraints(
     restored.preset,
@@ -586,21 +646,26 @@ export function undoSelectiveRecipeSync(
   );
   nextStrengths = reconciled.strengthOverrides;
   nextFaceEdits = reconciled.faceEdits;
-  if (
-    reconciled.isChildSafe &&
-    nextAdjustments.facial_details?.outer_flyaway_removal &&
-    nextAdjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
-  ) {
-    nextAdjustments = {
-      ...nextAdjustments,
-      facial_details: {
-        ...nextAdjustments.facial_details,
-        outer_flyaway_removal: {
-          ...nextAdjustments.facial_details.outer_flyaway_removal,
-          strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+  if (reconciled.isChildSafe) {
+    if (
+      nextAdjustments.facial_details?.outer_flyaway_removal &&
+      nextAdjustments.facial_details.outer_flyaway_removal.strength > CHILD_SAFE_MAX_OUTER_FLYAWAY
+    ) {
+      nextAdjustments = {
+        ...nextAdjustments,
+        facial_details: {
+          ...nextAdjustments.facial_details,
+          outer_flyaway_removal: {
+            ...nextAdjustments.facial_details.outer_flyaway_removal,
+            strength: CHILD_SAFE_MAX_OUTER_FLYAWAY,
+          },
         },
-      },
-    };
+      };
+    }
+    if (nextAdjustments.ai_skin !== undefined) {
+      nextAdjustments = { ...nextAdjustments };
+      delete nextAdjustments.ai_skin;
+    }
   }
 
   if (

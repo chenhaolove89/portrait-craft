@@ -1939,6 +1939,12 @@
   font-size: 12px;
 }
 
+.hub-save-alert[role="status"] {
+  border-color: var(--pc-border, rgba(148, 163, 184, 0.38));
+  background: rgba(24, 30, 38, 0.96);
+  color: var(--pc-text, #e2e8f0);
+}
+
 .studio-workbench + .hub-save-alert {
   left: calc((100vw - var(--pc-inspector-width, 410px) - 12px) / 2);
   max-width: min(640px, calc(100vw - var(--pc-inspector-width, 410px) - 48px));

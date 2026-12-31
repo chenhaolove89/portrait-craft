@@ -373,6 +373,9 @@ export interface InteractiveMaskPrompt {
 
 export interface InteractiveMaskRequest extends InteractiveMaskPrompt {
   input_path: string;
+  semantic_mask_key?: string | null;
+  cleanup_id?: string | null;
+  opacity?: number;
   framing?: Framing | null;
   invert?: boolean;
   feather?: number;
@@ -677,6 +680,14 @@ export interface FaceDiagnostic {
   skin_tone_tier: SkinToneTier;
   whitening_hint: string;
   effective_whitening_gain: number;
+  /** Signed RGB levels at 25, 50, 75 and 100 percent relative to zero. */
+  whitening_curve?: [number, number, number][] | null;
+  /** Extra RGB per unit of cooperative lift on an eligible darker face. */
+  whitening_group_lift?: [number, number, number] | null;
+  child_safe?: boolean;
+  /** One base64 R8 tile of unit-strength soft-light offsets, in face-box coordinates. */
+  neutral_gray_map?: string | null;
+  vivid_face_light?: boolean;
   person_id?: string | null;
   person_label?: string | null;
 }
@@ -722,9 +733,12 @@ export type ColorMatchMethod = "reinhard" | "lut_3d" | "neural_lut";
 export interface ColorMatchSettings {
   reference_path: string;
   strength: number;
+  tone_strength?: number | null;
+  color_strength?: number | null;
   histogram_match: boolean;
   protect_skin: boolean;
   region_match?: boolean;
+  match_area?: "all" | "subject" | "background";
   method: ColorMatchMethod;
 }
 
@@ -843,10 +857,13 @@ export interface EditPreview {
   portrait_mask_target?: PortraitMask | null;
   local_mask?: string | null;
   local_mask_layer_id?: string | null;
+  /** After merging a loupe tile, local_mask stays in full-frame coordinates. */
+  roi_local_mask?: { layerId: string; src: string } | null;
   active_lut_3d_b64?: string | null;
   active_lut_asset_id?: string | null;
   active_color_match_lut_b64?: string | null;
   active_color_match_key?: string | null;
+  active_color_match_mask?: string | null;
 }
 
 export interface PresetConfig {
@@ -1957,6 +1974,7 @@ export interface PresetPartialColorGrading {
 }
 
 export interface PresetPartialAdjustments {
+  ai_skin?: number | null;
   color?: Partial<ColorAdjustments>;
   color_grading?: PresetPartialColorGrading;
   camera_calibration?: Partial<CameraCalibrationSettings>;

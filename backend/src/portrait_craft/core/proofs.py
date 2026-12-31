@@ -5,13 +5,14 @@ from __future__ import annotations
 from base64 import b64encode
 from collections.abc import Callable, Sequence
 from io import BytesIO
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
+from portrait_craft.compute.local_provider import grade_portrait_precision
 from portrait_craft.core.color import SRGB_ICC
 from portrait_craft.core.edit_settings import ColorAdjustments
 from portrait_craft.core.framing import Frame
@@ -22,6 +23,7 @@ from portrait_craft.retouch.adjustments import apply_adjustments_float
 from portrait_craft.retouch.engine import MaskPreview
 from portrait_craft.retouch.face import AnalyzedFace
 from portrait_craft.retouch.lighting import estimate_background_luma
+from portrait_craft.retouch.liquify import warp_mask_by_displacement
 from portrait_craft.retouch.local_masks import layer_has_active_mask
 from portrait_craft.retouch.relight import relight_is_active
 from portrait_craft.retouch.restore import face_restore_is_active, restore_is_active
@@ -212,9 +214,27 @@ def _portrait_preview_mask(mask: MaskPreview, frame: Frame) -> Image.Image:
     return overlay
 
 
-def _local_preview_mask(mask: NDArray[np.float32], frame: Frame) -> Image.Image:
-    u8 = np.rint(np.clip(mask, 0.0, 1.0) * 255.0).astype(np.uint8)
-    alpha = frame.apply(Image.fromarray(u8)).point(lambda value: round(value * 0.56))
+def _local_preview_mask(
+    mask: NDArray[np.float32],
+    frame: Frame,
+    *,
+    framed_box: tuple[int, int, int, int] | None = None,
+    source_box: tuple[int, int, int, int] | None = None,
+) -> Image.Image:
+    # Limit conversion scratch space for a large loupe, without changing a shared mask.
+    u8 = np.empty(mask.shape, dtype=np.uint8)
+    for top in range(0, mask.shape[0], 128):
+        rows = slice(top, top + 128)
+        band = np.clip(mask[rows], 0.0, 1.0)
+        band *= 255.0
+        u8[rows] = np.rint(band, out=band)
+    patch = Image.fromarray(u8)
+    if framed_box is None:
+        framed = frame.apply(patch)
+    else:
+        assert source_box is not None
+        framed = frame.apply_to_roi(patch, framed_box, source_box)
+    alpha = framed.point(lambda value: round(value * 0.56))
     overlay = Image.new("RGBA", alpha.size, (238, 108, 92))
     overlay.putalpha(alpha)
     return overlay
@@ -281,54 +301,42 @@ def render_preset_thumbnail_batch(
     out: dict[str, str] = {}
     bg_luma = estimate_background_luma(thumb_arr) if scaled_faces else 0.0
     for preset_cfg in presets_to_render:
-        # Render without geometry warps for fast thumbnail generation while faithfully keeping tone, whitening & look.
-        if preset_cfg.strengths.neutral_gray or preset_cfg.strengths.body_skin_tone:
-            rendered, _ = local_compute.retouch_precision(
-                WorkingImage(thumb_working.rgb.copy()),
-                preset_cfg,
-                face_summary,
-                faces=scaled_faces,
-                source_view=thumb_view,
-                background_luma_override=bg_luma,
-                bodies=thumb_bodies,
-                body_skin_override=thumb_clothing.body_skin if thumb_clothing else None,
-                subject_matte=thumb_subject,
-                clothing_matte=thumb_clothing.clothing if thumb_clothing else None,
-            )
-        else:
-            eng_res = local_compute.engine.retouch(
-                thumb_view,
-                preset_cfg,
-                face_summary,
-                faces=scaled_faces,
-                bodies=thumb_bodies,
-                background_luma_override=bg_luma,
-                subject_matte=thumb_subject,
-                clothing_matte=thumb_clothing.clothing if thumb_clothing else None,
-            )
-            rendered = WorkingImage(thumb_working.rgb.copy()).apply_8bit_edit(thumb_view, eng_res.image)
-        if preset_cfg.look == "vivid":
-            from portrait_craft.retouch.look import apply_vivid_grade_float
-
-            graded = WorkingImage(apply_vivid_grade_float(rendered.rgb, thumb_subject))
-        else:
-            try:
-                graded = local_compute.color_grade_precision(
-                    rendered, preset_cfg, subject_matte=thumb_subject,
-                )
-            except TypeError:
-                graded = local_compute.color_grade_precision(rendered, preset_cfg)
+        # Follow the same float geometry and source-face metering as the
+        # full render, including presets with just one person's overrides.
+        geom: dict[str, Any] = {}
+        rendered, _ = local_compute.retouch_precision(
+            WorkingImage(thumb_working.rgb.copy()),
+            preset_cfg,
+            face_summary,
+            faces=scaled_faces,
+            source_view=thumb_view,
+            background_luma_override=bg_luma,
+            bodies=thumb_bodies,
+            body_skin_override=thumb_clothing.body_skin if thumb_clothing else None,
+            subject_matte=thumb_subject,
+            clothing_matte=thumb_clothing.clothing if thumb_clothing else None,
+            capture_geometry_outputs=geom,
+        )
+        subject = geom.get("warped_subject_matte", thumb_subject)
+        faces = geom.get("warped_faces", scaled_faces)
+        patch = geom.get("displacement_patch")
+        clothing = thumb_clothing.clothing if thumb_clothing else None
+        if clothing is not None and patch is not None:
+            clothing = warp_mask_by_displacement(clothing, patch)
+        graded = grade_portrait_precision(
+            local_compute, rendered, preset_cfg, source=thumb_working,
+            faces=faces, subject_matte=subject, source_faces=scaled_faces, displacement=patch,
+        )
         adjusted = WorkingImage(
             apply_adjustments_float(
                 graded.rgb,
                 preset_cfg.adjustments,
-                lambda _img: thumb_subject,
-                clothing_matte=(
-                    (lambda _img: thumb_clothing.clothing)
-                    if thumb_clothing is not None
-                    else None
-                ),
-                faces=scaled_faces,
+                lambda _img, mask=subject: mask,
+                clothing_matte=(lambda _img, mask=clothing: mask) if clothing is not None else None,
+                faces=faces,
+                source_faces=scaled_faces,
+                displacement=patch,
+                parsed_by_face=geom.get("parsed_by_face"),
                 lut=lut_resolver(preset_cfg),
             )
         )

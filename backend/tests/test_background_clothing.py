@@ -292,6 +292,35 @@ class _StubClothingSegmenter:
         )
 
 
+@pytest.mark.parametrize("present", [True, False])
+async def test_neutral_clothing_inspector_is_on_demand_and_cached(tmp_path: Path, present: bool) -> None:
+    source = tmp_path / "shirt.png"
+    Image.new("RGB", (48, 32), (90, 120, 160)).save(source)
+    matte = np.zeros((32, 48), dtype=np.float32)
+    if present:
+        matte[:, 24:] = 1
+    segmenter = _StubClothingSegmenter(matte)
+    pipeline = create_container(
+        read_roots=[tmp_path], write_roots=[tmp_path / "output"],
+        local_compute=LocalComputeProvider(
+            face_analyzer=_NoFaces(), body_analyzer=StaticBodyAnalyzer(), clothing_segmenter=segmenter,
+        ),
+    ).pipeline
+    preset = get_preset("natural_family").model_copy(update={"adjustments": EditSettings()})
+    plain = await pipeline.render_preview_details(str(source), preset, include_semantic_mask=False)
+    assert plain.clothing_coverage is None and plain.clothing_mask is None and segmenter.calls == 0
+    for exposure in (0.0, 0.1, 0.0):
+        preset.adjustments.clothing.exposure = exposure
+        result = await pipeline.render_preview_details(
+            str(source), preset, include_semantic_mask=False, include_clothing_mask=True,
+        )
+        assert result.clothing_coverage == (0.5 if present else 0.0)
+        assert result.clothing_mask is not None
+        if not exposure:
+            np.testing.assert_array_equal(np.asarray(plain.after), np.asarray(result.after))
+    assert segmenter.calls == 1
+
+
 async def test_precision_pipeline_reports_clothing_coverage_and_layer() -> None:
     matte = np.zeros((32, 48), dtype=np.float32)
     matte[:, 24:] = 1

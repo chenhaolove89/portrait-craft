@@ -54,7 +54,7 @@ import {
 import type { FilenamePreviewInput } from "../services/deliveryNaming";
 import { DeliveryArtFrameCard } from "./DeliveryArtFrameCard";
 import { DeliveryWatermarkNamingCard } from "./DeliveryWatermarkNamingCard";
-import { ExportSettings } from "./EditWorkbench";
+import { ExportSettings } from "./workbench/ExportSettings";
 import { EyeLoupePanel } from "./EyeLoupePanel";
 import { PhotoThumbnail } from "./PhotoLibrary";
 import { UpdateCheckSection } from "./UpdateCheckSection";
@@ -1154,13 +1154,16 @@ export function GalleryInspector({
     swapAbortRef.current = controller;
     setSwapBusy(true);
     try {
-      const res = await swapBurstOpenEyes({
-        target_path: reqPhotoPath,
-        donor_paths: donorPaths,
-        output_dir: null,
-        region_mode: swapRegion,
-        allow_already_open: !analysis?.has_closed_eye && !analysis?.has_awkward_mouth,
-      });
+      const res = await swapBurstOpenEyes(
+        {
+          target_path: reqPhotoPath,
+          donor_paths: donorPaths,
+          output_dir: null,
+          region_mode: swapRegion,
+          allow_already_open: !analysis?.has_closed_eye && !analysis?.has_awkward_mouth,
+        },
+        controller.signal,
+      );
       const latest = latestSwapRef.current;
       if (controller.signal.aborted || latest.inputDir !== reqDir) return;
       latest.onNotice(res.message);

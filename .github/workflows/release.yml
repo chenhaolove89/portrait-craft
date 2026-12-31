@@ -322,6 +322,19 @@ jobs:
           set -euo pipefail
           cd release-artifacts
           shopt -s nullglob
+          # GitHub replaces spaces in uploaded asset names with periods. Use
+          # the public names before hashing, including for reused artifacts.
+          for file in *.msi *.exe *.apk; do
+            public_name="${file// /.}"
+            if [[ "$file" == "$public_name" ]]; then
+              continue
+            fi
+            if [[ -e "$public_name" ]]; then
+              echo "Duplicate release filename: $public_name" >&2
+              exit 1
+            fi
+            mv -- "$file" "$public_name"
+          done
           FILES=(*.msi *.exe *.apk)
           if [ "${#FILES[@]}" -eq 0 ]; then
             echo "No release artifacts collected!" >&2

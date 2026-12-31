@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import gc
-import os
-import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -16,8 +14,10 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from portrait_craft.ai_runtime.coreml import COREML, CPU, coreml_provider, is_apple_silicon
 from portrait_craft.ai_runtime.hardware import TIER_ORDER, CapabilitySlot, HardwareTier
 from portrait_craft.ai_runtime.manifest import ModelSpec
+from portrait_craft.ai_runtime.mlx_provider import MLX, AppleSession, apple_providers
 
 
 class ModelOomError(RuntimeError):
@@ -54,7 +54,7 @@ def is_oom_error(exc: BaseException) -> bool:
         "0x887a0005",
         "cannot allocate memory",
         "failed to allocate buffer",
-        "mpsgraph",
+        "mtlcommandbuffererroroutofmemory",
     )
     return any(tok in msg for tok in keywords)
 
@@ -98,6 +98,8 @@ SessionFactory = Callable[[Path, Sequence[str]], Any]
 
 def default_onnx_session_factory(model_path: Path, providers: Sequence[str]) -> Any:
     """Create an ONNX Runtime InferenceSession with graceful CPU fallback."""
+    if providers and providers[0] == MLX:
+        return AppleSession(model_path)
     session = _open_onnx_session(model_path, providers)
     if model_path.name == "scunet_psnr.onnx" and session.get_providers()[0] == "DmlExecutionProvider":
         input_meta = session.get_inputs()[0]
@@ -160,8 +162,8 @@ def _open_onnx_session(
         for name, size in dimensions.items():
             opts.add_free_dimension_override_by_name(name, size)
     # DirectML requires disabling mem_pattern and running sequentially; CPU-only also avoids BFC hoarding.
-    opts.enable_mem_pattern = not (cpu_only or uses_dml)
-    opts.enable_cpu_mem_arena = not cpu_only
+    opts.enable_mem_pattern = not (cpu_only or uses_dml or COREML in selected)
+    opts.enable_cpu_mem_arena = not cpu_only and COREML not in selected
     if uses_dml:
         exec_mode = getattr(ort, "ExecutionMode", None)
         if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
@@ -182,38 +184,31 @@ def _open_onnx_session(
                     },
                 )
             )
-        elif prov == "CoreMLExecutionProvider":
-            # Use Apple Neural Engine + Metal GPU via modern MLProgram format with disk cache
-            # so repeated sessions avoid cold CoreML graph recompilation on Apple Silicon.
-            cache_base = Path(
-                os.environ.get("PORTRAIT_CRAFT_DATA_DIR")
-                or Path(tempfile.gettempdir()) / "portrait-craft"
-            )
-            coreml_cache = cache_base / "coreml_cache"
-            with contextlib.suppress(OSError):
-                coreml_cache.mkdir(parents=True, exist_ok=True)
-            configured_providers.append(
-                (
-                    "CoreMLExecutionProvider",
-                    {
-                        "ModelFormat": "MLProgram",
-                        "MLComputeUnits": "ALL",
-                        "ModelCacheDirectory": str(coreml_cache),
-                    },
-                )
-            )
+        elif prov == COREML:
+            configured_providers.append(coreml_provider(model_path))
         else:
             configured_providers.append(prov)
     try:
         return ort.InferenceSession(
             str(model_path), sess_options=opts, providers=configured_providers or None
         )
-    except Exception:
+    except Exception as exc:
+        if is_apple_silicon() and is_oom_error(exc):
+            raise
+        if COREML in selected:
+            if is_oom_error(exc):
+                raise
+            # Keep MLProgram and compute-unit selection on the FP16 graph-fusion retry.
+            # Let the pool handle any final CPU retry, recording the actual failure.
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+            return ort.InferenceSession(str(model_path), sess_options=opts, providers=configured_providers)
         try:
             return ort.InferenceSession(
                 str(model_path), sess_options=opts, providers=selected or None
             )
-        except Exception:
+        except Exception as retry_exc:
+            if is_apple_silicon() and is_oom_error(retry_exc):
+                raise
             # Fallback for ONNX Runtime FP16 SimplifiedLayerNormFusion optimizer bug & Windows Unicode paths
             basic_opts = ort.SessionOptions()
             basic_opts.log_severity_level = 3
@@ -267,6 +262,7 @@ class ModelPool:
         max_loaded_models: int = 3,
         keep_resident: bool = False,
         serial_mode: bool = False,
+        unified_memory: bool = False,
         lightweight_vram_mb: int = 200,
         idle_unload_seconds: float = 180.0,
         session_factory: SessionFactory | None = None,
@@ -276,6 +272,7 @@ class ModelPool:
         self.max_loaded_models = max(1, max_loaded_models)
         self.keep_resident = keep_resident
         self.serial_mode = bool(serial_mode)
+        self.unified_memory = unified_memory
         self.lightweight_vram_mb = max(0, int(lightweight_vram_mb))
         self.idle_unload_seconds = max(5.0, float(idle_unload_seconds))
         self._session_factory = session_factory or default_onnx_session_factory
@@ -291,6 +288,7 @@ class ModelPool:
         self._model_locks: dict[str, threading.Lock] = {}
         self._lama_dml_fallbacks: set[tuple[Path, str]] = set()
         self._nonfinite_gpu_fallbacks: set[tuple[Path, str, str]] = set()
+        self._mlx_fallbacks: set[tuple[Path, str]] = set()
 
     def _pin_session(self, loaded: LoadedSession) -> None:
         with self._lock:
@@ -361,6 +359,7 @@ class ModelPool:
             if item.pin_count > 0:
                 continue
             removed = self._sessions.pop(model_id)
+            self._close_aux_locked(model_id=model_id)
             _close_session(removed)
             self._evictions += 1
             evicted_count += 1
@@ -382,6 +381,7 @@ class ModelPool:
             if item.pin_count > 0:
                 continue
             evicted = self._sessions.pop(model_id)
+            self._close_aux_locked(model_id=model_id)
             _close_session(evicted)
             self._evictions += 1
             return True
@@ -419,6 +419,7 @@ class ModelPool:
             ]
             for model_id in stale:
                 item = self._sessions.pop(model_id)
+                self._close_aux_locked(model_id=model_id)
                 _close_session(item)
                 self._evictions += 1
                 evicted_ids.append(model_id)
@@ -442,12 +443,15 @@ class ModelPool:
         key: str,
         model_path: Path,
         *,
-        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"),
+        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", COREML, CPU),
     ) -> Any:
         """Load or reuse a lightweight companion ONNX session (e.g. SAM 2.1 decoder or gender head)."""
         with self._lock:
             cached = self._aux_sessions.get(key)
-            if cached is not None and cached[0] == model_path:
+            if (
+                cached is not None and cached[0] == model_path
+                and (not providers or session_active_provider(cached[1], providers) in providers)
+            ):
                 return cached[1]
             if cached is not None:
                 _, old_sess = self._aux_sessions.pop(key)
@@ -455,7 +459,7 @@ class ModelPool:
                 if callable(close_fn):
                     with contextlib.suppress(Exception):
                         close_fn()
-            sess = self._session_factory(model_path, list(providers))
+            sess = self._session_factory(model_path, list(dict.fromkeys(providers)))
             self._aux_sessions[key] = (model_path, sess)
             return sess
 
@@ -532,11 +536,13 @@ class ModelPool:
         spec: ModelSpec,
         model_path: Path,
         *,
-        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"),
+        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", COREML, CPU),
         force_provider: str | None = None,
     ) -> LoadedSession:
         """Load or reuse an inference session while enforcing serial/LRU & VRAM budget."""
         requested = [force_provider] if force_provider else list(providers)
+        if self.unified_memory and force_provider is None:
+            requested = list(apple_providers(spec.id, requested))
         now = self._clock()
         with self._exclusive_lock, self._lock:
             self.evict_idle()
@@ -555,7 +561,7 @@ class ModelPool:
                     return existing
                 self.unload(spec.id)
 
-            est_mb = 0 if (requested == ["CPUExecutionProvider"]) else spec.est_vram_mb
+            est_mb = 0 if requested == [CPU] and not self.unified_memory else spec.est_vram_mb
             if self.serial_mode and self._is_heavy_vram(est_mb):
                 self._evict_other_heavy_locked(keep_model_id=spec.id)
             self._enforce_budget_locked(required_mb=est_mb, reserve_slot=True)
@@ -576,7 +582,7 @@ class ModelPool:
                     raise
 
             actual_provider = session_active_provider(sess, requested)
-            actual_vram_mb = 0 if actual_provider == "CPUExecutionProvider" else spec.est_vram_mb
+            actual_vram_mb = 0 if actual_provider == CPU and not self.unified_memory else spec.est_vram_mb
             loaded = LoadedSession(
                 model_id=spec.id,
                 slot=spec.slot,
@@ -627,8 +633,10 @@ class ModelPool:
         for idx, (spec, model_path) in enumerate(candidates):
             model_lock = self._lock_for(spec.id)
             weight_key = (model_path, spec.sha256)
-            provider_chain = providers
+            provider_chain = apple_providers(spec.id, providers) if self.unified_memory else providers
             with self._lock:
+                if weight_key in self._mlx_fallbacks:
+                    provider_chain = tuple(p for p in provider_chain if p != MLX)
                 if weight_key in self._lama_dml_fallbacks:
                     provider_chain = tuple(p for p in provider_chain if p != "DmlExecutionProvider")
                 provider_chain = tuple(
@@ -641,18 +649,37 @@ class ModelPool:
             ):
                 provider_attempts.append(("CPUExecutionProvider",))
 
+            candidate_tiles = dedup_tiles
+            if self.unified_memory:
+                if spec.preprocess.get("pipeline_style") == "da3_mono_disparity":
+                    # DA3 only accepts its five discrete branches. A generic retry at
+                    # 768 after 1024 would build the 728 graph twice and skip 518.
+                    sizes = sorted(spec.preprocess.get("supported_sizes", (252, 364, 518, 728, 1036)), reverse=True)
+                    candidate_tiles = [s for s in sizes if s <= min(spec.input_size, initial_tile_size)]
+                    if not candidate_tiles:
+                        candidate_tiles = [min(sizes)] if sizes else dedup_tiles
+                elif spec.slot in {
+                    "face_embed", "demographics", "face_parsing", "face_restore", "body_pose",
+                    "interactive_seg", "culling_iq", "scene_parsing", "human_parsing", "inpaint",
+                } or spec.id in {
+                    "birefnet-portrait-fp16", "birefnet-hr-matting",
+                    "metric3d-v2-vits-normal-fp16", "metric3d-v2-vitl-normal-fp16",
+                }:
+                    # The editor feeds a fixed spatial shape on these Apple routes.
+                    candidate_tiles = dedup_tiles[:1]
+
             lama_dml_failure = False
+            mlx_failure = False
             nonfinite_gpu_providers: set[str] = set()
             for attempt_providers in provider_attempts:
                 force_cpu = list(attempt_providers) == ["CPUExecutionProvider"]
                 needs_dml_lock = "DmlExecutionProvider" in attempt_providers
-                for tile in dedup_tiles:
+                for tile in candidate_tiles:
                     loaded = None
                     try:
-                        serial_heavy = (
-                            self.serial_mode
-                            and not force_cpu
-                            and self._is_heavy_vram(spec.est_vram_mb)
+                        # CPU fallback and GPU sessions compete for the same RAM on Apple Silicon.
+                        serial_heavy = self.serial_mode and (
+                            self.unified_memory or (not force_cpu and self._is_heavy_vram(spec.est_vram_mb))
                         )
                         if serial_heavy:
                             with contextlib.ExitStack() as stack:
@@ -694,6 +721,14 @@ class ModelPool:
                                     value = runner(loaded, tile)
                             finally:
                                 self._unpin_session(loaded)
+                        if loaded.provider == MLX and getattr(loaded.session, "precision_fallback", None):
+                            with self._lock:
+                                self._last_fallback_reason = (
+                                    f"{spec.id} retried on MLX in fp32 after {loaded.session.precision_fallback}"
+                                )
+                        if mlx_failure and loaded.provider == CPU:
+                            with self._lock:
+                                self._mlx_fallbacks.add(weight_key)
                         if lama_dml_failure and loaded.provider == "CPUExecutionProvider":
                             with self._lock:
                                 self._lama_dml_fallbacks.add(weight_key)
@@ -709,6 +744,9 @@ class ModelPool:
                             downgraded_from=primary_id if idx > 0 or force_cpu else None,
                         )
                     except Exception as exc:
+                        if MLX in attempt_providers:
+                            mlx_failure = True
+                            self.unload(spec.id)
                         if is_oom_error(exc):
                             with self._lock:
                                 self._oom_events += 1
@@ -716,6 +754,10 @@ class ModelPool:
                                     f"OOM on {spec.id} (tile={tile}, providers={list(attempt_providers)}): {exc}"
                                 )
                                 self.unload_all()
+                            if self.unified_memory and isinstance(exc, ModelOomError):
+                                # acquire() has already retried graph allocation after eviction.
+                                # Changing an input tile cannot help a failure before the first run.
+                                break
                             continue
                         with self._lock:
                             self._last_fallback_reason = f"Inference error on {spec.id}: {exc}"
@@ -750,6 +792,10 @@ class ModelPool:
                     "tier": item.tier,
                     "est_vram_mb": item.est_vram_mb,
                     "provider": item.provider,
+                    **(
+                        {"last_tile": tile}
+                        if item.provider == MLX and (tile := getattr(item.session, "last_tile", None)) else {}
+                    ),
                     "use_count": item.use_count,
                     "idle_seconds": round(max(0.0, now - item.last_used_at), 1),
                 }

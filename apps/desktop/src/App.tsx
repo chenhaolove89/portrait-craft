@@ -1,21 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { ArrowRight, Copy, Undo2, Upload, X } from "lucide-react";
 import { AIModelCenterDialog } from "./components/AIModelCenterDialog";
 import { AppSettingsDialog } from "./components/AppSettingsDialog";
 import type { AppSettingsTab } from "./components/AppSettingsDialog";
 import { MobileP2pDialog } from "./components/MobileP2pDialog";
-import { CenterViewport } from "./components/CenterViewport";
 import { CollaborationPanel } from "./components/CollaborationPanel";
-import { ColorMatchPanel } from "./components/ColorMatchPanel";
 import { DeliveryJobs } from "./components/DeliveryJobs";
 import { DeliveryPanel } from "./components/DeliveryPanel";
 import { EditQueueGate } from "./components/EditQueueGate";
-import { EditWorkbench } from "./components/EditWorkbench";
 import { Filmstrip } from "./components/Filmstrip";
 import { PhotoLibrary } from "./components/PhotoLibrary";
 import { DeepLinkInstallDialog } from "./components/DeepLinkInstallDialog";
-import { PresetStackPanel } from "./components/PresetStackPanel";
 import { ProjectVersionPanel } from "./components/ProjectVersionPanel";
 import { RecipeSyncDialog } from "./components/RecipeSyncDialog";
 import type { SyncRunOptions } from "./components/RecipeSyncDialog";
@@ -30,7 +26,6 @@ import { DeliveryInspector, GalleryInspector, WorkbenchHeader } from "./componen
 import type { WorkbenchMode } from "./components/WorkbenchPanels";
 import { RightAgentDrawer } from "./components/RightAgentDrawer";
 import {
-  analyzeAutoPilot,
   fetchAccelerationStatus,
   fetchAIModels,
   fetchHealth,
@@ -45,6 +40,8 @@ import { isModelAvailableInEditor, summarizeModelDownloads } from "./services/ai
 import type { AIDownloadSummary } from "./services/aiModelStatus";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
+import { needsBackendRetouchPreview } from "./services/retouchPreview";
+import { usePreviewSliderDrag } from "./services/usePreviewSliderDrag";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
 import { batchFlagPhotos, withPhotoCleanup, recipeForNewPhoto, resolveWorkflowCounts, selectEditPoolImages } from "./services/workflowPipeline";
 import type { AgentEditProposal } from "./services/agentEdits";
@@ -56,11 +53,11 @@ import { computeSlotBaselineRecipe, createEmptyPresetStack, reconcileManualEdit,
 import { usePresetV2Stack, usePresetV2Thumbnails } from "./services/usePresetV2Stack";
 import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
-import { syncRecipeFields } from "./services/recipeSync";
+import { selectFaceEditsForSync, syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
 import { normalizeFraming } from "./services/framing";
 import { presetVirtualLights } from "./services/parameterRegistry";
-import { createNeutralRecipe, defaultRelightSettings, fromPreset, localizePresetName } from "./services/recipes";
+import { createNeutralRecipe, defaultRelightSettings, effectiveColorMatchStrength, fromPreset, localizePresetName } from "./services/recipes";
 import {
   createVirtualCopy,
   deleteVirtualCopy,
@@ -89,6 +86,7 @@ import { isPreviewMaskPending, mergeRoiPreviewMetadata } from "./services/viewpo
 import type { ZoomMode } from "./services/viewport";
 import type { SoftProofMode } from "./services/softProof";
 import { useSharedWorkspace } from "./services/useSharedWorkspace";
+import { applyAutoPilot, useAutoPilot } from "./services/useAutoPilot";
 import { useEditHistory } from "./services/useEditHistory";
 import { resolveWorkspaceRestoreAction, selectInspectedPreview } from "./services/workspace";
 import type { PersistedWorkspace } from "./services/workspace";
@@ -122,7 +120,14 @@ import type {
   WorkbenchRecipe,
 } from "./types/api";
 
+const loadEditPanels = () => import("./components/editPanels");
+const CenterViewport = lazy(async () => ({ default: (await loadEditPanels()).CenterViewport }));
+const EditWorkbench = lazy(async () => ({ default: (await loadEditPanels()).EditWorkbench }));
+const PresetStackPanel = lazy(async () => ({ default: (await loadEditPanels()).PresetStackPanel }));
+const ColorMatchPanel = lazy(async () => ({ default: (await loadEditPanels()).ColorMatchPanel }));
+
 interface RenderedPreview {
+  clothingRequested?: boolean;
   modelKey: string;
   path: string;
   key: string;
@@ -184,6 +189,10 @@ export function App({
     }
   }, [activeProject?.output_dir]);
   const [mode, setMode] = useState<WorkbenchMode>("library");
+  // Keep panel state (zoom, selected tool, scroll) across later mode switches.
+  const [editorOpened, setEditorOpened] = useState(false);
+  useEffect(() => { if (mode === "edit") setEditorOpened(true); }, [mode]);
+  const mountEditor = mode === "edit" || editorOpened;
   const [assistantOpen, setAssistantOpen] = useState(Boolean(initialAssistantOpen));
   const [appSettingsOpen, setAppSettingsOpen] = useState(false);
   const [appSettingsTab, setAppSettingsTab] = useState<AppSettingsTab>("general");
@@ -224,6 +233,7 @@ export function App({
     preview: EditPreview;
   } | null>(null);
   const [showClothingMask, setShowClothingMask] = useState(false);
+  const [clothingPanelActive, setClothingPanelActive] = useState(false);
   const [zoomMode, setZoomMode] = useState<ZoomMode>("fit");
   const [holdingBefore, setHoldingBefore] = useState(false);
   const [panKeyActive, setPanKeyActive] = useState(false);
@@ -239,7 +249,7 @@ export function App({
     void Promise.allSettled([fetchMobileTsnetStatus(), fetchMobileP2pStatus()])
       .then(([tsRes, irohRes]) => {
         if (cancelled) return;
-        const tsOn = tsRes.status === "fulfilled" && ((tsRes.value.running && tsRes.value.backendState === "Running") || tsRes.value.systemTailscale.running);
+        const tsOn = tsRes.status === "fulfilled" && tsRes.value.running && tsRes.value.backendState === "Running";
         const irohOn = irohRes.status === "fulfilled" && irohRes.value.running;
         setMobileP2pActive(tsOn || irohOn);
       })
@@ -292,7 +302,6 @@ export function App({
   const persistenceErrorShown = useRef(false);
   const persistenceTrimShown = useRef(false);
   const previewSource = previewPath;
-  const [autoPilotBusy, setAutoPilotBusy] = useState(false);
   const [relightGizmoVisible, setRelightGizmoVisible] = useState(false);
   const images = inspection?.images;
   const clearSelection = useCallback(() => setSelection(null), []);
@@ -1108,8 +1117,11 @@ export function App({
     acceleration?.hardware.effective_tier,
     Object.values(acceleration?.slots ?? {}).map((slot) => slot.active_model_id),
   ]), [acceleration]);
-  const requestKey = useMemo(() => JSON.stringify([previewSource, renderKey, modelKey, maskTarget, localMaskTargetId]),
-    [localMaskTargetId, maskTarget, modelKey, previewSource, renderKey]);
+  const clothingModelAvailable = health?.compute.local.clothing_segmentation !== false;
+  const requestClothing = (clothingPanelActive || showClothingMask) && clothingModelAvailable;
+  const requestKey = useMemo(() => JSON.stringify([
+    previewSource, renderKey, modelKey, maskTarget, localMaskTargetId, ...(requestClothing ? ["clothing"] : []),
+  ]), [localMaskTargetId, maskTarget, modelKey, previewSource, renderKey, requestClothing]);
   const rendered = renderedPreview.current;
   const activePreview = rendered?.path === previewSource ? editPreview : null;
   const { preview: activeFitPreview, requestSemanticMask } = usePreviewSemanticMask(
@@ -1123,11 +1135,19 @@ export function App({
     localMaskTargetId &&
     (activeFitPreview?.local_mask_layer_id !== localMaskTargetId || !activeFitPreview?.local_mask),
   );
+  const clothingPending = requestClothing && !activeFitPreview?.clothing_mask && !rendered?.clothingRequested;
   const previewCurrent = !!activePreview && rendered?.key === renderKey && rendered.modelKey === modelKey
-    && !maskPending && !localMaskPending;
-  const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending || localMaskPending);
+    && !maskPending && !localMaskPending && !clothingPending;
+  const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending || localMaskPending || clothingPending);
   const stagedPreview = agentPreview?.baseRecipe === recipe ? agentPreview : null;
   const previewReady = previewCurrent && !previewBusy && !stagedPreview;
+  const sliderDragging = usePreviewSliderDrag(mode === "edit" ? previewSource : null);
+  const backendRetouchPending = useMemo(() => needsBackendRetouchPreview(
+    recipe, renderedRecipeState?.path === previewSource ? renderedRecipeState.recipe : null,
+  ), [recipe, renderedRecipeState, previewSource]);
+
+  const fitPreviewRef = useRef(fitPreview);
+  fitPreviewRef.current = fitPreview;
 
   const handlePreview = useCallback(async () => {
     if (!previewSource) return;
@@ -1144,28 +1164,64 @@ export function App({
     setAgentPreview(null);
     setPreviewError(null);
     try {
+      const prevFit = fitPreviewRef.current;
+      const needInitialSemanticMask =
+        !prevFit || renderedPreview.current?.path !== previewSource;
       const preview = await previewEdits(previewSource, effectivePreviewRecipe, {
         portraitMask: maskTarget,
         localMaskLayerId: localMaskTargetId,
         untrimmedFraming: cropMode,
         freqSepView: activeFreqSepView,
-        includeSemanticMask: false,
+        includeSemanticMask: needInitialSemanticMask,
+        includeClothingMask: requestClothing,
         delivery: "url",
         signal: controller.signal,
       });
       if (requestId === previewVersion.current) {
+        const samePhoto = renderedPreview.current?.path === previewSource;
+        const mergedPreview =
+          preview.semantic_mask == null &&
+          samePhoto &&
+          preview.semantic_mask_key &&
+          prevFit?.semantic_mask_key === preview.semantic_mask_key &&
+          prevFit.semantic_mask
+            ? { ...preview, semantic_mask: prevFit.semantic_mask }
+            : preview;
         renderedPreview.current = {
+          clothingRequested: requestClothing,
           path: previewSource, key: renderKey, modelKey, manualKey, framing: effectivePreviewRecipe.adjustments.framing,
         };
         setRenderedRecipeState({ path: previewSource, recipe: effectivePreviewRecipe });
-        setFitPreview(preview);
-        setEditPreview(preview);
+        setFitPreview((prev) => {
+          if (
+            mergedPreview.semantic_mask == null &&
+            samePhoto &&
+            mergedPreview.semantic_mask_key &&
+            prev?.semantic_mask_key === mergedPreview.semantic_mask_key &&
+            prev.semantic_mask
+          ) {
+            return { ...mergedPreview, semantic_mask: prev.semantic_mask };
+          }
+          return mergedPreview;
+        });
+        setEditPreview((prev) => {
+          if (
+            mergedPreview.semantic_mask == null &&
+            samePhoto &&
+            mergedPreview.semantic_mask_key &&
+            prev?.semantic_mask_key === mergedPreview.semantic_mask_key &&
+            prev.semantic_mask
+          ) {
+            return { ...mergedPreview, semantic_mask: prev.semantic_mask };
+          }
+          return mergedPreview;
+        });
         prefetchSchedulerRef.current?.markWarmed(previewSource);
-        setFaceRegions(preview.face_regions);
-        setFaceDiagnostics(preview.face_diagnostics ?? []);
-        setBodyFaceIndices(preview.body_face_indices ?? []);
+        setFaceRegions(mergedPreview.face_regions);
+        setFaceDiagnostics(mergedPreview.face_diagnostics ?? []);
+        setBodyFaceIndices(mergedPreview.body_face_indices ?? []);
         setSelectedFace((current) => current !== null &&
-          preview.face_regions.some((region) => region.face_index === current) ? current : null);
+          mergedPreview.face_regions.some((region) => region.face_index === current) ? current : null);
       }
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") return;
@@ -1177,7 +1233,7 @@ export function App({
       if (previewAbortRef.current === controller) previewAbortRef.current = null;
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
-  }, [activeFreqSepView, cropMode, effectivePreviewRecipe, localMaskTargetId, manualKey, maskTarget, modelKey, previewSource, renderKey, requestKey]);
+  }, [activeFreqSepView, cropMode, effectivePreviewRecipe, localMaskTargetId, manualKey, maskTarget, modelKey, previewSource, renderKey, requestClothing, requestKey]);
 
   const handleRequestRoi = useCallback((cropRect: PreviewCropRect) => {
     if (cropMode || mode !== "edit" || !previewSource || !health || healthError || stagedPreview) return;
@@ -1186,10 +1242,18 @@ export function App({
     const controller = new AbortController();
     roiAbortRef.current = controller;
     const expectedVersion = previewVersion.current;
+    const finish = () => {
+      if (roiAbortRef.current !== controller) return;
+      roiAbortRef.current = null;
+      if (expectedVersion === previewVersion.current && !previewAbortRef.current) {
+        setPreviewBusy(false);
+      }
+    };
     setPreviewBusy(true);
     setPreviewError(null);
     void previewEdits(previewSource, recipe, {
       portraitMask: maskTarget,
+      localMaskLayerId: localMaskTargetId,
       cropRect,
       fullResolutionRoi: true,
       freqSepView: activeFreqSepView,
@@ -1210,34 +1274,33 @@ export function App({
           setPreviewError(err instanceof Error ? err.message : "无法生成 1:1 高清局部预览。");
         }
       })
-      .finally(() => {
-        if (roiAbortRef.current === controller) {
-          roiAbortRef.current = null;
-          if (expectedVersion === previewVersion.current && !previewAbortRef.current) {
-            setPreviewBusy(false);
-          }
-        }
-      });
-  }, [activeFreqSepView, cropMode, health, healthError, maskTarget, mode, previewSource, recipe, stagedPreview]);
+      .finally(finish);
+    return () => {
+      if (roiAbortRef.current !== controller) return;
+      controller.abort();
+      finish();
+    };
+  }, [activeFreqSepView, cropMode, health, healthError, localMaskTargetId, maskTarget, mode, previewSource, recipe, stagedPreview]);
 
   useEffect(() => {
     const agentBusy = agentPreviewInFlightRef.current || agentPreviewInFlight;
-    if (!agentBusy && previewCurrent && previewAbortRef.current && requestedPreview.current !== requestKey) {
+    if (!agentBusy && (previewCurrent || (sliderDragging && activePreview)) && previewAbortRef.current && requestedPreview.current !== requestKey) {
       previewAbortRef.current.abort();
       previewAbortRef.current = null;
       previewVersion.current += 1;
-      requestedPreview.current = requestKey;
+      requestedPreview.current = previewCurrent ? requestKey : null;
       if (!roiAbortRef.current) setPreviewBusy(false);
       return;
     }
     const forceFramingRefresh = cropMode || !!rendered?.key?.includes('"untrimmed"');
     if (mode !== "edit" || editPoolEmptyGate || !health || healthError || !previewSource || stagedPreview ||
-      agentBusy || previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
+      agentBusy || previewCurrent || (sliderDragging && activePreview && !forceFramingRefresh) ||
+      (!livePreview && !brushPending && !forceFramingRefresh)) return;
     const timer = window.setTimeout(() => {
       if (!agentPreviewInFlightRef.current && requestedPreview.current !== requestKey) void handlePreview();
-    }, cropMode ? 110 : brushPending ? 70 : 160);
+    }, cropMode ? 110 : brushPending ? 70 : backendRetouchPending ? 90 : 160);
     return () => window.clearTimeout(timer);
-  }, [agentPreviewInFlight, brushPending, cropMode, editPoolEmptyGate, handlePreview, health, healthError, livePreview, mode,
+  }, [activePreview, agentPreviewInFlight, backendRetouchPending, brushPending, cropMode, editPoolEmptyGate, handlePreview, health, healthError, livePreview, mode, sliderDragging,
     previewCurrent, previewSource, rendered, requestKey, stagedPreview]);
 
   prefetchSchedulerRef.current = useNeighborPrefetch({
@@ -1329,95 +1392,6 @@ export function App({
       }
     }
   }, [freqSepState.soloView, localMaskTargetId, maskTarget, modelKey, previewSource, recipe, setCropMode, setCulling, setDraftFraming]);
-
-  const autoPilotAbortRef = useRef<AbortController | null>(null);
-  const autoPilotLatestRef = useRef({
-    previewSource,
-    recipe,
-    commit,
-    isTrialActive,
-    presetStack,
-    setTrialPreview,
-  });
-  autoPilotLatestRef.current = {
-    previewSource,
-    recipe,
-    commit,
-    isTrialActive,
-    presetStack,
-    setTrialPreview,
-  };
-
-  useEffect(() => {
-    return () => {
-      if (autoPilotAbortRef.current) {
-        autoPilotAbortRef.current.abort();
-        autoPilotAbortRef.current = null;
-        setAutoPilotBusy(false);
-      }
-    };
-  }, [previewSource, recipe.adjustments.cleanup_id]);
-
-  const handleRunAutoPilot = useCallback(async () => {
-    if (!previewSource || autoPilotBusy) return;
-    const reqSource = previewSource;
-    const reqCleanupId = recipe.adjustments.cleanup_id;
-    autoPilotAbortRef.current?.abort();
-    const controller = new AbortController();
-    autoPilotAbortRef.current = controller;
-    setAutoPilotBusy(true);
-    try {
-      const res = await analyzeAutoPilot(reqSource, controller.signal, reqCleanupId);
-      const current = autoPilotLatestRef.current;
-      if (
-        controller.signal.aborted ||
-        current.previewSource !== reqSource ||
-        current.recipe.adjustments.cleanup_id !== reqCleanupId
-      ) {
-        return;
-      }
-      const nextRecipe: WorkbenchRecipe = {
-        ...current.recipe,
-        strength_overrides: {
-          ...current.recipe.strength_overrides,
-          auto_subject_adaptation: res.auto_subject_adaptation,
-        },
-        adjustments: {
-          ...current.recipe.adjustments,
-          ai_color: undefined,
-          color: {
-            ...current.recipe.adjustments.color,
-            exposure: res.exposure,
-            contrast: res.contrast,
-            highlights: res.highlights,
-            shadows: res.shadows,
-            whites: res.whites,
-            blacks: res.blacks,
-            temperature: res.temperature,
-            tint: res.tint,
-          },
-        },
-      };
-      if (current.isTrialActive) {
-        current.setTrialPreview(
-          nextRecipe,
-          reconcileManualEdit(current.recipe, nextRecipe, current.presetStack),
-          "AI 智能初修",
-        );
-      } else {
-        current.commit(nextRecipe, "AI 智能初修");
-      }
-      setEditorFeedback(res.scene_diagnosis);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      setEditorFeedback(err instanceof Error ? err.message : "AI 智能初修分析失败，请重试。");
-    } finally {
-      if (autoPilotAbortRef.current === controller) {
-        autoPilotAbortRef.current = null;
-        setAutoPilotBusy(false);
-      }
-    }
-  }, [autoPilotBusy, previewSource, recipe.adjustments.cleanup_id]);
 
   const applyAgentEdit = useCallback((proposal: AgentEditProposal) => {
     if (proposal.sourcePath !== previewSource || stagedPreview?.id !== proposal.id) {
@@ -1532,7 +1506,8 @@ export function App({
     }
     const reqInspectionVersion = inspectionVersion.current;
     const sourceCommittedRecipe = committedRecipe;
-    const wantIdentity = Boolean(options?.matchFaceByIdentity && sourceCommittedRecipe.face_edits.length > 0);
+    const wantIdentity = Boolean(options?.matchFaceByIdentity &&
+      selectFaceEditsForSync(sourceCommittedRecipe.face_edits, fields).length);
     let identityByPath: Record<string, SessionFaceIdentity[]> | undefined;
     if (wantIdentity) {
       syncAbortRef.current?.abort();
@@ -1705,6 +1680,22 @@ export function App({
     }
   }, [commit, previewSource, virtualCopiesStore]);
 
+  const autoPilotScope = {
+    projectId: activeProject?.project_id,
+    copyId: displayedActiveCopyId,
+    mode,
+    isTrialActive,
+    presetStack,
+  };
+  const { autoPilotBusy, handleRunAutoPilot } = useAutoPilot(
+    { ...autoPilotScope, source: previewSource, recipe },
+    (result) => {
+      commitOrTrial(applyAutoPilot(recipe, result), "AI 智能初修", false);
+      setEditorFeedback(result.scene_diagnosis);
+    },
+    setEditorFeedback,
+  );
+
   const handleModelsSync = useCallback((syncedModels: Parameters<typeof summarizeModelDownloads>[0]) => {
     const visibleModels = syncedModels.filter(isModelAvailableInEditor);
     setAiModels(visibleModels);
@@ -1717,7 +1708,7 @@ export function App({
   const headerResolutionLabel = activePreview?.source_size
     ? `${activePreview.source_size[0]}×${activePreview.source_size[1]}`
     : undefined;
-  const headerColorLabel = recipe.color_match?.reference_path ? "仿色激活 · sRGB" : headerResolutionLabel ? "sRGB 16-bit" : undefined;
+  const headerColorLabel = effectiveColorMatchStrength(recipe.color_match) > 0 ? "仿色激活 · sRGB" : headerResolutionLabel ? "sRGB 16-bit" : undefined;
   const headerFacesCount = activePreview?.faces ?? faceRegions.length ?? 0;
   const isHighZoom = zoomMode === "100" || zoomMode === "200";
   const roiStatusTone: "idle" | "hd" | "loading" = activePreview?.full_resolution_roi
@@ -1903,6 +1894,11 @@ export function App({
             />
           </div>
           <div className="workbench-editor" hidden={mode !== "edit"}>
+            {mountEditor && <Suspense fallback={
+              <div className="viewer-retouch-loading-mask" role="status" aria-label="加载精修工具">
+                <span className="viewer-retouch-spinner" />
+              </div>
+            }>
             {editPoolEmptyGate ? (
               <EditQueueGate
                 totalCount={workflowCounts.total}
@@ -1937,7 +1933,7 @@ export function App({
               holdingBefore={holdingBefore}
               onHoldingBefore={setHoldingBefore}
               panKeyActive={panKeyActive}
-              onRequestRoi={handleRequestRoi}
+              onRequestRoi={mode === "edit" ? handleRequestRoi : undefined}
               onRequestSemanticMask={requestSemanticMask}
               onDropFiles={(paths, rawFiles) => {
                 if (paths.length) {
@@ -2033,6 +2029,7 @@ export function App({
               onNotice={setEditorFeedback}
             />
             )}
+            </Suspense>}
             {mode === "edit" && !editPoolEmptyGate && <>
               {groupActions}
               <Filmstrip
@@ -2176,6 +2173,7 @@ export function App({
             </GalleryInspector>
           </div>
           <div className={`inspector-page edit-inspector ${editPoolEmptyGate ? "is-pool-empty" : ""}`} hidden={mode !== "edit"}>
+            {mountEditor && <Suspense fallback={null}>
             <EditWorkbench
               recipe={recipe}
               onRequestSemanticMask={requestSemanticMask}
@@ -2250,6 +2248,8 @@ export function App({
               }}
               clothingCoverage={activeFitPreview?.clothing_coverage ?? activePreview?.clothing_coverage ?? null}
               clothingMaskAvailable={!!(activeFitPreview?.clothing_mask ?? activePreview?.clothing_mask)}
+              clothingModelAvailable={clothingModelAvailable}
+              onClothingPanelActive={setClothingPanelActive}
               showClothingMask={showClothingMask}
               onShowClothingMask={setShowClothingMask}
               previewReady={previewReady}
@@ -2263,6 +2263,7 @@ export function App({
               wbEyedropperActive={wbEyedropperActive}
               onToggleWbEyedropper={() => handleQuickToolAction("eyedropper")}
               autoPilotBusy={autoPilotBusy}
+              autoPilotScope={autoPilotScope}
               onRunAutoPilot={previewSource ? () => void handleRunAutoPilot() : undefined}
               cropMode={cropMode}
               draftFraming={draftFraming}
@@ -2335,6 +2336,7 @@ export function App({
               cleanupDisabled={isTrialActive}
               onNotice={setEditorFeedback}
             />
+            </Suspense>}
           </div>
           <div className="inspector-page" hidden={mode !== "delivery"}>
             <DeliveryInspector

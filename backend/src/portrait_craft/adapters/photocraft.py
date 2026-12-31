@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import shutil
@@ -12,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from portrait_craft.adapters.cli_process import run_cli
 from portrait_craft.core.models import LayerPlan
 
 
@@ -20,12 +20,6 @@ def _default_windows_install_dir() -> Path:
     if local_app_data:
         return Path(local_app_data) / "Programs" / "PhotoCraft"
     return Path.home() / "AppData" / "Local" / "Programs" / "PhotoCraft"
-
-
-def _windows_no_window_kwargs() -> dict[str, int]:
-    if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
 
 
 DEFAULT_WINDOWS_CLI = _default_windows_install_dir() / "photocraft-cli.exe"
@@ -138,16 +132,9 @@ class PhotoCraftAdapter:
             }
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                str(cli),
-                "--version",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **_windows_no_window_kwargs(),
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
-            output = stdout.decode("utf-8", errors="replace").strip()
-            err_out = stderr.decode("utf-8", errors="replace").strip()
+            proc = await run_cli([str(cli), "--version"], timeout=10.0)
+            output = proc.stdout.decode("utf-8", errors="replace").strip()
+            err_out = proc.stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode != 0:
                 return {
                     "tool": "photocraft",
@@ -224,15 +211,9 @@ class PhotoCraftAdapter:
 
     async def run_command(self, args: Sequence[str], *, timeout: float = 120.0) -> str:
         """Execute a one-shot photocraft-cli subprocess asynchronously."""
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            **_windows_no_window_kwargs(),
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        out_text = stdout.decode("utf-8", errors="replace")
-        err_text = stderr.decode("utf-8", errors="replace")
+        proc = await run_cli(args, timeout=timeout)
+        out_text = proc.stdout.decode("utf-8", errors="replace")
+        err_text = proc.stderr.decode("utf-8", errors="replace")
         if proc.returncode != 0:
             raise AdapterExecutionError(
                 f"PhotoCraft CLI failed (code {proc.returncode}): {err_text or out_text}"
@@ -251,25 +232,15 @@ class PhotoCraftAdapter:
         cmd = self.build_serve_command(read_roots=read_roots, write_root=write_root)
         payload = "\n".join(json.dumps(req) for req in requests) + "\n"
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            **_windows_no_window_kwargs(),
-        )
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(input=payload.encode("utf-8")),
-            timeout=timeout,
-        )
+        proc = await run_cli(cmd, payload=payload.encode("utf-8"), timeout=timeout)
         if proc.returncode != 0:
-            err_text = stderr.decode("utf-8", errors="replace")
+            err_text = proc.stderr.decode("utf-8", errors="replace")
             raise AdapterExecutionError(
                 f"PhotoCraft serve exited with code {proc.returncode}: {err_text}"
             )
 
         responses: list[dict[str, Any]] = []
-        for raw_line in stdout.decode("utf-8", errors="replace").splitlines():
+        for raw_line in proc.stdout.decode("utf-8", errors="replace").splitlines():
             line = raw_line.strip()
             if not line:
                 continue

@@ -99,23 +99,23 @@ def compute_manual_dodge_burn_offset(
     ox, oy = origin
     region = (ox, oy, ox + w, oy + h)
 
-    tonal_cache: dict[str, FloatMask] = {}
     for stroke in strokes:
         raster = _rasterize_dodge_burn_region(stroke, canvas_size, region)
         if raster is None:
             continue
         (bx0, by0, bx1, by1), patch = raster
-        sl_y = slice(by0 - oy, by1 - oy)
         sl_x = slice(bx0 - ox, bx1 - ox)
-        tonal = tonal_cache.get(stroke.range)
-        if tonal is None:
-            tonal = _tonal_range_weight(luma, stroke.range)
-            tonal_cache[stroke.range] = tonal
         sign = 1.0 if stroke.mode == "dodge" else -1.0
-        delta = sign * patch * stroke.flow * tonal[sl_y, sl_x] * _STROKE_GAIN
-        offset[sl_y, sl_x] += delta
+        # Compute the tonal gate only under the stroke. Caching all three
+        # ranges at camera resolution was expensive even for a tiny brush.
+        for y in range(by0, by1, 128):
+            end = min(y + 128, by1)
+            sl_y = slice(y - oy, end - oy)
+            tonal = _tonal_range_weight(luma[sl_y, sl_x], stroke.range)
+            brush = patch[y - by0:end - by0]
+            offset[sl_y, sl_x] += sign * brush * stroke.flow * tonal * _STROKE_GAIN
 
-    return np.clip(offset, -_MAX_OFFSET, _MAX_OFFSET)
+    return np.clip(offset, -_MAX_OFFSET, _MAX_OFFSET, out=offset)
 
 
 def apply_manual_dodge_burn(
@@ -138,20 +138,31 @@ def apply_manual_dodge_burn(
         full_size=full_size,
         origin=origin,
     )
-    if not np.any(np.abs(offset) > 1e-5):
+    if cv2.norm(offset, cv2.NORM_INF) <= np.float32(1e-5):
         return rgb, None
 
-    # W3C Compositing & Blending Soft Light applied to luma preserves natural hue & pore detail.
-    dodge_curve = np.where(
-        luma <= 0.25,
-        ((16.0 * luma - 12.0) * luma + 4.0) * luma,
-        np.sqrt(np.maximum(luma, 0.0)),
-    )
-    signed = 2.0 * offset
-    response = np.where(signed >= 0.0, dodge_curve - luma, luma * (1.0 - luma))
-    delta = signed * response
-    delta = np.clip(delta, -rgb.min(axis=2), 1.0 - rgb.max(axis=2))
-    return np.clip(rgb + delta[..., None], 0.0, 1.0).astype(np.float32), offset
+    # Use the same luma response for a crop and the master. Skip unpainted
+    # rows and keep the RGB temporaries within the painted part of a strip.
+    output = rgb.copy()
+    for y in range(0, rgb.shape[0], 128):
+        band = offset[y:y + 128]
+        left, top, w, h = cv2.boundingRect((band != 0).view(np.uint8))
+        if not w:
+            continue
+        box = np.s_[y + top:y + top + h, left:left + w]
+        light = luma[box]
+        dodge_curve = np.where(
+            light <= 0.25,
+            ((16.0 * light - 12.0) * light + 4.0) * light,
+            np.sqrt(np.maximum(light, 0.0)),
+        )
+        signed = 2.0 * offset[box]
+        response = np.where(signed >= 0.0, dodge_curve - light, light * (1.0 - light))
+        tile = output[box]
+        delta = np.clip(signed * response, -tile.min(axis=2), 1.0 - tile.max(axis=2))
+        tile += delta[..., None]
+        np.clip(tile, 0.0, 1.0, out=tile)
+    return output, offset
 
 
 def merge_manual_offset_into_psd_gray(
@@ -159,10 +170,15 @@ def merge_manual_offset_into_psd_gray(
     manual_offset: FloatMask,
 ) -> RGBImage:
     """Merge a manual dodge & burn offset into an existing 50%-gray PSD canvas or create one."""
-    if existing_canvas is not None and existing_canvas.shape[:2] == manual_offset.shape[:2]:
-        base = existing_canvas[:, :, 0].astype(np.float32) / 255.0
-    else:
-        base = np.full(manual_offset.shape[:2], 0.5, dtype=np.float32)
-    merged = np.clip(base + manual_offset, 0.0, 1.0)
-    gray_u8 = np.rint(merged * 255.0).astype(np.uint8)
-    return np.repeat(gray_u8[:, :, None], 3, axis=2)
+    height, width = manual_offset.shape[:2]
+    result = np.empty((height, width, 3), dtype=np.uint8)
+    for y in range(0, height, 128):
+        stroke = manual_offset[y:y + 128]
+        if existing_canvas is not None and existing_canvas.shape[:2] == (height, width):
+            merged = existing_canvas[y:y + 128, :, 0] / np.float32(255.0)
+            merged += stroke
+        else:
+            merged = np.float32(0.5) + stroke
+        np.clip(merged, 0.0, 1.0, out=merged)
+        result[y:y + 128] = np.rint(merged * 255.0)[..., None]
+    return result

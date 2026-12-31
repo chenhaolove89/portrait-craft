@@ -1,0 +1,102 @@
+name: Apple Silicon full photo comparison
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: macos-15
+    timeout-minutes: 300
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      UV_PYTHON: "3.12"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+      BASELINE: ed64ddbf1321f63e550a5baa73505e4b760c2553
+      CANDIDATE: fe01e66591de3d36535b337cab063f9eb3f14396
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Prepare both product revisions, one runtime and the same model weights
+        id: prepare
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          for rev in "$BASELINE" "$CANDIDATE"; do
+            git diff --exit-code --quiet "$rev" HEAD -- backend/uv.lock backend/pyproject.toml native/apple-metal apps/mobile/public/assets/sample-portrait.jpg
+            git worktree add --detach "$RUNNER_TEMP/$rev" "$rev"
+            bash "$RUNNER_TEMP/$rev/native/apple-metal/build.sh"
+          done
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_inference_lab.py backend/tests/test_mac_denoise_comparison.py
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier" --slot restore
+          done
+      - name: Compare ultra-256 on the same full photo in ABBA order
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 100
+        run: |
+          backend/.venv/bin/python scripts/compare_mac_denoise.py --case ultra-256 \
+            --baseline "$RUNNER_TEMP/$BASELINE" --candidate "$RUNNER_TEMP/$CANDIDATE"
+      - name: Save ultra-256 measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: photo-ultra-256-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/photos/ultra-256/*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Compare ultra-512 on the same full photo in ABBA order
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 100
+        run: |
+          backend/.venv/bin/python scripts/compare_mac_denoise.py --case ultra-512 \
+            --baseline "$RUNNER_TEMP/$BASELINE" --candidate "$RUNNER_TEMP/$CANDIDATE"
+      - name: Save ultra-512 measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: photo-ultra-512-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/photos/ultra-512/*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Compare pro-384 on the same full photo in ABBA order
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 100
+        run: |
+          backend/.venv/bin/python scripts/compare_mac_denoise.py --case pro-384 \
+            --baseline "$RUNNER_TEMP/$BASELINE" --candidate "$RUNNER_TEMP/$CANDIDATE"
+      - name: Save pro-384 measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: photo-pro-384-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/photos/pro-384/*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Compare ultra-512-small-cache on the same full photo in ABBA order
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 100
+        run: |
+          backend/.venv/bin/python scripts/compare_mac_denoise.py --case ultra-512-small-cache \
+            --baseline "$RUNNER_TEMP/$BASELINE" --candidate "$RUNNER_TEMP/$CANDIDATE"
+      - name: Save ultra-512-small-cache measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: photo-ultra-512-small-cache-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/photos/ultra-512-small-cache/*.json
+          if-no-files-found: warn
+          retention-days: 14

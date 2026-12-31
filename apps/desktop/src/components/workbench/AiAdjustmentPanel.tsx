@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { analyzeAutoPilot } from "../../services/client";
+import { useAutoPilot } from "../../services/useAutoPilot";
+import type { AutoPilotScope } from "../../services/useAutoPilot";
 import { defaultRestoreSettings } from "../../services/recipes";
 import type { AutoColorMix, AutoPilotResponse, EditSettings, WorkbenchRecipe } from "../../types/api";
 import { OpticalSlider } from "../OpticalSlider";
@@ -9,6 +10,8 @@ type Props = {
   inputPath?: string;
   recipe: WorkbenchRecipe;
   disabled?: boolean;
+  autoPilotBusy?: boolean;
+  autoPilotScope?: AutoPilotScope;
   onChange: (recipe: WorkbenchRecipe, label: string) => void;
 };
 
@@ -41,43 +44,26 @@ function Control({ name, value, initial, disabled, pending, onToggle, onSlide }:
 }
 
 export function AiAdjustmentPanel(props: Props) {
-  const { recipe, inputPath, disabled, onChange } = props;
+  const { recipe, inputPath, disabled, autoPilotBusy, autoPilotScope, onChange } = props;
   const settings = recipe.adjustments;
   const restore = settings.restore ?? defaultRestoreSettings();
-  const request = useRef<AbortController | null>(null);
-  const latest = useRef(props);
   const previousRestore = useRef(restore.mode === "denoise" ? null : restore);
   const remembered = useRef({ denoise: 40, skin: 40, color: 65 });
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => { latest.current = props; });
-  useEffect(() => () => request.current?.abort(), [inputPath, settings.cleanup_id, disabled]);
+  useEffect(() => setError(""), [inputPath, settings.cleanup_id, disabled, autoPilotBusy]);
 
   function change(patch: Partial<EditSettings>, label: string) {
     onChange({ ...recipe, adjustments: { ...settings, ...patch } }, label);
   }
 
-  async function enableColor() {
-    if (!inputPath || busy) return;
-    const controller = new AbortController();
-    request.current = controller;
-    setBusy(true);
-    setError("");
-    try {
-      const result = await analyzeAutoPilot(inputPath, controller.signal, settings.cleanup_id);
-      const current = latest.current;
-      if (controller.signal.aborted || current.disabled || current.inputPath !== inputPath) return;
-      const active = current.recipe;
-      if (active.adjustments.cleanup_id !== settings.cleanup_id) return;
-      current.onChange({
-        ...active, adjustments: { ...active.adjustments, ai_color: autoColorMix(result, remembered.current.color) },
-      }, "开启 AI 调色");
-    } catch (err) {
-      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (request.current === controller) setBusy(false);
-    }
-  }
+  // A full initial adjustment replaces the additive AI color layer. Do not let a
+  // delayed color request re-enable the layer on top of that adjustment.
+  const { autoPilotBusy: busy, handleRunAutoPilot: enableColor } = useAutoPilot(
+    { ...autoPilotScope, source: inputPath ?? "", recipe },
+    (result) => change({ ai_color: autoColorMix(result, remembered.current.color) }, "开启 AI 调色"),
+    setError,
+    disabled || autoPilotBusy,
+  );
 
   return (
     <section className="inspector-card ai-quick-panel" aria-label="AI 精修">
@@ -100,9 +86,13 @@ export function AiAdjustmentPanel(props: Props) {
         }}
         onSlide={(ai_skin) => change({ ai_skin }, "AI 肤质强度")} />
       <Control name="AI 调色" value={settings.ai_color?.strength} initial={65}
-        disabled={disabled || !inputPath} pending={busy}
+        disabled={disabled || !inputPath || (autoPilotBusy && !settings.ai_color)} pending={busy}
         onToggle={(enabled) => {
-          if (enabled) return void enableColor();
+          if (enabled) {
+            setError("");
+            enableColor();
+            return;
+          }
           remembered.current.color = settings.ai_color?.strength || 65;
           change({ ai_color: undefined }, "关闭 AI 调色");
         }}

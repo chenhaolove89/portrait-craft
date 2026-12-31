@@ -116,7 +116,8 @@ export function syncPhotoHistories(histories: Histories, request: PhotoSyncReque
       } : {}),
     };
     const synced = syncRecipeFields(previous.recipe, recipe, fields, undefined, syncOptions);
-    if (saved && synced === previous.recipe) continue;
+    // An identity-only sync with no match must not create a saved recipe or an undo entry.
+    if (synced === previous.recipe && (saved || !fields.length)) continue;
     const reconciledSyncedStack = previous.preset_stack
       ? reconcileStackForRecipeChange(previous.recipe, synced, previous.preset_stack)
       : undefined;
@@ -213,7 +214,9 @@ export function useEditHistory(
   const active = histories[key];
   const activeEntry = active?.entries[active.index];
   const committedRecipe = activeEntry?.recipe ?? fallbackRecipe;
-  const committedPresetStack: PresetStackState = activeEntry?.preset_stack ?? createEmptyPresetStack();
+  // A fresh empty stack on every render would keep the virtual-copy sync effect running.
+  const [emptyStack] = useState(createEmptyPresetStack);
+  const committedPresetStack: PresetStackState = activeEntry?.preset_stack ?? emptyStack;
   const isTrialActive = Boolean(trial && trial.key === key);
   const recipe = isTrialActive && trial ? trial.recipe : committedRecipe;
   const presetStack: PresetStackState = isTrialActive && trial ? trial.presetStack : committedPresetStack;

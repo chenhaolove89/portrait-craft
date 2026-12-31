@@ -119,6 +119,33 @@ describe("CenterViewport engine startup, offline, error, and split states", () =
     expect(html).toContain("正在分析人像与加载预览…");
   });
 
+  it("bounds only the Mac desktop waiting image and keeps it separate from the actual preview", () => {
+    const props = baseViewportProps();
+    const render = () => renderToStaticMarkup(<CenterViewport {...props} previewBusy />);
+    try {
+      vi.stubGlobal("location", { protocol: "tauri:" });
+      vi.stubGlobal("navigator", { platform: "MacIntel" });
+      const initial = render();
+      expect(initial).toContain("max_edge=1200");
+      expect(initial).toContain('alt="原图预览"');
+      expect(initial).not.toContain('alt="精修效果预览"');
+      expect(initial).toContain('data-testid="retouch-loading-mask"');
+      const ready = renderToStaticMarkup(
+        <CenterViewport {...props} fitPreview={SAMPLE_PREVIEW} editPreview={SAMPLE_PREVIEW} previewCurrent previewReady />,
+      );
+      expect(ready).not.toContain("max_edge=1200");
+      expect(ready).not.toContain("原图 · 正在精修");
+      expect(ready).toContain('alt="精修效果预览"');
+      vi.stubGlobal("location", { protocol: "https:" });
+      expect(render()).not.toContain("max_edge=1200");
+      vi.stubGlobal("location", { protocol: "tauri:" });
+      vi.stubGlobal("navigator", { platform: "Win32" });
+      expect(render()).not.toContain("max_edge=1200");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("hides loading masks when preview is ready and exposes split curtain button", () => {
     const base = baseViewportProps();
     const html = renderToStaticMarkup(

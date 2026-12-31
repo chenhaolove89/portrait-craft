@@ -72,6 +72,24 @@ describe("Route H — couture makeup, dark-suit lint removal, and M-hairline mic
     expect(decoded.strength_overrides.hairline_fluff_fill).toBeCloseTo(0.58, 3);
   });
 
+  it.each([
+    { coverage: null, model: true, disabled: false },
+    { coverage: 0.3, model: true, disabled: false },
+    { coverage: 0, model: true, disabled: true },
+    { coverage: null, model: false, disabled: true },
+  ])("gates both clothing tools only on detection or missing models ($coverage, $model)", ({ coverage, model, disabled }) => {
+    const recipe = makeBaseRecipe();
+    const html = renderToStaticMarkup(
+      <PortraitRetouchSections recipe={recipe} presetDefaults={recipe} onSelectPreset={vi.fn()}
+        onChange={vi.fn()} previewReady faceRegions={[]} faceDiagnostics={[]} bodyFaceIndices={[]}
+        bodyToneAvailable selectedFace={null} geometryAvailable onSelectFace={vi.fn()}
+        clothingCoverage={coverage} clothingModelAvailable={model} clothingMaskAvailable={coverage !== null} />,
+    );
+    const inputs = (html.match(/<input[^>]*>/g) ?? []).filter((tag) => /aria-label="衣物(祛褶|去毛屑)"/.test(tag));
+    expect(inputs).toHaveLength(2);
+    for (const tag of inputs) expect(tag.includes("disabled")).toBe(disabled);
+  });
+
   it("renders all Route H Chinese controls, contact-lens shade chips, and clothing lint panel", () => {
     const recipe = makeBaseRecipe();
     expect(MAKEUP_STRENGTH_SPECS.map((s) => s.field)).toEqual(

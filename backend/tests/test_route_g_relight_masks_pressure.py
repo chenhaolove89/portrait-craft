@@ -464,3 +464,70 @@ def test_g3_constant_pressure_none_keeps_zero_regression_parity() -> None:
         lambda _: np.zeros((120, 160), dtype=np.float32),
     )
     np.testing.assert_allclose(out_none, out_ones, atol=1e-6)
+
+
+@pytest.mark.parametrize(("w", "h", "mode"), [
+    (413, 271, "direct_flash"), (751, 497, "top_rim"), (1567, 1031, "softbox_key"),
+])
+def test_relight_roi_matches_full_across_depth_edges_and_small_windows(w, h, mode) -> None:
+    rgb, subject, normals = _make_textured_portrait(w, h)
+    rgb[:, w // 2:] *= 0.48
+    depth = (0.12 + subject * 0.72).astype(np.float32)
+    light = RelightSettings(
+        preset=mode, strength=96, shadow_lift=25, warmth=27,
+        preserve_background=95, shadow_contrast=90,
+    )
+    preset = PresetConfig(
+        name="test", display_name="Test", description="Test",
+        strengths=RetouchStrengths(), adjustments=EditSettings(relight=light),
+    )
+    halo = _roi_halo_pixels(preset, (w, h))
+
+    def render(area, origin):
+        return apply_low_frequency_relight(
+            rgb[area], light, subject_matte=subject[area],
+            depth_map=depth[area] if mode != "top_rim" else None,
+            surface_normals=normals[area] if mode == "softbox_key" else None,
+            reference_size=(w, h), origin=origin,
+            face_boxes=[(int(w * 0.22), int(h * 0.22), int(w * 0.78), int(h * 0.82))],
+        )
+
+    full = render(np.s_[:, :], (0, 0))
+    assert np.max(np.abs(full - rgb)) > 0.01
+    for cx, cy in ((0.22, 0.46), (0.5, 0.51), (0.61, 0.24), (0.97, 0.88)):
+        x, y = int(w * cx), int(h * cy)
+        left, top = max(0, x - halo), max(0, y - halo)
+        right, bottom = min(w, x + 13 + halo), min(h, y + 15 + halo)
+        region = render(np.s_[top:bottom, left:right], (left, top))
+        inner = region[y - top:y - top + 15, x - left:x - left + 13]
+        expected = full[y:y + 15, x:x + 13]
+        delta = np.abs(np.rint(inner * 255) - np.rint(expected * 255))
+        assert delta.max() <= 1, (mode, x, y, delta.max())
+
+
+def test_chained_local_texture_keeps_its_sampling_phase_at_arbitrary_roi_origins() -> None:
+    from portrait_craft.retouch.adjustments import estimate_atmospheric_light
+
+    h, w = 603, 919
+    pixels = np.random.default_rng(41).uniform(0.08, 0.89, size=(h, w, 3)).astype(np.float32)
+    air = estimate_atmospheric_light(pixels)
+    layers = [
+        LocalAdjustment(
+            id=f"stack-{i}", mask_type="brush", invert=True, opacity=0.81,
+            adjustments=LocalToneAdjustments(
+                exposure=0.12, dehaze=amount, clarity=0.63, sharpness=0.52,
+            ),
+        )
+        for i, amount in enumerate((0.67, -0.73, 0.57))
+    ]
+    halo = estimate_local_masks_roi_halo(layers, (w, h))
+    full = apply_local_adjustments(pixels, layers, atmospheric_light=air)
+    assert np.mean(np.abs(full - pixels)) > 0.005
+    for x, y in [(197, 132), (509, 367)]:
+        crop = pixels[y - halo:y + 37 + halo, x - halo:x + 55 + halo]
+        view = apply_local_adjustments(
+            crop, layers, full_size=(w, h), origin=(x - halo, y - halo), atmospheric_light=air,
+        )
+        actual = view[halo:halo + 37, halo:halo + 55]
+        expected = full[y:y + 37, x:x + 55]
+        np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=0)

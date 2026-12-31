@@ -22,6 +22,7 @@ import {
   findDuplicateOutputStem,
   resolveChunkedDeliverySessionContext,
   sanitizeFilenameTemplate,
+  sanitizeWatermark,
 } from "./delivery";
 import type { ImportScope } from "./delivery";
 import { hasManualEdits } from "./manualRepair";
@@ -607,6 +608,7 @@ export function useTetherAndDeliveryJobs({
       export_quality, webp_lossless, export_max_edge, create_psd, create_proof, watermark,
       filename_template, art_frame, export_before_after, before_after_layout,
     } = recipe;
+    const safeWatermark = watermark ? sanitizeWatermark(watermark) : watermark;
     const safeFilenameTemplate = filename_template
       ? sanitizeFilenameTemplate(filename_template)
       : filename_template;
@@ -618,7 +620,7 @@ export function useTetherAndDeliveryJobs({
         recipe: {
           ...item.recipe, export_format, export_bit_depth, export_color_space, preserve_exif,
           tiff_compression, export_quality, webp_lossless, export_max_edge, create_psd,
-          create_proof, watermark, filename_template: safeFilenameTemplate, art_frame,
+          create_proof, watermark: safeWatermark, filename_template: safeFilenameTemplate, art_frame,
           export_before_after, before_after_layout,
         },
       }));
@@ -688,6 +690,11 @@ export function useTetherAndDeliveryJobs({
   const handleRetryJob = async (jobId: string) => {
     try {
       const retried = await retryJob(jobId);
+      if (retried.job_id === jobId && retried.status === "completed") {
+        upsertJob(retried);
+        setEditorFeedback("已校验交付文件并恢复清单。");
+        return;
+      }
       trackSubmittedJob(retried, true);
       setEditorFeedback(`已将失败/未完成的 ${retried.total_images} 张照片重新加入导出队列。`);
     } catch (err) {

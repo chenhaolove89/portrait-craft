@@ -15,16 +15,21 @@ from portrait_craft.cli.main import app as cli_app
 from portrait_craft.core.benchmark import (
     BenchmarkReport,
     ImageBenchmarkResult,
+    _aligned_reference_crop,
+    _compute_face_benchmark_metrics,
     compare_with_baseline,
     run_benchmark,
 )
 from portrait_craft.core.models import ComputeMode
+from portrait_craft.core.precision import WorkingImage
+from portrait_craft.retouch.engine import warp_analyzed_faces
 from portrait_craft.retouch.face import (
     FACE_OVAL,
     AnalyzedFace,
     FaceAnalyzer,
     LandmarkSkinMaskBuilder,
 )
+from portrait_craft.retouch.liquify import DisplacementPatch, apply_displacement_single_remap
 from portrait_craft.runtime import create_container
 
 
@@ -53,6 +58,78 @@ def _textured_portrait() -> tuple[np.ndarray, AnalyzedFace]:
     u8 = np.rint(np.clip(image, 0, 255)).astype(np.uint8)
     face = LandmarkSkinMaskBuilder().build(u8.shape, lm)
     return u8, face
+
+
+@pytest.mark.parametrize("box", [(86, 20, 232, 217), (0, 34, 192, 184), (253, 249, 300, 300)])
+def test_benchmark_samples_across_face_crop_boundaries_with_renderer_interpolation(box) -> None:
+    rng = np.random.default_rng(7782)
+    rgb = rng.integers(0, 256, (300, 300, 3), dtype=np.uint8)
+    rect = (0, 9, 241, 256)
+    shape = (247, 241)
+    dx, dy = (rng.uniform(-22, 22, shape).astype(np.float32) for _ in range(2))
+    mask = (rng.random(shape) > 0.3).astype(np.float32)
+    patch = DisplacementPatch(rect, dx, dy, mask)
+    full = apply_displacement_single_remap(rgb, dx, dy, mask, bounds=rect)
+    left, top, right, bottom = box
+    sampled = _aligned_reference_crop(rgb, box, patch)
+    np.testing.assert_array_equal(sampled, full[top:bottom, left:right])
+    np.testing.assert_array_equal(_aligned_reference_crop(rgb, box, None), rgb[top:bottom, left:right])
+
+
+def test_benchmark_distinguishes_relocated_texture_from_same_energy_noise() -> None:
+    source, face = _textured_portrait()
+    shape = source.shape[:2]
+    dx = np.full(shape, -23.5, np.float32)
+    dy = np.full(shape, 9.25, np.float32)
+    mask = np.ones(shape, np.float32)
+    patch = DisplacementPatch((0, 0, 300, 300), dx, dy, mask)
+    moved = apply_displacement_single_remap(source, dx, dy, mask)
+    warped = warp_analyzed_faces([face], patch)
+    same, = _compute_face_benchmark_metrics(
+        source, moved, [face], displacement=patch, warped_faces=warped,
+    )
+    assert same.pore_retention_ratio == 1.0
+    assert same.pore_correlation == 1.0
+    assert same.delta_l_med == same.delta_ita_deg == same.makeup_chroma_delta == 0
+    with pytest.raises(ValueError, match="warped face masks"):
+        _compute_face_benchmark_metrics(source, moved, [face], displacement=patch)
+
+    rng = np.random.default_rng(19)
+    scrambled = source.copy()
+    samples = face.skin_mask > 160
+    scrambled[samples] = rng.permutation(scrambled[samples])
+    shuffled, = _compute_face_benchmark_metrics(source, scrambled, [face])
+    assert 0.9 < shuffled.pore_retention_ratio < 1.1
+    assert shuffled.pore_correlation is not None and abs(shuffled.pore_correlation) < 0.1
+
+
+async def test_benchmark_consumes_geometry_from_the_measured_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, face = _textured_portrait()
+    path = tmp_path / "geometry.png"
+    Image.fromarray(source).save(path)
+    container = create_container(read_roots=[tmp_path])
+    monkeypatch.setattr(container.local_compute.engine, "analyze", lambda image: [face])
+    shape = source.shape[:2]
+    dx = np.full(shape, -28, np.float32)
+    dy = np.full(shape, 13, np.float32)
+    mask = np.ones(shape, np.float32)
+    patch = DisplacementPatch((0, 0, 300, 300), dx, dy, mask)
+
+    async def render(*args, capture_geom_outputs, **kwargs):
+        capture_geom_outputs["warped_faces"] = warp_analyzed_faces([face], patch)
+        capture_geom_outputs["displacement_patch"] = patch
+        shifted = apply_displacement_single_remap(source, dx, dy, mask)
+        return WorkingImage(shifted.astype(np.float32) / 255.0), []
+
+    monkeypatch.setattr(container.pipeline, "_render_precision", render)
+    report = await run_benchmark(container.pipeline, path)
+    image = report.images[0]
+    assert image.error is None and image.geometry_aligned
+    assert image.mean_pore_retention_ratio == 1.0
+    assert image.faces[0].pore_correlation == 1.0
+    assert image.mean_makeup_chroma_delta == 0.0
 
 
 async def test_run_benchmark_and_baseline_regression_detection(tmp_path: Path) -> None:

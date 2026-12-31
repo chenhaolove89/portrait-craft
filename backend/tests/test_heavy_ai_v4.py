@@ -419,6 +419,21 @@ def test_model_pool_lru_180s_idle_and_oom_downgrade_chain(tmp_path: Path) -> Non
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("edge", [128, 768])
+def test_retrieved_photo_does_not_alias_the_source_or_cache(tmp_path: Path, edge: int) -> None:
+    # 128 fits 4 MiB. 768 is intentionally disk-only.
+    cache = AssetMapCache(cache_dir=tmp_path, max_memory_bytes=4 << 20)
+    source = np.full((edge, edge, 3), 0.25, np.float32)
+    key = cache.put("frame", "restore", "model", {"rgb": source})
+    assert (key in cache._memory) == (edge == 128)
+    source.fill(1.0)
+    found = cache.get("frame", "restore", "model")
+    assert found is not None and np.all(found["rgb"] == 0.25)
+    found["rgb"].fill(0.0)
+    reread = cache.get("frame", "restore", "model")
+    assert reread is not None and np.all(reread["rgb"] == 0.25)
+
+
 def test_asset_map_cache_sha256_memory_disk_and_traversal_guard(tmp_path: Path) -> None:
     cache = AssetMapCache(cache_dir=tmp_path / "cache", max_memory_items=2, max_disk_bytes=120_000)
     img_a = np.full((32, 32, 3), 120, dtype=np.uint8)
@@ -1092,4 +1107,4 @@ def test_apple_silicon_probe_and_coreml_session_options(
     assert prov_name == "CoreMLExecutionProvider"
     assert prov_opts["ModelFormat"] == "MLProgram"
     assert prov_opts["MLComputeUnits"] == "ALL"
-    assert str(tmp_path / "coreml_cache") == prov_opts["ModelCacheDirectory"]
+    assert Path(prov_opts["ModelCacheDirectory"]).parent == tmp_path / "coreml_cache"

@@ -29,6 +29,7 @@ import {
   Zap,
 } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
+import { isMacDesktop } from "../services/macPreviewTransport";
 import { analyzeClippingPixels, formatSignedLab, srgbToLab } from "../services/colorMath";
 import type { ClippingStats, PixelReadout } from "../services/colorMath";
 import { renderSoftProofPixels, SOFT_PROOF_LABELS } from "../services/softProof";
@@ -47,6 +48,7 @@ import {
   computeVisibleCropRect,
   isCropContainedInRoi,
   resolveEffectiveScale,
+  scheduleRoiRequest,
 } from "../services/viewport";
 import type { ViewportSize, ZoomMode } from "../services/viewport";
 import type {
@@ -98,7 +100,7 @@ interface CenterViewportProps {
   holdingBefore: boolean;
   onHoldingBefore: (holding: boolean) => void;
   panKeyActive: boolean;
-  onRequestRoi: (cropRect: PreviewCropRect) => void;
+  onRequestRoi?: (cropRect: PreviewCropRect) => void | (() => void);
   onRequestSemanticMask?: () => void;
   onDropFiles: (paths: string[], rawFiles?: File[]) => void;
   isDraggingOver?: boolean;
@@ -141,7 +143,7 @@ interface CenterViewportProps {
   onToggleGamutWarning?: () => void;
   referencePath?: string | null;
   onChangeReferencePath?: (path: string | null) => void;
-  onPickRangeColor?: (rgb: [number, number, number]) => void;
+  onPickRangeColor?: (point: SourcePoint, fullResolutionRoi: boolean) => void;
   relightGizmoVisible?: boolean;
   onToggleRelightGizmo?: (visible: boolean) => void;
   onUpdateRelight?: (next: RelightSettings, commit: boolean, label: string) => void;
@@ -154,6 +156,44 @@ const VIEWS = [
   ["compare", "双屏"],
   ["reference", "参考"],
 ] as const;
+
+function LocalMaskOverlay({ src, detail, rect }: {
+  src: string;
+  detail: string | null;
+  rect?: [number, number, number, number];
+}) {
+  const [loaded, setLoaded] = useState<string | null>(null);
+  useEffect(() => {
+    if (!detail) setLoaded(null);
+  }, [detail]);
+  const available = Boolean(detail && rect && loaded === detail);
+  const [x, y, width, height] = rect ?? [0, 0, 0, 0];
+  const left = `${100 * x}%`;
+  const top = `${100 * y}%`;
+  const right = `${100 * (x + width)}%`;
+  const bottom = `${100 * (y + height)}%`;
+  // Leave the fit mask intact until the new tile loads. Inside the tile
+  // replace it completely, including pixels whose new alpha is zero.
+  const clipPath = available
+    ? `polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${left} ${top}, ${right} ${top}, ${right} ${bottom}, ${left} ${bottom}, ${left} ${top})`
+    : undefined;
+  return (
+    <>
+      <img src={src} alt="复合局部蒙版预览" className="clothing-mask-overlay" style={{ clipPath }} />
+      {detail && rect && (
+        <img
+          key={detail}
+          src={detail}
+          alt=""
+          className="clothing-mask-overlay"
+          style={{ left, top, width: `${width * 100}%`, height: `${height * 100}%`, visibility: available ? "visible" : "hidden" }}
+          onLoad={() => setLoaded(detail)}
+          onError={() => setLoaded(null)}
+        />
+      )}
+    </>
+  );
+}
 
 export function CenterViewport({
   sourcePath,
@@ -278,22 +318,26 @@ export function CenterViewport({
     captureTarget: HTMLElement | null;
     fromComparePane: boolean;
   } | null>(null);
-  const lastRoiRequestKey = useRef("");
-  const onRequestRoiRef = useRef(onRequestRoi);
-  onRequestRoiRef.current = onRequestRoi;
 
   const basePreview = fitPreview ?? editPreview;
+  // WebKit can wait for the first large MLX model for quite a while. Keep
+  // the unedited thumbnail independent of rendered frames, masks and ROIs.
+  const pendingSource = !basePreview && sourcePath && isMacDesktop() ? getPreviewUrl(sourcePath, 1200) : null;
+  const [sourceFrame, setSourceFrame] = useState<{ url: string; size: [number, number] } | null>(null);
+  const sourceSize = pendingSource && sourceFrame?.url === pendingSource ? sourceFrame.size : null;
+  useEffect(() => {
+    if (!pendingSource) setSourceFrame(null);
+  }, [pendingSource]);
   const framedSize: [number, number] = useMemo(() => {
     if (editPreview?.framed_size && editPreview.framed_size[0] > 0) return editPreview.framed_size;
     if (fitPreview?.framed_size && fitPreview.framed_size[0] > 0) return fitPreview.framed_size;
     if (basePreview?.source_size && basePreview.source_size[0] > 0) return basePreview.source_size;
-    return [1440, 960];
-  }, [basePreview, editPreview, fitPreview]);
+    return sourceSize ?? [1440, 960];
+  }, [basePreview, editPreview, fitPreview, sourceSize]);
 
   useEffect(() => {
     setWipePercent(50);
     setPan({ x: 0, y: 0 });
-    lastRoiRequestKey.current = "";
     hoverNormRef.current = null;
     setPixelReadout(null);
   }, [sourcePath]);
@@ -383,37 +427,52 @@ export function CenterViewport({
   );
 
   const highResActive = zoomMode === "100" || zoomMode === "200" || (zoomMode === "custom" && effectiveScale >= Math.max(0.62, fitScale * 1.45));
+  const roiMaskLayerId = localActive && localLayer && basePreview?.local_mask_layer_id === localLayer.id
+    ? localLayer.id
+    : null;
+  const roiMaskSrc = highResActive && editPreview?.full_resolution_roi && editPreview.roi_box &&
+    roiMaskLayerId && editPreview.roi_local_mask?.layerId === roiMaskLayerId
+    ? editPreview.roi_local_mask.src
+    : null;
   const roiReady = Boolean(
     editPreview?.full_resolution_roi &&
       editPreview.roi_box &&
+      (!roiMaskLayerId || roiMaskSrc) &&
       isCropContainedInRoi(visibleCropRect, framedSize, editPreview.roi_box),
   );
 
   const hasStagedPreview = stagedPreviewActive ?? (previewCurrent && !previewBusy && !previewReady);
 
-  useEffect(() => {
-    lastRoiRequestKey.current = "";
-  }, [basePreview?.after, cropActive, hasStagedPreview, previewCurrent]);
+  const [roiRetryTick, setRoiRetryTick] = useState(0);
 
+  const handleRetryPreview = () => {
+    setRoiRetryTick((tick) => tick + 1);
+    onPreview();
+  };
+
+  const handleRetryBackend = () => {
+    setRoiRetryTick((tick) => tick + 1);
+    onRetryBackend?.();
+  };
+
+  // Keep the same request through unrelated renders and small pan movements.
+  // The editor stays mounted behind the library, where onRequestRoi is absent.
+  const requestRoiRef = useRef({ onRequestRoi, visibleCropRect });
+  requestRoiRef.current = { onRequestRoi, visibleCropRect };
+  const needsRoi = Boolean(
+    onRequestRoi && sourcePath && highResActive && basePreview && previewCurrent &&
+    !hasStagedPreview && !cropActive && !previewError && !roiReady,
+  );
+  const cropKey = needsRoi ? [
+    visibleCropRect.x, visibleCropRect.y, visibleCropRect.width, visibleCropRect.height,
+  ].map((v) => Math.round(v * 200)).join(",") : null;
   useEffect(() => {
-    if (!sourcePath || !highResActive || !basePreview || !previewCurrent || hasStagedPreview || cropActive) return;
-    if (roiReady) return;
-    const reqKey = JSON.stringify([
-      sourcePath,
-      basePreview.after.slice(-48),
-      Math.round(visibleCropRect.x * 200),
-      Math.round(visibleCropRect.y * 200),
-      Math.round(visibleCropRect.width * 200),
-      Math.round(visibleCropRect.height * 200),
-      zoomMode,
-    ]);
-    if (reqKey === lastRoiRequestKey.current) return;
-    const timer = window.setTimeout(() => {
-      lastRoiRequestKey.current = reqKey;
-      onRequestRoiRef.current(visibleCropRect);
-    }, 110);
-    return () => window.clearTimeout(timer);
-  }, [basePreview, cropActive, hasStagedPreview, highResActive, previewCurrent, roiReady, sourcePath, visibleCropRect, zoomMode]);
+    if (!cropKey) return;
+    return scheduleRoiRequest(() => {
+      const latest = requestRoiRef.current;
+      return latest.onRequestRoi?.(latest.visibleCropRect);
+    });
+  }, [basePreview?.after, cropKey, roiMaskLayerId, roiRetryTick, sourcePath, zoomMode]);
 
   const effectiveView = holdingBefore && basePreview ? "before" : view;
   const showingBefore = !basePreview || effectiveView === "before";
@@ -421,7 +480,7 @@ export function CenterViewport({
   const referencing = effectiveView === "reference";
   const splitting = !!basePreview && effectiveView === "split";
 
-  const fallbackSource = sourcePath ? getPreviewUrl(sourcePath) : null;
+  const fallbackSource = pendingSource ?? (sourcePath ? getPreviewUrl(sourcePath) : null);
   const baseBeforeSrc = basePreview?.before ?? fallbackSource;
   const baseAfterSrc = basePreview?.after ?? fallbackSource;
   const inspectedSrc = showingBefore ? baseBeforeSrc : baseAfterSrc;
@@ -836,6 +895,8 @@ export function CenterViewport({
   const creativeLutAssetId = basePreview?.active_lut_asset_id ?? fitPreview?.active_lut_asset_id ?? null;
   const cmLutB64 = basePreview?.active_color_match_lut_b64 ?? fitPreview?.active_color_match_lut_b64 ?? null;
   const cmLutKey = basePreview?.active_color_match_key ?? fitPreview?.active_color_match_key ?? null;
+  const cmMaskSrc = basePreview?.active_color_match_mask ?? null;
+  const needsPhotoSkin = Boolean(renderedRecipe?.color_match?.protect_skin && basePreview?.faces);
   const desiredGpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {
@@ -847,19 +908,25 @@ export function CenterViewport({
         hasSemanticMask: Boolean(semanticMaskSrc) || canRequestSemanticMask,
         hasLocalMask: Boolean(activeLocalMaskSrc),
         hasBeforeImage: Boolean(baseBeforeSrc),
+        faceDiagnostics: basePreview?.face_diagnostics ?? fitPreview?.face_diagnostics,
         localMaskLayerId: activeLocalMaskLayerId,
         hasCreativeLut3D: Boolean(creativeLutB64),
         creativeLutAssetId,
-        hasColorMatchLut3D: Boolean(cmLutB64),
+        hasColorMatchLut3D: Boolean(cmLutB64 && (!needsPhotoSkin || cmMaskSrc)),
+        hasColorMatchMask: Boolean(cmMaskSrc),
         colorMatchKey: cmLutKey,
       }),
     [
       activeLocalMaskLayerId,
       activeLocalMaskSrc,
       baseBeforeSrc,
+      basePreview?.face_diagnostics,
+      fitPreview?.face_diagnostics,
       canRequestSemanticMask,
       cmLutB64,
       cmLutKey,
+      cmMaskSrc,
+      needsPhotoSkin,
       creativeLutAssetId,
       creativeLutB64,
       cropActive,
@@ -874,6 +941,8 @@ export function CenterViewport({
   const waitingForSemanticMask = !semanticMaskSrc && canRequestSemanticMask &&
     Boolean(desiredGpuDelta?.needsSemanticMask || desiredGpuDelta?.retouchDelta?.useSemanticMask);
   const gpuDelta = waitingForSemanticMask ? null : desiredGpuDelta;
+  const gpuMaskSrc = gpuDelta?.usesColorMatchMask ? cmMaskSrc : activeLocalMaskSrc ?? cmMaskSrc;
+  const gpuRoiMaskSrc = gpuDelta?.usesColorMatchMask ? null : roiMaskSrc;
   useEffect(() => {
     if (waitingForSemanticMask) onRequestSemanticMask?.();
   }, [onRequestSemanticMask, waitingForSemanticMask]);
@@ -1288,7 +1357,14 @@ export function CenterViewport({
       <>
         {baseSrc && (
           <img
+            key={pendingSource ?? undefined}
             src={baseSrc}
+            onLoad={pendingSource ? (event) => {
+              const { naturalWidth, naturalHeight } = event.currentTarget;
+              if (naturalWidth && naturalHeight) {
+                setSourceFrame({ url: pendingSource, size: [naturalWidth, naturalHeight] });
+              }
+            } : undefined}
             alt={kind === "before" ? "原图预览" : "精修效果预览"}
             className="viewer-photo viewer-base-photo"
             crossOrigin="anonymous"
@@ -1300,7 +1376,7 @@ export function CenterViewport({
             baseSrc={baseSrc}
             beforeSrc={baseBeforeSrc}
             semanticMaskSrc={semanticMaskSrc}
-            localMaskSrc={activeLocalMaskSrc}
+            localMaskSrc={gpuMaskSrc}
             creativeLut3dB64={creativeLutB64}
             colorMatchLut3dB64={cmLutB64}
             delta={gpuDelta}
@@ -1324,7 +1400,8 @@ export function CenterViewport({
                 baseSrc={roiSrc}
                 beforeSrc={editPreview?.before ?? null}
                 semanticMaskSrc={semanticMaskSrc}
-                localMaskSrc={activeLocalMaskSrc}
+                localMaskSrc={gpuRoiMaskSrc ?? gpuMaskSrc}
+                localMaskInRoi={Boolean(gpuRoiMaskSrc)}
                 creativeLut3dB64={creativeLutB64}
                 colorMatchLut3dB64={cmLutB64}
                 delta={gpuDelta}
@@ -1362,12 +1439,14 @@ export function CenterViewport({
   const showEngineConnectingMask = !basePreview && backendState === "connecting";
   const showEngineOfflineMask = !basePreview && backendState === "offline";
   const showPreviewErrorMask = !basePreview && backendState === "ready" && Boolean(previewError) && !previewBusy;
+  const showingPendingSource = !!sourceSize && backendState === "ready" && !previewError && (livePreview || previewBusy);
   const showPreviewLoadingMask =
+    !showingPendingSource &&
     !showEngineConnectingMask &&
     !showEngineOfflineMask &&
     !showPreviewErrorMask &&
-    (previewBusy || (!basePreview && backendState === "ready" && livePreview && !previewError)) &&
-    !(gpuLiveActive && gpuDelta !== null);
+    !basePreview &&
+    (previewBusy || (backendState === "ready" && livePreview && !previewError));
 
   return (
     <section
@@ -1714,14 +1793,16 @@ export function CenterViewport({
                       if (rect.width <= 0 || rect.height <= 0) return;
                       const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
                       const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
-                      const sampled = samplePixelAtNormalized(nx, ny);
-                      if (sampled) {
-                        onPickRangeColor([
-                          Math.round((sampled.r / 255) * 10000) / 10000,
-                          Math.round((sampled.g / 255) * 10000) / 10000,
-                          Math.round((sampled.b / 255) * 10000) / 10000,
-                        ]);
-                      }
+                      if (!basePreview || hasStagedPreview || !previewCurrent) return;
+                      // Use the same pixel cells as the sampler, including at the ROI boundary.
+                      const px = Math.min(framedSize[0] - 1, Math.floor(nx * framedSize[0] + 1e-7));
+                      const py = Math.min(framedSize[1] - 1, Math.floor(ny * framedSize[1] + 1e-7));
+                      const native = Boolean(
+                        highResActive && activeRoiBox &&
+                        px >= activeRoiBox[0] && px < activeRoiBox[0] + activeRoiBox[2] &&
+                        py >= activeRoiBox[1] && py < activeRoiBox[1] + activeRoiBox[3],
+                      );
+                      onPickRangeColor([nx, ny], native);
                     }}
                   />
                 )}
@@ -1756,7 +1837,7 @@ export function CenterViewport({
                       )}
                     {!repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && localActive && localLayer && localEditorState.showMask &&
                       showBackendLocalMask && basePreview.local_mask && (
-                        <img src={basePreview.local_mask} alt="复合局部蒙版预览" className="clothing-mask-overlay" />
+                        <LocalMaskOverlay src={basePreview.local_mask} detail={roiMaskSrc} rect={roiUvRect} />
                       )}
                     {liquifyActive && liquifyState && onLiquifyStroke && onFreezeStroke ? (
                       <LiquifyCanvas
@@ -1799,6 +1880,7 @@ export function CenterViewport({
                         key={`${sourcePath}:${localLayer.id}`}
                         sourcePath={sourcePath}
                         preview={basePreview}
+                        cleanupId={renderedRecipe?.adjustments.cleanup_id}
                         framing={renderedFraming}
                         layer={localLayer}
                         pointLabelMode={localEditorState.interactivePointLabel ?? 1}
@@ -1936,7 +2018,7 @@ export function CenterViewport({
                     <button
                       type="button"
                       className="btn btn-glass-accent btn-xs"
-                      onClick={onRetryBackend}
+                      onClick={handleRetryBackend}
                     >
                       重新连接
                     </button>
@@ -1959,7 +2041,7 @@ export function CenterViewport({
                   <button
                     type="button"
                     className="btn btn-glass-accent btn-xs"
-                    onClick={onPreview}
+                    onClick={handleRetryPreview}
                   >
                     重试渲染
                   </button>
@@ -2049,12 +2131,12 @@ export function CenterViewport({
             </div>
           )}
 
-          {(previewBusy || (basePreview && !previewCurrent) || (gpuLiveActive && gpuDelta !== null)) && (
+          {(showingPendingSource || previewBusy || (basePreview && !previewCurrent) || (gpuLiveActive && gpuDelta !== null)) && (
             <div className="viewer-render-state" role="status">
-              <span className={`render-pulse ${previewBusy ? "busy" : ""}`} aria-hidden="true" />
+              <span className={`render-pulse ${previewBusy || showingPendingSource ? "busy" : ""}`} aria-hidden="true" />
               <span>
-                {gpuLiveActive && gpuDelta !== null
-                  ? "GPU 60fps 实时预览 · 正在同步 16-bit 精修…"
+                {showingPendingSource ? "原图 · 正在精修…" : gpuLiveActive && gpuDelta !== null
+                  ? (previewBusy ? "实时预览 · 正在精修…" : "实时预览")
                   : previewBusy
                     ? (highResActive ? "正在渲染 1:1 高清区域…" : "正在精修渲染…")
                     : "参数已更新，待刷新"}
@@ -2490,7 +2572,7 @@ export function CenterViewport({
                 aria-label="刷新预览"
                 title="立即刷新渲染"
                 disabled={!sourcePath || previewBusy}
-                onClick={onPreview}
+                onClick={handleRetryPreview}
               >
                 <RefreshCw size={13} aria-hidden="true" />
               </button>

@@ -1,7 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { sampleLocalColor } from "./client";
+import { FALLBACK_PRESETS } from "./fallbackPresets";
+import { fromPreset } from "./recipes";
 import {
   appendStrokePoint,
   createLocalLayer,
+  defaultRangeMask,
+  normalizeInteractiveBox,
   normalizeLocalLayers,
   resolveBrushCanvasActive,
   resolveLocalBrushToolActive,
@@ -9,7 +14,68 @@ import {
 } from "./local";
 import type { SourcePoint } from "../types/api";
 
+describe("color range eyedropper", () => {
+  it("sends the framed point, exact layer and current recipe without rounding the returned color", async () => {
+    const recipe = fromPreset(FALLBACK_PRESETS[0]);
+    const layer = createLocalLayer("range", 0, "brush");
+    layer.range_mask = { ...defaultRangeMask(), mode: "color", tolerance: 12 };
+    recipe.adjustments.local_adjustments = [layer];
+    const color = [0.0027136, 0.3333457, 1];
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ target_rgb: color }));
+    const controller = new AbortController();
+    try {
+      const point: SourcePoint = [0.390625, 0.99999];
+      const picked = await sampleLocalColor("range.png", recipe, layer.id, point, true, controller.signal);
+      expect(picked).toEqual(color);
+      expect(request).toHaveBeenCalledOnce();
+      const [url, init] = request.mock.calls[0];
+      expect(String(url)).toMatch(/\/edit\/sample-local-color$/);
+      expect(init?.signal).toBe(controller.signal);
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        input_path: "range.png", point, local_mask_layer_id: layer.id, full_resolution_roi: true, adjustments: { local_adjustments: [layer] },
+      });
+      expect(layer.range_mask.target_rgb).toEqual([0.5, 0.5, 0.5]);
+    } finally {
+      request.mockRestore();
+    }
+  });
+
+  it("never commits an invalid response or starts a cancelled request", async () => {
+    const recipe = fromPreset(FALLBACK_PRESETS[0]);
+    const request = vi.spyOn(globalThis, "fetch");
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      await expect(sampleLocalColor("a.png", recipe, "a", [0, 1], false, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+      expect(request).not.toHaveBeenCalled();
+      for (const value of [null, [0.2, 0.8], [0, -0.1, 0], [1.2, 0, 1], [0.01, "0.2", 0.3]]) {
+        request.mockResolvedValueOnce(Response.json({ target_rgb: value }));
+        await expect(sampleLocalColor("a.png", recipe, "a", [0, 1])).rejects.toThrow("取色结果无效");
+      }
+    } finally {
+      request.mockRestore();
+    }
+  });
+});
+
 describe("local adjustment recipes", () => {
+  it("preserves fine positive and negative prompts and normalizes small reversed boxes", () => {
+    const layer = createLocalLayer("fine", 0, "interactive_ai");
+    const points = [[0.49996, 0.5], [0.50004, 0.5]];
+    const interactive_prompt = { points, labels: [1, 0], box: [0.21, 0.209, 0.2, 0.2] };
+    const [restored] = normalizeLocalLayers([{ ...layer, interactive_prompt }]);
+    expect(restored.interactive_prompt).toEqual({ points, labels: [1, 0], box: [0.2, 0.2, 0.21, 0.209] });
+    expect(normalizeInteractiveBox([0, 0, 0.005, 0.005])).toEqual([0, 0, 0.005, 0.005]);
+    expect(normalizeInteractiveBox([0.1, 0.1, 0.105, 0.105])).toEqual([0.1, 0.1, 0.105, 0.105]);
+    expect(normalizeInteractiveBox([0.1, 0.1, 0.104999, 0.105])).toBeNull();
+  });
+
+  it("does not turn corrupt or undersized prompts into large selections", () => {
+    for (const box of [[0, 0, 0.004, 1], [0, 0, 1, 0.004], [0, 0, 1, NaN], [-0.5, 0, 1, 1], [0, 0, 1, null]]) {
+      expect(normalizeInteractiveBox(box)).toBeNull();
+    }
+  });
+
   it("updates only the selected layer without mutating its siblings", () => {
     const first = createLocalLayer("first", 0);
     const second = createLocalLayer("second", 1);

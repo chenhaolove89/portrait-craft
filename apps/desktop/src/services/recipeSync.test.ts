@@ -3,6 +3,7 @@ import { buildDeliveryPlan } from "./delivery";
 import { changePhotoSelection } from "./photoSelection";
 import { syncRecipeFields } from "./recipeSync";
 import { makeRecipe } from "./testFixtures";
+import { parseWorkspace } from "./workspace";
 import { appendHistory, createHistory, syncPhotoHistories, undoPhotoSync } from "./useEditHistory";
 
 const now = "2026-12-07T10:00:00.000Z";
@@ -268,6 +269,96 @@ describe("group retouching", () => {
     expect(syncedRegular.strength_overrides.skin_whitening).toBe(0.74);
   });
 
+  it("limits identity matches to selected fields, merges existing work and preserves subsequent edits", () => {
+    const source = makeRecipe(0.4);
+    const target = makeRecipe(-0.3);
+    source.face_edits = [
+      { face_index: 0, overrides: { skin_whitening: 0.3, blemish_removal: 0, jaw_slim: 0.6 } },
+    ];
+    target.face_edits = [
+      { face_index: 0, overrides: { skin_smoothing: 0.35 } },
+      { face_index: 1, overrides: { eye_bag_removal: 0.6, blemish_removal: 0.5, jaw_slim: 0.2 } },
+    ];
+    const person = (face_index: number, person_id: string) => ({
+      face_index, person_id, person_label: person_id, similarity: 1, l_med: 70, ita_deg: 55, box: null,
+    });
+    const first = [person(0, "A")];
+    const second = [person(0, "B"), person(1, "A")];
+    const opts = { matchFaceByIdentity: true, sourceFaceIdentities: first, targetFaceIdentities: second };
+    const color = syncRecipeFields(target, source, ["colorAndRegions"], undefined, opts);
+    expect(color.adjustments.color.exposure).toBe(0.4);
+    expect(color.face_edits).toEqual(target.face_edits);
+    expect(syncRecipeFields(target, source, ["wrinklesAndDetails"], undefined, opts)).toBe(target);
+    const onlyFaces = syncRecipeFields(target, source, [], undefined, opts);
+    expect(onlyFaces.face_edits[1].overrides).toEqual({
+      eye_bag_removal: 0.6, blemish_removal: 0, skin_whitening: 0.3, jaw_slim: 0.6,
+    });
+    expect(onlyFaces.adjustments.color.exposure).toBe(-0.3);
+    const { histories, batch } = syncPhotoHistories(
+      { first: createHistory(source, now), second: createHistory(target, now) },
+      { sourcePath: "first", sourceRecipe: source, targets: ["second"], fields: ["skinAndWhitening"],
+        defaultRecipe: makeRecipe(), matchFaceByIdentity: true, identityByPath: { first, second } },
+      now,
+    );
+    const active = histories.second.entries[histories.second.index].recipe;
+    expect(active.face_edits).toEqual([
+      target.face_edits[0],
+      { face_index: 1, overrides: { eye_bag_removal: 0.6, jaw_slim: 0.2, skin_whitening: 0.3, blemish_removal: 0 } },
+    ]);
+    expect(syncRecipeFields(active, source, ["skinAndWhitening"], undefined, opts)).toBe(active);
+    const later = structuredClone(active);
+    later.face_edits[1].overrides.skin_whitening = 0.21;
+    const undone = undoPhotoSync({
+      ...histories, second: appendHistory(histories.second, later, "manual", now),
+    }, JSON.parse(JSON.stringify(batch)), now);
+    const restored = undone.histories.second;
+    expect(restored.entries[restored.index].recipe.face_edits[1].overrides).toEqual({
+      ...target.face_edits[1].overrides, skin_whitening: 0.21,
+    });
+    expect(histories.first.entries[0].recipe).toEqual(source);
+    expect(histories.second.entries[0].recipe).toEqual(target);
+  });
+
+  it("keeps unmatched photos out of the sync history after reopening and undoing an identity-only sync", () => {
+    const source = makeRecipe();
+    source.face_edits = [{ face_index: 0, overrides: { skin_whitening: 0.3 } }];
+    const a = { face_index: 0, person_id: "A", person_label: "A", similarity: 1, l_med: 70, ita_deg: 55, box: null };
+    const { histories, batch } = syncPhotoHistories({ first: createHistory(source, now) }, {
+      sourcePath: "first", sourceRecipe: source, targets: ["second", "third", "fourth"],
+      fields: [], defaultRecipe: makeRecipe(), matchFaceByIdentity: true,
+      identityByPath: { first: [a], second: [a], third: [], fourth: [{ ...a, person_id: "B" }] },
+    }, now);
+    const reopened = parseWorkspace(JSON.parse(JSON.stringify({
+      version: 1, active_recipe: source, histories, last_sync: batch,
+    })))!;
+    const photos = paths.map((path) => ({ path, filename: path, is_raw: false }));
+    const edited = buildDeliveryPlan(photos, {}, reopened.histories, makeRecipe(), "edited");
+    expect(edited.items.map((item) => item.input_path)).toEqual(["second"]);
+    expect(edited.items[0].recipe.face_edits).toEqual(source.face_edits);
+    expect(reopened.last_sync?.entries.map((entry) => entry.path)).toEqual(["second"]);
+    expect(reopened.histories.third).toBeUndefined();
+    expect(reopened.histories.fourth).toBeUndefined();
+    const undo = undoPhotoSync(reopened.histories, reopened.last_sync!, now);
+    expect(undo.reverted).toBe(1);
+    expect(buildDeliveryPlan(photos, {}, undo.histories, makeRecipe(), "edited").items).toEqual([]);
+  });
+
+  it("does not apply face edits to absent or ambiguous identities", () => {
+    const source = makeRecipe();
+    const target = makeRecipe();
+    source.face_edits = [{ face_index: 0, overrides: { skin_whitening: 0.3 } }];
+    const a = { face_index: 0, person_id: "A" };
+    const b = { face_index: 1, person_id: "B" };
+    for (const [src, dst] of [
+      [[a], [b]], [[a], [a, { ...a, face_index: 1 }]],
+      [[a, { ...a, face_index: 1 }], [a]], [[a], [a, { ...b, face_index: 0 }]],
+    ]) {
+      expect(syncRecipeFields(target, source, [], undefined, {
+        matchFaceByIdentity: true, sourceFaceIdentities: src, targetFaceIdentities: dst,
+      })).toBe(target);
+    }
+  });
+
   it("remaps per-face edits by person_id when photo subjects swap left-right positions and undoes cleanly", () => {
     const baseline = makeRecipe();
     const source = makeRecipe(0.2);
@@ -287,7 +378,7 @@ describe("group retouching", () => {
       sourcePath: "first",
       sourceRecipe: source,
       targets: ["second"],
-      fields: ["wrinklesAndDetails"],
+      fields: ["wrinklesAndDetails", "skinAndWhitening", "reshape"],
       defaultRecipe: baseline,
       matchFaceByIdentity: true,
       identityByPath: {
@@ -315,5 +406,65 @@ describe("group retouching", () => {
     const undo = undoPhotoSync(histories, batch!, now);
     expect(undo.reverted).toBe(1);
     expect(undo.histories.second.entries[undo.histories.second.index].recipe.face_edits).toEqual([]);
+  });
+
+  it("syncs adjustments.ai_skin in skinAndWhitening/skin/portrait, clears under child_safe, and restores on selective undo", () => {
+    const source = makeRecipe(0.1);
+    source.preset = "commercial_portrait";
+    source.adjustments.ai_skin = 55;
+
+    const target = makeRecipe(0);
+    target.preset = "commercial_portrait";
+
+    // skinAndWhitening (including Ctrl+Shift+C/V full category paste) syncs ai_skin
+    const syncedSkinGroup = syncRecipeFields(target, source, ["skinAndWhitening"]);
+    expect(syncedSkinGroup.adjustments.ai_skin).toBe(55);
+
+    const syncedLegacySkin = syncRecipeFields(target, source, ["skin"]);
+    expect(syncedLegacySkin.adjustments.ai_skin).toBe(55);
+
+    const syncedPortrait = syncRecipeFields(target, source, ["portrait"]);
+    expect(syncedPortrait.adjustments.ai_skin).toBe(55);
+
+    // Syncing a source without ai_skin clears target's existing ai_skin
+    const clearedSource = makeRecipe(0);
+    clearedSource.preset = "commercial_portrait";
+    const cleared = syncRecipeFields(syncedSkinGroup, clearedSource, ["skinAndWhitening"]);
+    expect(cleared.adjustments.ai_skin).toBeUndefined();
+
+    // Syncing onto or switching to child_safe clears ai_skin and selective undo restores it
+    const childSource = makeRecipe(0);
+    childSource.preset = "child_safe";
+    const adultBefore = makeRecipe(0);
+    adultBefore.preset = "commercial_portrait";
+    adultBefore.adjustments.ai_skin = 65;
+
+    const syncedFromAdultToChild = syncRecipeFields(childSource, adultBefore, ["skinAndWhitening"]);
+    expect(syncedFromAdultToChild.adjustments.ai_skin).toBeUndefined();
+
+    const original = { first: createHistory(childSource, now), second: createHistory(adultBefore, now) };
+    const { histories, batch } = syncPhotoHistories(original, {
+      sourcePath: "first",
+      sourceRecipe: childSource,
+      targets: ["second"],
+      fields: ["presetBase"],
+      defaultRecipe: makeRecipe(),
+    }, now);
+    const appliedChild = histories.second.entries[histories.second.index].recipe;
+    expect(appliedChild.preset).toBe("child_safe");
+    expect(appliedChild.adjustments.ai_skin).toBeUndefined();
+
+    // Subsequent unrelated manual edit still allows selective undo to restore ai_skin
+    const laterEdit = structuredClone(appliedChild);
+    laterEdit.adjustments.color.exposure = 0.4;
+    const withLater = {
+      ...histories,
+      second: appendHistory(histories.second, laterEdit, "Exposure tweak", now),
+    };
+    const undone = undoPhotoSync(withLater, batch!, now);
+    const restored = undone.histories.second.entries[undone.histories.second.index].recipe;
+    expect(restored.preset).toBe("commercial_portrait");
+    expect(restored.adjustments.color.exposure).toBe(0.4);
+    expect(restored.adjustments.ai_skin).toBe(65);
   });
 });

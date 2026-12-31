@@ -475,3 +475,74 @@ func TestMobileGatewayBlocksWebSocketSmuggling(t *testing.T) {
 	}
 }
 
+func TestMobileGatewayDynamicBackendAndTokenHotSwap(t *testing.T) {
+	const mobileToken = "mobile_pairing_secret_token_0123456789abcdef"
+
+	backend1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Review-Admin-Token") != "upstream_tok_v1" {
+			http.Error(w, "bad token v1", http.StatusForbidden)
+			return
+		}
+		_, _ = io.WriteString(w, `{"backend":"v1"}`)
+	}))
+	defer backend1.Close()
+
+	backend2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Review-Admin-Token") != "upstream_tok_v2" {
+			http.Error(w, "bad token v2", http.StatusForbidden)
+			return
+		}
+		_, _ = io.WriteString(w, `{"backend":"v2"}`)
+	}))
+	defer backend2.Close()
+
+	var currentAddr atomic.Value
+	var currentUpstream atomic.Value
+	currentAddr.Store(backend1.Listener.Addr().String())
+	currentUpstream.Store("upstream_tok_v1")
+
+	gw, err := NewMobileGateway(GatewayConfig{
+		BackendAddr: backend1.Listener.Addr().String(),
+		BackendAddrSource: func() string {
+			return currentAddr.Load().(string)
+		},
+		TokenSource: func() string { return mobileToken },
+		UpstreamTokenSource: func() string {
+			return currentUpstream.Load().(string)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMobileGateway: %v", err)
+	}
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	req1, _ := http.NewRequest(http.MethodGet, srv.URL+"/health", nil)
+	req1.Header.Set("X-Review-Admin-Token", mobileToken)
+	res1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("req1 failed: %v", err)
+	}
+	b1, _ := io.ReadAll(res1.Body)
+	res1.Body.Close()
+	if res1.StatusCode != http.StatusOK || !strings.Contains(string(b1), `"v1"`) {
+		t.Fatalf("expected v1 200 OK, got %d %s", res1.StatusCode, string(b1))
+	}
+
+	// Simulate managed desktop backend restart on a brand-new port & ephemeral token.
+	currentAddr.Store(backend2.Listener.Addr().String())
+	currentUpstream.Store("upstream_tok_v2")
+	gw.CloseIdleConnections()
+
+	req2, _ := http.NewRequest(http.MethodGet, srv.URL+"/health", nil)
+	req2.Header.Set("X-Review-Admin-Token", mobileToken)
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("req2 failed: %v", err)
+	}
+	b2, _ := io.ReadAll(res2.Body)
+	res2.Body.Close()
+	if res2.StatusCode != http.StatusOK || !strings.Contains(string(b2), `"v2"`) {
+		t.Fatalf("expected v2 200 OK after hot-swap, got %d %s", res2.StatusCode, string(b2))
+	}
+}

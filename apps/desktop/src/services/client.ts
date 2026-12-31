@@ -103,6 +103,7 @@ import type {
   BurstEyeSwapResponse,
 } from "../types/api";
 import type { SourceFingerprint } from "../types/collaboration";
+import { sameSourceFace, uniqueFaces } from "./sessionFaces";
 import {
   getBuildLockedCloudUrl,
   getLockedBackendMode,
@@ -116,8 +117,11 @@ import {
   resolveRemoteAssetForPath,
 } from "./remoteMediaBridge";
 import { isNativeLocalMediaAvailable } from "./localMedia";
+import { fetchEngineResponse } from "./macPreviewTransport";
 
-const DEFAULT_API_BASE = "http://127.0.0.1:8765";
+export function defaultLocalPort(): number {
+  return import.meta.env.MODE === "microsoft-store" ? 8766 : 8765;
+}
 const REMOTE_BACKEND_STORAGE_KEY = "portrait-craft.backend-connection.v1";
 
 export type BackendConnectionMode = BuildBackendMode;
@@ -260,10 +264,10 @@ export interface NativeBackendStatus {
 
 export function getNativeSessionInfo(): { baseUrl: string; port: number; tokenProtected: boolean } {
   const baseUrl = getApiBaseUrl();
-  let port = 8765;
+  let port = defaultLocalPort();
   try {
     const parsed = new URL(baseUrl);
-    if (parsed.port) port = Number(parsed.port) || 8765;
+    if (parsed.port) port = Number(parsed.port) || defaultLocalPort();
   } catch {
     // fallback
   }
@@ -392,8 +396,8 @@ export function getApiBaseUrl(): string {
       return activeRemote.baseUrl.replace(/\/$/, "");
     }
   }
-  const configured = import.meta.env.VITE_API_BASE_URL as string | undefined;
-  return (nativeApiBase || configured || DEFAULT_API_BASE).replace(/\/$/, "");
+  const configured = import.meta.env.MODE === "microsoft-store" ? undefined : import.meta.env.VITE_API_BASE_URL;
+  return (nativeApiBase || configured || `http://127.0.0.1:${defaultLocalPort()}`).replace(/\/$/, "");
 }
 
 export async function fetchEditionInfo(): Promise<EditionInfoResponse | null> {
@@ -516,14 +520,43 @@ export class ApiHttpError extends Error {
   }
 }
 
+function shouldSetDefaultJsonContentType(body: RequestInit["body"]): boolean {
+  if (body === undefined || body === null) return true;
+  if (typeof FormData !== "undefined" && body instanceof FormData) return false;
+  if (typeof Blob !== "undefined" && body instanceof Blob) return false;
+  if (typeof ArrayBuffer !== "undefined" && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+    return false;
+  }
+  if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return false;
+  return true;
+}
+
+function buildRequestHeaders(init?: RequestInit): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (shouldSetDefaultJsonContentType(init?.body)) {
+    headers["Content-Type"] = "application/json";
+  }
+  Object.assign(headers, getSessionAuthHeaders());
+  if (init?.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [key, value] of init.headers) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, init.headers);
+    }
+  }
+  return headers;
+}
+
 async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
-  let response = await fetch(`${getApiBaseUrl()}${path}`, {
+  let response = await fetchEngineResponse(`${getApiBaseUrl()}${path}`, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...getSessionAuthHeaders(),
-      ...(init?.headers || {}),
-    },
+    headers: buildRequestHeaders(init),
   });
   // Cold-start self-healing: if an early request raced before native session token sync completed,
   // refresh native backend binding once and retry transparently.
@@ -532,13 +565,9 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
     const prevBase = nativeApiBase;
     await getNativeBackendStatus();
     if (nativeSessionToken !== prevToken || nativeApiBase !== prevBase) {
-      response = await fetch(`${getApiBaseUrl()}${path}`, {
+      response = await fetchEngineResponse(`${getApiBaseUrl()}${path}`, {
         ...init,
-        headers: {
-          "Content-Type": "application/json",
-          ...getSessionAuthHeaders(),
-          ...(init?.headers || {}),
-        },
+        headers: buildRequestHeaders(init),
       });
     }
   }
@@ -567,7 +596,7 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
         );
         const summary = formatted.slice(0, 3).join("；") + (formatted.length > 3 ? ` 等共 ${formatted.length} 项` : "");
         detail = extraCount >= 3
-          ? `前后端版本不匹配（本地 8765 端口可能残留旧版后台引擎，请完全退出后重启桌面端）：${summary}`
+          ? `前后端版本不匹配，请完全退出后重启桌面端：${summary}`
           : summary || detail;
       }
     } catch {
@@ -634,7 +663,7 @@ export async function inspectSessionIdentitiesForSync(
   const uniqueTargets = Array.from(new Set(targets)).filter((p) => p !== sourcePath);
   const chunkLimit = MAX_SESSION_IDENTITY_PATHS - 1;
   const byPath: Record<string, SessionFaceIdentity[]> = {};
-  let canonicalByFaceIndex: Map<number, { person_id: string; person_label: string }> | null = null;
+  let canonicalByFaceIndex: Map<number, SessionFaceIdentity> | undefined;
 
   const chunks = uniqueTargets.length === 0
     ? [[]]
@@ -649,27 +678,33 @@ export async function inspectSessionIdentitiesForSync(
     for (const item of res.photos) {
       chunkPhotoMap.set(item.input_path ?? item.path, item.faces);
     }
-    const sourceFaces = chunkPhotoMap.get(sourcePath) ?? res.photos[0]?.faces ?? [];
-    if (canonicalByFaceIndex === null) {
-      canonicalByFaceIndex = new Map(
-        sourceFaces.map((f) => [f.face_index, { person_id: f.person_id, person_label: f.person_label }]),
-      );
+    const sourceFaces = uniqueFaces(chunkPhotoMap.get(sourcePath) ?? []);
+    if (!canonicalByFaceIndex) {
+      canonicalByFaceIndex = new Map(sourceFaces.map((face) => [face.face_index, face]));
       byPath[sourcePath] = sourceFaces;
     }
 
-    const remapIds = new Map<string, { person_id: string; person_label: string }>();
-    for (const f of sourceFaces) {
-      const canonical = canonicalByFaceIndex.get(f.face_index);
-      if (canonical) {
-        remapIds.set(f.person_id, canonical);
+    // If detections changed when re-reading the source, its left-to-right indices may have shifted.
+    const canonical = canonicalByFaceIndex;
+    const remapIds = new Map<string, Pick<SessionFaceIdentity, "person_id" | "person_label">>();
+    const sameDetections = canonical.size === sourceFaces.length &&
+      sourceFaces.every((face) => sameSourceFace(face, canonical.get(face.face_index)));
+    if (sameDetections) {
+      for (const face of sourceFaces) {
+        const original = canonical.get(face.face_index);
+        if (original) {
+          remapIds.set(face.person_id, { person_id: original.person_id, person_label: original.person_label });
+        }
       }
     }
 
     for (const targetPath of chunk) {
-      const targetFaces = chunkPhotoMap.get(targetPath) ?? [];
-      byPath[targetPath] = targetFaces.map((face) => {
+      const targetFaces = uniqueFaces(chunkPhotoMap.get(targetPath) ?? []);
+      // A cluster ID is local to this request. IDs absent from its source photo
+      // can collide with a different source person from an earlier chunk.
+      byPath[targetPath] = targetFaces.flatMap((face) => {
         const mapped = remapIds.get(face.person_id);
-        return mapped ? { ...face, person_id: mapped.person_id, person_label: mapped.person_label } : face;
+        return mapped ? [{ ...face, ...mapped }] : [];
       });
     }
   }
@@ -747,6 +782,7 @@ export interface PreviewEditsOptions {
   untrimmedFraming?: boolean;
   freqSepView?: FreqSepSoloView;
   includeSemanticMask?: boolean;
+  includeClothingMask?: boolean;
   delivery?: "inline" | "url";
   signal?: AbortSignal;
 }
@@ -773,6 +809,7 @@ export async function previewEdits(
   if (opts.includeSemanticMask === false) {
     params.set("include_semantic_mask", "false");
   }
+  if (opts.includeClothingMask) params.set("include_clothing_mask", "true");
   if (opts.delivery === "url") {
     params.set("delivery", "url");
   }
@@ -805,6 +842,7 @@ export async function previewEdits(
     clothing_mask: resolvePreviewMediaUrl(res.clothing_mask) ?? null,
     portrait_mask: resolvePreviewMediaUrl(res.portrait_mask) ?? null,
     local_mask: resolvePreviewMediaUrl(res.local_mask) ?? null,
+    active_color_match_mask: resolvePreviewMediaUrl(res.active_color_match_mask) ?? null,
   };
 }
 
@@ -849,6 +887,37 @@ export function prefetchPreview(
       warm_stage1: options?.warmStage1 ?? false,
     }),
   });
+}
+
+export async function sampleLocalColor(
+  inputPath: string,
+  recipe: WorkbenchRecipe,
+  layerId: string,
+  point: SourcePoint,
+  fullResolutionRoi = false,
+  signal?: AbortSignal,
+): Promise<[number, number, number]> {
+  const remoteAsset = await resolveRemoteAssetForPath(inputPath, fullResolutionRoi ? "original" : "proxy_2k");
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const { target_rgb: rgb } = await requestJson<{ target_rgb: [number, number, number] }>(
+    "/edit/sample-local-color",
+    {
+      method: "POST",
+      signal,
+      body: JSON.stringify({
+        ...recipe,
+        input_path: remoteAsset ? "" : inputPath,
+        ...(remoteAsset ? { asset: remoteAsset } : {}),
+        local_mask_layer_id: layerId,
+        full_resolution_roi: fullResolutionRoi,
+        point,
+      }),
+    },
+  );
+  if (!Array.isArray(rgb) || rgb.length !== 3 || !rgb.every((v) => Number.isFinite(v) && v >= 0 && v <= 1)) {
+    throw new Error("取色结果无效，请重新取色。");
+  }
+  return rgb;
 }
 
 export function sampleWhiteBalance(
@@ -896,15 +965,23 @@ export function analyzeAutoUpright(
 
 export function exportColorMatchLut(params: {
   color_match: ColorMatchSettings;
+  source_recipe?: Pick<WorkbenchRecipe, "preset" | "strength_overrides" | "adjustments" | "face_edits">;
   input_path?: string | null;
   name?: string;
   save_to_library?: boolean;
 }): Promise<ExportColorMatchLutResponse> {
+  const source = params.input_path?.trim() ? params.source_recipe : undefined;
   return requestJson<ExportColorMatchLutResponse>("/api/color-match/export-lut", {
     method: "POST",
     body: JSON.stringify({
       color_match: params.color_match,
       input_path: params.input_path ?? null,
+      source_recipe: source ? {
+        preset: source.preset,
+        strength_overrides: source.strength_overrides,
+        adjustments: source.adjustments,
+        face_edits: source.face_edits,
+      } : undefined,
       name: params.name,
       save_to_library: params.save_to_library ?? true,
     }),
@@ -1116,9 +1193,6 @@ export function connectJobWebSocket(
   onUpdate: (job: BatchJobStatus) => void,
   onClose?: () => void
 ): JobSocketHandle {
-  const wsUrl = appendSessionTokenQuery(
-    `${toWsBaseUrl(getApiBaseUrl())}/ws/jobs/${encodeURIComponent(jobId)}`,
-  );
   let closedByCaller = false;
   let reachedTerminal = false;
   let reconnectAttempts = 0;
@@ -1128,6 +1202,9 @@ export function connectJobWebSocket(
 
   const openSocket = () => {
     if (closedByCaller || reachedTerminal) return;
+    const wsUrl = appendSessionTokenQuery(
+      `${toWsBaseUrl(getApiBaseUrl())}/ws/jobs/${encodeURIComponent(jobId)}`,
+    );
     const ws = new WebSocket(wsUrl);
     activeWs = ws;
     ws.onmessage = (event) => {
@@ -1157,7 +1234,19 @@ export function connectJobWebSocket(
       if (reconnectAttempts < maxReconnects) {
         reconnectAttempts += 1;
         const delayMs = Math.min(8000, 600 * (2 ** (reconnectAttempts - 1)));
-        reconnectTimer = setTimeout(openSocket, delayMs);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (closedByCaller || reachedTerminal) return;
+          if (isTauri()) {
+            void getNativeBackendStatus().finally(() => {
+              if (!closedByCaller && !reachedTerminal) {
+                openSocket();
+              }
+            });
+          } else {
+            openSocket();
+          }
+        }, delayMs);
         return;
       }
       listJobs()
@@ -1840,29 +1929,19 @@ export async function exportPresetPackV2(
   presetIds: string[],
   packName = "portrait-craft-pack",
 ): Promise<Blob> {
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/export-pack`, {
+  const response = await requestResponse("/api/presets/v2/export-pack", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...getSessionAuthHeaders() },
     body: JSON.stringify({ preset_ids: presetIds, pack_name: packName }),
   });
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    throw new Error(text || `导出预设包失败 (${response.status})`);
-  }
   return response.blob();
 }
 
 export async function importPresetPackV2(zipData: ArrayBuffer | Blob): Promise<PresetPackImportResponse> {
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/import-pack`, {
+  return requestJson<PresetPackImportResponse>("/api/presets/v2/import-pack", {
     method: "POST",
-    headers: { "Content-Type": "application/zip", ...getSessionAuthHeaders() },
+    headers: { "Content-Type": "application/zip" },
     body: zipData,
   });
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    throw new ApiHttpError(response.status, text || `导入预设包失败 (${response.status})`);
-  }
-  return response.json() as Promise<PresetPackImportResponse>;
 }
 
 export async function importCommercialPresetsV2(files: File[]): Promise<PresetBatchImportResponse> {
@@ -1872,25 +1951,10 @@ export async function importCommercialPresetsV2(files: File[]): Promise<PresetBa
       ((file as File & { webkitRelativePath?: string }).webkitRelativePath || "").trim() || file.name;
     form.append("files", file, relativeName);
   }
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/import`, {
+  return requestJson<PresetBatchImportResponse>("/api/presets/v2/import", {
     method: "POST",
-    headers: getSessionAuthHeaders(),
     body: form,
   });
-  if (!response.ok) {
-    let detail = `导入商业预设失败 (HTTP ${response.status})`;
-    const raw = await response.text().catch(() => "");
-    if (raw) {
-      try {
-        const payload = JSON.parse(raw) as { detail?: string };
-        detail = typeof payload.detail === "string" && payload.detail ? payload.detail : raw;
-      } catch {
-        detail = raw;
-      }
-    }
-    throw new ApiHttpError(response.status, detail);
-  }
-  return response.json() as Promise<PresetBatchImportResponse>;
 }
 
 export function fetchSupportedImportFormats(): Promise<{
@@ -1976,20 +2040,6 @@ export function fetchPresetV2Thumbnails(
   });
 }
 
-async function throwFormApiError(response: Response, fallbackPrefix: string): Promise<never> {
-  let detail = `${fallbackPrefix} (HTTP ${response.status})`;
-  const raw = await response.text().catch(() => "");
-  if (raw) {
-    try {
-      const payload = JSON.parse(raw) as { detail?: string };
-      detail = typeof payload.detail === "string" && payload.detail ? payload.detail : raw;
-    } catch {
-      detail = raw;
-    }
-  }
-  throw new ApiHttpError(response.status, detail);
-}
-
 export function getHaldClutDownloadUrl(level: 6 | 8 = 6, markers = true): string {
   return appendSessionTokenQuery(
     `${getApiBaseUrl()}/api/presets/v2/migration/hald-clut?level=${level}&markers=${markers ? "true" : "false"}`,
@@ -1997,12 +2047,9 @@ export function getHaldClutDownloadUrl(level: 6 | 8 = 6, markers = true): string
 }
 
 export async function downloadHaldClutBlob(level: 6 | 8 = 6, markers = true): Promise<Blob> {
-  const response = await fetch(getHaldClutDownloadUrl(level, markers), {
-    headers: getSessionAuthHeaders(),
-  });
-  if (!response.ok) {
-    await throwFormApiError(response, "生成标准色卡失败");
-  }
+  const response = await requestResponse(
+    `/api/presets/v2/migration/hald-clut?level=${level}&markers=${markers ? "true" : "false"}`,
+  );
   return response.blob();
 }
 
@@ -2022,15 +2069,10 @@ export async function extractHaldClutPreset(params: {
   form.append("keep_residual_lut", String(params.keepResidualLut ?? true));
   form.append("save", String(params.save ?? true));
 
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/hald-clut/extract`, {
+  return requestJson<HaldExtractResponse>("/api/presets/v2/migration/hald-clut/extract", {
     method: "POST",
-    headers: getSessionAuthHeaders(),
     body: form,
   });
-  if (!response.ok) {
-    await throwFormApiError(response, "色卡提取与白盒拆解失败");
-  }
-  return response.json() as Promise<HaldExtractResponse>;
 }
 
 export function decomposeLutAsset(params: {
@@ -2066,15 +2108,10 @@ export async function inferPresetsFromImagePair(params: {
   if (params.namePrefix?.trim()) form.append("name_prefix", params.namePrefix.trim());
   form.append("save", String(params.save ?? false));
 
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/pair-infer`, {
+  return requestJson<PairInferResponse>("/api/presets/v2/migration/pair-infer", {
     method: "POST",
-    headers: getSessionAuthHeaders(),
     body: form,
   });
-  if (!response.ok) {
-    await throwFormApiError(response, "双图样片反推失败");
-  }
-  return response.json() as Promise<PairInferResponse>;
 }
 
 export async function parseCommercialPanel(params: {
@@ -2095,15 +2132,10 @@ export async function parseCommercialPanel(params: {
   if (params.presetName?.trim()) form.append("preset_name", params.presetName.trim());
   form.append("save", String(params.save ?? false));
 
-  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/panel-parse`, {
+  return requestJson<PanelParseResponse>("/api/presets/v2/migration/panel-parse", {
     method: "POST",
-    headers: getSessionAuthHeaders(),
     body: form,
   });
-  if (!response.ok) {
-    await throwFormApiError(response, "商业软件参数映射解析失败");
-  }
-  return response.json() as Promise<PanelParseResponse>;
 }
 
 export function fetchCommercialParamMap(): Promise<CommercialParamMap> {
@@ -2152,9 +2184,13 @@ export function clearTelemetryQueue(): Promise<TelemetryStatusResponse> {
   });
 }
 
-export function swapBurstOpenEyes(payload: BurstEyeSwapRequest): Promise<BurstEyeSwapResponse> {
+export function swapBurstOpenEyes(
+  payload: BurstEyeSwapRequest,
+  signal?: AbortSignal,
+): Promise<BurstEyeSwapResponse> {
   return requestJson<BurstEyeSwapResponse>("/api/culling/swap-open-eyes", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }

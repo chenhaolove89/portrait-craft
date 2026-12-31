@@ -53,9 +53,8 @@ import {
   markStartupUpdateChecked,
   openExternalReleaseUrl,
   setAutoUpdateEnabled,
+  updatesManagedByStore,
 } from "../services/updater";
-import { BackendServerCard } from "./BackendServerCard";
-import { isRemoteOnlyBuild } from "../services/edition";
 import type {
   AccelerationStatus,
   HealthReport,
@@ -111,7 +110,7 @@ function normalizeSection(tab: AppSettingsTab | undefined): CanonicalSettingsSec
     case "security":
       return "engine";
     case "updates":
-      return "updates";
+      return updatesManagedByStore() ? "engine" : "updates";
     case "general":
     default:
       return "general";
@@ -644,6 +643,7 @@ export function AppSettingsDialog({
               <div key={group.groupLabel} className="pc-settings-nav-group">
                 <div className="pc-settings-nav-label">{group.groupLabel}</div>
                 {group.items.map((item) => {
+                  if (item.id === "updates" && updatesManagedByStore()) return null;
                   const Icon = item.icon;
                   const active = section === item.id;
                   return (
@@ -852,17 +852,6 @@ export function AppSettingsDialog({
             {/* ── 性能 ─────────────────────────────────────────────────── */}
             {section === "performance" && (
               <>
-                {isRemoteOnlyBuild() && (
-                  <section className="pc-settings-section">
-                    <BackendServerCard
-                      onConnected={() => {
-                        onRefreshHealth?.();
-                        void fetchAccelerationStatus().then(setLocalAccel).catch(() => {});
-                      }}
-                      onNotice={onNotice}
-                    />
-                  </section>
-                )}
                 <section className="pc-settings-section">
                   <h3 className="pc-settings-section-title">图形处理器</h3>
                   <div className="pc-settings-card">

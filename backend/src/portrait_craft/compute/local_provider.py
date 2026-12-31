@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import os
-from collections.abc import Sequence
+from base64 import b64encode
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -18,6 +20,8 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
+from portrait_craft.ai_runtime.cache import preview_maps
+from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 from portrait_craft.compute.base import ComputeProvider
@@ -30,10 +34,14 @@ from portrait_craft.core.models import (
     SessionToneTarget,
     has_active_body_geometry,
 )
-from portrait_craft.core.precision import WorkingImage
+from portrait_craft.core.precision import WorkingImage, analysis_rgb8
 from portrait_craft.retouch.body import BodyRetouchResult
 from portrait_craft.retouch.brush import exclude_protect_mask
 from portrait_craft.retouch.clothing import ClothingSegmenter, MediaPipeClothingSegmenter
+from portrait_craft.retouch.demographics import (
+    FaceDemographics,
+    adapt_strengths_for_demographics,
+)
 from portrait_craft.retouch.dodge_burn import (
     apply_manual_dodge_burn,
     merge_manual_offset_into_psd_gray,
@@ -49,11 +57,22 @@ from portrait_craft.retouch.engine import (
     face_geometry_bounds,
     warp_analyzed_faces,
 )
-from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, RGBImage
+from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, RGBImage, color_match_skin_mask
 from portrait_craft.retouch.geometry import face_geometry_strength
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
-from portrait_craft.retouch.liquify import DisplacementPatch, warp_mask_by_displacement
+from portrait_craft.retouch.liquify import (
+    DisplacementPatch,
+    aligned_protect_region,
+    warp_mask_by_displacement,
+)
 from portrait_craft.retouch.look import apply_vivid_grade, apply_vivid_grade_float
+from portrait_craft.retouch.portrait_grade import (
+    FaceShadowReference,
+    display_luma,
+    face_shadow_references,
+    guide_shadow_response,
+    recover_skin_highlights,
+)
 from portrait_craft.retouch.pose import (
     BodyAnalyzer,
     BodyPose,
@@ -61,8 +80,11 @@ from portrait_craft.retouch.pose import (
     body_tone_reference_faces,
 )
 from portrait_craft.retouch.skin_layers import (
+    GrayReference,
+    NeutralGrayCache,
     apply_neutral_gray,
     estimate_face_mesh_normals,
+    gray_reference_for_face,
     match_body_skin_tones,
     render_neutral_gray_psd_canvas,
 )
@@ -139,6 +161,24 @@ def _underarm_cleanup_requested(preset: PresetConfig) -> bool:
     )
 
 
+def _body_skin_requested(preset: PresetConfig) -> bool:
+    return bool(
+        preset.strengths.body_skin_smoothing or preset.strengths.body_skin_evenness
+    ) or any(
+        edit.overrides.body_skin_smoothing or edit.overrides.body_skin_evenness
+        for edit in preset.face_edits
+    )
+
+
+def _clothing_matte_needed_for_retouch(preset: PresetConfig) -> bool:
+    return (
+        _clothing_dewrinkle_requested(preset)
+        or _clothing_lint_requested(preset)
+        or _underarm_cleanup_requested(preset)
+        or _body_skin_requested(preset)
+    )
+
+
 def _outer_flyaway_requested(preset: PresetConfig) -> bool:
     outer = preset.adjustments.facial_details.outer_flyaway_removal
     return bool(outer.enabled and outer.strength > 0)
@@ -167,6 +207,152 @@ def _geometry_requested(preset: PresetConfig) -> bool:
         strengths.allow_face_reshape and face_geometry_strength(strengths) > 0
         for strengths in [preset.strengths, *overrides]
     )
+
+
+def _preview_gray_map(
+    crop: NDArray[np.float32],
+    adjusted: NDArray[np.float32],
+    strength: float,
+    bounds: tuple[int, int, int, int],
+    origin: tuple[int, int],
+) -> str | None:
+    """Pack the actual unit-strength soft-light offset, not the source pixels.
+
+    One R8 64x64 tile per visible face. Soft light adds the same amount to
+    all three channels. Encode signed deltas around 128 with 1/1536 steps.
+    """
+    x0, y0, x1, y1 = bounds
+    x0, y0, x1, y1 = x0 - origin[0], y0 - origin[1], x1 - origin[0], y1 - origin[1]
+    h, w = crop.shape[:2]
+    if strength < 1e-4 or not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+        return None
+    try:
+        diff = adjusted[y0:y1, x0:x1, 0] - crop[y0:y1, x0:x1, 0]
+        tile = cv2.resize(diff, (64, 64), interpolation=cv2.INTER_AREA)
+        data = np.rint(np.clip(128.0 + tile * (1536.0 / strength), 0, 255)).astype(np.uint8)
+        return b64encode(data.tobytes()).decode("ascii")
+    except (MemoryError, cv2.error):
+        return None
+
+
+def needs_grade_subject(preset: PresetConfig, skin_matte: NDArray[np.float32] | None) -> bool:
+    """Warmth and highlight recovery already have their own mask on a face.
+
+    Shadows, vivid looks and regions with no valid skin still need the subject
+    matte. This includes a zoomed patch outside a face in the same photograph.
+    """
+    strengths = preset.strengths
+    if preset.look == "vivid" or strengths.shadow_lift > 0:
+        return True
+    return (strengths.highlight_recovery > 0 or strengths.warmth_shift != 0) and (
+        skin_matte is None or not skin_matte.size or float(skin_matte.max()) <= 1e-3
+    )
+
+
+def build_grade_skin_matte(
+    faces: Sequence[AnalyzedFace] | None,
+    shape: tuple[int, int],
+    *,
+    region: tuple[int, int, int, int] | None = None,
+) -> NDArray[np.float32] | None:
+    """Feather skin at native scale. Only a globally empty matte permits subject fallback."""
+    if not faces:
+        return None
+    h_g, w_g = shape
+    valid_masks = [face.skin_mask for face in faces if face.skin_mask.shape == (h_g, w_g)]
+    if not valid_masks:
+        return None
+    # A 21x21 float Gaussian at sigma 2.5 has a ten-pixel support.
+    # A single central value of 11/255 guarantees a peak above 1e-3,
+    # even if the requested crop misses that face. For lower-confidence
+    # masks, keep the original full-frame decision before slicing.
+    full = (0, 0, w_g, h_g)
+    x0, y0, x1, y1 = region or full
+    area = full
+    if region is not None and region != full:
+        peak = max(int(mask.max()) for mask in valid_masks)
+        if peak == 0:
+            return None
+        if peak >= 11:
+            # Align both ends with the full row so the Gaussian uses the
+            # same SIMD lanes and scalar tail as a full-resolution export.
+            block = 16
+            left = max(0, x0 - 10) // block * block
+            right = w_g - max(0, w_g - x1 - 10) // block * block
+            area = (left, max(0, y0 - 10), right, min(h_g, y1 + 10))
+    left, top, right, bottom = area
+    window = np.s_[top:bottom, left:right]
+    merged_u8 = valid_masks[0][window]
+    if len(valid_masks) > 1:
+        merged_u8 = merged_u8.copy()
+        for mask in valid_masks[1:]:
+            np.maximum(merged_u8, mask[window], out=merged_u8)
+    if area == full and not np.any(merged_u8):
+        return None
+    skin_f = merged_u8.astype(np.float32)
+    skin_f *= np.float32(1.0 / 255.0)
+    cv2.GaussianBlur(skin_f, (21, 21), 2.5, dst=skin_f)
+    if area == full and float(skin_f.max()) <= 1e-3:
+        return None
+    allocated = skin_f.size
+    skin_f = skin_f[y0 - top:y1 - top, x0 - left:x1 - left]
+    np.clip(skin_f, 0.0, 1.0, out=skin_f)
+    if allocated > (y1 - y0 + 20) * (x1 - x0 + 20):
+        return skin_f.copy()
+    return skin_f
+
+
+def grade_portrait_precision(
+    provider: LocalComputeProvider,
+    image: WorkingImage,
+    preset: PresetConfig,
+    *,
+    source: WorkingImage,
+    faces: Sequence[AnalyzedFace] | None,
+    subject_matte: NDArray[np.float32] | Callable[[], NDArray[np.float32]] | None,
+    origin: tuple[int, int] = (0, 0),
+    source_faces: Sequence[AnalyzedFace] | None = None,
+    displacement: DisplacementPatch | None = None,
+) -> WorkingImage:
+    """Share full-face metering and matte selection across export, preview and proofs."""
+    x, y = origin
+    width, height = image.size
+    strengths = preset.strengths
+    skin = None
+    if strengths.warmth_shift != 0 or strengths.highlight_recovery > 0:
+        skin = build_grade_skin_matte(faces, source.rgb.shape[:2], region=(x, y, x + width, y + height))
+    if callable(subject_matte):
+        subject_matte = subject_matte() if needs_grade_subject(preset, skin) else None
+    references = (
+        face_shadow_references(
+            source.rgb, faces, (x, y, x + width, y + height), source_faces=source_faces,
+        )
+        if faces and strengths.shadow_lift > 0 else ()
+    )
+    # Older providers can implement a subset of the optional keywords. Do
+    # not retry a failed render if the provider itself raised a TypeError.
+    grade = provider.color_grade_precision
+    options = {"subject_matte": subject_matte, "skin_matte": skin, "shadow_references": references}
+    parameters = inspect.signature(grade).parameters
+    if not any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()):
+        options = {key: value for key, value in options.items() if key in parameters}
+    result = grade(image, preset, **options)
+    strokes = preset.adjustments.mask_corrections.protect
+    if strokes and preset.look != "vivid" and (
+        strengths.shadow_lift > 0 or strengths.warmth_shift != 0 or strengths.highlight_recovery > 0
+    ):
+        # Mask just this portrait grade's contribution. Earlier skin edits
+        # have already observed brush flow. Later manual colour edits and
+        # creative looks still cover the whole photograph.
+        protected = aligned_protect_region(strokes, source.size, (x, y, x + width, y + height), displacement)
+        if protected is not None:
+            (left, top, right, bottom), alpha = protected
+            for row in range(top, bottom, 128):
+                end = min(bottom, row + 128)
+                weight = alpha[row - top:end - top, :, None]
+                dst = result.rgb[row:end, left:right]
+                dst[:] = dst * (1.0 - weight) + image.rgb[row:end, left:right] * weight
+    return result
 
 
 class LocalComputeProvider(ComputeProvider):
@@ -246,12 +432,13 @@ class LocalComputeProvider(ComputeProvider):
             and (subject_root / "selfie_segmentation.tflite").is_file()
         )
         models_ready = all(path.is_file() for path in model_paths)
-        guided_filter = hasattr(cv2.ximgproc, "guidedFilter")
+        ximgproc = getattr(cv2, "ximgproc", None)
+        guided_filter = ximgproc is not None and hasattr(ximgproc, "guidedFilter")
         iris_landmarks = getattr(self.engine.face_analyzer, "refine_landmarks", False)
         return {
             "provider": self.name,
             "mode": self.mode.value,
-            "status": "ready" if models_ready and guided_filter else "unavailable",
+            "status": "ready" if models_ready else "unavailable",
             "engine": "mediapipe-facemesh-pose-opencv-v2",
             "working_precision": "float32-srgb; localized 8-bit ML deltas composited at source precision",
             "offline_only": True,
@@ -305,8 +492,7 @@ class LocalComputeProvider(ComputeProvider):
         faces = self.engine.restore_faces(array, face_summary)
         if not faces:
             return np.zeros(array.shape[:2], dtype=np.float32)
-        mask = np.maximum.reduce([face.skin_mask for face in faces])
-        return mask.astype(np.float32) / 255.0
+        return color_match_skin_mask(faces)
 
     async def retouch_portrait(
         self,
@@ -362,21 +548,58 @@ class LocalComputeProvider(ComputeProvider):
         base_full_image: WorkingImage | None = None,
         view_full_image: Image.Image | None = None,
         cleaned_full_image: Image.Image | None = None,
+        gray_layer_cache: NeutralGrayCache | None = None,
         bodies: list[BodyPose] | None = None,
         body_skin_override: np.ndarray | None = None,
         parsing_source: RGBImage | None = None,
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
         working_mask_by_face: dict[int, Any] | None = None,
+        preview_gray_maps: dict[int, str] | None = None,
+        demographics_by_face: dict[int, FaceDemographics] | None = None,
+        reuse_composite: bool = False,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
         gray_strengths = []
         tone_strengths = []
         for index in range(len(faces)):
             local = overrides.get(index)
-            gray = local.neutral_gray if local is not None else None
-            tone = local.body_skin_tone if local is not None else None
-            gray_strengths.append(preset.strengths.neutral_gray if gray is None else gray)
-            tone_strengths.append(preset.strengths.body_skin_tone if tone is None else tone)
+            strengths = preset.strengths
+            explicit_keys: set[str] = set()
+            role_override = None
+            if local is not None:
+                vals = local.strength_updates()
+                role_override = local.subject_role_override
+                explicit_keys = set(vals.keys())
+                if vals:
+                    strengths = strengths.model_copy(update=vals)
+            if demographics_by_face is not None and index in demographics_by_face:
+                eff_for_adapt = (
+                    strengths
+                    if strengths.auto_subject_adaptation
+                    else strengths.model_copy(update={"auto_subject_adaptation": True})
+                )
+                strengths = adapt_strengths_for_demographics(
+                    eff_for_adapt,
+                    demographics_by_face[index],
+                    explicit_override_keys=explicit_keys,
+                )
+            elif role_override is not None and role_override != "auto":
+                demo = FaceDemographics(
+                    age_group="child"
+                    if role_override == "child"
+                    else ("senior" if role_override == "senior" else "adult"),
+                    gender_hint="male"
+                    if role_override == "male"
+                    else ("female" if role_override == "female" else "neutral"),
+                    source="manual-override",
+                )
+                strengths = adapt_strengths_for_demographics(
+                    strengths.model_copy(update={"auto_subject_adaptation": True}),
+                    demo,
+                    explicit_override_keys=explicit_keys,
+                )
+            gray_strengths.append(strengths.neutral_gray)
+            tone_strengths.append(strengths.body_skin_tone)
         gray_max = max(gray_strengths, default=0.0)
         tone_max = max(tone_strengths, default=0.0)
         if max(gray_max, tone_max) <= 0:
@@ -384,7 +607,9 @@ class LocalComputeProvider(ComputeProvider):
 
         full_h, full_w = source.shape[:2]
         rx0, ry0, rx1, ry1 = roi_bounds if roi_bounds is not None else (0, 0, full_w, full_h)
-        output = image.rgb.copy()
+        # apply_8bit_edit owns its composite. The PSD gray canvas still
+        # needs a snapshot of the pre-gray pixels, as do direct callers.
+        output = image.rgb if reuse_composite and capture_gray_canvas is None else image.rgb.copy()
         layers = []
         strength_limit = 0.70 if preset.child_safe else 1.0
         tone_ref_faces = (
@@ -404,6 +629,13 @@ class LocalComputeProvider(ComputeProvider):
             for face_index, face in enumerate(faces):
                 if face_index in resolved_parsed:
                     continue
+                # Avoid reconstructing all 19 full-resolution face maps when panning.
+                # Body tone can still need a face outside the view as its reference.
+                if (
+                    roi_bounds is not None and not tone_max and face_index not in tone_ref_faces
+                    and is_apple_silicon() and not _boxes_overlap(face_crop_bounds(face, source.shape), roi_bounds)
+                ):
+                    continue
                 px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, parse_img.shape)
                 if px1 > px0 and py1 > py0:
                     parsed_wide = self.vision_suite.predict_face_parsing_for_crop(parse_img[py0:py1, px0:px1])
@@ -413,11 +645,14 @@ class LocalComputeProvider(ComputeProvider):
 
         tone_source = source
         gray_count = 0
-        gray_crops: list[tuple[tuple[int, int, int, int], np.ndarray, float, np.ndarray | None]] = []
+        gray_crops: list[
+            tuple[tuple[int, int, int, int], np.ndarray, float, np.ndarray | None, GrayReference]
+        ] = []
+        gray_boxes = [face_crop_bounds(face, source.shape) for face in faces] if gray_max else []
         for face_index, (strength, face) in enumerate(zip(gray_strengths, faces, strict=True)):
             if strength <= 0:
                 continue
-            left, top, right, bottom = face_crop_bounds(face, source.shape)
+            left, top, right, bottom = gray_boxes[face_index]
             in_roi = roi_bounds is None or _boxes_overlap((left, top, right, bottom), roi_bounds)
             if not in_roi and face_index not in tone_ref_faces:
                 continue
@@ -425,12 +660,13 @@ class LocalComputeProvider(ComputeProvider):
             origin = (left, top)
             local_landmarks = face.landmarks - np.asarray(origin, dtype=np.float32)
             raw_mask = face.skin_mask[region]
-            if roi_bounds is None:
-                crop = output[region]
-            elif (
-                left >= rx0 and top >= ry0 and right <= rx1 and bottom <= ry1
-            ):
-                crop = output[top - ry0:bottom - ry0, left - rx0:right - rx0]
+            ix0, iy0 = max(left, rx0), max(top, ry0)
+            ix1, iy1 = min(right, rx1), min(bottom, ry1)
+            visible = np.s_[iy0 - top:iy1 - top, ix0 - left:ix1 - left]
+            destination = np.s_[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0]
+            contained = left >= rx0 and top >= ry0 and right <= rx1 and bottom <= ry1
+            if contained:
+                crop = output[destination]
             elif (
                 base_full_image is not None
                 and view_full_image is not None
@@ -441,12 +677,18 @@ class LocalComputeProvider(ComputeProvider):
                 crop = face_base.apply_8bit_edit(
                     view_full_image.crop(box), cleaned_full_image.crop(box),
                 ).rgb
+                del face_base
             else:
                 crop = source[region].astype(np.float32) / 255.0
+            if not contained and in_roi and gray_count:
+                # A partial crop was rebuilt from pre-gray pixels. Preserve
+                # earlier faces in its margin, just as the full-frame pass
+                # reads the current composite before processing each face.
+                crop[visible] = output[destination]
             if working_mask_by_face is not None and face_index in working_mask_by_face:
                 working_mask = working_mask_by_face[face_index]
             else:
-                crop_u8 = np.rint(np.clip(crop, 0.0, 1.0) * 255.0).astype(np.uint8)
+                crop_u8 = analysis_rgb8(crop)
                 crop_parsing = None
                 if face_index in parsed_by_face:
                     pbox, parsed_wide = parsed_by_face[face_index]
@@ -469,20 +711,24 @@ class LocalComputeProvider(ComputeProvider):
             crop_normals = estimate_face_mesh_normals(
                 local_landmarks, face.landmarks_z, crop.shape[:2]
             )
+            reference = gray_reference_for_face(parse_img, gray_boxes, face_index)
             if capture_gray_canvas is not None and in_roi:
-                gray_crops.append(((left, top, right, bottom), working_mask, eff_strength, crop_normals))
-            adjusted = apply_neutral_gray(crop, working_mask, eff_strength, normals=crop_normals)
+                gray_crops.append((gray_boxes[face_index], working_mask, eff_strength, crop_normals, reference))
+            adjusted = apply_neutral_gray(
+                crop, working_mask, eff_strength, reference=reference, normals=crop_normals,
+                layer_cache=gray_layer_cache,
+            )
             if adjusted is not crop:
+                if preview_gray_maps is not None and in_roi:
+                    tile = _preview_gray_map(crop, adjusted, strength, face.bounds, origin)
+                    if tile:
+                        preview_gray_maps[face_index] = tile
                 if roi_bounds is not None and face_index in tone_ref_faces:
                     if tone_source is source:
                         tone_source = source.copy()
-                    tone_source[region] = np.rint(np.clip(adjusted, 0.0, 1.0) * 255.0).astype(np.uint8)
-                ix0, iy0 = max(left, rx0), max(top, ry0)
-                ix1, iy1 = min(right, rx1), min(bottom, ry1)
-                if ix1 > ix0 and iy1 > iy0:
-                    output[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0] = adjusted[
-                        iy0 - top:iy1 - top, ix0 - left:ix1 - left
-                    ]
+                    tone_source[region] = analysis_rgb8(adjusted)
+                if in_roi:
+                    output[destination] = adjusted[visible]
                     gray_count += 1
         if capture_gray_canvas is not None and gray_crops:
             psd_gray = render_neutral_gray_psd_canvas(image.rgb, gray_crops)
@@ -531,6 +777,8 @@ class LocalComputeProvider(ComputeProvider):
         capture_gray_canvas: list[RGBImage] | None = None,
         roi_bounds: tuple[int, int, int, int] | None = None,
         source_view: Image.Image | None = None,
+        source_u8: RGBImage | None = None,
+        gray_layer_cache: NeutralGrayCache | None = None,
         background_luma_override: float | None = None,
         face_crop_cache: dict[tuple[object, ...], CachedFaceCrop] | None = None,
         bodies: list[BodyPose] | None = None,
@@ -540,10 +788,17 @@ class LocalComputeProvider(ComputeProvider):
         clothing_matte: NDArray[np.float32] | None = None,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
         capture_geometry_outputs: dict[str, Any] | None = None,
+        capture_warped_subject: bool = True,
         research_adult_faces: frozenset[int] = frozenset(),
+        perception_cache: dict[tuple[object, ...], Any] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         view = source_view or image.to_image()
-        source = np.asarray(view, dtype=np.uint8)
+        if source_u8 is None:
+            source = np.asarray(view if view.mode == "RGB" else view.convert("RGB"), dtype=np.uint8)
+        else:
+            if source_u8.shape != image.rgb.shape or source_u8.dtype != np.uint8 or view.size != image.size:
+                raise ValueError("Cached RGB view must match the working image.")
+            source = source_u8
         resolved_faces = faces if faces is not None else self.engine.restore_faces(source, face_summary)
         resolved_subject_matte = (
             subject_matte
@@ -555,11 +810,7 @@ class LocalComputeProvider(ComputeProvider):
             if clothing_matte is not None
             else (
                 self.clothing_segmenter.matte(source).clothing
-                if (
-                    _clothing_dewrinkle_requested(preset)
-                    or _clothing_lint_requested(preset)
-                    or _underarm_cleanup_requested(preset)
-                )
+                if _clothing_matte_needed_for_retouch(preset)
                 and self.clothing_segmenter.available
                 else None
             )
@@ -575,7 +826,7 @@ class LocalComputeProvider(ComputeProvider):
         # temporary blemishes never bleed into the low-frequency soft-light field, and
         # defer face/body geometry warps until after skin layers so masks stay aligned.
         result = self.engine.retouch(
-            view,
+            source,
             preset,
             face_summary,
             faces=resolved_faces,
@@ -590,6 +841,7 @@ class LocalComputeProvider(ComputeProvider):
             clothing_matte=resolved_clothing_matte,
             session_tone_targets=session_tone_targets,
             research_adult_faces=research_adult_faces,
+            perception_cache=perception_cache,
         )
         if active_roi is not None:
             rx0, ry0, rx1, ry1 = active_roi
@@ -600,8 +852,17 @@ class LocalComputeProvider(ComputeProvider):
         else:
             composited = image.apply_8bit_edit(view, result.image)
         skin_layers: list[LayerPlan] = []
+        gray_start = len(capture_gray_canvas) if capture_gray_canvas is not None else 0
+        gray_maps: dict[int, str] | None = (
+            {} if capture_geometry_outputs is not None and preview_maps.get() is not None else None
+        )
         if use_skin_layers:
-            cleaned_source = np.asarray(result.image, dtype=np.uint8)
+            # A gray-only ROI reads cleaned pixels from the face crops below.
+            # Body tone requires the entire cleaned view, including offscreen faces.
+            need_cleaned_source = active_roi is None or preset.strengths.body_skin_tone or any(
+                edit.overrides.body_skin_tone for edit in preset.face_edits
+            )
+            cleaned_source = np.asarray(result.image, dtype=np.uint8) if need_cleaned_source else source
             composited, skin_layers = self._skin_layers(
                 composited,
                 cleaned_source,
@@ -612,15 +873,23 @@ class LocalComputeProvider(ComputeProvider):
                 base_full_image=image if active_roi is not None else None,
                 view_full_image=view if active_roi is not None else None,
                 cleaned_full_image=result.image if active_roi is not None else None,
+                gray_layer_cache=gray_layer_cache if active_roi is not None else None,
                 bodies=bodies,
                 body_skin_override=body_skin_override,
                 parsing_source=source,
                 parsed_by_face=result.parsed_by_face,
                 working_mask_by_face=result.working_mask_by_face,
+                preview_gray_maps=gray_maps,
+                demographics_by_face=result.demographics_by_face,
+                reuse_composite=True,
             )
         layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
         if capture_geometry_outputs is not None:
             capture_geometry_outputs["parsed_by_face"] = result.parsed_by_face
+            capture_geometry_outputs["whitening_curves"] = result.whitening_curves
+            if gray_maps:
+                capture_geometry_outputs["neutral_gray_maps"] = gray_maps
+            capture_geometry_outputs["source_faces"] = resolved_faces
         if defer_geometry:
             displacement_capture: list[DisplacementPatch] = []
             if active_roi is not None:
@@ -647,6 +916,8 @@ class LocalComputeProvider(ComputeProvider):
             else:
                 # Apply deferred face/body geometry directly in native float32 precision while reusing
                 # original-pixel FaceParsing maps (eliminates 8-bit warp ghosting & redundant SegFormer pass).
+                has_gray = capture_gray_canvas is not None and len(capture_gray_canvas) > gray_start
+                need_patch = capture_geometry_outputs is not None or has_gray
                 warped_rgb, reshaped_bodies, body_op, face_op = (
                     self.engine.apply_combined_geometry_array(
                         composited.rgb,
@@ -657,16 +928,26 @@ class LocalComputeProvider(ComputeProvider):
                         image_origin=(0, 0),
                         full_size=composited.size,
                         parsed_by_face=result.parsed_by_face,
-                        displacement_out=displacement_capture if capture_geometry_outputs is not None else None,
+                        displacement_out=displacement_capture if need_patch else None,
                         demographics_by_face=result.demographics_by_face,
                     )
                 )
                 composited = WorkingImage(np.ascontiguousarray(warped_rgb))
+                if has_gray and capture_gray_canvas is not None and displacement_capture:
+                    # Automatic corrections are calculated on unwarped skin.
+                    # Manual dodge and burn is painted in final coordinates below.
+                    gray = capture_gray_canvas[gray_start]
+                    warped_gray = warp_mask_by_displacement(gray[..., 0], displacement_capture[-1])
+                    gray[:] = warped_gray[..., None]
+                    del warped_gray
                 if capture_geometry_outputs is not None and displacement_capture:
                     patch = displacement_capture[-1]
                     capture_geometry_outputs["displacement_patch"] = patch
                     capture_geometry_outputs["warped_faces"] = warp_analyzed_faces(resolved_faces, patch)
-                    if resolved_subject_matte is not None and resolved_subject_matte.shape == composited.rgb.shape[:2]:
+                    if (
+                        capture_warped_subject and resolved_subject_matte is not None
+                        and resolved_subject_matte.shape == composited.rgb.shape[:2]
+                    ):
                         capture_geometry_outputs["warped_subject_matte"] = warp_mask_by_displacement(
                             resolved_subject_matte, patch
                         )
@@ -711,10 +992,10 @@ class LocalComputeProvider(ComputeProvider):
             if manual_offset is not None:
                 composited = WorkingImage(db_rgb)
                 if capture_gray_canvas is not None and roi_bounds is None:
-                    existing_gray = capture_gray_canvas[-1] if capture_gray_canvas else None
+                    existing_gray = capture_gray_canvas[gray_start] if len(capture_gray_canvas) > gray_start else None
                     merged_gray = merge_manual_offset_into_psd_gray(existing_gray, manual_offset)
-                    if capture_gray_canvas:
-                        capture_gray_canvas[-1] = merged_gray
+                    if existing_gray is not None:
+                        capture_gray_canvas[gray_start] = merged_gray
                     else:
                         capture_gray_canvas.append(merged_gray)
                 layers = [
@@ -760,8 +1041,40 @@ class LocalComputeProvider(ComputeProvider):
             for face_index, face in enumerate(faces):
                 local_overrides = overrides.get(face_index)
                 strengths = preset.strengths
+                explicit_keys: set[str] = set()
+                role_override = None
                 if local_overrides is not None:
-                    strengths = strengths.model_copy(update=local_overrides.strength_updates())
+                    vals = local_overrides.strength_updates()
+                    role_override = local_overrides.subject_role_override
+                    explicit_keys = set(vals.keys())
+                    if vals:
+                        strengths = strengths.model_copy(update=vals)
+                if demographics_by_face is not None and face_index in demographics_by_face:
+                    eff_for_adapt = (
+                        strengths
+                        if strengths.auto_subject_adaptation
+                        else strengths.model_copy(update={"auto_subject_adaptation": True})
+                    )
+                    strengths = adapt_strengths_for_demographics(
+                        eff_for_adapt,
+                        demographics_by_face[face_index],
+                        explicit_override_keys=explicit_keys,
+                    )
+                elif role_override is not None and role_override != "auto":
+                    demo = FaceDemographics(
+                        age_group="child"
+                        if role_override == "child"
+                        else ("senior" if role_override == "senior" else "adult"),
+                        gender_hint="male"
+                        if role_override == "male"
+                        else ("female" if role_override == "female" else "neutral"),
+                        source="manual-override",
+                    )
+                    strengths = adapt_strengths_for_demographics(
+                        strengths.model_copy(update={"auto_subject_adaptation": True}),
+                        demo,
+                        explicit_override_keys=explicit_keys,
+                    )
                 if not strengths.allow_face_reshape:
                     continue
                 if face_geometry_strength(strengths) <= 0:
@@ -789,6 +1102,8 @@ class LocalComputeProvider(ComputeProvider):
                         body_skin_override=body_skin_override,
                         parsing_source=np.asarray(view_full, dtype=np.uint8),
                         parsed_by_face=parsed_by_face,
+                        demographics_by_face=demographics_by_face,
+                        reuse_composite=True,
                     )
                 cross_faces.append((box, face_f.rgb))
 
@@ -838,13 +1153,14 @@ class LocalComputeProvider(ComputeProvider):
         preset: PresetConfig,
         *,
         subject_matte: NDArray[np.float32] | None = None,
+        skin_matte: NDArray[np.float32] | None = None,
+        shadow_references: Sequence[FaceShadowReference] = (),
     ) -> WorkingImage:
         if preset.look == "vivid":
-            pixels = image.to_image()
             matte = (
                 subject_matte
                 if (subject_matte is not None and subject_matte.shape == image.rgb.shape[:2])
-                else self.subject_masker.matte(np.asarray(pixels, dtype=np.uint8))
+                else self.subject_masker.matte(analysis_rgb8(image.rgb))
             )
             return WorkingImage(apply_vivid_grade_float(image.rgb, matte))
         strengths = preset.strengths
@@ -854,44 +1170,77 @@ class LocalComputeProvider(ComputeProvider):
             and strengths.warmth_shift == 0
         ):
             return WorkingImage(image.rgb.copy())
-        arr = image.rgb.copy()
+
+        # build_grade_skin_matte decides whether the full frame has usable skin.
+        # A crop of that matte can contain only clothing or a faint feathered edge.
+        # Rechecking its maximum here would apply a subject-wide grade on zoom.
+        src = image.rgb
+        arr = src.copy()
+        if skin_matte is not None and skin_matte.shape != src.shape[:2]:
+            skin_matte = None
+        if subject_matte is not None and subject_matte.shape != src.shape[:2]:
+            subject_matte = None
+
+        def _blend_masked(target: NDArray[np.float32], base_arr: NDArray[np.float32], mask: NDArray[np.float32]) -> None:
+            alpha = np.clip(mask, np.float32(0.0), np.float32(1.0))[..., None]
+            target[:] = base_arr * (np.float32(1.0) - alpha) + target * alpha
+
+        # Keep temporary arrays bounded on camera originals. Shadows use the
+        # subject, while the later warmth/highlight pass uses just visible skin.
+        rows = 192
+        height, width = src.shape[:2]
+
         if strengths.shadow_lift > 0:
-            luma = (
-                np.float32(0.2126) * arr[:, :, 0]
-                + np.float32(0.7152) * arr[:, :, 1]
-                + np.float32(0.0722) * arr[:, :, 2]
-            )
-            # Anchor pure blacks (hair, pupils, black rims) at 0 while softly wrapping shaded skin.
-            shadow_bell = smoothstep(luma, 0.025, 0.16)
-            shadow_bell *= np.float32(1.0) - smoothstep(luma, 0.34, 0.70)
-            shadow_bell *= np.float32(strengths.shadow_lift * 0.14)
-            arr += shadow_bell[..., None]
-        if strengths.highlight_recovery > 0:
+            shadow_mask = subject_matte if subject_matte is not None else skin_matte
+            for y in range(0, height, rows):
+                strip = arr[y:y + rows]
+                luma = display_luma(strip)
+                # Black protection uses the pixel itself, even on brightly lit faces.
+                shadow_bell = smoothstep(luma, 0.025, 0.16)
+                if shadow_references:
+                    guide_shadow_response(luma, shadow_references, y)
+                shadow_bell *= np.float32(1.0) - smoothstep(luma, 0.34, 0.70)
+                shadow_bell *= np.float32(strengths.shadow_lift * 0.14)
+                strip += shadow_bell[..., None]
+                if skin_matte is not None and shadow_mask is not None:
+                    _blend_masked(strip, src[y:y + rows], shadow_mask[y:y + rows])
+
+        hl_lut = None
+        if strengths.highlight_recovery > 0 and skin_matte is None:
             # 512-point (2 KB L1-resident) exact 1D LUT avoids allocating full-frame smoothstep temporaries.
             lut_x = np.linspace(0.0, 1.0, 512, dtype=np.float32)
             over = np.maximum(np.float32(0.0), lut_x - np.float32(0.68))
             roll = smoothstep(lut_x, 0.68, 0.96)
             hl_lut = (lut_x - over * roll * np.float32(strengths.highlight_recovery * 0.38)).astype(np.float32)
-            for y0 in range(0, arr.shape[0], 192):
-                strip = arr[y0 : y0 + 192]
-                pos = np.clip(strip * np.float32(511.0), np.float32(0.0), np.float32(511.0))
-                fl = np.minimum(np.floor(pos), np.float32(510.0))
-                frac = pos - fl
-                idx = fl.astype(np.int32)
-                base = hl_lut[idx]
-                arr[y0 : y0 + 192] = base + (hl_lut[idx + 1] - base) * frac
-        if strengths.warmth_shift != 0:
-            warmth = strengths.warmth_shift
-            arr[:, :, 0] += np.float32(warmth * 0.06)
-            arr[:, :, 1] += np.float32(warmth * 0.015)
-            arr[:, :, 2] -= np.float32(warmth * 0.05)
-        if subject_matte is not None and subject_matte.shape == arr.shape[:2]:
-            # Confine portrait-domain lighting & warmth strictly inside the AI foreground subject matte
-            # so background sky, walls, and surroundings remain 100% untouched when only a portrait preset is active.
-            src = image.rgb
-            for y0 in range(0, arr.shape[0], 192):
-                alpha = np.clip(subject_matte[y0 : y0 + 192], np.float32(0.0), np.float32(1.0))[..., None]
-                arr[y0 : y0 + 192] = src[y0 : y0 + 192] * (np.float32(1.0) - alpha) + arr[y0 : y0 + 192] * alpha
+        warmth = strengths.warmth_shift
+        if strengths.highlight_recovery > 0 or warmth != 0:
+            left, top, w, h = 0, 0, width, height
+            if skin_matte is not None:
+                # Include every nonzero feather weight. No ROI-local threshold.
+                left, top, w, h = cv2.boundingRect((skin_matte != 0).view(np.uint8))
+            for y in range(top, top + h, rows):
+                box = np.s_[y:min(y + rows, top + h), left:left + w]
+                strip = arr[box]
+                before = strip.copy() if skin_matte is not None and strengths.shadow_lift > 0 else src[box]
+                if hl_lut is not None:
+                    pos = np.clip(strip * np.float32(511.0), np.float32(0.0), np.float32(511.0))
+                    fl = np.minimum(np.floor(pos), np.float32(510.0))
+                    frac = pos - fl
+                    idx = fl.astype(np.int32)
+                    base = hl_lut[idx]
+                    strip[:] = base + (hl_lut[idx + 1] - base) * frac
+                if warmth != 0:
+                    strip[:, :, 0] += np.float32(warmth * 0.06)
+                    strip[:, :, 1] += np.float32(warmth * 0.015)
+                    strip[:, :, 2] -= np.float32(warmth * 0.05)
+                if skin_matte is not None:
+                    if strengths.highlight_recovery > 0:
+                        recover_skin_highlights(strip, strengths.highlight_recovery)
+                    _blend_masked(strip, before, skin_matte[box])
+        if skin_matte is None and subject_matte is not None:
+            # No detected skin: constrain the combined grade to the subject once.
+            for y in range(0, height, rows):
+                _blend_masked(arr[y:y + rows], src[y:y + rows], subject_matte[y:y + rows])
         return WorkingImage(arr)
 
     async def color_grade(
@@ -900,12 +1249,20 @@ class LocalComputeProvider(ComputeProvider):
         preset: PresetConfig,
     ) -> Image.Image:
         rgb = image.convert("RGB")
+        pixels = np.asarray(rgb, dtype=np.uint8)
         if preset.look == "vivid":
-            pixels = np.asarray(rgb, dtype=np.uint8)
             return Image.fromarray(apply_vivid_grade(pixels, self.subject_masker.matte(pixels)))
 
-        arr = np.asarray(rgb, dtype=np.float32) / 255.0
         strengths = preset.strengths
+        if (
+            strengths.shadow_lift <= 0
+            and strengths.highlight_recovery <= 0
+            and strengths.warmth_shift == 0
+        ):
+            return rgb
+
+        src = pixels.astype(np.float32) / 255.0
+        arr = src.copy()
 
         if strengths.shadow_lift > 0:
             luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
@@ -924,6 +1281,11 @@ class LocalComputeProvider(ComputeProvider):
             arr[:, :, 0] = arr[:, :, 0] + warmth * 0.06
             arr[:, :, 1] = arr[:, :, 1] + warmth * 0.015
             arr[:, :, 2] = arr[:, :, 2] - warmth * 0.05
+
+        matte = self.subject_masker.matte(pixels)
+        if matte.shape == arr.shape[:2]:
+            alpha = np.clip(matte, 0.0, 1.0)[..., None]
+            arr = src * (1.0 - alpha) + arr * alpha
 
         clipped = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
         return Image.fromarray(clipped, mode="RGB")

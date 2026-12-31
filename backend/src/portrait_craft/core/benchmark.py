@@ -7,7 +7,7 @@ import os
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -33,6 +33,11 @@ from portrait_craft.retouch.identity import (
     extract_photo_identities,
     remap_session_tone_targets,
 )
+from portrait_craft.retouch.liquify import DisplacementPatch, apply_displacement_single_remap
+from portrait_craft.retouch.session_balance import (
+    analyze_frame_exposure_wb,
+    session_lighting_groups,
+)
 from portrait_craft.retouch.skin_sculpt import build_accessory_guards, effective_face_width
 from portrait_craft.retouch.skin_tone import compute_ita_metrics, detect_makeup_and_contour_mask
 from portrait_craft.retouch.tonal_math import rgb_to_lab
@@ -51,6 +56,7 @@ class FaceBenchmarkMetrics(BaseModel):
     ita_deg_after: float
     delta_ita_deg: float
     pore_retention_ratio: float = Field(ge=0.0)
+    pore_correlation: float | None = Field(default=None, ge=-1.0, le=1.0)
     makeup_chroma_delta: float = Field(ge=0.0)
 
 
@@ -63,6 +69,7 @@ class ImageBenchmarkResult(BaseModel):
     width: int = 0
     height: int = 0
     faces_detected: int = 0
+    geometry_aligned: bool = False
     duration_ms: float = 0.0
     faces: list[FaceBenchmarkMetrics] = Field(default_factory=list)
     mean_pore_retention_ratio: float | None = None
@@ -123,18 +130,59 @@ class BenchmarkReport(BaseModel):
     baseline_comparison: BaselineComparison | None = None
 
 
+def _aligned_reference_crop(
+    image: RGBImage,
+    bounds: tuple[int, int, int, int],
+    patch: DisplacementPatch | None,
+) -> RGBImage:
+    """Sample the source in output coordinates using the renderer's inverse map."""
+    left, top, right, bottom = bounds
+    crop = image[top:bottom, left:right]
+    if patch is None:
+        return crop
+    px, py, pr, pb = patch.bounds
+    x0, y0, x1, y1 = max(left, px), max(top, py), min(right, pr), min(bottom, pb)
+    if x0 >= x1 or y0 >= y1:
+        return crop
+    roi = np.s_[y0 - py:y1 - py, x0 - px:x1 - px]
+    affected = patch.affected[roi]
+    if not np.any(affected > 1e-4):
+        return crop
+
+    # Include source pixels displaced across the crop boundary and the
+    # cubic filter footprint. No full-frame colour copy or coordinate grid.
+    dx, dy = patch.dx[roi], patch.dy[roi]
+    pad = math.ceil(max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))) + 4
+    ox, oy = max(0, x0 - pad), max(0, y0 - pad)
+    window = image[oy:y1 + pad, ox:x1 + pad]
+    aligned = apply_displacement_single_remap(
+        window, dx, dy, affected,
+        bounds=(x0 - ox, y0 - oy, x1 - ox, y1 - oy),
+    )
+    output = crop.copy()
+    output[y0 - top:y1 - top, x0 - left:x1 - left] = aligned[y0 - oy:y1 - oy, x0 - ox:x1 - ox]
+    return output
+
+
 def _compute_face_benchmark_metrics(
     before_arr: RGBImage,
     after_arr: RGBImage,
     faces: list[AnalyzedFace],
+    *,
+    displacement: DisplacementPatch | None = None,
+    warped_faces: list[AnalyzedFace] | None = None,
 ) -> list[FaceBenchmarkMetrics]:
     results: list[FaceBenchmarkMetrics] = []
-    sorted_faces = sorted(faces, key=lambda item: (item.bounds[0] + item.bounds[2]) / 2)
-    for face_index, face in enumerate(sorted_faces):
+    if displacement is not None and (warped_faces is None or len(warped_faces) != len(faces)):
+        raise ValueError("Geometry benchmark requires matching source and warped face masks.")
+    # Identity indices follow the source order even if a warp crosses two centres.
+    order = sorted(range(len(faces)), key=lambda i: faces[i].bounds[0] + faces[i].bounds[2])
+    for face_index, original_index in enumerate(order):
+        face = (warped_faces if displacement is not None and warped_faces is not None else faces)[original_index]
         cx0, cy0, cx1, cy1 = face_crop_bounds(face, before_arr.shape)
         if cx1 - cx0 < 16 or cy1 - cy0 < 16:
             continue
-        b_crop = before_arr[cy0:cy1, cx0:cx1]
+        b_crop = _aligned_reference_crop(before_arr, (cx0, cy0, cx1, cy1), displacement)
         a_crop = after_arr[cy0:cy1, cx0:cx1]
         local_lm = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
         raw_mask = face.skin_mask[cy0:cy1, cx0:cx1]
@@ -167,12 +215,20 @@ def _compute_face_benchmark_metrics(
         l_a = lab_after[:, :, 0]
         pore_b = cv2.GaussianBlur(l_b, (0, 0), sigma_pore) - cv2.GaussianBlur(l_b, (0, 0), sigma_outer)
         pore_a = cv2.GaussianBlur(l_a, (0, 0), sigma_pore) - cv2.GaussianBlur(l_a, (0, 0), sigma_outer)
+        pore_ratio = 1.0
+        correlation = None
         if int(np.count_nonzero(healthy)) >= 16:
-            std_b = float(np.std(pore_b[healthy]))
-            std_a = float(np.std(pore_a[healthy]))
-            pore_ratio = 1.0 if std_b < 0.22 else float(np.clip(std_a / max(std_b, 1e-4), 0.0, 2.0))
-        else:
-            pore_ratio = 1.0
+            original, edited = pore_b[healthy], pore_a[healthy]
+            std_b, std_a = float(np.std(original)), float(np.std(edited))
+            if std_b >= 0.22:
+                pore_ratio = float(np.clip(std_a / std_b, 0.0, 2.0))
+                # Energy can rise with noise or sharpening. Measure whether
+                # detail remains in the same places as the original texture.
+                if std_a > 1e-6:
+                    original -= original.mean()
+                    edited -= edited.mean()
+                    covariance = float(np.mean(original * edited, dtype=np.float64))
+                    correlation = round(float(np.clip(covariance / (std_a * std_b), -1.0, 1.0)), 4)
 
         makeup_guard = detect_makeup_and_contour_mask(lab_before, local_lm, working_mask, face_width)
         makeup_zone = makeup_guard.makeup_mask > 0.25
@@ -199,6 +255,7 @@ def _compute_face_benchmark_metrics(
                 ita_deg_after=round(m_after.ita_deg, 2),
                 delta_ita_deg=round(m_after.ita_deg - m_before.ita_deg, 2),
                 pore_retention_ratio=round(pore_ratio, 4),
+                pore_correlation=correlation,
                 makeup_chroma_delta=round(makeup_delta, 3),
             )
         )
@@ -350,11 +407,14 @@ async def run_benchmark(
         from portrait_craft.retouch.identity import VisionSuiteFaceEmbedder
 
         embedder = VisionSuiteFaceEmbedder(pipeline.local_compute.vision_suite)
+        frame_stats = []
         for path in image_paths:
             try:
                 entry = await pipeline._get_or_build_preview_entry(path)
                 arr = np.asarray(entry.view, dtype=np.uint8)
                 before_photo_dims[str(path)] = (arr.shape[1], arr.shape[0])
+                if session_tone_consistency and len(image_paths) >= 4:
+                    frame_stats.append(analyze_frame_exposure_wb(str(path), arr, entry.analyzed_faces))
                 before_photo_identities.append(
                     extract_photo_identities(str(path), arr, entry.analyzed_faces, embedder=embedder)
                 )
@@ -372,11 +432,12 @@ async def run_benchmark(
                 strength=session_tone_strength,
                 min_occurrences=2,
                 whitening_strength=eff_whiten,
+                lighting_groups=session_lighting_groups(frame_stats),
             )
 
     results: list[ImageBenchmarkResult] = []
     bench_faces_by_photo: dict[
-        str, tuple[tuple[int, int], list[AnalyzedFace], list[FaceBenchmarkMetrics]]
+        str, tuple[tuple[int, int], list[tuple[int, int, int, int]], list[FaceBenchmarkMetrics]]
     ] = {}
     total_ms = 0.0
 
@@ -386,7 +447,9 @@ async def run_benchmark(
             with TemporaryDirectory(prefix="portrait-craft-bench-") as tmp_dir:
                 working_path, _ = await pipeline._stage_raw_decode(path, Path(tmp_dir))
                 base_image = read_working_srgb(working_path)
+            dimensions = base_image.size
             before_arr = np.asarray(base_image.to_image(), dtype=np.uint8)
+            bodies = None
             if isinstance(provider, LocalComputeProvider):
                 analyzed_faces = provider.engine.analyze(before_arr)
                 bodies = (
@@ -409,29 +472,41 @@ async def run_benchmark(
                 face_summary.subject_regions,
                 base_image.size,
             )
+            geometry: dict[str, Any] = {}
             rendered_working, _ = await pipeline._render_precision(
                 provider,
                 base_image,
                 preset,
                 face_summary,
                 analyzed_faces=analyzed_faces,
+                analyzed_bodies=bodies,
                 session_tone_targets=aligned_targets,
+                capture_geom_outputs=geometry,
             )
+            displacement = geometry.get("displacement_patch")
+            warped_faces = geometry.get("warped_faces")
+            geometry.clear()
+            del base_image, bodies
             after_arr = np.asarray(rendered_working.to_image(), dtype=np.uint8)
+            del rendered_working
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            total_ms += elapsed_ms
-
-            face_metrics = _compute_face_benchmark_metrics(before_arr, after_arr, analyzed_faces)
+            face_metrics = _compute_face_benchmark_metrics(
+                before_arr, after_arr, analyzed_faces,
+                displacement=displacement, warped_faces=warped_faces,
+            )
+            geometry_aligned = displacement is not None
+            del before_arr, after_arr, displacement, warped_faces
             if len(image_paths) >= 2 and analyzed_faces and face_metrics:
-                ordered_faces = sorted(
-                    analyzed_faces,
-                    key=lambda item: (item.bounds[0] + item.bounds[2]) / 2,
+                # Session matching needs only coordinates. A retained full-size
+                # skin mask per person would grow with the entire photo folder.
+                boxes = sorted(
+                    (face.bounds for face in analyzed_faces),
+                    key=lambda box: box[0] + box[2],
                 )
                 bench_faces_by_photo[str(path)] = (
-                    (before_arr.shape[1], before_arr.shape[0]),
-                    ordered_faces,
-                    face_metrics,
+                    dimensions, [boxes[m.face_index] for m in face_metrics], face_metrics,
                 )
+            del analyzed_faces
 
             mean_pore = (
                 round(sum(f.pore_retention_ratio for f in face_metrics) / len(face_metrics), 4)
@@ -461,8 +536,9 @@ async def run_benchmark(
                     source_path=str(path),
                     filename=path.name,
                     relative_path=rel_path,
-                    width=base_image.size[0],
-                    height=base_image.size[1],
+                    width=dimensions[0],
+                    height=dimensions[1],
+                    geometry_aligned=geometry_aligned,
                     faces_detected=face_summary.faces_detected,
                     duration_ms=elapsed_ms,
                     faces=face_metrics,
@@ -472,6 +548,7 @@ async def run_benchmark(
                     mean_makeup_chroma_delta=mean_makeup,
                 )
             )
+            total_ms += elapsed_ms
         except Exception as exc:
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
             total_ms += elapsed_ms
@@ -506,7 +583,7 @@ async def run_benchmark(
             bench_entry = bench_faces_by_photo.get(photo_id)
             if bench_entry is None:
                 continue
-            (aw, ah), ordered_faces, metric_list = bench_entry
+            (aw, ah), ordered_boxes, metric_list = bench_entry
             (bw, bh) = before_photo_dims.get(photo_id, (aw, ah))
             before_feat_map = before_feats_by_photo.get(photo_id, {})
 
@@ -514,17 +591,21 @@ async def run_benchmark(
             used_after: set[int] = set()
             for item in items:
                 matched_idx: int | None = None
-                if len(items) == len(metric_list) and 0 <= item.face_index < len(metric_list):
+                if (
+                    len(items) == len(metric_list)
+                    and 0 <= item.face_index < len(metric_list)
+                    and metric_list[item.face_index].face_index == item.face_index
+                ):
                     matched_idx = item.face_index
                 elif before_feat := before_feat_map.get(item.face_index):
                     bx0, by0, bx1, by1 = before_feat.box
                     bcx = ((bx0 + bx1) * 0.5) / max(1, bw)
                     bcy = ((by0 + by1) * 0.5) / max(1, bh)
                     best_dist = 0.25
-                    for a_idx, a_face in enumerate(ordered_faces):
+                    for a_idx, box in enumerate(ordered_boxes):
                         if a_idx in used_after or a_idx >= len(metric_list):
                             continue
-                        ax0, ay0, ax1, ay1 = a_face.bounds
+                        ax0, ay0, ax1, ay1 = box
                         acx = ((ax0 + ax1) * 0.5) / max(1, aw)
                         acy = ((ay0 + ay1) * 0.5) / max(1, ah)
                         dist = math.hypot(acx - bcx, acy - bcy)

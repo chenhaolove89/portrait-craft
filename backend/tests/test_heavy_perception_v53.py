@@ -635,3 +635,160 @@ def test_four_new_slots_graceful_fallback_without_installed_weights(tmp_path: Pa
     assert slots["face_detector"]["fallback_engine"] == "v3-mediapipe-facemesh"
     assert slots["demographics"]["fallback_engine"] == "v3-geometric-demographics"
     assert slots["scene_parsing"]["fallback_engine"] == "v4-depth-color-sky"
+
+
+def test_ade20k_preserves_tv_monitor_and_signboard_without_reusing_legacy_maps(tmp_path, monkeypatch) -> None:
+    model = "upernet-convnext-tiny-ade20k"
+    manager, _ = _build_manager(tmp_path, [model])
+    suite = HeavyAIVisionSuite(manager)
+    calls = []
+
+    def scene(_session, _names, _inputs):
+        calls.append(1)
+        logits = np.full((1, 150, 96, 96), -8.0, dtype=np.float32)
+        for i, class_id in enumerate((89, 143, 43, 2)):
+            logits[0, class_id, :, i * 24:(i + 1) * 24] = 8.0
+        return [logits]
+
+    monkeypatch.setattr(_HeavyPerceptionFakeSession, "run", scene)
+    image = np.full((192, 192, 3), 214, np.uint8)
+    stale = {name: np.zeros((192, 192), np.uint8) for name in (
+        "sky", "signboard", "building_structure", "water", "vegetation", "person",
+    )}
+    manager.map_cache.put("display", "scene_parsing", model, stale, "192x192")
+    for _ in range(2):
+        result = suite.predict_scene_parsing(image, source_sha256="display")
+        assert result is not None
+        for x in (24, 72, 120):
+            assert result.signboard[45, x] > 0.97
+            assert result.sky[45, x] < 0.01
+        assert result.sky[45, 168] > 0.97
+        assert result.signboard[45, 168] < 0.01
+    assert len(calls) == 1
+
+
+def test_scene_cache_replays_full_precision_and_only_expands_requested_masks(tmp_path, monkeypatch) -> None:
+    from portrait_craft.ai_runtime import heavy_perception as perception
+
+    manager, _ = _build_manager(tmp_path, ["upernet-convnext-tiny-ade20k"])
+    suite = HeavyAIVisionSuite(manager)
+    image = np.random.default_rng(811).integers(0, 255, (377, 613, 3), dtype=np.uint8)
+    calls = []
+    expand = perception._expand_scene_channel
+
+    def record(grid, size):
+        calls.append((grid.shape, size))
+        return expand(grid, size)
+
+    monkeypatch.setattr(perception, "_expand_scene_channel", record)
+    ctx = SemanticMaskContext(full_size=(613, 377), full_source_u8=image, vision_suite=suite)
+    sign = ctx.predict_signboard(keep_sky=False)
+    assert sign is not None and len(calls) == 1
+    assert calls[0][0][0] < 377 and calls[0][1] == (377, 613)
+    ctx = SemanticMaskContext(full_size=(613, 377), full_source_u8=image, vision_suite=suite)
+    np.testing.assert_array_equal(sign, ctx.predict_signboard(keep_sky=True))
+    assert len(calls) == 2
+    sky = ctx.get_full("sky")
+    assert len(calls) == 2
+    full = suite.predict_scene_parsing(image)
+    assert full is not None
+    np.testing.assert_array_equal(sky, full.sky)
+    np.testing.assert_array_equal(sign, full.signboard)
+    full.sky.fill(0.5)
+    full.signboard.fill(0.25)
+    replay = suite.predict_scene_parsing(image)
+    assert replay is not None
+    np.testing.assert_array_equal(sky, replay.sky)
+    np.testing.assert_array_equal(sign, replay.signboard)
+    np.testing.assert_array_equal(full.person, replay.person)
+    np.testing.assert_array_equal(full.water, replay.water)
+    assert manager.pool.status().loaded_models[0]["use_count"] == 1
+
+
+def test_scene_cache_keeps_the_model_grid_even_with_a_small_memory_budget(tmp_path: Path) -> None:
+    from portrait_craft.ai_runtime.cache import AssetMapCache
+
+    manager, pool = _build_manager(tmp_path, ["upernet-convnext-tiny-ade20k"])
+    suite = HeavyAIVisionSuite(manager)
+    image = np.full((177, 251, 3), 210, np.uint8)
+    for items in (1, 2, 3):
+        manager.map_cache = AssetMapCache(max_memory_items=items, max_memory_bytes=4 << 20)
+        for _ in range(2):
+            scene = suite.predict_scene_background(image, include_sky=True)
+            assert scene is not None and scene.sky is not None
+        assert pool.status().loaded_models[0]["use_count"] == items
+
+    manager.map_cache = AssetMapCache(cache_dir=tmp_path / "scores")
+    initial = suite.predict_scene_background(image, include_sky=True)
+    assert initial is not None and initial.sky is not None
+    assert len(list((tmp_path / "scores" / "maps").glob("*.npz"))) == 1
+    manager.map_cache.clear()
+    replay = suite.predict_scene_background(image, include_sky=True)
+    assert replay is not None and replay.sky is not None
+    assert pool.status().loaded_models[0]["use_count"] == 4
+    np.testing.assert_array_equal(initial.sky, replay.sky)
+    np.testing.assert_array_equal(initial.signboard, replay.signboard)
+
+
+def test_perception_softmax_preserves_read_only_logits_and_float32_probabilities() -> None:
+    from portrait_craft.ai_runtime.heavy_perception import _softmax_logits
+
+    rng = np.random.default_rng(232)
+    for channels in (18, 19, 28, 150):
+        logits = rng.normal(0, 14, (channels, 23, 37)).astype(np.float32)[:, ::-1, :]
+        logits.setflags(write=False)
+        shifted = logits - np.max(logits, axis=0, keepdims=True)
+        weights = np.exp(np.clip(shifted, -30.0, 30.0))
+        expected = weights / np.maximum(weights.sum(axis=0, keepdims=True), 1e-6)
+        np.testing.assert_array_equal(_softmax_logits(logits), expected)
+
+
+def test_interactive_mask_reuses_exact_features_across_memory_and_disk_hits(tmp_path: Path) -> None:
+    from portrait_craft.ai_runtime.cache import AssetMapCache
+
+    model = SimpleNamespace(id="sam2", input_size=128, preprocess={})
+    names = ("image_embed", "high_res_0", "high_res_1")
+    outputs = [np.full((1, 2, 8, 8), 1.00017 + i, np.float32) for i in range(3)]
+    count = []
+
+    def encode(_names, _feed):
+        count.append(1)
+        return outputs
+
+    def decode(_names, feed):
+        for key, reference in zip(names, outputs, strict=True):
+            np.testing.assert_array_equal(feed[key], reference)
+        return [np.full((1, 1, 32, 32), 0.5, np.float32), np.array([[0.87]], np.float32)]
+
+    features = [_FakeIO(k, list(value.shape)) for k, value in zip(names, outputs, strict=True)]
+    encoder = SimpleNamespace(
+        get_inputs=lambda: [_FakeIO("image", [1, 3, 128, 128])],
+        get_outputs=lambda: features, run=encode,
+    )
+    decoder = SimpleNamespace(
+        get_inputs=lambda: [*features, _FakeIO("point_coords", [1, 1, 2])],
+        get_outputs=lambda: [_FakeIO("mask_logits", [1, 1, 32, 32]), _FakeIO("iou", [1, 1])],
+        run=decode,
+    )
+    provider = "CPUExecutionProvider"
+    loaded = SimpleNamespace(session=encoder, model_id=model.id, provider=provider)
+    pool = SimpleNamespace(
+        acquire_auxiliary=lambda *args, **kwargs: decoder,
+        run_with_oom_guard=lambda _candidates, run, **kwargs: SimpleNamespace(value=run(loaded, 0)),
+    )
+    cache = AssetMapCache(cache_dir=tmp_path)
+    suite = HeavyAIVisionSuite(SimpleNamespace(
+        catalog={model.id: model}, pool=pool, map_cache=cache,
+        snapshot=SimpleNamespace(
+            active_profile=SimpleNamespace(tile_size=256), selected_provider=provider, available_providers=[],
+        ),
+        resolve_slot_candidates=lambda _slot: [(model, tmp_path)],
+        resolve_auxiliary_by_role=lambda _spec, _role: tmp_path / "decoder",
+    ))
+    image = np.full((92, 155, 3), 87, np.uint8)
+    for index in range(3):
+        if index == 2:
+            cache.clear()
+        result = suite.predict_interactive_mask(image, points=[(51.0 + index, 23.5)], labels=[1])
+        assert result is not None and result.model_id == model.id
+        assert len(count) == 1

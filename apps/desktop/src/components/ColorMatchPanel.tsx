@@ -3,7 +3,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { BookmarkPlus, Download, FolderOpen, Sparkles, X } from "lucide-react";
 import { exportColorMatchLut } from "../services/client";
-import { isNetworkOrDevicePath } from "../services/recipes";
+import { isNetworkOrDevicePath, setColorMatchStrengths } from "../services/recipes";
 import type { ColorMatchMethod, ColorMatchSettings, LutAsset, WorkbenchRecipe } from "../types/api";
 import { OpticalSlider } from "./OpticalSlider";
 
@@ -25,9 +25,18 @@ export function ColorMatchPanel({
   onLutSaved,
 }: ColorMatchPanelProps) {
   const match = recipe.color_match;
+  const matchArea = match?.match_area ?? "all";
+  const limited = matchArea !== "all";
+  const regional = limited || !!match?.region_match;
+  const areaLutHint = "局部追色依赖照片蒙版，无法导出为全局 LUT";
+  const split = match?.tone_strength != null || match?.color_strength != null;
+  const tone = match?.tone_strength ?? match?.strength ?? 0.75;
+  const color = match?.color_strength ?? match?.strength ?? 0.75;
   const [draftPath, setDraftPath] = useState(match?.reference_path ?? "");
   const [picking, setPicking] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
+  const exportId = useRef(0);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [pathError, setPathError] = useState<string | null>(null);
   const [exportFeedback, setExportFeedback] = useState<string | null>(null);
   const latestRef = useRef({
@@ -52,8 +61,15 @@ export function ColorMatchPanel({
   useEffect(() => {
     setDraftPath(match?.reference_path ?? "");
     setPathError(null);
-    setExportFeedback(null);
   }, [inputPath, activeVirtualCopyId, match?.reference_path]);
+
+  useEffect(() => {
+    setExportFeedback(null);
+    setExportError(null);
+    return () => {
+      exportId.current += 1;
+    };
+  }, [inputPath, activeVirtualCopyId, recipe]);
 
   const update = (patch: Partial<ColorMatchSettings>, label = "AI 追色") => {
     const latest = latestRef.current;
@@ -75,33 +91,40 @@ export function ColorMatchPanel({
     );
   };
 
+  const changeStrengths = (nextTone: number, nextColor: number, separate: boolean, label: string) => {
+    const latest = latestRef.current;
+    if (!latest.match) return;
+    const next = setColorMatchStrengths(latest.match, { tone: nextTone, color: nextColor, split: separate });
+    latest.onChange({ ...latest.recipe, color_match: next }, label);
+  };
+
   async function handleExportLut(saveToLibrary: boolean) {
-    if (!match || !match.reference_path.trim() || exportBusy) return;
+    if (!match || limited || !match.reference_path.trim() || exportBusy) return;
     const reqPath = inputPath;
-    const reqCopyId = activeVirtualCopyId;
-    const reqRefPath = match.reference_path;
+    const pendingId = ++exportId.current;
+    const isCurrent = () =>
+      pendingId === exportId.current &&
+      latestRef.current.recipe === recipe &&
+      latestRef.current.inputPath === inputPath &&
+      latestRef.current.activeVirtualCopyId === activeVirtualCopyId;
+    setExportError(null);
     setExportBusy(true);
     setPathError(null);
     setExportFeedback(null);
     try {
       const res = await exportColorMatchLut({
-        color_match: {
-          ...match,
-          method: match.method === "neural_lut" ? "neural_lut" : "lut_3d",
-        },
+        color_match: match,
+        source_recipe: recipe,
         input_path: reqPath?.trim() || null,
         save_to_library: saveToLibrary,
       });
       const latest = latestRef.current;
-      const sameContext =
-        latest.inputPath === reqPath &&
-        latest.activeVirtualCopyId === reqCopyId &&
-        latest.match?.reference_path === reqRefPath;
       if (saveToLibrary && res.asset) {
         window.dispatchEvent(new CustomEvent("portrait-craft:luts-changed"));
+        if (!isCurrent()) return;
         latest.onLutSaved?.(res.asset);
         const msg = `已生成并存入 3D LUT 库：「${res.asset.name}」(${res.asset.size}³)`;
-        if (sameContext) setExportFeedback(msg);
+        setExportFeedback(msg);
         latest.onNotice?.(msg);
       } else {
         const blob = new Blob([res.cube_content], { type: "text/plain;charset=utf-8" });
@@ -113,18 +136,16 @@ export function ColorMatchPanel({
         link.click();
         link.remove();
         window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        if (!isCurrent()) return;
         const msg = `已导出标准 3D LUT 文件：${link.download}`;
-        if (sameContext) setExportFeedback(msg);
+        setExportFeedback(msg);
         latest.onNotice?.(msg);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "导出 3D LUT 失败，请重试。";
       const latest = latestRef.current;
-      const sameContext =
-        latest.inputPath === reqPath &&
-        latest.activeVirtualCopyId === reqCopyId &&
-        latest.match?.reference_path === reqRefPath;
-      if (sameContext) setPathError(msg);
+      if (!isCurrent()) return;
+      setExportError(msg);
       latest.onNotice?.(msg);
     } finally {
       setExportBusy(false);
@@ -268,17 +289,52 @@ export function ColorMatchPanel({
               </button>
             ))}
           </div>
-          <OpticalSlider
-            label="追色强度"
-            min={0}
-            max={1}
-            step={0.05}
-            defaultValue={0.75}
-            suffix="%"
-            value={match.strength}
-            onChange={(val) => update({ strength: val }, "追色强度")}
-          />
+          {split ? (
+            <>
+              <OpticalSlider
+                label="影调强度"
+                min={0}
+                max={1}
+                step={0.01}
+                defaultValue={0.75}
+                suffix="%"
+                value={tone}
+                onChange={(val) => changeStrengths(val, color, true, "追色影调强度")}
+              />
+              <OpticalSlider
+                label="色彩强度"
+                min={0}
+                max={1}
+                step={0.01}
+                defaultValue={0.75}
+                suffix="%"
+                value={color}
+                onChange={(val) => changeStrengths(tone, val, true, "追色色彩强度")}
+              />
+            </>
+          ) : (
+            <OpticalSlider
+              label="追色强度"
+              min={0}
+              max={1}
+              step={0.01}
+              defaultValue={0.75}
+              suffix="%"
+              value={match.strength}
+              onChange={(val) => update({ strength: val }, "追色强度")}
+            />
+          )}
           <div className="edit-checks">
+            <label title={split ? "取消后按影调与色彩的平均强度合并" : "分别调整影调和色彩强度"}>
+              <input
+                type="checkbox"
+                checked={split}
+                onChange={(event) => changeStrengths(
+                  tone, color, event.target.checked, event.target.checked ? "分开调节追色" : "合并追色强度",
+                )}
+              />
+              分开调节
+            </label>
             <label>
               <input
                 type="checkbox"
@@ -298,18 +354,38 @@ export function ColorMatchPanel({
             <label>
               <input
                 type="checkbox"
-                checked={!!match.region_match}
-                onChange={(event) => update({ region_match: event.target.checked }, "人物与背景分区追色")}
+                checked={regional}
+                onChange={(event) => update(
+                  { region_match: event.target.checked, match_area: "all" }, "人物与背景分区追色",
+                )}
               />
               人物与背景分区追色
             </label>
           </div>
+          {regional && (
+            <div className="edit-tabs" role="group" aria-label="追色范围">
+              {([
+                ["all", "全部"],
+                ["subject", "仅人物"],
+                ["background", "仅背景"],
+              ] as const).map(([area, label]) => (
+                <button
+                  key={area}
+                  type="button"
+                  aria-pressed={matchArea === area}
+                  onClick={() => update({ match_area: area, region_match: true }, "追色范围 · " + label)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="color-match-actions-row">
             <button
               type="button"
               className="btn btn-glass btn-xs"
-              disabled={exportBusy || !match.reference_path.trim()}
-              title="将当前 AI 追色风格固化为 17³ 标准 3D LUT 并存入本地 LUT 库"
+              disabled={limited || exportBusy || !match.reference_path.trim()}
+              title={limited ? areaLutHint : "将全局追色存入 LUT 库，不含肤色和分区蒙版"}
               onClick={() => void handleExportLut(true)}
             >
               <BookmarkPlus size={12} aria-hidden="true" />
@@ -318,13 +394,14 @@ export function ColorMatchPanel({
             <button
               type="button"
               className="btn btn-glass btn-xs"
-              disabled={exportBusy || !match.reference_path.trim()}
-              title="下载可导入 Lightroom / 达芬奇 / PhotoCraft 的标准 .cube 3D LUT 文件"
+              disabled={limited || exportBusy || !match.reference_path.trim()}
+              title={limited ? areaLutHint : "导出全局追色为标准 .cube 文件，不含肤色和分区蒙版"}
               onClick={() => void handleExportLut(false)}
             >
               <Download size={12} aria-hidden="true" /> 导出 .cube
             </button>
           </div>
+          {exportError && <div className="hint-error" role="alert">{exportError}</div>}
           {exportFeedback && (
             <div className="empty-muted" role="status">{exportFeedback}</div>
           )}

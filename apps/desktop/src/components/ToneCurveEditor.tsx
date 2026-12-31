@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { RotateCcw } from "lucide-react";
 import type { ColorAdjustments, ToneCurve } from "../types/api";
@@ -90,10 +90,31 @@ export function ToneCurveEditor({
   const dragRef = useRef<{
     pointerId: number;
     index: number;
+    field: "curve" | "curve_red" | "curve_green" | "curve_blue";
+    label: string;
     startY: number;
     didDrag: boolean;
     draft: ToneCurve;
+    lastEmitted: ToneCurve;
   } | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const pendingEmitRef = useRef<{
+    field: "curve" | "curve_red" | "curve_green" | "curve_blue";
+    curve: ToneCurve;
+    label: string;
+  } | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  function cancelPendingFrame() {
+    if (rafIdRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(rafIdRef.current);
+    }
+    rafIdRef.current = null;
+    pendingEmitRef.current = null;
+  }
+
+  useEffect(() => () => cancelPendingFrame(), []);
 
   const channelMeta = CHANNELS.find((item) => item.key === channel) ?? CHANNELS[0];
   const savedCurve = (color[channelMeta.field] ?? DEFAULT_CURVE) as ToneCurve;
@@ -137,13 +158,17 @@ export function ToneCurveEditor({
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.focus?.();
+    cancelPendingFrame();
     const initial = [...savedCurve] as ToneCurve;
     dragRef.current = {
       pointerId: event.pointerId,
       index,
+      field: channelMeta.field,
+      label: `${channelMeta.label}曲线 · ${KNOT_LABELS[index]}`,
       startY: event.clientY,
       didDrag: false,
       draft: initial,
+      lastEmitted: initial,
     };
     setActiveKnot(index);
     setDraftCurve(initial);
@@ -165,6 +190,19 @@ export function ToneCurveEditor({
     next[drag.index] = val;
     drag.draft = next;
     setDraftCurve(next);
+    pendingEmitRef.current = { field: drag.field, curve: next, label: drag.label };
+    if (rafIdRef.current === null && typeof window !== "undefined") {
+      rafIdRef.current = window.requestAnimationFrame(() => {
+        rafIdRef.current = null;
+        const pending = pendingEmitRef.current;
+        pendingEmitRef.current = null;
+        const activeDrag = dragRef.current;
+        if (!pending || !activeDrag) return;
+        if (Math.abs(pending.curve[activeDrag.index] - activeDrag.lastEmitted[activeDrag.index]) <= 1e-4) return;
+        activeDrag.lastEmitted = pending.curve;
+        onChangeRef.current({ [pending.field]: pending.curve }, pending.label);
+      });
+    }
   }
 
   function releaseKnotCapture(pointerId?: number) {
@@ -183,6 +221,7 @@ export function ToneCurveEditor({
   function handleSvgPointerUp(event: ReactPointerEvent<SVGSVGElement>) {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    cancelPendingFrame();
     dragRef.current = null;
     setActiveKnot(null);
     setDraftCurve(null);
@@ -191,14 +230,14 @@ export function ToneCurveEditor({
     const finalVal = clientYToValue(event.clientY);
     const next = [...drag.draft] as ToneCurve;
     next[drag.index] = finalVal;
-    if (Math.abs(next[drag.index] - savedCurve[drag.index]) <= 1e-4) return;
-    const label = `${channelMeta.label}曲线 · ${KNOT_LABELS[drag.index]}`;
-    onChange({ [channelMeta.field]: next }, label);
+    if (Math.abs(next[drag.index] - drag.lastEmitted[drag.index]) <= 1e-4) return;
+    onChangeRef.current({ [drag.field]: next }, drag.label);
   }
 
   function handleSvgPointerCancel(event: ReactPointerEvent<SVGSVGElement>) {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    cancelPendingFrame();
     dragRef.current = null;
     setActiveKnot(null);
     setDraftCurve(null);
@@ -206,6 +245,7 @@ export function ToneCurveEditor({
   }
 
   function resetCurrentChannel() {
+    cancelPendingFrame();
     dragRef.current = null;
     setDraftCurve(null);
     setActiveKnot(null);
@@ -225,6 +265,7 @@ export function ToneCurveEditor({
               className={`curve-channel-btn ${channel === item.key ? "active" : ""} ${isDirty(item) ? "is-dirty" : ""}`}
               style={{ "--channel-color": item.stroke } as React.CSSProperties}
               onClick={() => {
+                cancelPendingFrame();
                 dragRef.current = null;
                 setActiveKnot(null);
                 setDraftCurve(null);

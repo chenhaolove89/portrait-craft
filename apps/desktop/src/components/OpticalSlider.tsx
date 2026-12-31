@@ -12,6 +12,7 @@ export interface OpticalSliderProps {
   decimals?: number;
   suffix?: string;
   capLabel?: string;
+  capTitle?: string;
   disabled?: boolean;
   defaultValue?: number;
   hint?: string;
@@ -36,6 +37,7 @@ export function OpticalSlider({
   decimals,
   suffix = "",
   capLabel,
+  capTitle,
   disabled = false,
   defaultValue = 0,
   hint,
@@ -144,16 +146,17 @@ export function OpticalSlider({
   const baseHint = hint
     ? `${hint} · 单击数值直接输入 · 双击复位 (${defaultFormatted}${suffix})`
     : `单击数值直接输入 · 双击名称或轨道恢复默认 (${defaultFormatted}${suffix})`;
+  const resolvedCapTitle = capLabel ? (capTitle ?? `当前受限：${capLabel}`) : undefined;
 
   return (
     <div
       className={`edit-range pc-optical-range ${active ? "is-active" : ""} ${modifiedFromDefault ? "is-modified" : ""} ${bipolar ? "is-bipolar" : ""}`}
-      title={capLabel ? `${baseHint} · 当前受「幼童柔护」保护上限 (${capLabel})` : baseHint}
+      title={resolvedCapTitle ? `${baseHint} · ${resolvedCapTitle}` : baseHint}
     >
       <span className="range-label-wrap" onDoubleClick={handleReset}>
         <span>{label}</span>
         {capLabel && (
-          <span className="pc-slider-cap-tag" title="专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程">
+          <span className="pc-slider-cap-tag" title={resolvedCapTitle}>
             {capLabel}
           </span>
         )}

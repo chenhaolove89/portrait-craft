@@ -119,6 +119,46 @@ async def test_update_checker_handles_no_release_404_and_offline_gracefully() ->
     assert res_offline.error is not None
 
 
+@pytest.mark.parametrize(("current", "beta"), [("0.4.1", False), ("0.4.2b1", True)])
+def test_update_api_defaults_to_installed_channel_and_respects_overrides(tmp_path, current, beta) -> None:
+    def release(tag: str, prerelease: bool) -> dict:
+        return {
+            "tag_name": tag,
+            "prerelease": prerelease,
+            "assets": [
+                {"name": name, "browser_download_url": f"https://example.com/{tag}/{name}"}
+                for name in ("app-setup.exe", "app-arm64.dmg", "app.AppImage")
+            ],
+        }
+
+    stable = release("v0.4.1", False)
+    preview = release("v0.4.2-beta.2", True)
+
+    def respond(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/latest"):
+            return httpx.Response(200, json=stable)
+        return httpx.Response(200, json=[preview, stable])
+
+    checker = UpdateChecker(current_version=current, transport=httpx.MockTransport(respond))
+    client = TestClient(
+        create_app(create_container(data_dir=tmp_path), update_checker=checker),
+        client=("127.0.0.1", 50000),
+    )
+    for query, expected_beta in (
+        ("", beta),
+        ("?force=true", beta),
+        ("?include_prerelease=false", False),
+        ("?include_prerelease=true", True),
+        ("", beta),
+    ):
+        response = client.get(f"/api/system/update-check{query}")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["latest_version"] == ("0.4.2-beta.2" if expected_beta else "0.4.1")
+        assert data["update_available"] is expected_beta
+        assert f"/v{data['latest_version']}/" in data["recommended_asset_url"]
+
+
 def test_api_system_update_check_endpoint(tmp_path) -> None:
     checker = UpdateChecker(
         current_version="0.1.0",
@@ -132,7 +172,9 @@ def test_api_system_update_check_endpoint(tmp_path) -> None:
                     "published_at": "2026-12-09T10:00:00Z",
                     "prerelease": False,
                     "body": "Bug fixes and speedups",
-                    "assets": [],
+                    "assets": [
+                        {"name": "app-arm64.dmg", "browser_download_url": "https://example.com/app-arm64.dmg"},
+                    ],
                 },
             ),
         ),
@@ -150,6 +192,27 @@ def test_api_system_update_check_endpoint(tmp_path) -> None:
     assert data["latest_version"] == "0.1.5"
     assert data["update_available"] is True
     assert data["checked"] is True
+
+
+@pytest.mark.asyncio
+async def test_apple_preview_only_offers_releases_with_mac_downloads() -> None:
+    def release(tag: str, name: str) -> dict:
+        return {
+            "tag_name": tag, "prerelease": True,
+            "assets": [{"name": name, "browser_download_url": f"https://example.com/{name}"}],
+        }
+
+    data = [release("v0.5.0-beta.5", "win-setup.exe"), release("mac-preview-0.4.2-beta.3", "app-arm64.dmg")]
+    checker = UpdateChecker(
+        current_version="0.4.2b2", transport=httpx.MockTransport(lambda _: httpx.Response(200, json=data)),
+    )
+    mac = await checker.check(platform_sys="darwin")
+    assert mac.update_available and mac.latest_version == "0.4.2-beta.3"
+    assert mac.recommended_asset_name == "app-arm64.dmg"
+    win = await checker.check(platform_sys="win32")
+    assert win.recommended_asset_name == "win-setup.exe"
+    data.pop()
+    assert not (await checker.check(force=True, platform_sys="darwin")).update_available
 
 
 def test_pep440_and_numeric_prerelease_semver_comparison() -> None:

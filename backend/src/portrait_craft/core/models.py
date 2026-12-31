@@ -15,6 +15,7 @@ from portrait_craft.core.edit_settings import (
     FreqSepSoloView,
     InteractiveMaskPrompt,
     PortraitMask,
+    Unit,
 )
 
 LipstickShade = Literal["bean_paste", "peach", "crimson", "brick_red"]
@@ -428,6 +429,9 @@ class PreviewCropRect(BaseModel):
     height: float = Field(gt=0.0, le=1.0, allow_inf_nan=False)
 
 
+ColorMatchArea = Literal["all", "subject", "background"]
+
+
 class ColorMatchSettings(BaseModel):
     """Reference-image color transfer settings shared by CLI, API, and desktop."""
 
@@ -436,14 +440,37 @@ class ColorMatchSettings(BaseModel):
     histogram_match: bool = False
     protect_skin: bool = True
     region_match: bool = False
+    match_area: ColorMatchArea = "all"
     method: Literal["reinhard", "lut_3d", "neural_lut"] = "reinhard"
+    # Legacy recipes use one linked strength. An explicit zero on either
+    # axis must survive loading, syncing, reopening and exporting.
+    tone_strength: float | None = Field(default=None, ge=0.0, le=1.0)
+    color_strength: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @property
+    def uses_regions(self) -> bool:
+        return self.region_match or self.match_area != "all"
+
+    @property
+    def channel_strengths(self) -> tuple[float, float]:
+        return (
+            self.strength if self.tone_strength is None else self.tone_strength,
+            self.strength if self.color_strength is None else self.color_strength,
+        )
+
+    @property
+    def effective_strength(self) -> float:
+        return max(self.channel_strengths)
 
 
 class InteractiveMaskRequest(InteractiveMaskPrompt):
     """SAM 2.1 interactive local mask prediction request in normalized [0, 1] source coordinates."""
 
     input_path: str
+    semantic_mask_key: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    cleanup_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     framing: Framing | None = None
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     invert: bool = False
     feather: float = Field(default=0.0, ge=0.0, le=1.0)
 
@@ -458,23 +485,32 @@ class InteractiveMaskResponse(BaseModel):
     coverage_ratio: float = Field(ge=0.0, le=1.0)
 
 
-class EditPreviewRequest(EditRecipe):
+class PreviewSourceRequest(EditRecipe):
     input_path: str = ""
     asset: AssetRef | None = None
+    color_match: ColorMatchSettings | None = None
+
+    @model_validator(mode="after")
+    def _ensure_source_specified(self) -> PreviewSourceRequest:
+        if self.asset is None and not self.input_path.strip():
+            raise ValueError(f"{type(self).__name__} requires either `input_path` or `asset`.")
+        return self
+
+
+class SampleLocalColorRequest(PreviewSourceRequest):
+    full_resolution_roi: bool = False
+    local_mask_layer_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    point: tuple[Unit, Unit]
+
+
+class EditPreviewRequest(PreviewSourceRequest):
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     portrait_mask: PortraitMask | None = None
     local_mask_layer_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
-    color_match: ColorMatchSettings | None = None
     crop_rect: PreviewCropRect | None = None
     full_resolution_roi: bool = False
     untrimmed_framing: bool = False
     freq_sep_view: FreqSepSoloView = "composite"
-
-    @model_validator(mode="after")
-    def _ensure_source_specified(self) -> EditPreviewRequest:
-        if self.asset is None and not self.input_path.strip():
-            raise ValueError("EditPreviewRequest requires either `input_path` or `asset`.")
-        return self
 
 
 class SampleWhiteBalanceRequest(EditRecipe):
@@ -514,6 +550,11 @@ class FaceDiagnostic(BaseModel):
     skin_tone_tier: Literal["very_light", "light", "intermediate", "tan", "brown", "dark"]
     whitening_hint: str
     effective_whitening_gain: float = Field(ge=0.0, le=1.0)
+    whitening_curve: tuple[tuple[float, float, float], ...] | None = None
+    whitening_group_lift: tuple[float, float, float] | None = None
+    child_safe: bool = False
+    neutral_gray_map: str | None = None
+    vivid_face_light: bool = False
     person_id: str | None = None
     person_label: str | None = None
 

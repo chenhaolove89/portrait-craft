@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,44 @@ class _FakeProcess:
     async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
         self.received_input = input
         return self._stdout, self._stderr
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_cli_reaps_timed_out_or_cancelled_exports(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool,
+) -> None:
+    started = asyncio.Event()
+    calls = []
+
+    class BusyProcess:
+        returncode: int | None = None
+
+        async def communicate(self, input=None):
+            if self.returncode is None:
+                calls.append("started")
+                started.set()
+                await asyncio.Event().wait()
+            calls.append("drained")
+            return b"", b""
+
+        def kill(self):
+            assert self.returncode is None
+            self.returncode = -1
+            calls.append("killed")
+
+    async def launch(*args, **kwargs):
+        return BusyProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    task = asyncio.create_task(
+        PhotoCraftAdapter().run_command(["test-cli"], timeout=10.0 if cancel else 0.01)
+    )
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    if cancel:
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
+        await task
+    assert calls == ["started", "killed", "drained"]
 
 
 def test_photocraft_command_builders_and_inplace_refusal(tmp_path: Path) -> None:

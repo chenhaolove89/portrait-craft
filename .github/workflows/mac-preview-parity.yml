@@ -1,0 +1,87 @@
+name: Mac packaged and source preview comparison
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Compile the same starter recipe as the packaged editor check
+        working-directory: apps/desktop
+        run: |
+          npm ci --ignore-scripts
+          node_modules/.bin/esbuild --bundle --platform=node --loader=ts --outfile="$RUNNER_TEMP/starter.cjs" <<'TS'
+          import { FALLBACK_PRESETS } from "./src/services/fallbackPresets";
+          import { fromPreset } from "./src/services/recipes";
+          const family = FALLBACK_PRESETS.find(p => p.name === "natural_family");
+          if (!family) throw Error("Missing new workspace preset");
+          const {preset, strength_overrides, adjustments, face_edits} = fromPreset(family);
+          console.log(JSON.stringify({preset, strength_overrides, adjustments, face_edits}));
+          TS
+          node "$RUNNER_TEMP/starter.cjs" > "$RUNNER_TEMP/starter.json"
+      - name: Prepare the isolated model directory and Apple Silicon runtime
+        id: prepare
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          # Match build_offline_installer_macos.sh in this clean checkout. The
+          # source package omits the five Apache-2.0 MediaPipe weights from Git.
+          backend/.venv/bin/python - <<'PY'
+          import asyncio
+          from pathlib import Path
+          from portrait_craft.retouch.foundation_models import install_foundation_models
+          asyncio.run(install_foundation_models(target_dir=Path("backend/src/portrait_craft/models")))
+          PY
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_parity.py
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+          done
+      - name: Verify and mount the exact preview package for this checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/prepare_mac_preview.py
+      - name: Compare the same six frames over loopback HTTP
+        timeout-minutes: 100
+        run: |
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_preview_parity.py --tier "$tier" --app "$RUNNER_TEMP/preview.app" \
+              --recipe "$RUNNER_TEMP/starter.json" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+          done
+      - name: Save checks and side-by-side crops of the built-in fixture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-sidecars-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/sidecars/*.json
+            backend/build/apple-lab/reports/sidecars/*.png
+          if-no-files-found: warn
+          retention-days: 14

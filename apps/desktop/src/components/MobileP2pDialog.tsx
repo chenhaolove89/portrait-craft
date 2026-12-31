@@ -148,7 +148,6 @@ export function MobileP2pDialog({
     (nextTsnet: DesktopTsnetHostStatus | null, nextIroh: DesktopP2pHostStatus | null) => {
       const online = Boolean(
         (nextTsnet?.running && nextTsnet?.backendState === "Running") ||
-          nextTsnet?.systemTailscale?.running ||
           nextIroh?.running,
       );
       onAnyOnlineChange?.(online);
@@ -550,10 +549,9 @@ export function MobileP2pDialog({
 
   const tsOnline = Boolean(tsnetStatus?.running && tsnetStatus.backendState === "Running");
   const tsStarting = Boolean(tsnetStatus?.running && !tsOnline && !tsnetStatus?.needsLogin);
-  const sysTsOnline = Boolean(tsnetStatus?.systemTailscale?.running);
   const irohOnline = Boolean(irohStatus?.running);
-  const anyOnline = tsOnline || sysTsOnline || irohOnline;
-  const hasUnifiedPairing = Boolean(tsnetStatus?.unifiedPairingCode && (tsOnline || sysTsOnline));
+  const anyOnline = tsOnline || irohOnline;
+  const hasUnifiedPairing = Boolean(tsnetStatus?.unifiedPairingCode && tsOnline);
   const onlinePeerCount = tsnetStatus?.peers?.filter((p) => p.online).length ?? 0;
 
   const isPointerOutside = (event: React.PointerEvent<HTMLDialogElement>): boolean => {
@@ -610,9 +608,7 @@ export function MobileP2pDialog({
                     ? "连接中"
                     : irohOnline
                       ? "备用在线"
-                      : sysTsOnline
-                        ? "系统在线"
-                        : "未开启"}
+                      : "未开启"}
             </span>
           </div>
           <button
@@ -815,9 +811,7 @@ export function MobileP2pDialog({
                     <div>
                       <dt>Tailscale 节点地址</dt>
                       <dd className="tnum">
-                        {tsOnline
-                          ? `${tsnetStatus.tailscaleIps[0] ?? "-"}${tsnetStatus.dnsName ? ` (${tsnetStatus.dnsName})` : ""}`
-                          : `${tsnetStatus.systemTailscale.ips[0] ?? "-"}（复用系统 Tailscale）`}
+                        {`${tsnetStatus.tailscaleIps[0] ?? "-"}${tsnetStatus.dnsName ? ` (${tsnetStatus.dnsName})` : ""}`}
                       </dd>
                     </div>
                     <div>
@@ -827,7 +821,7 @@ export function MobileP2pDialog({
                       </dd>
                     </div>
                     <div>
-                      <dt>本机局域网直连</dt>
+                      <dt>{tsnetStatus.lanUrls.length > 0 ? "本机局域网直连" : "本机后端转发"}</dt>
                       <dd className="tnum">
                         {tsnetStatus.lanUrls[0] || tsnetStatus.backendAddr}（
                         {tsnetStatus.backendReachable ? "后端在线" : "等待后端启动"}）
@@ -1023,7 +1017,7 @@ export function MobileP2pDialog({
                               onClick={() =>
                                 void (
                                   tsnetStatus?.sidecarAvailable !== false &&
-                                  (tsOnline || tsnetStatus?.running || sysTsOnline)
+                                  (tsOnline || tsnetStatus?.running)
                                     ? handleRotateSharedToken()
                                     : handleRotateIrohOnly()
                                 )

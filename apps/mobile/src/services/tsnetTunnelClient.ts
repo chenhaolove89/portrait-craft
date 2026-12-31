@@ -26,11 +26,14 @@ interface AndroidTsnetBridgeWindow {
     getBridgeInfo?: () => string;
     getTsnetStatus?: () => string;
     startTsnetClient?: (configJson: string) => string;
+    startTsnetClientAsync?: (configJson: string, callbackId: string) => void;
     stopTsnetClient?: () => string;
     logoutTsnetClient?: () => string;
+    logoutTsnetClientAsync?: (callbackId: string) => void;
     notifyTsnetNetworkChange?: () => string;
     openExternalBrowser?: (url: string) => string;
   };
+  __PORTRAIT_CRAFT_TSNET_RESOLVE__?: (callbackId: string, resultJson: string) => void;
 }
 
 function base64UrlEncode(input: string): string {
@@ -270,6 +273,53 @@ export function isEmbeddedTsnetSupported(): boolean {
   }
 }
 
+let nextTsnetCallbackSeq = 1;
+const pendingTsnetCallbacks = new Map<
+  string,
+  {
+    resolve: (rawJson: string) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }
+>();
+
+function ensureTsnetCallbackDispatcher(): void {
+  if (typeof window === "undefined") return;
+  const win = window as unknown as AndroidTsnetBridgeWindow;
+  if (!win.__PORTRAIT_CRAFT_TSNET_RESOLVE__) {
+    win.__PORTRAIT_CRAFT_TSNET_RESOLVE__ = (callbackId: string, resultJson: string) => {
+      const entry = pendingTsnetCallbacks.get(callbackId);
+      if (!entry) return;
+      pendingTsnetCallbacks.delete(callbackId);
+      clearTimeout(entry.timer);
+      entry.resolve(resultJson);
+    };
+  }
+}
+
+function invokeAndroidTsnetAsync(
+  invoke: (callbackId: string) => void,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<string> {
+  ensureTsnetCallbackDispatcher();
+  const callbackId = `tsnet_cb_${Date.now()}_${nextTsnetCallbackSeq++}`;
+  return new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingTsnetCallbacks.delete(callbackId);
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    pendingTsnetCallbacks.set(callbackId, { resolve, reject, timer });
+    try {
+      invoke(callbackId);
+    } catch (err) {
+      pendingTsnetCallbacks.delete(callbackId);
+      clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
 export async function getEmbeddedTsnetStatus(): Promise<TsnetClientStatus> {
   const bridge = getAndroidBridge();
   if (!bridge?.getTsnetStatus) {
@@ -282,7 +332,7 @@ export async function startEmbeddedTsnetClient(
   req: TsnetStartRequest,
 ): Promise<TsnetClientStatus> {
   const bridge = getAndroidBridge();
-  if (!bridge?.startTsnetClient) {
+  if (!bridge?.startTsnetClientAsync && !bridge?.startTsnetClient) {
     throw new Error("当前运行环境未包含内嵌 Tailscale (tsnet) 原生桥接。");
   }
   const payload = JSON.stringify({
@@ -293,7 +343,14 @@ export async function startEmbeddedTsnetClient(
     ...(req.authKey?.trim() ? { authKey: req.authKey.trim() } : {}),
     ...(req.hostname?.trim() ? { hostname: req.hostname.trim() } : {}),
   });
-  const status = parseTsnetStatusJson(bridge.startTsnetClient(payload));
+  const rawJson = bridge.startTsnetClientAsync
+    ? await invokeAndroidTsnetAsync(
+        (callbackId) => bridge.startTsnetClientAsync!(payload, callbackId),
+        15_000,
+        "启动内嵌 Tailscale 通道超时（15 秒），请重试。",
+      )
+    : bridge.startTsnetClient!(payload);
+  const status = parseTsnetStatusJson(rawJson);
   if (!status.available) {
     throw new Error("当前安装包未内置 portrait_tsnet.aar 引擎。");
   }
@@ -312,10 +369,17 @@ export async function stopEmbeddedTsnetClient(): Promise<void> {
 
 export async function logoutEmbeddedTsnetClient(): Promise<TsnetClientStatus> {
   const bridge = getAndroidBridge();
-  if (!bridge?.logoutTsnetClient) {
+  if (!bridge?.logoutTsnetClientAsync && !bridge?.logoutTsnetClient) {
     return parseTsnetStatusJson(null);
   }
-  return parseTsnetStatusJson(bridge.logoutTsnetClient());
+  const rawJson = bridge.logoutTsnetClientAsync
+    ? await invokeAndroidTsnetAsync(
+        (callbackId) => bridge.logoutTsnetClientAsync!(callbackId),
+        10_000,
+        "退出内嵌 Tailscale 账号超时（10 秒），请重试。",
+      )
+    : bridge.logoutTsnetClient!();
+  return parseTsnetStatusJson(rawJson);
 }
 
 export async function notifyEmbeddedTsnetNetworkChange(): Promise<TsnetClientStatus> {

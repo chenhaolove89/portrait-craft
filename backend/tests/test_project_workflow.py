@@ -38,6 +38,143 @@ def _setup(tmp_path: Path) -> tuple[TestClient, Path, Path, dict[str, str]]:
     return TestClient(app), workspace, exports, {"X-Review-Admin-Token": token}
 
 
+def _ingest_phone_photo(
+    client: TestClient, headers: dict[str, str], pid: str, photo_id: str, exposure: float,
+) -> str:
+    upload = client.post("/api/remote/upload", headers=headers, json={
+        "project_id": pid,
+        "filename": f"{photo_id}.jpg",
+        "data_b64": base64.b64encode(_make_jpeg_bytes((160, 130, 110))).decode("ascii"),
+    })
+    assert upload.status_code == 200, upload.text
+    result = client.post(f"/api/remote/projects/{pid}/ingest", headers=headers, json={
+        "staged_path": upload.json()["staged_path"],
+        "source_sha256": upload.json()["sha256"],
+        "mobile_photo_id": photo_id,
+        "adjustments": {"color": {"exposure": exposure}},
+    })
+    assert result.status_code == 200, result.text
+    return result.json()["staged_path"]
+
+
+def test_desktop_autosave_preserves_concurrent_phone_import_and_reopens(tmp_path: Path) -> None:
+    client, _, _, headers = _setup(tmp_path)
+    with client:
+        pid = client.post("/projects", headers=headers, json={"project_name": "联机拍摄"}).json()["project_id"]
+        url = f"/projects/{pid}/workspace"
+        a = _ingest_phone_photo(client, headers, pid, "first", 0.15)
+        desktop = client.get(url, headers=headers).json()
+        desktop.update(import_scope="files", imported_paths=[a])
+        desktop = client.put(url, headers=headers, json=desktop).json()
+        b = _ingest_phone_photo(client, headers, pid, "second", 0.45)
+        desktop["photos"][a]["culling"] = {"rating": 5}
+        # Older desktop clients send a full snapshot without a precondition.
+        saved = client.put(url, headers=headers, json=desktop)
+        assert saved.status_code == 200, saved.text
+        assert set(saved.json()["photos"]) == {a, b}
+        assert saved.json()["imported_paths"] == [a, b]
+    reopened, _, _, headers = _setup(tmp_path)
+    with reopened:
+        ws = reopened.get(url, headers=headers).json()
+        assert ws["photos"][a]["culling"]["rating"] == 5
+        assert ws["photos"][b]["recipe"]["adjustments"]["color"]["exposure"] == 0.45
+        assert reopened.get(f"/projects/{pid}", headers=headers).json()["stats"]["total_images"] == 2
+        # Restoring an explicit delivery list must not resurrect hidden photos.
+        ws["imported_paths"] = [a]
+        assert reopened.put(url, headers=headers, json=ws).json()["imported_paths"] == [a]
+        ws = reopened.get(url, headers=headers).json()
+        current = reopened.put(url, headers=headers, json={
+            **ws, "base_revision": ws["revision"], "photos": {a: ws["photos"][a]},
+        }).json()
+        assert set(current["photos"]) == {a, b}
+        assert current["imported_paths"] == [a]
+        removed = reopened.put(url, headers=headers, json={
+            **current, "base_revision": current["revision"], "removed_photo_ids": [ws["photos"][b]["photo_id"]],
+        }).json()
+        assert list(removed["photos"]) == [a]
+        assert Path(b).is_file()
+
+
+def test_workspace_precondition_protects_mobile_edits_and_repeated_upload(tmp_path: Path) -> None:
+    client, _, _, headers = _setup(tmp_path)
+    with client:
+        pid = client.post("/projects", headers=headers, json={"project_name": "双端同步"}).json()["project_id"]
+        url = f"/projects/{pid}/workspace"
+        a = _ingest_phone_photo(client, headers, pid, "same", 0.15)
+        desktop = client.get(url, headers=headers).json()
+        desktop.update(import_scope="files", imported_paths=[a], base_revision=desktop["revision"])
+        desktop = client.put(url, headers=headers, json=desktop).json()
+        current = _ingest_phone_photo(client, headers, pid, "same", 0.75)
+        stale = client.put(url, headers=headers, json={**desktop, "base_revision": desktop["revision"]})
+        assert stale.status_code == 409
+        ws = client.get(url, headers=headers).json()
+        assert ws["revision"] > desktop["revision"]
+        assert list(ws["photos"]) == ws["imported_paths"] == [current]
+        assert ws["selected_path"] == current
+        assert ws["active_recipe"]["adjustments"]["color"]["exposure"] == 0.75
+        assert ws["photos"][current]["mobile_photo_id"] == "same"
+        assert ws["photos"][current]["photo_id"] == desktop["photos"][a]["photo_id"]
+        assert ws["photos"][current]["recipe"] == ws["active_recipe"]
+        assert client.get(f"/projects/{pid}", headers=headers).json()["stats"]["total_images"] == 1
+        desktop["photos"][a]["culling"] = {"rating": 5}
+        old_client = client.put(url, headers=headers, json=desktop).json()
+        assert list(old_client["photos"]) == [current]
+        assert old_client["photos"][current]["culling"] == {"rating": 5}
+        assert old_client["photos"][current]["recipe"] == ws["active_recipe"]
+
+
+def test_delayed_mobile_recipe_keeps_desktop_current_and_stays_recoverable_once(tmp_path: Path) -> None:
+    client, _, _, headers = _setup(tmp_path)
+    with client:
+        pid = client.post("/projects", headers=headers, json={"project_name": "延迟到达"}).json()["project_id"]
+        url = f"/projects/{pid}/workspace"
+        a = _ingest_phone_photo(client, headers, pid, "first", 0.15)
+        desktop = client.get(url, headers=headers).json()
+        photo = desktop["photos"][a]
+        photo["updated_at"] = "2099-01-01T00:00:01Z"
+        photo["recipe"]["adjustments"]["color"]["exposure"] = 0.83
+        desktop.update(base_revision=desktop["revision"], selected_path="", active_recipe=None)
+        saved = client.put(url, headers=headers, json=desktop).json()
+        upload = client.post("/api/remote/upload", headers=headers, json={
+            "project_id": pid, "filename": "retry.jpg",
+            "data_b64": base64.b64encode(_make_jpeg_bytes((160, 130, 110))).decode("ascii"),
+        }).json()
+        assert upload["staged_path"] != a
+        late = {
+            "staged_path": upload["staged_path"], "source_sha256": upload["sha256"],
+            "mobile_photo_id": "first", "adjustments": {"color": {"exposure": 0.45}},
+            "updated_at": "2099-01-01T00:00:00Z",
+        }
+        for _ in range(2):
+            result = client.post(f"/api/remote/projects/{pid}/ingest", headers=headers, json=late).json()
+            assert result["preserved_desktop_edits"] is True
+            assert result["staged_path"] == a
+        current = client.get(url, headers=headers).json()
+        assert current["revision"] == saved["revision"] + 1
+        assert current["selected_path"] == ""
+        assert current["active_recipe"] is None
+        assert list(current["photos"]) == [a]
+        assert current["photos"][a]["recipe"] == photo["recipe"]
+        history = current["photos"][a]["history"]
+        assert history["index"] == 1
+        assert [item["recipe"]["adjustments"]["color"]["exposure"] for item in history["entries"]] == [0.45, 0.83]
+
+        # Preserve redo after the photographer moved back to this grade.
+        redo = {"id": "redo", "recipe": {"adjustments": {"color": {"exposure": 0.95}}}}
+        history["entries"].append(redo)
+        current["base_revision"] = current["revision"]
+        assert client.put(url, headers=headers, json=current).status_code == 200
+        late["adjustments"] = {"color": {"exposure": -0.15}}
+        response = client.post(f"/api/remote/projects/{pid}/ingest", headers=headers, json=late)
+        assert response.json()["preserved_desktop_edits"] is True
+        history = client.get(url, headers=headers).json()["photos"][a]["history"]
+        assert history["index"] == 2
+        assert history["entries"][-1] == redo
+        assert [e["recipe"]["adjustments"]["color"]["exposure"] for e in history["entries"]] == [
+            0.45, -0.15, 0.83, 0.95,
+        ]
+
+
 def test_empty_project_create_multi_folder_import_isolation_and_safe_delete(tmp_path: Path) -> None:
     client, workspace, exports, headers = _setup(tmp_path)
     folder_a = workspace / "shoot_a"
@@ -141,6 +278,36 @@ def test_empty_project_create_multi_folder_import_isolation_and_safe_delete(tmp_
         assert deleted.json()["deleted"] is True
         assert p1.is_file() and p2.is_file()
         assert client.get(f"/projects/{pid_a}", headers=headers).status_code == 404
+
+
+def test_snapshot_only_project_has_stable_identity_before_first_edit(tmp_path: Path) -> None:
+    client, workspace, exports, headers = _setup(tmp_path)
+    photo = workspace / "original.jpg"
+    photo.write_bytes(_make_jpeg_bytes((125, 100, 90)))
+    with client:
+        request = {
+            "project_name": "快照项目", "input_dir": str(workspace), "output_dir": str(exports),
+            "selected_path": str(photo), "images": [{"source_path": str(photo), "recipe": {}}],
+        }
+        saved = client.post("/projects/snapshots", headers=headers, json=request)
+        assert saved.status_code == 201, saved.text
+        pid = saved.json()["project"]["project_id"]
+        url = f"/projects/{pid}/workspace"
+        initial = client.get(url, headers=headers).json()
+        identity = initial["photos"][str(photo)]["photo_id"]
+        assert identity
+        assert client.post(
+            "/projects/snapshots", headers=headers, json={**request, "project_id": pid},
+        ).status_code == 201
+        latest = client.get(url, headers=headers).json()
+        assert latest["revision"] > initial["revision"]
+        assert latest["photos"][str(photo)]["photo_id"] == identity
+        assert client.put(url, headers=headers, json={
+            **initial, "base_revision": initial["revision"],
+        }).status_code == 409
+        edited = client.put(url, headers=headers, json={**latest, "base_revision": latest["revision"]})
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["photos"][str(photo)]["photo_id"] == identity
 
 
 def test_broken_workspace_is_preserved_instead_of_reopening_an_empty_editor(tmp_path: Path) -> None:

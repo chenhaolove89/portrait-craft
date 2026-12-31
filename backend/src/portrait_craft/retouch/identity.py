@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -36,6 +36,10 @@ _LEFT_EYE_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LEFT_E
 _RIGHT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_RIGHT_EYEBROW for i in edge}))
 _LEFT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LEFT_EYEBROW for i in edge}))
 _LIP_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LIPS for i in edge}))
+_MESH_POINTS = 1 + max(
+    *FACE_OVAL, *_RIGHT_EYE_INDICES, *_LEFT_EYE_INDICES, *_RIGHT_BROW_INDICES, *_LEFT_BROW_INDICES, *_LIP_INDICES,
+)
+
 
 # Standard ArcFace 112x112 5-point similarity template:
 # [viewer-left eye, viewer-right eye, nose tip, viewer-left mouth corner, viewer-right mouth corner]
@@ -60,10 +64,16 @@ class FaceEmbedder(Protocol):
     def embed(self, image: RGBImage, face: AnalyzedFace) -> NDArray[np.float32] | None: ...
 
 
+def _face_crop(image: RGBImage, bounds: tuple[int, int, int, int]) -> RGBImage:
+    # Negative stop indices would select pixels from the far side of the frame.
+    x0, y0, x1, y1 = bounds
+    return image[max(0, y0):max(0, y1), max(0, x0):max(0, x1)]
+
+
 def align_face_112(image: RGBImage, face: AnalyzedFace) -> RGBImage | None:
     """Align a detected face to the canonical 112x112 5-point similarity frame."""
     landmarks = face.landmarks
-    if len(landmarks) >= max(FACE_OVAL) + 1:
+    if len(landmarks) >= _MESH_POINTS:
         # MediaPipe left/right are anatomical; viewer-left eye is smaller x on upright faces.
         r_eye = np.mean(landmarks[list(_RIGHT_EYE_INDICES)], axis=0)
         l_eye = np.mean(landmarks[list(_LEFT_EYE_INDICES)], axis=0)
@@ -81,8 +91,7 @@ def align_face_112(image: RGBImage, face: AnalyzedFace) -> RGBImage | None:
                     flags=cv2.INTER_LINEAR,
                     borderMode=cv2.BORDER_REFLECT_101,
                 )
-    x0, y0, x1, y1 = face.bounds
-    crop = image[max(0, y0) : min(image.shape[0], y1), max(0, x0) : min(image.shape[1], x1)]
+    crop = _face_crop(image, face.bounds)
     if crop.size == 0:
         return None
     return cv2.resize(crop, (112, 112), interpolation=cv2.INTER_AREA)
@@ -93,6 +102,7 @@ class OptionalOnnxArcFaceEmbedder:
 
     def __init__(self, model_path: str | Path | None = None, *, providers: Sequence[str] | None = None) -> None:
         self.model_path = Path(model_path) if model_path is not None else None
+        self._auto_provider = providers is None
         self._providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
         self._session: Any | None = None
         self._input_name: str | None = None
@@ -126,6 +136,8 @@ class OptionalOnnxArcFaceEmbedder:
         try:
             import onnxruntime as ort
 
+            from portrait_craft.ai_runtime.coreml import image_session, is_apple_silicon
+
             opts = ort.SessionOptions()
             opts.log_severity_level = 3
             if "DmlExecutionProvider" in self._providers:
@@ -133,11 +145,12 @@ class OptionalOnnxArcFaceEmbedder:
                 exec_mode = getattr(ort, "ExecutionMode", None)
                 if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
                     opts.execution_mode = exec_mode.ORT_SEQUENTIAL
-            sess = ort.InferenceSession(
-                str(self.model_path),
-                sess_options=opts,
-                providers=self._providers,
-            )
+            if self._auto_provider and is_apple_silicon():
+                sess = image_session(ort, self.model_path, opts=opts)
+            else:
+                sess = ort.InferenceSession(
+                    str(self.model_path), sess_options=opts, providers=self._providers,
+                )
             inp = sess.get_inputs()[0]
             self._input_name = inp.name
             type_str = str(getattr(inp, "type", "tensor(float)")).lower()
@@ -205,6 +218,10 @@ class VisionSuiteFaceEmbedder:
         return vec
 
 
+# Two normalized 16 x 16 maps (1 KiB total). No decoded photo is retained.
+_LocalSignature = NDArray[np.float16]
+
+
 @dataclass(slots=True)
 class FaceIdentityFeature:
     """Compact normalized face geometry + exposure-invariant appearance descriptor."""
@@ -214,6 +231,8 @@ class FaceIdentityFeature:
     skin_metrics: SkinToneMetrics
     box: tuple[int, int, int, int]
     norm_center: tuple[float, float] | None = None
+    embedding_model: str | None = None
+    local_signature: _LocalSignature | None = None
 
 
 @dataclass(slots=True)
@@ -276,7 +295,7 @@ def _person_label_for_index(index: int) -> tuple[str, str]:
 
 def _geometry_descriptor(landmarks: Landmarks) -> tuple[NDArray[np.float32], bool]:
     """Compute yaw-, roll-, scale-, and expression-tolerant 2D facial proportion ratios."""
-    if len(landmarks) < max(FACE_OVAL) + 1:
+    if len(landmarks) < _MESH_POINTS:
         return np.zeros(38, dtype=np.float32), False
 
     right_eye_pts = landmarks[list(_RIGHT_EYE_INDICES)]
@@ -399,19 +418,32 @@ def _geometry_descriptor(landmarks: Landmarks) -> tuple[NDArray[np.float32], boo
     return _l2_normalize(encoded), True
 
 
+def _local_signature(face_patch: RGBImage) -> NDArray[np.float32]:
+    """Keep a small, light-normalized spatial check for the local matcher."""
+    gray = cv2.cvtColor(face_patch, cv2.COLOR_RGB2GRAY)
+    small = cv2.resize(gray.astype(np.float32), (16, 16), interpolation=cv2.INTER_AREA)
+    detail = small - cv2.GaussianBlur(small, (0, 0), 2.4)
+    energy = detail * detail
+    if float(energy.mean()) < 1.0:
+        # A flat crop has no reliable structure, even if its hue matches.
+        return np.zeros_like(detail)
+    detail /= np.sqrt(cv2.GaussianBlur(energy, (0, 0), 2.4) + 16.0)
+    return _l2_normalize(detail)
+
+
 def _appearance_descriptor(
     image: RGBImage,
-    lab: NDArray[np.float32],
+    lab: NDArray[np.float32] | None,
     face: AnalyzedFace,
     skin_metrics: SkinToneMetrics,
-) -> NDArray[np.float32]:
+) -> tuple[NDArray[np.float32], _LocalSignature | None]:
     """Build expression- and illumination-tolerant facial structure + continuous chroma descriptor."""
     landmarks = face.landmarks
     x0, y0, x1, y1 = face.bounds
     bw = max(8, x1 - x0)
     bh = max(8, y1 - y0)
 
-    if len(landmarks) >= max(FACE_OVAL) + 1:
+    if len(landmarks) >= _MESH_POINTS:
         r_eye = np.mean(landmarks[list(_RIGHT_EYE_INDICES)], axis=0)
         l_eye = np.mean(landmarks[list(_LEFT_EYE_INDICES)], axis=0)
         # Anchor the third warp vertex at rigid nasal base (subnasale 2) instead of mouth
@@ -432,11 +464,27 @@ def _appearance_descriptor(
             flags=cv2.INTER_AREA,
             borderMode=cv2.BORDER_REFLECT_101,
         )
+        # Use the eye baseline to damp noise in the nose landmark on small
+        # faces. Supersample before reducing to 16 px to avoid aliasing. The
+        # eye midpoint is on the exact mirror axis of the second patch.
+        dx, dy = l_eye - r_eye
+        down = np.array([-dy, dx], dtype=np.float32)
+        eye_mid = (r_eye + l_eye) * 0.5
+        src_pts[2] = eye_mid + down * 0.35 + (nose_base - eye_mid) * 0.44
+        dst_pts = np.array([[41.5, 44.5], [77.5, 44.5], [59.5, 67.0]], dtype=np.float32)
+        fine = cv2.warpAffine(
+            image, cv2.getAffineTransform(src_pts, dst_pts), (120, 126), borderMode=cv2.BORDER_REFLECT_101,
+        )
+        signature = np.stack(
+            [_local_signature(fine[18:105, 18:-18]), _local_signature(fine[2:-2, 1:-1])], dtype=np.float16,
+        )
     else:
-        crop = image[max(0, y0):min(image.shape[0], y1), max(0, x0):min(image.shape[1], x1)]
+        crop = _face_crop(image, face.bounds)
         if crop.size == 0:
-            return np.zeros(36, dtype=np.float32)
+            return np.zeros(16 + 8 + 9 + 4, dtype=np.float32), None
         aligned = cv2.resize(crop, (32, 32), interpolation=cv2.INTER_AREA)
+        core = _local_signature(aligned)
+        signature = np.stack([core, np.zeros_like(core)], dtype=np.float16)
 
     # Local high-pass illumination normalization suppresses cap/side-light shadow gradients.
     gray = cv2.cvtColor(aligned, cv2.COLOR_RGB2GRAY).astype(np.float32)
@@ -471,7 +519,7 @@ def _appearance_descriptor(
     # Relative feature chromas (invariant to uniform white-balance/exposure shifts).
     rel_feats: list[float] = []
     h, w = image.shape[:2]
-    if len(landmarks) >= max(FACE_OVAL) + 1 and eye_dist >= 6.0:
+    if len(landmarks) >= _MESH_POINTS and eye_dist >= 6.0:
         for indices in (
             _LIP_INDICES,
             _RIGHT_BROW_INDICES + _LEFT_BROW_INDICES,
@@ -483,7 +531,11 @@ def _appearance_descriptor(
             rx1 = min(w, int(pts[:, 0].max()) + 3)
             ry1 = min(h, int(pts[:, 1].max()) + 3)
             if rx1 > rx0 and ry1 > ry0:
-                sub = lab[ry0:ry1, rx0:rx1]
+                sub = (
+                    lab[ry0:ry1, rx0:rx1]
+                    if lab is not None
+                    else rgb_to_lab(image[ry0:ry1, rx0:rx1])
+                )
                 rel_feats.extend(
                     [
                         math.tanh((float(np.median(sub[:, :, 0])) - skin_metrics.l_med) / 30.0),
@@ -510,7 +562,7 @@ def _appearance_descriptor(
     )
     structural = _l2_normalize(np.concatenate([grid, hog]).astype(np.float32))
     chroma_vec = _l2_normalize(np.concatenate([np.array(rel_feats, dtype=np.float32), tone_anchor]))
-    return np.concatenate([structural * 0.65, chroma_vec * 0.35]).astype(np.float32)
+    return np.concatenate([structural * 0.65, chroma_vec * 0.35]).astype(np.float32), signature
 
 
 def extract_face_identity(
@@ -522,14 +574,23 @@ def extract_face_identity(
     embedder: FaceEmbedder | None = None,
 ) -> FaceIdentityFeature:
     """Extract a compact normalized identity embedding and skin-tone stats for one face."""
-    lab = lab_image if lab_image is not None else rgb_to_lab(image)
-    skin_metrics = compute_ita_metrics(lab, face.skin_mask)
+    if lab_image is not None:
+        skin_metrics = compute_ita_metrics(lab_image, face.skin_mask)
+    else:
+        # The feathered mask may extend outside the landmark box. Preserve
+        # all nonzero samples, without materializing a float Lab burst frame.
+        x, y, width, height = cv2.boundingRect(face.skin_mask)
+        region = np.s_[y:y + height, x:x + width]
+        skin_metrics = compute_ita_metrics(rgb_to_lab(image[region]), face.skin_mask[region])
+    model = None
+    signature = None
     deep_vec = embedder.embed(image, face) if embedder is not None else None
     if deep_vec is not None and deep_vec.size > 0:
-        combined = _l2_normalize(deep_vec.astype(np.float32))
+        model = getattr(embedder, "name", type(embedder).__name__)
+        combined = _l2_normalize(deep_vec.astype(np.float32).reshape(-1))
     else:
         geom_vec, geom_valid = _geometry_descriptor(face.landmarks)
-        app_vec = _appearance_descriptor(image, lab, face, skin_metrics)
+        app_vec, signature = _appearance_descriptor(image, lab_image, face, skin_metrics)
         if geom_valid:
             combined = np.concatenate([geom_vec * 0.44, _l2_normalize(app_vec) * 0.56])
         else:
@@ -541,6 +602,8 @@ def extract_face_identity(
     return FaceIdentityFeature(
         face_index=face_index,
         embedding=_l2_normalize(combined),
+        embedding_model=model,
+        local_signature=signature,
         skin_metrics=skin_metrics,
         box=face.bounds,
         norm_center=(round(norm_cx, 4), round(norm_cy, 4)),
@@ -557,10 +620,9 @@ def extract_photo_identities(
     """Extract identity embeddings for all detected faces in one photo."""
     if not faces:
         return SessionPhotoFaces(photo_id=photo_id, faces=[])
-    lab = rgb_to_lab(image)
     ordered = sorted(faces, key=lambda item: (item.bounds[0] + item.bounds[2]) / 2)
     features = [
-        extract_face_identity(image, face, idx, lab_image=lab, embedder=embedder)
+        extract_face_identity(image, face, idx, embedder=embedder)
         for idx, face in enumerate(ordered)
     ]
     return SessionPhotoFaces(photo_id=photo_id, faces=features)
@@ -670,6 +732,73 @@ def _max_weight_one_to_one_assignment(
     return matches
 
 
+def _reject_ambiguous_matches(scores: NDArray[np.float32], threshold: float, tolerance: float) -> None:
+    """Never settle a tie at the available precision by face or file order."""
+    valid = scores >= threshold
+    row_best = scores.max(axis=1, keepdims=True)
+    col_best = scores.max(axis=0, keepdims=True)
+    tied_rows = (valid & (scores >= row_best - tolerance)).sum(axis=1) > 1
+    tied_cols = (valid & (scores >= col_best - tolerance)).sum(axis=0) > 1
+    scores[tied_rows, :] = -np.inf
+    scores[:, tied_cols] = -np.inf
+
+
+def _normalize_patterns(patterns: NDArray[np.float32]) -> NDArray[np.float32]:
+    norm = np.linalg.norm(patterns, axis=(-2, -1), keepdims=True)
+    return patterns / np.maximum(norm, 1e-6)
+
+
+def _local_similarity(
+    samples: NDArray[np.float32], known: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    """Compare aligned detail at three scales without storing another copy of each face."""
+    def flatten(data: NDArray[np.float32]) -> NDArray[np.float32]:
+        return data.reshape(len(data), -1)
+
+    def compare(a: NDArray[np.float32], b: NDArray[np.float32]) -> NDArray[np.float32]:
+        return np.clip(flatten(a) @ flatten(b).T, 0.0, 1.0)
+
+    face = compare(samples[:, 0], known[:, 0])
+    head = compare(samples[:, 1], known[:, 1])
+    inner = compare(
+        _normalize_patterns(samples[:, 0, 2:-2, 2:-2]),
+        _normalize_patterns(known[:, 0, 2:-2, 2:-2]),
+    )
+    # Require stronger agreement for evidence from a wider crop (hair and
+    # backdrop may be shared) or the centre alone (less detail). Limit the
+    # contribution of the wider crop when the actual faces disagree.
+    support = np.maximum(face * face, np.minimum(face, head ** 2.25))
+    return np.maximum(support, inner ** 2.5)
+
+
+def _check_local_matches(
+    scores: NDArray[np.float32],
+    faces: Sequence[FaceIdentityFeature],
+    anchors: list[_LocalSignature | None],
+    columns: list[int],
+    threshold: float,
+) -> None:
+    """Limit local similarity using aligned facial structure, also for mirrored photos."""
+    # The conventional descriptor is directional. Only the mirrored comparison
+    # can compensate for a left/right reversal. Even a perfect match needs a
+    # base cosine of 2 * threshold - 1. Do not stack the entire album at once.
+    active = np.flatnonzero((scores >= 2.0 * threshold - 1.0).any(axis=0))
+    if not active.size:
+        return
+    current = np.stack([f.local_signature for f in faces], dtype=np.float32)
+    for start in range(0, len(active), 256):
+        idx = active[start:start + 256]
+        known = np.stack([anchors[columns[j]] for j in idx], dtype=np.float32)
+        direct = _local_similarity(current, known)
+        flipped = _local_similarity(current[..., ::-1], known)
+        agreement = np.maximum(direct, flipped)
+        raw = scores[:, idx]
+        # Similar proportions and skin colour alone are common in group photos.
+        score = np.minimum(np.maximum(raw, (raw + flipped) * 0.5), agreement)
+        score[(agreement <= 0) | ~np.isfinite(score)] = -np.inf
+        scores[:, idx] = score
+
+
 def cluster_session_identities(
     photos: Sequence[SessionPhotoFaces],
     *,
@@ -678,6 +807,9 @@ def cluster_session_identities(
     """Cluster faces across session photos while enforcing cannot-link within each photo."""
     cluster_sums: list[NDArray[np.float32]] = []
     cluster_centroids: list[NDArray[np.float32]] = []
+    first_signatures: list[_LocalSignature | None] = []
+    cluster_signatures: list[_LocalSignature | None] = []
+    cluster_columns: dict[tuple[str | None, int, bool], list[int]] = {}
     cluster_metrics: list[list[SkinToneMetrics]] = []
     assignments: dict[str, list[AssignedFaceIdentity]] = {}
 
@@ -687,31 +819,48 @@ def cluster_session_identities(
             assignments[photo.photo_id] = []
             continue
 
-        if cluster_centroids:
-            faces_mat = np.stack([face_feat.embedding for face_feat in photo.faces], axis=0)
-            centroids_mat = np.stack(cluster_centroids, axis=0)
-            if faces_mat.shape[1] == centroids_mat.shape[1] and faces_mat.shape[1] > 0:
-                face_norms = np.linalg.norm(faces_mat, axis=1, keepdims=True)
-                centroid_norms = np.linalg.norm(centroids_mat, axis=1, keepdims=True).T
-                denom = face_norms * centroid_norms
-                raw_dots = faces_mat @ centroids_mat.T
-                sim_matrix = np.where(
-                    denom > 1e-6,
-                    raw_dots / np.maximum(denom, 1e-6),
-                    0.0,
+        # An optional model can be unavailable for just one face in a
+        # group. Only compare descriptors produced in the same space. A
+        # change of model can be incompatible even at the same vector size.
+        rows: dict[tuple[str | None, int, bool], list[int]] = {}
+        for f_idx, feat in enumerate(photo.faces):
+            key = (feat.embedding_model, feat.embedding.size, feat.local_signature is not None)
+            if feat.embedding.ndim == 1 and feat.embedding.size and key in cluster_columns:
+                rows.setdefault(key, []).append(f_idx)
+        matched: list[tuple[int, int, float]] = []
+        for key, indices in rows.items():
+            columns = cluster_columns[key]
+            faces_mat = np.stack([photo.faces[i].embedding for i in indices])
+            centroids_mat = np.stack([cluster_centroids[j] for j in columns])
+            norms = np.linalg.norm(faces_mat, axis=1)[:, None] * np.linalg.norm(centroids_mat, axis=1)
+            scores = (faces_mat @ centroids_mat.T) / np.maximum(norms, 1e-6)
+            np.clip(scores, -1.0, 1.0, out=scores)
+            scores[(norms <= 1e-6) | ~np.isfinite(scores)] = -np.inf
+            if key[2]:
+                _check_local_matches(
+                    scores, [photo.faces[i] for i in indices], cluster_signatures, columns, similarity_threshold,
                 )
-                sim_matrix = np.clip(sim_matrix, -1.0, 1.0).astype(np.float32)
-            else:
-                sim_matrix = np.zeros((len(photo.faces), len(cluster_centroids)), dtype=np.float32)
-            matched = _max_weight_one_to_one_assignment(sim_matrix, similarity_threshold)
-        else:
-            matched = []
+                _reject_ambiguous_matches(scores, similarity_threshold, 1e-4)
+            matches = _max_weight_one_to_one_assignment(scores, similarity_threshold)
+            matched.extend((indices[i], columns[j], score) for i, j, score in matches)
 
         matched_faces = {f_idx for f_idx, _, _ in matched}
         for f_idx, c_idx, score in matched:
             feat = photo.faces[f_idx]
             cluster_sums[c_idx] = cluster_sums[c_idx] + feat.embedding
             cluster_centroids[c_idx] = _l2_normalize(cluster_sums[c_idx])
+            pattern = feat.local_signature
+            current = cluster_signatures[c_idx]
+            first = first_signatures[c_idx]
+            if pattern is not None and current is not None and first is not None:
+                # Refine a noisy reference without letting later frames replace
+                # the original subject. Orient mirrored detail before averaging.
+                sample = pattern.astype(np.float32)
+                template = current.astype(np.float32)
+                if np.sum(sample * template) < np.sum(sample[..., ::-1] * template):
+                    sample = sample[..., ::-1]
+                updated = template * len(cluster_metrics[c_idx]) + first + sample
+                cluster_signatures[c_idx] = _normalize_patterns(updated).astype(np.float16)
             cluster_metrics[c_idx].append(feat.skin_metrics)
             pid, plabel = _person_label_for_index(c_idx)
             photo_assignments[f_idx] = AssignedFaceIdentity(
@@ -728,6 +877,11 @@ def cluster_session_identities(
             if f_idx in matched_faces:
                 continue
             new_idx = len(cluster_centroids)
+            if feat.embedding.ndim == 1 and feat.embedding.size:
+                key = (feat.embedding_model, feat.embedding.size, feat.local_signature is not None)
+                cluster_columns.setdefault(key, []).append(new_idx)
+            first_signatures.append(feat.local_signature)
+            cluster_signatures.append(feat.local_signature)
             cluster_sums.append(feat.embedding.copy())
             cluster_centroids.append(_l2_normalize(feat.embedding))
             cluster_metrics.append([feat.skin_metrics])
@@ -797,20 +951,22 @@ def build_session_tone_targets(
     strength: float = 0.65,
     min_occurrences: int = 2,
     whitening_strength: float = 0.0,
+    lighting_groups: Mapping[str, int] | None = None,
 ) -> dict[str, list[SessionToneTarget]]:
-    """Create per-photo SessionToneTarget lists for identities appearing multiple times."""
+    """Keep identity labels stable, but estimate skin targets within each lighting group."""
     eff_strength = float(min(1.0, max(0.0, strength)))
     targets: dict[str, list[SessionToneTarget]] = {}
     if eff_strength <= 0.0:
         return targets
 
-    cluster_items: dict[str, list[AssignedFaceIdentity]] = {}
-    for items in identity_result.assignments.values():
+    lighting = lighting_groups or {}
+    cluster_items: dict[tuple[str, int], list[AssignedFaceIdentity]] = {}
+    for photo_id, items in identity_result.assignments.items():
         for item in items:
-            cluster_items.setdefault(item.person_id, []).append(item)
+            cluster_items.setdefault((item.person_id, lighting.get(photo_id, 0)), []).append(item)
 
-    cluster_targets: dict[str, tuple[float, float, float, float]] = {}
-    for person_id, items in cluster_items.items():
+    cluster_targets: dict[tuple[str, int], tuple[float, float, float, float]] = {}
+    for key, items in cluster_items.items():
         if len(items) < min_occurrences:
             continue
         est_l: list[float] = []
@@ -837,7 +993,7 @@ def build_session_tone_targets(
         target_a = float(np.median(est_a))
         target_b = float(np.median(est_b))
         target_ita = math.atan2(target_l - 50.0, max(target_b, 1.0)) * (180.0 / math.pi)
-        cluster_targets[person_id] = (
+        cluster_targets[key] = (
             round(target_l, 2),
             round(target_a, 2),
             round(target_b, 2),
@@ -847,7 +1003,7 @@ def build_session_tone_targets(
     for photo_id, items in identity_result.assignments.items():
         photo_targets: list[SessionToneTarget] = []
         for item in items:
-            resolved = cluster_targets.get(item.person_id)
+            resolved = cluster_targets.get((item.person_id, lighting.get(photo_id, 0)))
             if resolved is None:
                 continue
             target_l, target_a, target_b, target_ita = resolved
@@ -891,28 +1047,38 @@ def remap_session_tone_targets(
     claimed_faces: set[int] = set()
 
     if spatial_indices:
-        region_centers = [
-            (
-                (float(reg.get("x", 0)) + float(reg.get("width", 0)) * 0.5) / width,
-                (float(reg.get("y", 0)) + float(reg.get("height", 0)) * 0.5) / height,
-            )
-            for reg in target_regions
-        ]
-        scores = np.full((len(spatial_indices), len(region_centers)), -1.0, dtype=np.float32)
-        for row, t_idx in enumerate(spatial_indices):
-            t = targets[t_idx]
-            assert t.norm_cx is not None and t.norm_cy is not None
-            for col, (rcx, rcy) in enumerate(region_centers):
-                dist = math.hypot(rcx - t.norm_cx, rcy - t.norm_cy)
+        # The two detections describe the same image at different resolutions.
+        # In a group, several faces can fit inside the image-wide search radius.
+        # Do not transfer a missing person's settings to the next face in line.
+        scores = np.full((len(spatial_indices), len(target_regions)), -1.0, dtype=np.float32)
+        for col, region in enumerate(target_regions):
+            rw, rh = region.get("width", 0), region.get("height", 0)
+            if rw <= 0 or rh <= 0:
+                continue
+            cx = region.get("x", 0) + rw * 0.5
+            cy = region.get("y", 0) + rh * 0.5
+            for row, t_idx in enumerate(spatial_indices):
+                t = targets[t_idx]
+                assert t.norm_cx is not None and t.norm_cy is not None
+                dx, dy = t.norm_cx * width - cx, t.norm_cy * height - cy
+                if abs(dx) > rw * 0.5 or abs(dy) > rh * 0.5:
+                    continue
+                dist = math.hypot(dx / width, dy / height)
                 if dist <= max_center_distance:
-                    scores[row, col] = float(1.0 - dist / max_center_distance)
+                    scores[row, col] = 1.0 - dist / max(max_center_distance, 1e-6)
+
+        # Normalized centers are recorded to four decimal places. A tie at
+        # that precision cannot be resolved by the detector's return order.
+        tolerance = 1e-4 / max(max_center_distance, 1e-6)
+        _reject_ambiguous_matches(scores, 0.0, tolerance)
         for row, col, _score in _max_weight_one_to_one_assignment(scores, min_score=0.0):
             t = targets[spatial_indices[row]]
             remapped[col] = t.model_copy(update={"face_index": col})
             claimed_faces.add(col)
 
-    for idx, t in enumerate(targets):
-        if idx in spatial_indices:
+    for t in targets:
+        # Only legacy targets with no coordinates can fall back to the index.
+        if t.norm_cx is not None or t.norm_cy is not None:
             continue
         if 0 <= t.face_index < len(target_regions) and t.face_index not in claimed_faces:
             remapped[t.face_index] = t

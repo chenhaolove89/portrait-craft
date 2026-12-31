@@ -1,4 +1,4 @@
-import { getApiBaseUrl, getSessionAuthHeaders } from "./client";
+import { defaultLocalPort, getApiBaseUrl, getSessionAuthHeaders } from "./client";
 import type {
   AccountInput,
   CollaborationConnection,
@@ -42,12 +42,9 @@ export function initialCollaborationUrl(): string {
     const saved = localStorage.getItem(SERVER_KEY);
     if (saved) {
       const normalized = normalizeCollaborationUrl(saved);
-      // If stored URL was default loopback :8765 and Tauri negotiated a dynamic loopback port, follow activeLocal!
-      if (
-        (normalized === "http://127.0.0.1:8765" || normalized === "http://localhost:8765") &&
-        activeLocal !== "http://127.0.0.1:8765" &&
-        activeLocal !== "http://localhost:8765"
-      ) {
+      // Follow a negotiated port only when this edition's default was saved.
+      const defaults = [`http://127.0.0.1:${defaultLocalPort()}`, `http://localhost:${defaultLocalPort()}`];
+      if (defaults.includes(normalized) && !defaults.includes(activeLocal)) {
         return activeLocal;
       }
       return normalized;

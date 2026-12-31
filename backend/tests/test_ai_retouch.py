@@ -232,6 +232,24 @@ def test_blemish_area_scales_without_losing_small_moles(height: int) -> None:
         np.testing.assert_array_equal(result.image[200, 30], image[200, 30])
 
 
+@pytest.mark.parametrize("strength", [0.01, 0.48, 0.88, 1.0])
+def test_acne_without_neural_models_preserves_warm_pigment(monkeypatch: pytest.MonkeyPatch, strength: float) -> None:
+    from portrait_craft.retouch.skin import get_builtin_micro_suite
+
+    micro = get_builtin_micro_suite()
+    monkeypatch.setattr(micro, "predict_skin_unet", lambda *_: None)
+    monkeypatch.setattr(micro, "predict_skin_lesion_seg", lambda *_: None)
+    image = np.full((240, 240, 3), (214, 174, 152), dtype=np.uint8)
+    cv2.circle(image, (82, 145), 2, (195, 118, 112), -1)
+    cv2.circle(image, (95, 132), 2, (186, 142, 108), -1)
+    mask = _skin_mask()
+    assert mask[145, 82] > 220 and mask[132, 95] > 220
+    result = remove_blemishes(image, mask, strength=strength, child_safe=False)
+    assert result.candidate_mask[145, 82] and np.any(result.image[145, 82] != image[145, 82])
+    assert not result.candidate_mask[132, 95]
+    np.testing.assert_array_equal(result.image[130:135, 93:98], image[130:135, 93:98])
+
+
 def test_blemish_cleanup_can_be_disabled_completely() -> None:
     image = np.full((240, 240, 3), (198, 148, 118), dtype=np.uint8)
     cv2.circle(image, (82, 145), 2, (122, 78, 64), -1)

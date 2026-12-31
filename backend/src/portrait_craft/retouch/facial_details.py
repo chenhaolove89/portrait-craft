@@ -578,15 +578,34 @@ def remove_outer_flyaways(
 
         repaired: RGBImage | None = None
         if inpainter is not None and bool(getattr(inpainter, "available", False)) and np.any(pure_bg):
+            inpaint_radius = max(2.0, min(8.0, float(face_width * 0.012)))
             inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
-            inpaint_fn = inpaint_tiles_fn if (bool(getattr(inpainter, "has_neural_inpainter", False)) and callable(inpaint_tiles_fn)) else getattr(inpainter, "inpaint", None)
-            if callable(inpaint_fn):
-                repaired = inpaint_fn(
-                    crop,
-                    inpaint_mask,
-                    max(2.0, min(8.0, float(face_width * 0.012))),
-                    reference_mask=pure_bg,
-                )
+            if bool(getattr(inpainter, "has_neural_inpainter", False)) and callable(inpaint_tiles_fn):
+                writable_clip = (core_subject == 0).astype(np.uint8) * 255
+                try:
+                    repaired = inpaint_tiles_fn(
+                        crop,
+                        inpaint_mask,
+                        inpaint_radius,
+                        reference_mask=pure_bg,
+                        clip_mask=writable_clip,
+                    )
+                except TypeError:
+                    repaired = inpaint_tiles_fn(
+                        crop,
+                        inpaint_mask,
+                        inpaint_radius,
+                        reference_mask=pure_bg,
+                    )
+            else:
+                inpaint_fn = getattr(inpainter, "inpaint", None)
+                if callable(inpaint_fn):
+                    repaired = inpaint_fn(
+                        crop,
+                        inpaint_mask,
+                        inpaint_radius,
+                        reference_mask=pure_bg,
+                    )
         if repaired is None:
             repaired = _background_normalized_fill(crop, inpaint_mask, pure_bg, face_width)
         soft_mask = cv2.GaussianBlur(inpaint_mask, (0, 0), max(0.55, dilate_r * 0.55))

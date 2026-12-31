@@ -9,7 +9,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import Mask, RGBImage
-from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+from portrait_craft.retouch.foundation_vision import SkinLesionSegMaps, get_builtin_micro_suite
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter, texture_preserving_inpaint
 from portrait_craft.retouch.skin_sculpt import effective_face_width, sculpt_skin_bands
 from portrait_craft.retouch.tonal_math import smoothstep
@@ -21,6 +21,7 @@ class BlemishResult:
     candidate_mask: Mask
     candidate_count: int
     protected_mole_mask: Mask | None = None
+    protected_pigment_mask: Mask | None = None
 
 
 def _odd_kernel(value: int, *, minimum: int = 3, maximum: int = 15) -> int:
@@ -74,7 +75,7 @@ def _reduce_skin_redness(
     if float(weights.max()) < 0.35:
         return candidates, 0
 
-    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB).astype(np.float32)
+    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
     chroma = lab[:, :, 1:]
     # Estimate the neighboring skin color at two scales. Normalized support
     # prevents hair, shadow beyond the jaw, and the background from serving as references.
@@ -83,9 +84,13 @@ def _reduce_skin_redness(
     weighted_chroma = chroma * weights[:, :, None]
     detail_weight = cv2.GaussianBlur(weights, (0, 0), detail_sigma)
     context_weight = cv2.GaussianBlur(weights, (0, 0), context_sigma)
-    detail = cv2.GaussianBlur(weighted_chroma, (0, 0), detail_sigma) / np.maximum(detail_weight[..., None], 1e-4)
-    context = cv2.GaussianBlur(weighted_chroma, (0, 0), context_sigma) / np.maximum(context_weight[..., None], 1e-4)
-    red, yellow = cv2.split(detail - context)
+    detail = cv2.GaussianBlur(weighted_chroma, (0, 0), detail_sigma)
+    detail /= np.maximum(detail_weight[..., None], 1e-4)
+    context = cv2.GaussianBlur(weighted_chroma, (0, 0), context_sigma)
+    context /= np.maximum(context_weight[..., None], 1e-4)
+    detail -= context
+    red, yellow = cv2.split(detail)
+    del weighted_chroma, detail, context, detail_weight
     threshold = 4.5 if child_safe else 3.2
     core = (
         (weights > 0.3)
@@ -123,12 +128,89 @@ def _reduce_skin_redness(
     alpha = feather * weights * strength * (0.50 if child_safe else 0.92)
     alpha[(candidates > 0) | (red <= 0.0)] = 0.0
     affected = alpha > 1e-3
-    old_lab = lab[affected]
+    old_lab = lab[affected].astype(np.float32)
     adjusted = old_lab.copy()
     adjusted[:, 1] -= np.minimum(red[affected], 14.0) * alpha[affected]
     if np.any(affected):
         _apply_lab_delta(image, affected, old_lab, adjusted)
     return cv2.max(candidates, selected), accepted
+
+
+def _pigment_support(
+    local_lab: NDArray[np.uint8],
+    core: NDArray[np.bool_],
+    skin_l_median: float,
+    face_height: int,
+) -> NDArray[np.bool_]:
+    """Veto frame and hair fragments even inside an imperfect face mask."""
+    # Use the median-filtered donor skin, not the darkness of the mark itself.
+    light = local_lab[:, :, 0]
+    radius = max(2, min(12, round(face_height * 0.008)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1,) * 2)
+    span = cv2.morphologyEx(light, cv2.MORPH_GRADIENT, kernel)
+    support = (light > 0.56 * skin_l_median) & (span < 48)
+    for channel in (1, 2):
+        hue = local_lab[:, :, channel]
+        typical = float(np.median(hue[core]))
+        support &= np.abs(np.subtract(hue, typical, dtype=np.float32)) < 17.0
+    return support
+
+
+def _freckle_regions(
+    lab: NDArray[np.uint8],
+    local_lab: NDArray[np.uint8],
+    allowed: NDArray[np.bool_],
+    *,
+    face_height: int,
+    max_area: int,
+    contrast_limit: float,
+    lesion_seg: SkinLesionSegMaps | None,
+) -> tuple[Mask, int]:
+    """Find coherent pigment at face scale, before clipping to skin or makeup."""
+    # Single dark pixels and pores have high median contrast too. Average the
+    # signed deviations first so adjacent dark/light pore edges cancel.
+    sigma = float(np.clip(face_height * 0.00135, 0.58, 2.8))
+    delta = cv2.subtract(local_lab, lab, dtype=cv2.CV_32F)
+    cv2.GaussianBlur(delta, (0, 0), sigma, dst=delta)
+    dark = delta[:, :, 0]
+    seeds = dark > 3.0
+    confident = None
+    if lesion_seg is not None:
+        confident = (lesion_seg.freckle_pigment >= 0.42) & allowed
+        seeds |= confident & (dark >= 2.5)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(seeds.astype(np.uint8))
+    areas = stats[:, cv2.CC_STAT_AREA]
+    min_area = max(3, round((face_height * 0.003) ** 2))
+    # Blurring grows the connected outline by roughly one sigma, especially
+    # on small faces. Compare it with the correspondingly enlarged area.
+    footprint = np.pi * (np.sqrt(max_area / np.pi) + sigma) ** 2
+    max_span = max(8, face_height * 0.028)
+    limit = min(40.0, contrast_limit * 0.92)
+    selected = np.zeros_like(allowed, dtype=np.uint8)
+    count = 0
+    for index in np.flatnonzero((areas >= min_area) & (areas <= footprint)):
+        if not index:
+            continue
+        x, y, w, h, area = stats[index]
+        if max(w, h) > min(max_span, min(w, h) * 2.35) or area < 0.39 * w * h:
+            continue
+        box = np.s_[y : y + h, x : x + w]
+        region = labels[box] == index
+        if np.count_nonzero(allowed[box] & region) < 0.90 * area:
+            continue
+        values = delta[box][region]
+        peak = float(np.max(values[:, 0]))
+        supported = confident is not None and np.count_nonzero(confident[box] & region) > 0.5 * area
+        if not (3.5 if supported else 5.8) <= peak < limit:
+            continue
+        red, yellow = -np.mean(values[:, 1:], axis=0)
+        # Both neutral brown and warm pigment occur under foundation. Avoid
+        # red-dominant inflammation even where the luminance drop is similar.
+        if red > max(2.2, yellow + 0.25):
+            continue
+        selected[box][region & allowed[box]] = 255
+        count += 1
+    return selected, count
 
 
 def remove_blemishes(
@@ -141,6 +223,7 @@ def remove_blemishes(
     mole_removal: float = 0.0,
     inpainter: OptionalOnnxLamaInpainter | None = None,
     makeup_protect_map: NDArray[np.float32] | None = None,
+    pigment_skin_mask: Mask | None = None,
 ) -> BlemishResult:
     """Three-way classified skin cleanup: acne/red marks vs freckles/sunspots vs protected moles."""
     empty = np.zeros(image.shape[:2], dtype=np.uint8)
@@ -164,20 +247,33 @@ def remove_blemishes(
     if not np.any(core):
         return BlemishResult(image=image.copy(), candidate_mask=empty, candidate_count=0)
 
+    pigment_allowed = None
+    if max(s_mole, s_freckle) > 0.0:
+        pigment_allowed = skin_mask > 140
+        if pigment_skin_mask is not None:
+            pigment_allowed &= pigment_skin_mask > 140
+        if makeup_protect_map is not None:
+            pigment_allowed &= makeup_protect_map < 0.60
+
     max_radius = max(2.0 if child_safe else 2.5, face_height * (0.005 if child_safe else 0.008))
     median_kernel = _odd_kernel(round(max_radius * 2 + 1), minimum=5, maximum=25)
-    local = cv2.medianBlur(image, median_kernel)
-    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB).astype(np.float32)
-    local_lab = cv2.cvtColor(local, cv2.COLOR_RGB2LAB).astype(np.float32)
-    dark_delta = local_lab[:, :, 0] - lab[:, :, 0]
-    red_delta = lab[:, :, 1] - local_lab[:, :, 1]
-    color_distance = np.linalg.norm(lab - local_lab, axis=2)
+    # Keep OpenCV's 8-bit Lab buffers. Only differences and selected
+    # samples need floating point. Avoid a full RGB-sized norm temporary.
+    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
+    local_lab = cv2.cvtColor(cv2.medianBlur(image, median_kernel), cv2.COLOR_RGB2LAB)
+    dark_delta = np.subtract(local_lab[:, :, 0], lab[:, :, 0], dtype=np.float32)
+    red_delta = np.subtract(lab[:, :, 1], local_lab[:, :, 1], dtype=np.float32)
+    color_distance = np.subtract(lab[:, :, 2], local_lab[:, :, 2], dtype=np.float32)
+    np.square(color_distance, out=color_distance)
+    color_distance += dark_delta * dark_delta
+    color_distance += red_delta * red_delta
+    np.sqrt(color_distance, out=color_distance)
 
     core_darkness = dark_delta[core]
     median_darkness = float(np.median(core_darkness))
     mad = float(np.median(np.abs(core_darkness - median_darkness)))
     threshold = max(12.2 + (2.5 if child_safe else 0.0), 4.0 * max(1.0, mad))
-    threshold -= min(1.8, max(s_acne, s_mole) * 1.8)
+    threshold -= min(1.8, s_acne * 1.8)
 
     candidates = (
         core
@@ -188,15 +284,15 @@ def remove_blemishes(
     neural_skin = micro.predict_skin_unet(image, skin_mask)
     lesion_seg = micro.predict_skin_lesion_seg(image, skin_mask)
     if neural_skin is not None:
-        blemish_prob, _ = neural_skin
         nn_thresh = 0.62 if child_safe else 0.48
         nn_cands = (
             core
-            & (blemish_prob >= nn_thresh)
+            & (neural_skin[0] >= nn_thresh)
             & (color_distance > threshold * 0.52)
             & ((dark_delta > 1.2) | (red_delta > threshold * 0.42))
         )
-        candidates = candidates | nn_cands
+        candidates |= nn_cands
+        del nn_cands
     if lesion_seg is not None:
         seg_thresh = 0.56 if child_safe else 0.42
         seg_acne_or_mole = (
@@ -207,6 +303,8 @@ def remove_blemishes(
             & ((dark_delta > 1.0) | (red_delta > threshold * 0.38))
         )
         candidates = (candidates | seg_acne_or_mole) & (~(lesion_seg.decal_sequin >= 0.52))
+        del seg_acne_or_mole
+    del color_distance, dark_delta, core_darkness
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
         candidates.astype(np.uint8),
@@ -217,6 +315,8 @@ def remove_blemishes(
     # floor for small portraits and the detail limit for large close-ups.
     min_repair_area = max(2, min(15, round((face_height * 0.004) ** 2)))
     skin_l_median = float(np.median(lab[:, :, 0][core]))
+    if pigment_allowed is not None:
+        pigment_allowed &= _pigment_support(local_lab, core, skin_l_median, face_height)
     # Adapt the dark-mole floor for deep skin tones while protecting dark moles on lighter skin.
     mole_floor = min(36.0, max(14.0, skin_l_median * 0.28))
     contrast_scale = float(np.clip(skin_l_median / 150.0, 0.72, 1.15))
@@ -225,6 +325,7 @@ def remove_blemishes(
     acne_accepted: list[tuple[float, int]] = []
     mole_accepted: list[tuple[float, int]] = []
     protected_mole_mask = np.zeros(image.shape[:2], dtype=np.uint8)
+    pigment_mask = np.zeros_like(protected_mole_mask)
 
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
@@ -258,12 +359,30 @@ def remove_blemishes(
         )
         if is_true_mole:
             protected_mole_mask[by : by + bh, bx : bx + bw][sub_comp] = 255
-            if s_mole > 0.0 and area >= min_repair_area:
+            if (
+                s_mole > 0.0 and area >= min_repair_area
+                and max(bw, bh) <= 2 * min(bw, bh) and area >= 0.50 * bw * bh
+                and _component_circularity(sub_comp, area) >= 0.45
+                and pigment_allowed is not None
+                and np.all(pigment_allowed[by : by + bh, bx : bx + bw][sub_comp])
+            ):
                 mole_accepted.append((contrast, label))
             continue
         if area < min_repair_area:
             continue
-        # Mild, non-red pigment belongs to the explicit freckle control.
+        # Warm brown spots can have as much luminance contrast as acne. Use
+        # local chroma, so a yellow-dominant spot stays under freckle control
+        # even without a lesion model. Do not veto red-dominant marks.
+        box = np.s_[by : by + bh, bx : bx + bw]
+        yellow = np.subtract(lab[box][..., 2], local_lab[box][..., 2], dtype=np.float32)
+        mean_yellow = float(np.mean(yellow[sub_comp]))
+        pigment = mean_yellow >= max(2.5, mean_red + 1.5)
+        if lesion_seg is not None and not pigment and mean_red < threshold * 0.45:
+            pigment_score = float(np.mean(lesion_seg.freckle_pigment[box][sub_comp]))
+            pigment = pigment_score >= 0.42 and pigment_score > float(np.mean(lesion_seg.acne_redness[box][sub_comp]))
+        if pigment:
+            pigment_mask[box][sub_comp] = 255
+            continue
         if s_acne > 0.0 and (mean_red >= threshold * 0.45 or contrast >= threshold * 2.0):
             acne_accepted.append((contrast + max(0.0, mean_red * 1.4), label))
 
@@ -290,17 +409,22 @@ def remove_blemishes(
         sub_comp = labels[by : by + bh, bx : bx + bw] == label
         mole_remove_mask[by : by + bh, bx : bx + bw][sub_comp] = 255
 
+    del candidates, labels, red_delta
     candidate_mask = cv2.max(acne_mask, mole_remove_mask)
     keep_moles = cv2.subtract(protected_mole_mask, mole_remove_mask)
+    preserve = cv2.max(keep_moles, pigment_mask)
     total_count = len(selected_acne) + len(selected_moles)
     work = image.copy()
+    # A standalone freckle edit can reuse both unmodified source buffers.
+    pigment_source = (lab, local_lab) if s_freckle > 0 and not total_count and not s_acne else None
+    del lab, local_lab
 
     # Stage A & B: Texture-preserving inpaint for selected acne marks and (optionally) user-requested moles
     if total_count > 0:
         inpaint_radius = max(2.0, min(9.0, float(round(face_height * 0.0045))))
         inpaint_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         inpaint_mask = cv2.dilate(candidate_mask, inpaint_kernel)
-        inpaint_mask[skin_mask == 0] = 0
+        inpaint_mask[(skin_mask == 0) | (preserve > 0)] = 0
         if inpainter is not None:
             inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
             if callable(inpaint_tiles_fn):
@@ -311,33 +435,42 @@ def remove_blemishes(
             cleaned = texture_preserving_inpaint(
                 work, inpaint_mask, inpaint_radius, reference_mask=skin_mask,
             )
-        if neural_skin is not None:
-            _, skin_res = neural_skin
-            nn_rgb = np.clip(work.astype(np.float32) + skin_res * 255.0, 0.0, 255.0)
-            cleaned_f = 0.78 * cleaned.astype(np.float32) + 0.22 * nn_rgb
-            cleaned = np.rint(np.clip(cleaned_f, 0.0, 255.0)).astype(np.uint8)
-
-        acne_dil = cv2.dilate(acne_mask, inpaint_kernel)
-        mole_dil = cv2.dilate(mole_remove_mask, inpaint_kernel)
-        acne_blend = (cv2.GaussianBlur(acne_dil, (0, 0), 0.65).astype(np.float32) / 255.0) * (
-            0.30 + s_acne * 0.70 if s_acne > 0.0 else 0.0
-        )
-        mole_blend = (cv2.GaussianBlur(mole_dil, (0, 0), 0.75).astype(np.float32) / 255.0) * (
-            0.25 + s_mole * 0.75 if s_mole > 0.0 else 0.0
-        )
-        blend = np.maximum(acne_blend, mole_blend) * (skin_mask.astype(np.float32) / 255.0)
-        if np.any(keep_moles):
-            mole_guard = cv2.GaussianBlur(
-                cv2.dilate(keep_moles, inpaint_kernel), (0, 0), 0.85,
+        blend = cv2.GaussianBlur(cv2.dilate(acne_mask, inpaint_kernel), (0, 0), 0.65).astype(np.float32)
+        blend /= 255.0
+        blend *= 0.30 + s_acne * 0.70
+        if selected_moles:
+            dilated = cv2.dilate(mole_remove_mask, inpaint_kernel)
+            mole_blend = cv2.GaussianBlur(dilated, (0, 0), 0.75).astype(np.float32) / 255.0
+            mole_blend *= s_mole
+            if pigment_allowed is not None:
+                mole_blend[~pigment_allowed] = 0.0
+            np.maximum(blend, mole_blend, out=blend)
+            del mole_blend
+        blend *= skin_mask.astype(np.float32) / 255.0
+        if np.any(preserve):
+            guard = cv2.GaussianBlur(
+                cv2.dilate(preserve, inpaint_kernel), (0, 0), 0.85,
             ).astype(np.float32) / 255.0
-            blend *= 1.0 - mole_guard
-            blend[keep_moles > 0] = 0.0
-        out_f = work.astype(np.float32) * (1.0 - blend[:, :, None]) + cleaned.astype(np.float32) * blend[:, :, None]
-        work = np.rint(np.clip(out_f, 0, 255)).astype(np.uint8)
+            blend *= 1.0 - guard
+            blend[preserve > 0] = 0.0
+            del guard
+        # There are at most a few dozen repairs even in a multi-megapixel
+        # face crop. Fuse the neural residual only on the nonzero feather.
+        active = blend > 0
+        alpha = blend[active, None]
+        source = work[active].astype(np.float32)
+        fill = cleaned[active].astype(np.float32)
+        if neural_skin is not None:
+            nn_rgb = np.clip(source + neural_skin[1][active] * 255.0, 0.0, 255.0)
+            fill = np.rint(np.clip(0.78 * fill + 0.22 * nn_rgb, 0.0, 255.0))
+        adjusted = source * (1.0 - alpha) + fill * alpha
+        work[active] = np.rint(np.clip(adjusted, 0.0, 255.0)).astype(np.uint8)
+        del inpaint_mask, cleaned, active, blend
+    del neural_skin, acne_mask, mole_remove_mask, preserve
 
     if s_acne > 0.0:
         candidate_mask, redness_count = _reduce_skin_redness(
-            work, skin_mask, candidate_mask, protected_mole_mask,
+            work, skin_mask, candidate_mask, cv2.max(protected_mole_mask, pigment_mask),
             face_height=face_height, strength=s_acne, child_safe=child_safe,
             makeup_protect_map=makeup_protect_map,
             nn_acne_prob=lesion_seg.acne_redness if lesion_seg is not None else None,
@@ -346,49 +479,23 @@ def remove_blemishes(
 
     # Stage C: Freckle / sunspot selective softening (preserves fine pore high-frequency & protected moles)
     if s_freckle > 0.0:
-        f_lab = cv2.cvtColor(work, cv2.COLOR_RGB2LAB).astype(np.float32)
-        f_local_rgb = cv2.medianBlur(work, median_kernel)
-        f_local_lab = cv2.cvtColor(f_local_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-        f_dark = f_local_lab[:, :, 0] - f_lab[:, :, 0]
-        f_red = f_lab[:, :, 1] - f_local_lab[:, :, 1]
-        f_yellow = f_lab[:, :, 2] - f_local_lab[:, :, 2]
-
-        excl = np.zeros(image.shape[:2], dtype=np.uint8)
-        if np.any(keep_moles):
-            excl = cv2.dilate(keep_moles, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-        freckle_raw = (
-            core
-            & (excl == 0)
-            & (f_dark >= 3.8)
-            & (f_dark <= contrast_limit * 0.92)
-            & ((f_yellow >= 1.5) | ((f_dark >= 6.0) & (f_red < 11.0)))
-        )
+        if pigment_source is None:
+            f_lab = cv2.cvtColor(work, cv2.COLOR_RGB2LAB)
+            f_local_lab = cv2.cvtColor(cv2.medianBlur(work, median_kernel), cv2.COLOR_RGB2LAB)
+        else:
+            f_lab, f_local_lab = pigment_source
+        # Keep both retained and partially repaired moles independent of
+        # the freckle slider. Clip the final feather to the same exclusions.
+        excl = cv2.dilate(protected_mole_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        allowed = core & (excl == 0)
+        if pigment_allowed is not None:
+            allowed &= pigment_allowed
         if lesion_seg is not None:
-            nn_freckle = (
-                core
-                & (excl == 0)
-                & (lesion_seg.freckle_pigment >= 0.42)
-                & (lesion_seg.decal_sequin < 0.40)
-                & (lesion_seg.mole_nevus < 0.45)
-                & (f_dark >= 2.5)
-                & (f_dark <= contrast_limit * 0.92)
-            )
-            freckle_raw = freckle_raw | nn_freckle
-        f_cnt, f_lbl, f_stats, _ = cv2.connectedComponentsWithStats(freckle_raw.astype(np.uint8), connectivity=8)
-        max_freckle_area = max(8, int(max_area * 0.90))
-        freckle_mask = np.zeros(image.shape[:2], dtype=np.uint8)
-        freckle_found = 0
-        for fid in range(1, f_cnt):
-            f_area = int(f_stats[fid, cv2.CC_STAT_AREA])
-            if 2 <= f_area <= max_freckle_area:
-                bx = int(f_stats[fid, cv2.CC_STAT_LEFT])
-                by = int(f_stats[fid, cv2.CC_STAT_TOP])
-                bw = int(f_stats[fid, cv2.CC_STAT_WIDTH])
-                bh = int(f_stats[fid, cv2.CC_STAT_HEIGHT])
-                sub_f = f_lbl[by : by + bh, bx : bx + bw] == fid
-                freckle_mask[by : by + bh, bx : bx + bw][sub_f] = 255
-                freckle_found += 1
-
+            allowed &= (lesion_seg.decal_sequin < 0.40) & (lesion_seg.mole_nevus < 0.45)
+        freckle_mask, freckle_found = _freckle_regions(
+            f_lab, f_local_lab, allowed, face_height=face_height, max_area=max_area,
+            contrast_limit=contrast_limit, lesion_seg=lesion_seg,
+        )
         if freckle_found > 0:
             freckle_soft = (
                 cv2.GaussianBlur(
@@ -399,19 +506,19 @@ def remove_blemishes(
                 / 255.0
             )
             freckle_soft *= skin_mask.astype(np.float32) / 255.0
+            freckle_soft[~allowed] = 0.0
             if np.any(excl):
                 excl_soft = cv2.GaussianBlur(excl, (0, 0), 0.9).astype(np.float32) / 255.0
                 freckle_soft *= 1.0 - excl_soft
-                freckle_soft[keep_moles > 0] = 0.0
 
             # Preserve fine micro-pore high frequency while lifting warm-brown freckle pigment
-            l_orig = f_lab[:, :, 0]
+            l_orig = f_lab[:, :, 0].astype(np.float32)
             l_low = cv2.GaussianBlur(l_orig, (0, 0), 0.9)
             pore_high = l_orig - l_low
             affected = freckle_soft > 0.0
             alpha_f = freckle_soft[affected] * (0.78 * s_freckle)
-            original_lab = f_lab[affected]
-            local_values = f_local_lab[affected]
+            original_lab = f_lab[affected].astype(np.float32)
+            local_values = f_local_lab[affected].astype(np.float32)
             adjusted = original_lab + (local_values - original_lab) * alpha_f[:, None] * np.array(
                 [1.0, 0.85, 0.90], dtype=np.float32,
             )
@@ -425,6 +532,7 @@ def remove_blemishes(
         candidate_mask=candidate_mask,
         candidate_count=total_count,
         protected_mole_mask=protected_mole_mask,
+        protected_pigment_mask=pigment_mask,
     )
 
 

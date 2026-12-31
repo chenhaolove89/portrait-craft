@@ -36,6 +36,7 @@ import {
   setSonyLiveViewEnabled,
   type SonyPendingCaptureItem,
 } from "./sonyUsbCamera";
+import { HomeRigConnectSheet } from "../components/HomeRigConnectSheet";
 import { MobileBottomControls } from "../components/MobileBottomControls";
 import { computeSliderFillGeometry } from "../components/PixCakeTickSlider";
 import { CameraFolderDiffTracker } from "./cameraAutoImport";
@@ -50,6 +51,7 @@ import {
   ingestPhotoToHomeProject,
   parsePairingCode,
   reconnectSavedHomeRig,
+  refreshHomeRigP2pStatus,
   requestHomeRigWebpPreview,
   syncMobileProjectToHomeRig,
   uploadMobilePhotoToHomeRig,
@@ -58,7 +60,9 @@ import {
   encodeUnifiedPairingCode,
   formatHomeRigRouteBadge,
   isUnifiedPairingCode,
+  logoutEmbeddedTsnetClient,
   parseUnifiedPairingCode,
+  startEmbeddedTsnetClient,
 } from "./tsnetTunnelClient";
 import {
   encodeP2pPairingCode,
@@ -2087,5 +2091,290 @@ describe("Mobile <-> Desktop project auto-sync & edit ingest", () => {
     );
     expect(wirelessOnlyHtml).toContain("192.168.43.1:2121");
     expect(wirelessOnlyHtml).not.toContain("未检测到外接 USB 相机");
+  });
+
+  it("uses non-blocking Android async callback bridge for tsnet start/logout with legacy sync fallback", async () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const syncStartSpy = vi.fn();
+    const syncLogoutSpy = vi.fn();
+    const asyncStartSpy = vi.fn((_cfg: string, cbId: string) => {
+      setTimeout(() => {
+        const win = (globalThis as { window?: { __PORTRAIT_CRAFT_TSNET_RESOLVE__?: (id: string, json: string) => void } }).window;
+        win?.__PORTRAIT_CRAFT_TSNET_RESOLVE__?.(
+          cbId,
+          JSON.stringify({
+            available: true,
+            active: true,
+            backendState: "Running",
+            needsLogin: false,
+            localProxyUrl: "http://127.0.0.1:45555",
+            tailscaleIps: ["100.88.12.99"],
+            routeMode: "tailscale_p2p",
+            rttMs: 14,
+          }),
+        );
+      }, 0);
+    });
+    const asyncLogoutSpy = vi.fn((cbId: string) => {
+      setTimeout(() => {
+        const win = (globalThis as { window?: { __PORTRAIT_CRAFT_TSNET_RESOLVE__?: (id: string, json: string) => void } }).window;
+        win?.__PORTRAIT_CRAFT_TSNET_RESOLVE__?.(
+          cbId,
+          JSON.stringify({
+            available: true,
+            active: false,
+            backendState: "Stopped",
+            needsLogin: false,
+            tailscaleIps: [],
+            routeMode: "disconnected",
+          }),
+        );
+      }, 0);
+    });
+
+    try {
+      (globalThis as { window?: unknown }).window = {
+        __PORTRAIT_CRAFT_ANDROID__: {
+          startTsnetClient: syncStartSpy,
+          startTsnetClientAsync: asyncStartSpy,
+          logoutTsnetClient: syncLogoutSpy,
+          logoutTsnetClientAsync: asyncLogoutSpy,
+        },
+      };
+
+      const started = await startEmbeddedTsnetClient({
+        targetHost: "100.88.12.34",
+        targetPort: 8765,
+        token: "test_token_1234567890",
+      });
+      expect(asyncStartSpy).toHaveBeenCalledTimes(1);
+      expect(syncStartSpy).not.toHaveBeenCalled();
+      expect(started.active).toBe(true);
+      expect(started.localProxyUrl).toBe("http://127.0.0.1:45555");
+
+      const loggedOut = await logoutEmbeddedTsnetClient();
+      expect(asyncLogoutSpy).toHaveBeenCalledTimes(1);
+      expect(syncLogoutSpy).not.toHaveBeenCalled();
+      expect(loggedOut.active).toBe(false);
+      expect(loggedOut.backendState).toBe("Stopped");
+
+      // Legacy native bridge exposing only synchronous methods still works transparently.
+      const legacySyncStart = vi.fn(() =>
+        JSON.stringify({
+          available: true,
+          active: true,
+          backendState: "Running",
+          needsLogin: false,
+          localProxyUrl: "http://127.0.0.1:46666",
+          tailscaleIps: ["100.88.12.100"],
+          routeMode: "tailscale_derp",
+        }),
+      );
+      (globalThis as { window?: unknown }).window = {
+        __PORTRAIT_CRAFT_ANDROID__: {
+          startTsnetClient: legacySyncStart,
+        },
+      };
+      const legacyStarted = await startEmbeddedTsnetClient({
+        targetHost: "100.88.12.34",
+        targetPort: 8765,
+        token: "test_token_1234567890",
+      });
+      expect(legacySyncStart).toHaveBeenCalledTimes(1);
+      expect(legacyStarted.localProxyUrl).toBe("http://127.0.0.1:46666");
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+
+  it("enables HomeRigConnectSheet upload button when photo original is persisted in IndexedDB without live File ref", () => {
+    const baseConnection = {
+      baseUrl: "http://127.0.0.1:41234",
+      token: "tok_1234567890abcdef",
+      connected: true,
+      latencyMs: 12,
+      nodeInfo: {
+        hostname: "Studio-RTX4090",
+        version: "0.4.1",
+        gpu_name: "RTX 4090",
+        vram_total_mb: 24576,
+        effective_tier: "ultra",
+        foundation_ready: true,
+        mobile_inbox_dir: "D:/Inbox",
+      },
+      lastError: null,
+      transportMode: "embedded_tsnet" as const,
+      tsnetRouteMode: "tailscale_p2p" as const,
+    };
+
+    const noopAsync = async () => {};
+    const persistedOnlyHtml = renderToStaticMarkup(
+      React.createElement(HomeRigConnectSheet, {
+        open: true,
+        onClose: () => {},
+        connection: baseConnection,
+        computeSource: "home_rig",
+        currentPhoto: {
+          id: "p_reopened_raw",
+          name: "DSC00777.ARW",
+          origin: "camera_watch",
+          localPreviewUrl: "data:image/jpeg;base64,AA==",
+          localFile: null,
+          hasPersistedOriginal: true,
+          remotePath: null,
+          remoteAfterUrl: null,
+          remoteBeforeUrl: null,
+          isRaw: true,
+        },
+        uploadMode: "original_raw",
+        onChangeUploadMode: () => {},
+        onConnectPairingCode: noopAsync,
+        onConnectManualP2p: noopAsync,
+        onConnectManual: noopAsync,
+        onRefreshP2pStatus: noopAsync,
+        onDisconnect: () => {},
+        onSwitchComputeSource: () => {},
+        onUploadCurrentPhoto: noopAsync,
+        onBrowseHomeFolder: async () => [],
+        onSelectRemoteImage: noopAsync,
+        activeTether: null,
+        onStartRemoteTether: noopAsync,
+        onStopRemoteTether: noopAsync,
+      }),
+    );
+    expect(persistedOnlyHtml).toContain("发送 DSC00777.ARW");
+    expect(persistedOnlyHtml).not.toMatch(/<button[^>]*disabled=""[^>]*><span>发送 DSC00777\.ARW<\/span><\/button>/);
+
+    const missingOriginalHtml = renderToStaticMarkup(
+      React.createElement(HomeRigConnectSheet, {
+        open: true,
+        onClose: () => {},
+        connection: baseConnection,
+        computeSource: "home_rig",
+        currentPhoto: {
+          id: "p_thumb_only",
+          name: "THUMB.JPG",
+          origin: "phone_local",
+          localPreviewUrl: "data:image/jpeg;base64,AA==",
+          localFile: null,
+          hasPersistedOriginal: false,
+          remotePath: null,
+          remoteAfterUrl: null,
+          remoteBeforeUrl: null,
+          isRaw: false,
+        },
+        uploadMode: "smart_preview",
+        onChangeUploadMode: () => {},
+        onConnectPairingCode: noopAsync,
+        onConnectManualP2p: noopAsync,
+        onConnectManual: noopAsync,
+        onRefreshP2pStatus: noopAsync,
+        onDisconnect: () => {},
+        onSwitchComputeSource: () => {},
+        onUploadCurrentPhoto: noopAsync,
+        onBrowseHomeFolder: async () => [],
+        onSelectRemoteImage: noopAsync,
+        activeTether: null,
+        onStartRemoteTether: noopAsync,
+        onStopRemoteTether: noopAsync,
+      }),
+    );
+    expect(missingOriginalHtml).toContain("本地原片缺失，请重新导入");
+    expect(missingOriginalHtml).toContain("disabled");
+  });
+
+  it("marks connection offline with error details instead of swallowing refresh probe failures", async () => {
+    const onlineNode = {
+      hostname: "Studio-PC",
+      version: "0.4.1",
+      gpu_name: "RTX 4090",
+      vram_total_mb: 24576,
+      effective_tier: "ultra",
+      foundation_ready: true,
+      mobile_inbox_dir: "D:/Inbox",
+    };
+
+    // 1. Direct LAN probe failure must NOT keep connected: true.
+    const failingFetch = vi.fn(async () => {
+      throw new Error("ECONNREFUSED");
+    });
+    const lanAfter = await refreshHomeRigP2pStatus(
+      {
+        baseUrl: "http://192.168.1.88:8765",
+        token: "tok_1234567890",
+        connected: true,
+        latencyMs: 8,
+        nodeInfo: onlineNode,
+        lastError: null,
+        transportMode: "lan_direct",
+      },
+      undefined,
+      undefined,
+      failingFetch as unknown as typeof fetch,
+      { verifyReachability: true },
+    );
+    expect(lanAfter.connected).toBe(false);
+    expect(lanAfter.latencyMs).toBeNull();
+    expect(lanAfter.lastError).toContain("ECONNREFUSED");
+
+    // 2. Inactive P2P tunnel must transition to disconnected with error detail.
+    const p2pAfter = await refreshHomeRigP2pStatus(
+      {
+        baseUrl: "http://127.0.0.1:42000",
+        token: "tok_1234567890",
+        connected: true,
+        latencyMs: 22,
+        nodeInfo: onlineNode,
+        lastError: null,
+        transportMode: "p2p_hole_punch",
+        p2pRouteMode: "p2p_direct",
+      },
+      async () => ({
+        active: false,
+        localProxyUrl: null,
+        targetEndpointId: null,
+        clientEndpointId: null,
+        routeMode: "disconnected",
+        selectedRemoteAddr: null,
+        rttMs: null,
+        relayUrl: null,
+      }),
+    );
+    expect(p2pAfter.connected).toBe(false);
+    expect(p2pAfter.p2pRouteMode).toBe("disconnected");
+    expect(p2pAfter.lastError).toBeTruthy();
+
+    // 3. Embedded tsnet manual refresh with verifyReachability probes upstream and reports error on 502/network failure.
+    const tsnetAfter = await refreshHomeRigP2pStatus(
+      {
+        baseUrl: "http://127.0.0.1:41234",
+        token: "tok_1234567890",
+        connected: true,
+        latencyMs: 18,
+        nodeInfo: onlineNode,
+        lastError: null,
+        transportMode: "embedded_tsnet",
+        tsnetRouteMode: "tailscale_p2p",
+      },
+      undefined,
+      async () => ({
+        available: true,
+        active: true,
+        backendState: "Running",
+        needsLogin: false,
+        localProxyUrl: "http://127.0.0.1:41234",
+        tailscaleIps: ["100.88.12.99"],
+        routeMode: "tailscale_p2p",
+        rttMs: 18,
+      }),
+      failingFetch as unknown as typeof fetch,
+      { verifyReachability: true },
+    );
+    expect(tsnetAfter.connected).toBe(false);
+    expect(tsnetAfter.lastError).toContain("ECONNREFUSED");
   });
 });

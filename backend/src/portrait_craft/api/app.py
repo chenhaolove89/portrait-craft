@@ -79,7 +79,7 @@ from portrait_craft.core.id_photo import (
     get_id_photo_specs_catalog,
 )
 from portrait_craft.core.jobs import JobNotFoundError
-from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, LutAsset
+from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, CubeLUT, LutAsset
 from portrait_craft.core.models import (
     AgentEditContext,
     AgentEvent,
@@ -95,6 +95,8 @@ from portrait_craft.core.models import (
     InteractiveMaskResponse,
     PreviewPrefetchRequest,
     PreviewPrefetchResponse,
+    PreviewSourceRequest,
+    SampleLocalColorRequest,
     SampleWhiteBalanceRequest,
     SingleRetouchRequest,
     TetherRequest,
@@ -117,6 +119,7 @@ from portrait_craft.core.preset_v2 import (
     resolve_preset_v2_to_config,
 )
 from portrait_craft.core.presets import resolve_preset
+from portrait_craft.core.preview_cancel import PreviewDisconnected, run_native_preview
 from portrait_craft.core.project_models import (
     ProjectCreateRequest,
     ProjectImportRequest,
@@ -132,7 +135,7 @@ from portrait_craft.core.project_models import (
     ProjectWorkspaceState,
     ProjectWorkspaceUpdateRequest,
 )
-from portrait_craft.core.projects import ProjectNotFoundError
+from portrait_craft.core.projects import ProjectNotFoundError, WorkspaceConflictError
 from portrait_craft.core.review_models import (
     CLIENT_ID_PATTERN,
     ReviewAdminGallery,
@@ -149,7 +152,7 @@ from portrait_craft.core.review_shares import (
     ReviewSubmissionConflictError,
     ReviewUnavailableError,
 )
-from portrait_craft.core.scheduler import PriorityLevel
+from portrait_craft.core.scheduler import PriorityLevel, QueueCancelled
 from portrait_craft.core.security import (
     PathSecurityError,
     is_loopback_host,
@@ -330,6 +333,7 @@ class ExportColorMatchLutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     color_match: ColorMatchSettings
+    source_recipe: EditRecipe | None = None
     input_path: str | None = Field(default=None, max_length=4096)
     name: str | None = Field(default=None, max_length=100)
     save_to_library: bool = True
@@ -423,24 +427,28 @@ def _encoded_mask(image: Image.Image | None) -> str | None:
 class _PreviewFrameStore:
     """Bounded thread-safe binary preview frame ring buffer eliminating multi-MB Base64 JSON bloat."""
 
-    def __init__(self, max_entries: int = 96) -> None:
+    def __init__(self, max_entries: int = 96, max_sticky_entries: int = 48) -> None:
         import threading
         from collections import OrderedDict
 
         self._max_entries = max(8, max_entries)
+        self._max_sticky_entries = max(8, max_sticky_entries)
         self._items: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+        self._sticky_items: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
         self._lock = threading.Lock()
 
-    def put_bytes(self, data: bytes, media_type: str) -> str:
+    def put_bytes(self, data: bytes, media_type: str, *, sticky: bool = False) -> str:
         token = secrets.token_urlsafe(24)
         with self._lock:
-            self._items[token] = (data, media_type)
-            self._items.move_to_end(token)
-            while len(self._items) > self._max_entries:
-                self._items.popitem(last=False)
+            target = self._sticky_items if sticky else self._items
+            cap = self._max_sticky_entries if sticky else self._max_entries
+            target[token] = (data, media_type)
+            target.move_to_end(token)
+            while len(target) > cap:
+                target.popitem(last=False)
         return f"/api/preview/frame/{token}"
 
-    def put_data_url(self, data_url: str | None) -> str | None:
+    def put_data_url(self, data_url: str | None, *, sticky: bool = False) -> str | None:
         if not data_url or not data_url.startswith("data:"):
             return data_url
         try:
@@ -448,12 +456,16 @@ class _PreviewFrameStore:
 
             head, payload = data_url.split(",", 1)
             media_type = head[5:].split(";")[0] or "image/png"
-            return self.put_bytes(b64decode(payload), media_type)
+            return self.put_bytes(b64decode(payload), media_type, sticky=sticky)
         except Exception:
             return data_url
 
     def get(self, token: str) -> tuple[bytes, str] | None:
         with self._lock:
+            hit = self._sticky_items.get(token)
+            if hit is not None:
+                self._sticky_items.move_to_end(token)
+                return hit
             hit = self._items.get(token)
             if hit is not None:
                 self._items.move_to_end(token)
@@ -699,6 +711,8 @@ def create_app(
     def project_errors():
         try:
             yield
+        except WorkspaceConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ProjectNotFoundError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PathSecurityError as exc:
@@ -765,20 +779,6 @@ def create_app(
                     },
                     status_code=402,
                 )
-            seat_id = (
-                request.headers.get("X-Client-Seat-Id", "").strip()
-                or (request.client.host if request.client else "unknown")
-            )
-            allowed, active_count, limit = deps.license_enforcer.touch_seat(seat_id)
-            if not allowed:
-                return JSONResponse(
-                    {
-                        "detail": f"Concurrent licensed seat limit exceeded ({active_count}/{limit}).",
-                        "active_seats": active_count,
-                        "max_concurrent_seats": limit,
-                    },
-                    status_code=429,
-                )
         return await call_next(request)
 
     # Register CORSMiddleware LAST so Starlette runs it as the outermost middleware (LIFO):
@@ -810,6 +810,13 @@ def create_app(
     api.state.web_dist = frontend
     preview_frames = _PreviewFrameStore(max_entries=96)
     api.state.preview_frames = preview_frames
+    import threading as _threading
+    from collections import OrderedDict as _OrderedDict
+
+    _meta_cache_lock = _threading.Lock()
+    _exif_cache: _OrderedDict[tuple[str, int, int], tuple[dict[str, Any], dict[str, Any]]] = _OrderedDict()
+    _before_frame_cache: _OrderedDict[tuple[Any, ...], str] = _OrderedDict()
+    _semantic_frame_cache: _OrderedDict[str, str] = _OrderedDict()
     personal_beautygrpo_status = None
     if edition_policy.allow_personal_routes:
         from portrait_craft.api.personal_models import register_personal_model_routes
@@ -819,6 +826,35 @@ def create_app(
         )
     private_headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
+    def _ensure_remote_local_paths_allowed(
+        *raw_paths: str | Path | None,
+        require_asset: bool = False,
+    ) -> None:
+        """Enforce remote asset isolation when `asset_gateway.allow_local_paths` is False."""
+        gw = deps.asset_gateway
+        if gw is None or gw.allow_local_paths:
+            return
+        if require_asset:
+            raise PathSecurityError(
+                "Direct local_path access is disabled in remote server mode; supply `asset` (nas_path or object_key)."
+            )
+        managed_roots: list[Path] = [gw.root_dir, *gw._nas_mounts.values()]
+        if deps.path_guard.read_roots:
+            managed_roots.extend(deps.path_guard.read_roots)
+        if deps.path_guard.write_roots:
+            managed_roots.extend(deps.path_guard.write_roots)
+        for raw in raw_paths:
+            if raw is None:
+                continue
+            text = str(raw).strip()
+            if not text:
+                continue
+            resolved = deps.path_guard.resolve_safe(text)
+            if not any(resolved == root or resolved.is_relative_to(root) for root in managed_roots):
+                raise PathSecurityError(
+                    f"Direct local path '{text}' is outside managed server directories in remote mode."
+                )
+
     @api.post("/images/fingerprints", response_model=list[SourceFingerprint])
     async def fingerprint_images(payload: FingerprintRequest, request: Request) -> list[SourceFingerprint]:
         authorize_review_admin(request)
@@ -826,6 +862,7 @@ def create_app(
 
         async def fingerprint(raw_path: str) -> SourceFingerprint:
             async with semaphore:
+                _ensure_remote_local_paths_allowed(raw_path)
                 source = deps.path_guard.validate_readable_path(
                     raw_path, must_exist=True, expect_dir=False,
                 )
@@ -1182,8 +1219,13 @@ def create_app(
     @api.get("/system/acceleration")
     @api.get("/api/system/acceleration")
     async def get_system_acceleration() -> dict[str, Any]:
-        deps.local_compute.model_manager.refresh_hardware()
-        return deps.local_compute.model_manager.acceleration_status()
+        mgr = deps.local_compute.model_manager
+        if mgr.snapshot.gpu.vendor == "apple":
+            # The chip, tier and budget are fixed until settings change. A poll
+            # must not reconfigure the pool or block the preview event loop.
+            return await asyncio.to_thread(mgr.acceleration_status)
+        mgr.refresh_hardware()
+        return mgr.acceleration_status()
 
     @api.post("/system/acceleration")
     @api.post("/api/system/acceleration")
@@ -1344,7 +1386,9 @@ def create_app(
     @api.get("/api/system/update-check", response_model=UpdateCheckResult)
     async def system_update_check(
         force: bool = Query(default=False),
-        include_prerelease: bool = Query(default=False),
+        # Omitted by the desktop client. Let UpdateChecker follow the installed
+        # version's channel while still honoring an explicit stable-only check.
+        include_prerelease: bool | None = Query(default=None),
     ) -> UpdateCheckResult:
         return await checker.check(force=force, include_prerelease=include_prerelease)
 
@@ -1372,7 +1416,7 @@ def create_app(
 
     @api.get("/models")
     @api.get("/api/models")
-    async def list_ai_models(request: Request) -> dict[str, Any]:
+    def list_ai_models(request: Request) -> dict[str, Any]:
         mgr = deps.local_compute.model_manager
         response = {
             "models": mgr.list_models_status(),
@@ -1463,12 +1507,14 @@ def create_app(
         try:
             if payload.asset is not None and deps.asset_gateway is not None:
                 source = deps.asset_gateway.resolve_to_local_path(payload.asset)
-            elif payload.input_path.strip():
-                source = deps.path_guard.validate_readable_path(
-                    payload.input_path, must_exist=True, expect_dir=False,
-                )
             else:
-                raise ValueError("PrecomputeRequest requires either `input_path` or `asset`.")
+                _ensure_remote_local_paths_allowed(payload.input_path, require_asset=True)
+                if payload.input_path.strip():
+                    source = deps.path_guard.validate_readable_path(
+                        payload.input_path, must_exist=True, expect_dir=False,
+                    )
+                else:
+                    raise ValueError("PrecomputeRequest requires either `input_path` or `asset`.")
             async with deps.gpu_scheduler.acquire(PriorityLevel.SINGLE_RENDER, label="edit_precompute"):
                 entry = await deps.pipeline._get_or_build_preview_entry(source)
                 import numpy as np
@@ -2007,6 +2053,7 @@ def create_app(
     @api.post("/api/presets/v2/thumbnails")
     async def preset_thumbnails_v2(payload: PresetV2ThumbnailsRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             lookup = deps.preset_library.all_by_id()
             configs = []
             cache_tokens: list[str] = []
@@ -2066,6 +2113,7 @@ def create_app(
     @api.post("/api/presets/thumbnails")
     async def preset_thumbnails(payload: PresetThumbnailsRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             source, thumbnails = await deps.pipeline.render_preset_thumbnails(
                 payload.input_path,
                 payload.presets,
@@ -2083,6 +2131,7 @@ def create_app(
     @api.post("/api/session/identities")
     async def session_identities(payload: SessionIdentitiesRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(*payload.paths)
             return await deps.pipeline.inspect_session_identities(
                 payload.paths,
                 similarity_threshold=payload.similarity_threshold,
@@ -2097,6 +2146,7 @@ def create_app(
     @api.post("/edit/semantic-mask")
     async def edit_preview_semantic_mask(request: PreviewSemanticMaskRequest) -> dict[str, str | None]:
         try:
+            _ensure_remote_local_paths_allowed(request.input_path)
             preset = resolve_preset(
                 request.preset, request.strength_overrides,
                 adjustments=request.adjustments, face_edits=request.face_edits,
@@ -2129,11 +2179,47 @@ def create_app(
             },
         )
 
+    def _resolve_preview_input(request: PreviewSourceRequest) -> str | Path:
+        if request.asset is not None and deps.asset_gateway is not None:
+            resolved_input: str | Path = deps.asset_gateway.resolve_to_local_path(request.asset)
+        else:
+            _ensure_remote_local_paths_allowed(request.input_path, require_asset=True)
+            resolved_input = request.input_path
+        if request.color_match is not None and request.color_match.reference_path.strip():
+            _ensure_remote_local_paths_allowed(request.color_match.reference_path)
+        return resolved_input
+
+    @api.post("/edit/sample-local-color")
+    @api.post("/api/edit/sample-local-color")
+    async def sample_local_color(request: SampleLocalColorRequest) -> dict[str, tuple[float, float, float]]:
+        try:
+            source = _resolve_preview_input(request)
+            preset = resolve_preset(
+                request.preset,
+                request.strength_overrides,
+                adjustments=request.adjustments,
+                face_edits=request.face_edits,
+            )
+            async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="sample_local_color"):
+                rgb = await deps.pipeline.sample_local_color(
+                    source, preset, request.local_mask_layer_id, request.point,
+                    full_resolution_roi=request.full_resolution_roi,
+                )
+            return {"target_rgb": rgb}
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @api.post("/edit/preview")
     @api.post("/api/edit/preview")
     async def edit_preview(
         request: EditPreviewRequest,
+        connection: Request,
         include_semantic_mask: bool = True,
+        include_clothing_mask: bool = False,
         delivery: Literal["inline", "url"] = "inline",
     ) -> dict[str, Any]:
         try:
@@ -2155,11 +2241,20 @@ def create_app(
                         )
                     }
                 )
-            resolved_input: str | Path = request.input_path
-            if request.asset is not None and deps.asset_gateway is not None:
-                resolved_input = deps.asset_gateway.resolve_to_local_path(request.asset)
-            async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="edit_preview"):
-                preview = await deps.pipeline.render_preview_details(
+            resolved_input = _resolve_preview_input(request)
+            color_luts: list[CubeLUT] = []
+            color_masks: list[Image.Image] = []
+
+            async def wait_for_disconnect() -> None:
+                # FastAPI has consumed the JSON body. A viewport pan or a new
+                # slider value can close this request before the GPU is free.
+                while (await connection.receive())["type"] != "http.disconnect":
+                    pass
+
+            async with deps.gpu_scheduler.acquire(
+                PriorityLevel.INTERACTIVE_PREVIEW, label="edit_preview", cancel_when=wait_for_disconnect,
+            ):
+                render = deps.pipeline.render_preview_details(
                     resolved_input,
                     preset,
                     portrait_mask=request.portrait_mask,
@@ -2169,7 +2264,18 @@ def create_app(
                     full_resolution_roi=request.full_resolution_roi,
                     freq_sep_view=request.freq_sep_view,
                     include_semantic_mask=include_semantic_mask,
+                    include_clothing_mask=include_clothing_mask,
+                    capture_color_lut=color_luts,
+                    capture_color_mask=color_masks,
                 )
+                if request.full_resolution_roi:
+                    preview = await run_native_preview(render, wait_for_disconnect)
+                else:
+                    preview = await render
+        except QueueCancelled as exc:
+            raise HTTPException(status_code=499, detail="Preview request disconnected while queued.") from exc
+        except PreviewDisconnected as exc:
+            raise HTTPException(status_code=499, detail="Native preview disconnected.") from exc
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -2177,68 +2283,121 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         luminance = preview.after.convert("L").histogram()
-        exif_summary = extract_photo_exif_summary(Path(resolved_input))
-        lens_profile = resolve_auto_lens_profile(exif_summary)
+        resolved_path = Path(resolved_input)
+        try:
+            st = resolved_path.stat()
+            exif_key: tuple[str, int, int] | None = (str(resolved_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            exif_key = None
+        exif_cached = None
+        if exif_key is not None:
+            with _meta_cache_lock:
+                exif_cached = _exif_cache.get(exif_key)
+                if exif_cached is not None:
+                    _exif_cache.move_to_end(exif_key)
+        if exif_cached is not None:
+            exif_dict, lens_dict = exif_cached
+        else:
+            exif_summary = extract_photo_exif_summary(resolved_path)
+            lens_profile = resolve_auto_lens_profile(exif_summary)
+            exif_dict = exif_summary.model_dump(mode="json")
+            lens_dict = lens_profile.model_dump(mode="json")
+            if exif_key is not None:
+                with _meta_cache_lock:
+                    _exif_cache[exif_key] = (exif_dict, lens_dict)
+                    _exif_cache.move_to_end(exif_key)
+                    while len(_exif_cache) > 64:
+                        _exif_cache.popitem(last=False)
 
         active_lut_3d_b64: str | None = None
         active_lut_asset_id: str | None = None
         if preset.adjustments.lut is not None:
-            with contextlib.suppress(Exception):
-                lut_obj = deps.lut_library.load_lut(preset.adjustments.lut.asset_id)
+            with contextlib.suppress(FileNotFoundError, ValueError, KeyError):
+                lut_obj = deps.lut_library.get(preset.adjustments.lut.asset_id)
                 active_lut_3d_b64 = _pack_cube_lut_17_rgba_b64(lut_obj)
                 active_lut_asset_id = preset.adjustments.lut.asset_id
 
         active_cm_lut_b64: str | None = None
         active_cm_key: str | None = None
-        if request.color_match is not None and request.color_match.reference_path.strip():
-            with contextlib.suppress(Exception):
-                import numpy as _np
-
-                cm_full = request.color_match.model_copy(update={"strength": 1.0})
-                prep_cm = await deps.pipeline.resolve_color_match(
-                    cm_full, include_write_roots=True, allow_zero_strength=True,
-                )
-                if prep_cm is not None:
-                    n_cm = 17
-                    ax = _np.linspace(0.0, 1.0, n_cm, dtype=_np.float32)
-                    bb, gg, rr = _np.meshgrid(ax, ax, ax, indexing="ij")
-                    grid_01 = _np.stack([rr, gg, bb], axis=-1).reshape(n_cm * n_cm, n_cm, 3)
-                    src_stats = (
-                        prep_cm.transform.estimate_source_stats(preview.before)
-                        if hasattr(prep_cm.transform, "estimate_source_stats")
-                        else None
-                    )
-                    mapped_f = prep_cm.apply_float(grid_01, source_stats=src_stats)
-                    if mapped_f is None:
-                        grid_img = Image.fromarray(_np.rint(grid_01 * 255.0).astype(_np.uint8), mode="RGB")
-                        mapped_img = prep_cm.apply(grid_img, source_stats=src_stats)
-                        mapped_f = _np.asarray(mapped_img, dtype=_np.float32) / 255.0
-                    rgba_cm = _np.empty((n_cm * n_cm, n_cm, 4), dtype=_np.uint8)
-                    rgba_cm[..., :3] = _np.rint(_np.clip(mapped_f, 0.0, 1.0) * 255.0).astype(_np.uint8)
-                    rgba_cm[..., 3] = 255
-                    active_cm_lut_b64 = b64encode(_np.ascontiguousarray(rgba_cm).tobytes()).decode("ascii")
-                    cm_req = request.color_match
-                    active_cm_key = (
-                        f"{cm_req.reference_path}|{cm_req.method}|"
-                        f"{int(cm_req.histogram_match)}|{int(cm_req.protect_skin)}|{int(cm_req.region_match)}"
-                    )
+        if color_luts and request.color_match is not None:
+            # Reuse the actual transfer at full strength. The before image
+            # may be an 8-bit crop and lacks exposure and creative grading.
+            active_cm_lut_b64 = _pack_cube_lut_17_rgba_b64(color_luts[-1])
+            cm_req = request.color_match
+            active_cm_key = (
+                f"{cm_req.reference_path}|{cm_req.method}|"
+                f"{int(cm_req.histogram_match)}|{int(cm_req.protect_skin)}|{int(cm_req.region_match)}"
+            )
 
         use_url = delivery == "url"
-        before_val = (
-            preview_frames.put_bytes(_jpeg_preview_bytes(preview.before), "image/jpeg")
-            if use_url
-            else _encoded_preview(preview.before)
-        )
+        if use_url:
+            # A RAW can be developed again without changing its EXIF or file
+            # timestamp. The semantic key includes the actual decoded pixels.
+            raw_revision = preview.semantic_mask_key if resolved_path.suffix.lower() in SUPPORTED_RAW_EXTENSIONS else ""
+            before_cache_key: tuple[Any, ...] | None = (
+                (
+                    *exif_key,
+                    raw_revision,
+                    preset.adjustments.cleanup_id,
+                    preset.adjustments.framing.model_dump_json(),
+                    bool(request.untrimmed_framing),
+                )
+                if exif_key is not None and raw_revision is not None
+                and not request.full_resolution_roi and request.crop_rect is None
+                else None
+            )
+            before_val = None
+            if before_cache_key is not None:
+                with _meta_cache_lock:
+                    cached_token = _before_frame_cache.get(before_cache_key)
+                    if cached_token is not None:
+                        _before_frame_cache.move_to_end(before_cache_key)
+                if cached_token is not None and preview_frames.get(cached_token) is not None:
+                    before_val = f"/api/preview/frame/{cached_token}"
+            if before_val is None:
+                before_val = preview_frames.put_bytes(
+                    _jpeg_preview_bytes(preview.before), "image/jpeg", sticky=True,
+                )
+                if before_cache_key is not None:
+                    token_only = before_val.rsplit("/", 1)[-1]
+                    with _meta_cache_lock:
+                        _before_frame_cache[before_cache_key] = token_only
+                        _before_frame_cache.move_to_end(before_cache_key)
+                        while len(_before_frame_cache) > 32:
+                            _before_frame_cache.popitem(last=False)
+        else:
+            before_val = _encoded_preview(preview.before)
         after_val = (
             preview_frames.put_bytes(_jpeg_preview_bytes(preview.after), "image/jpeg")
             if use_url
             else _encoded_preview(preview.after)
         )
-        sem_val = (
-            preview_frames.put_data_url(preview.semantic_mask)
-            if use_url
-            else preview.semantic_mask
-        )
+        if use_url:
+            sem_key = preview.semantic_mask_key
+            cached_sem_token: str | None = None
+            if sem_key:
+                with _meta_cache_lock:
+                    cached_sem_token = _semantic_frame_cache.get(sem_key)
+                    if cached_sem_token is not None:
+                        _semantic_frame_cache.move_to_end(sem_key)
+            if preview.semantic_mask is not None:
+                if cached_sem_token is not None and preview_frames.get(cached_sem_token) is not None:
+                    sem_val: str | None = f"/api/preview/frame/{cached_sem_token}"
+                else:
+                    sem_val = preview_frames.put_data_url(preview.semantic_mask, sticky=True)
+                    if sem_key and sem_val and sem_val.startswith("/api/preview/frame/"):
+                        sem_tok = sem_val.rsplit("/", 1)[-1]
+                        with _meta_cache_lock:
+                            _semantic_frame_cache[sem_key] = sem_tok
+                            _semantic_frame_cache.move_to_end(sem_key)
+                            while len(_semantic_frame_cache) > 32:
+                                _semantic_frame_cache.popitem(last=False)
+            else:
+                if cached_sem_token is not None:
+                    preview_frames.get(cached_sem_token)
+                sem_val = None
+        else:
+            sem_val = preview.semantic_mask
 
         def _deliver_mask(m: Image.Image | None) -> str | None:
             if m is None:
@@ -2252,8 +2411,8 @@ def create_app(
             "after": after_val,
             "histogram": [sum(luminance[index : index + 4]) for index in range(0, 256, 4)],
             "histogram_rgb": compute_rgb_histogram_256(preview.after, preview.face_regions),
-            "exif": exif_summary.model_dump(mode="json"),
-            "auto_lens_profile": lens_profile.model_dump(mode="json"),
+            "exif": exif_dict,
+            "auto_lens_profile": lens_dict,
             "semantic_mask": sem_val,
             "semantic_mask_key": preview.semantic_mask_key,
             "faces": preview.faces,
@@ -2275,24 +2434,32 @@ def create_app(
             "active_lut_asset_id": active_lut_asset_id,
             "active_color_match_lut_b64": active_cm_lut_b64,
             "active_color_match_key": active_cm_key,
+            "active_color_match_mask": _deliver_mask(color_masks[-1]) if color_masks else None,
         }
 
     @api.post("/preview/interactive-mask", response_model=InteractiveMaskResponse)
     @api.post("/api/preview/interactive-mask", response_model=InteractiveMaskResponse)
-    async def preview_interactive_mask(payload: InteractiveMaskRequest) -> InteractiveMaskResponse:
+    async def preview_interactive_mask(payload: InteractiveMaskRequest, request: Request) -> InteractiveMaskResponse:
         from portrait_craft.core.pipeline_layers import predict_interactive_mask_overlay
 
         try:
-            overlay, iou_score, model_id, source_size, coverage = await predict_interactive_mask_overlay(
-                deps.pipeline,
-                payload.input_path,
-                points=payload.points,
-                labels=payload.labels,
-                box=payload.box,
-                framing=payload.framing,
-                invert=payload.invert,
-                feather=payload.feather,
-            )
+            _ensure_remote_local_paths_allowed(payload.input_path)
+            async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="interactive_mask"):
+                if await request.is_disconnected():
+                    raise HTTPException(status_code=499, detail="Interactive mask request cancelled.")
+                overlay, iou_score, model_id, source_size, coverage = await predict_interactive_mask_overlay(
+                    deps.pipeline,
+                    payload.input_path,
+                    points=payload.points,
+                    labels=payload.labels,
+                    box=payload.box,
+                    framing=payload.framing,
+                    semantic_mask_key=payload.semantic_mask_key,
+                    cleanup_id=payload.cleanup_id,
+                    opacity=payload.opacity,
+                    invert=payload.invert,
+                    feather=payload.feather,
+                )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -2311,6 +2478,7 @@ def create_app(
     @api.post("/api/preview/prefetch", response_model=PreviewPrefetchResponse)
     async def preview_prefetch(payload: PreviewPrefetchRequest) -> PreviewPrefetchResponse:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             preset = (
                 resolve_preset(
                     payload.preset,
@@ -2338,6 +2506,7 @@ def create_app(
     @api.post("/api/edit/lens-profile")
     async def edit_lens_profile(payload: AutoPilotRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             source = deps.pipeline.path_guard.validate_readable_path(
                 payload.input_path, must_exist=True, expect_dir=False,
             )
@@ -2360,6 +2529,7 @@ def create_app(
     @api.post("/api/edit/autopilot", response_model=AutoPilotResult)
     async def edit_autopilot(payload: AutoPilotRequest) -> AutoPilotResult:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             return await deps.pipeline.analyze_autopilot(payload.input_path, payload.cleanup_id)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2372,6 +2542,7 @@ def create_app(
     @api.post("/api/edit/auto-upright")
     async def edit_auto_upright(payload: AutoPilotRequest) -> Any:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             return await deps.pipeline.analyze_auto_upright(payload.input_path, payload.cleanup_id)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2384,6 +2555,7 @@ def create_app(
     @api.post("/api/edit/sample-white-balance")
     async def sample_white_balance(request: SampleWhiteBalanceRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(request.input_path)
             preset = resolve_preset(
                 request.preset,
                 request.strength_overrides,
@@ -2428,6 +2600,7 @@ def create_app(
             validated_color_match = request.color_match
             if validated_color_match is not None and validated_color_match.reference_path.strip():
                 ref_raw = validated_color_match.reference_path.strip()
+                _ensure_remote_local_paths_allowed(ref_raw)
                 resolved_ref = deps.pipeline.path_guard.validate_readable_path(
                     ref_raw, must_exist=False, expect_dir=False,
                 )
@@ -2449,12 +2622,22 @@ def create_app(
     @api.post("/api/color-match/export-lut")
     async def export_color_match_lut(payload: ExportColorMatchLutRequest) -> dict[str, Any]:
         try:
-            cube_text, asset = await deps.pipeline.export_color_match_lut(
-                payload.color_match,
-                input_path=payload.input_path,
-                name=payload.name,
-                save_to_library=payload.save_to_library,
+            _ensure_remote_local_paths_allowed(payload.input_path, payload.color_match.reference_path)
+            recipe = payload.source_recipe
+            source_preset = (
+                resolve_preset(
+                    recipe.preset, recipe.strength_overrides,
+                    adjustments=recipe.adjustments, face_edits=recipe.face_edits,
+                ) if recipe is not None else None
             )
+            async with deps.gpu_scheduler.acquire(PriorityLevel.SINGLE_RENDER, label="color_match_lut"):
+                cube_text, asset = await deps.pipeline.export_color_match_lut(
+                    payload.color_match,
+                    input_path=payload.input_path,
+                    source_preset=source_preset,
+                    name=payload.name,
+                    save_to_library=payload.save_to_library,
+                )
             suggested_stem = (
                 (payload.name or "").strip()
                 or f"ai_match_{Path(payload.color_match.reference_path).stem}"
@@ -2480,6 +2663,7 @@ def create_app(
     @api.post("/api/id-photo/auto-frame", response_model=IdPhotoAutoFrameResult)
     async def id_photo_auto_frame(payload: IdPhotoAutoFrameRequest) -> IdPhotoAutoFrameResult:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path)
             return await auto_frame_for_pipeline(
                 deps.pipeline,
                 payload.input_path,
@@ -2498,6 +2682,7 @@ def create_app(
     @api.post("/api/id-photo/export-sheet", response_model=IdPhotoExportResult)
     async def id_photo_export_sheet(payload: IdPhotoExportSheetRequest) -> IdPhotoExportResult:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path, payload.output_dir)
             preset = resolve_preset(
                 payload.preset,
                 payload.strength_overrides,
@@ -2526,6 +2711,7 @@ def create_app(
     @api.post("/api/export/social-card")
     async def export_social_card(payload: SocialCardExportRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.input_path, payload.output_dir)
             preset = resolve_preset(
                 payload.preset,
                 payload.strength_overrides,
@@ -2662,6 +2848,7 @@ def create_app(
     @api.post("/inspect")
     async def post_inspect(payload: InspectRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.folder)
             return await deps.tools.inspect_folder(
                 folder=payload.folder,
                 recursive=payload.recursive,
@@ -2672,6 +2859,7 @@ def create_app(
     @api.post("/inspect/paths")
     async def post_inspect_paths(payload: InspectPathsRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(*payload.paths)
             return await deps.tools.inspect_paths(
                 paths=payload.paths,
                 recursive=payload.recursive,
@@ -2690,6 +2878,7 @@ def create_app(
         recursive: bool = Query(False),
     ) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(folder)
             return await deps.tools.inspect_folder(folder=folder, recursive=recursive)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2698,7 +2887,14 @@ def create_app(
     async def submit_job(payload: BatchRequest | SingleRetouchRequest) -> BatchJobStatus:
         try:
             if isinstance(payload, SingleRetouchRequest):
+                _ensure_remote_local_paths_allowed(payload.input_path, payload.output_dir)
                 return await deps.job_manager.submit_single(payload)
+            _ensure_remote_local_paths_allowed(
+                payload.input_dir,
+                payload.output_dir,
+                payload.source_root_dir,
+                *(payload.input_paths or ()),
+            )
             return await deps.job_manager.submit_batch(payload)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2710,6 +2906,10 @@ def create_app(
     @api.post("/deliveries", response_model=BatchJobStatus, status_code=202)
     async def submit_delivery(payload: DeliveryRequest) -> BatchJobStatus:
         try:
+            _ensure_remote_local_paths_allowed(
+                payload.output_dir,
+                *(item.input_path for item in payload.items),
+            )
             return await deps.job_manager.submit_delivery(payload)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2763,6 +2963,7 @@ def create_app(
     @api.post("/tether/sessions", response_model=TetherSession, status_code=201)
     async def start_tether(payload: TetherRequest) -> TetherSession:
         try:
+            _ensure_remote_local_paths_allowed(payload.watch_dir, payload.session_dir)
             return await deps.tether_manager.start_session(payload)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2818,6 +3019,7 @@ def create_app(
                 proj = deps.projects.get(payload.project_id)
                 if (not resolved_target_dir or not resolved_target_dir.strip()) and proj.input_dir:
                     resolved_target_dir = proj.input_dir
+            _ensure_remote_local_paths_allowed(resolved_target_dir)
             return await deps.ftp_tether.start(
                 target_dir=resolved_target_dir,
                 project_id=payload.project_id,
@@ -2859,6 +3061,7 @@ def create_app(
         max_edge: int | None = Query(default=None, ge=64, le=2400),
     ) -> Response:
         try:
+            _ensure_remote_local_paths_allowed(path)
             resolved = deps.path_guard.validate_readable_path(
                 path, must_exist=True, expect_dir=False,
             )
@@ -2907,6 +3110,7 @@ def create_app(
                 detail="Provide either 'folder' or 'paths' for smart culling.",
             )
         try:
+            _ensure_remote_local_paths_allowed(payload.folder, *(payload.paths or ()))
             if payload.async_mode:
                 job = await deps.culling.start_job(
                     folder=payload.folder,
@@ -2949,6 +3153,7 @@ def create_app(
         fmt: Literal["jpeg", "webp"] = Query(default="jpeg"),
     ) -> Response:
         try:
+            _ensure_remote_local_paths_allowed(path)
             data = await deps.culling.render_eye_crop(
                 path,
                 x=x,
@@ -2984,6 +3189,7 @@ def create_app(
                 detail="Provide 'analyses', 'folder', or 'paths' to apply culling decisions.",
             )
         try:
+            _ensure_remote_local_paths_allowed(payload.folder, *(payload.paths or ()))
             return await deps.culling.apply_strategy(
                 analyses=payload.analyses,
                 folder=payload.folder,
@@ -3004,6 +3210,7 @@ def create_app(
     @api.post("/editor/open")
     async def open_editor(payload: OpenEditorRequest) -> dict[str, Any]:
         try:
+            _ensure_remote_local_paths_allowed(payload.path, require_asset=True)
             return await deps.tools.open_in_editor(payload.path)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

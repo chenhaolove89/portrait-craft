@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -14,23 +15,44 @@ from numpy.typing import NDArray
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
 
-from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.cache import (
+    compute_array_sha256,
+    pack_preview_crop,
+    preview_maps,
+    unpack_preview_crop,
+)
+from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.heavy_perception import (
     DemographicsPrediction,
     DetectedFaceBox,
     HumanParsingMaps,
+    SceneBackground,
     SceneParsingMaps,
     _dequantize_u8,
     _quantize_u8,
+    _softmax_logits,
     detect_faces,
     predict_face_demographics,
     predict_human_parsing,
+    predict_scene_background,
     predict_scene_parsing,
 )
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import ModelSpec
+from portrait_craft.ai_runtime.matte_source import (
+    MODEL_SIDES,
+    MatteSource,
+    can_share,
+    grid_key,
+    valid_grid,
+)
+from portrait_craft.ai_runtime.mlx_provider import MLX, apple_providers, denoiser_precision
 from portrait_craft.ai_runtime.pool import LoadedSession, NonFiniteOutputError
 from portrait_craft.ai_runtime.tiled import (
+    nafnet_noise_mix,
+    preserve_scunet_texture,
+    preserve_sidd_texture,
+    run_nafnet_tile,
     run_tiled_rgb_inference,
     select_adaptive_tile_size,
 )
@@ -193,10 +215,30 @@ def _ensure_finite_output(arr: NDArray[Any], *, label: str, model_id: str, provi
         raise NonFiniteOutputError(f"Non-finite {label} output from {model_id} ({provider})")
 
 
-def _softmax_logits(logits: NDArray[np.float32]) -> NDArray[np.float32]:
-    shifted = logits - np.max(logits, axis=0, keepdims=True)
-    exp = np.exp(np.clip(shifted, -30.0, 30.0))
-    return (exp / np.maximum(np.sum(exp, axis=0, keepdims=True), 1e-6)).astype(np.float32)
+def _face_planes(
+    probabilities: FloatMap, mapping: dict[str, int], size: tuple[int, int], classes: NDArray[np.uint8],
+) -> Iterator[FloatMap]:
+    """Yield foreground channels in canonical order and retain the first maximum on ties."""
+    w, h = size
+    if w * h < 1024 * 1024 or not is_apple_silicon():
+        planes = np.empty((19, h, w), dtype=np.float32)
+        for i, name in enumerate(_CANONICAL_CLASS_ORDER):
+            planes[i] = cv2.resize(probabilities[mapping[name]], size, interpolation=cv2.INTER_LINEAR)
+        classes[:] = np.argmax(planes, axis=0)
+        yield from planes[1:]
+        return
+
+    # A full (19,H,W) array plus argmax's transposed copy can exceed a GiB for
+    # one face. Retain the running maximum only. Interpolate before comparing.
+    best = cv2.resize(probabilities[mapping["background"]], size, interpolation=cv2.INTER_LINEAR)
+    classes.fill(0)
+    higher = np.empty((h, w), dtype=bool)
+    for index, name in enumerate(_CANONICAL_CLASS_ORDER[1:], 1):
+        plane = cv2.resize(probabilities[mapping[name]], size, interpolation=cv2.INTER_LINEAR)
+        np.greater(plane, best, out=higher)
+        np.copyto(classes, np.uint8(index), where=higher)
+        np.maximum(plane, best, out=best)
+        yield plane
 
 
 def _build_face_parsing_maps(
@@ -219,25 +261,17 @@ def _build_face_parsing_maps(
     probs_small = _softmax_logits(logits)
     src_map = _BISENET_IDS if scheme == "celeba_bisenet" else _SEGFORMER_IDS
 
-    canonical_probs = np.empty((19, h, w), dtype=np.float32)
-    for out_idx, cname in enumerate(_CANONICAL_CLASS_ORDER):
-        src_idx = src_map[cname]
-        canonical_probs[out_idx] = cv2.resize(
-            probs_small[src_idx],
-            (w, h),
-            interpolation=cv2.INTER_LINEAR,
-        )
-
-    classes_19 = np.argmax(canonical_probs, axis=0).astype(np.uint8)
-    skin = np.clip(canonical_probs[1] + canonical_probs[2] * 0.96, 0.0, 1.0).astype(np.float32)
-    eye_g = np.clip(canonical_probs[3], 0.0, 1.0).astype(np.float32)
-    eyes = np.clip(canonical_probs[4] + canonical_probs[5], 0.0, 1.0).astype(np.float32)
-    brows = np.clip(canonical_probs[6] + canonical_probs[7], 0.0, 1.0).astype(np.float32)
-    ears = np.clip(canonical_probs[8] + canonical_probs[9], 0.0, 1.0).astype(np.float32)
-    mouth_lips = np.clip(
-        canonical_probs[10] + canonical_probs[11] + canonical_probs[12], 0.0, 1.0,
-    ).astype(np.float32)
-    lips_only = np.clip(canonical_probs[11] + canonical_probs[12], 0.0, 1.0).astype(np.float32)
+    classes_19 = np.empty((h, w), dtype=np.uint8)
+    planes = _face_planes(probs_small, src_map, (w, h), classes_19)
+    skin = np.clip(next(planes) + next(planes) * 0.96, 0.0, 1.0)
+    eye_g = np.clip(next(planes), 0.0, 1.0)
+    eyes = np.clip(next(planes) + next(planes), 0.0, 1.0)
+    brows = np.clip(next(planes) + next(planes), 0.0, 1.0)
+    ears = np.clip(next(planes) + next(planes), 0.0, 1.0)
+    mouth, upper_lip, lower_lip = next(planes), next(planes), next(planes)
+    mouth_lips = np.clip(mouth + upper_lip + lower_lip, 0.0, 1.0)
+    lips_only = np.clip(upper_lip + lower_lip, 0.0, 1.0)
+    del upper_lip, lower_lip
     if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter") and float(lips_only.max()) > 0.15:
         # Snap 512px upsampled lip probability tightly onto true physical vermilion edges so
         # soft lip blur never leaks outward onto perioral skin and creates a dark ring around lips.
@@ -252,13 +286,9 @@ def _build_face_parsing_maps(
             0.0,
             1.0,
         ).astype(np.float32)
-        mouth_lips = np.clip(np.maximum(lips_only, canonical_probs[10]), 0.0, 1.0).astype(np.float32)
-    hair = np.clip(canonical_probs[13], 0.0, 1.0).astype(np.float32)
-    hat = np.clip(canonical_probs[14], 0.0, 1.0).astype(np.float32)
-    earrings = np.clip(canonical_probs[15], 0.0, 1.0).astype(np.float32)
-    neck_jewelry = np.clip(canonical_probs[16], 0.0, 1.0).astype(np.float32)
-    neck = np.clip(canonical_probs[17], 0.0, 1.0).astype(np.float32)
-    clothing = np.clip(canonical_probs[18], 0.0, 1.0).astype(np.float32)
+        mouth_lips = np.clip(np.maximum(lips_only, mouth), 0.0, 1.0)
+    del mouth
+    hair, hat, earrings, neck_jewelry, neck, clothing = (np.clip(p, 0.0, 1.0) for p in planes)
 
     # Separate ONLY slender opaque eyeglass rims / nose-pads from transparent lens skin.
     # Broad shadows inside lenses (backlit cheek, orbital socket) must NEVER be classified as
@@ -517,6 +547,7 @@ class HeavyAIVisionSuite:
         image: RGBImage,
         *,
         source_sha256: str | None = None,
+        matte_source: MatteSource | None = None,
     ) -> tuple[FloatMap, str] | None:
         h, w = image.shape[:2]
         sha = source_sha256 or compute_array_sha256(image)
@@ -543,6 +574,14 @@ class HeavyAIVisionSuite:
             return None
 
         primary_id = candidates[0][0].id
+        side = MODEL_SIDES.get(primary_id)
+        share = can_share(self.manager.snapshot, primary_id)
+        if not share or (matte_source is not None and matte_source.model_id != primary_id):
+            matte_source = None
+        if matte_source is not None:
+            # Different originals can round to the same fit image. Keep their
+            # native-model results separate, and do not reuse the old fit grid.
+            variant = f"fit-native-v1_{h}x{w}_{matte_source.digest}"
         # Older previews could cache edited pixels under the original image hash; also discard any
         # stale non-finite matte entries written by an older GPU FP16 run.
         cached = self.manager.map_cache.get(sha, "matte", primary_id, variant)
@@ -552,8 +591,30 @@ class HeavyAIVisionSuite:
                 return cached_arr, primary_id
 
         snap = self.manager.snapshot
+        grid_digest, key = sha, grid_key(h, w)
+        if matte_source is not None:
+            grid_digest = matte_source.digest
+            key = grid_key(matte_source.height, matte_source.width)
+
+        def _refine(raw: FloatMap, model_id: str, provider: str) -> FloatMap:
+            resized = cv2.resize(np.clip(raw, 0.0, 1.0), (w, h), interpolation=cv2.INTER_LINEAR)
+            refined = _edge_refine_matte(image, resized)
+            _ensure_finite_output(refined, label="matte", model_id=model_id, provider=provider)
+            return refined
+
+        if share and side is not None and (matte_source is not None or max(h, w) > side):
+            grid = None
+            with suppress(MemoryError):
+                grid = valid_grid(self.manager.map_cache.get(grid_digest, "matte", primary_id, key), side)
+            if grid is not None:
+                refined = _refine(grid, primary_id, MLX)
+                self.manager.map_cache.put(sha, "matte", primary_id, {"matte": refined}, variant)
+                return refined, primary_id
+
+        used_source = False
 
         def _run_matte(loaded: LoadedSession, tile_size: int) -> FloatMap:
+            nonlocal used_source
             spec = self.manager.catalog.get(loaded.model_id)
             assert spec is not None
             input_meta = loaded.session.get_inputs()[0]
@@ -562,7 +623,12 @@ class HeavyAIVisionSuite:
             th, tw = _resolve_hw(input_meta, min(spec.input_size, tile_size if tile_size < spec.input_size else spec.input_size))
             mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
             std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
-            tensor = _prepare_imagenet_nchw(image, (th, tw), dtype, mean=mean, std=std)
+            use_source = (
+                matte_source is not None and loaded.model_id == primary_id
+                and (th, tw) == matte_source.pixels.shape[:2] and loaded.provider == MLX
+            )
+            pixels = matte_source.pixels if use_source and matte_source is not None else image
+            tensor = _prepare_imagenet_nchw(pixels, (th, tw), dtype, mean=mean, std=std)
             outputs = loaded.session.run(None, {input_meta.name: tensor})
             # Multi-scale BiRefNet exports may emit auxiliary coarse maps alongside the final high-res head.
             # Pick the last output that attains the maximum 2D spatial resolution.
@@ -584,9 +650,13 @@ class HeavyAIVisionSuite:
             _ensure_finite_output(raw, label="matte", model_id=loaded.model_id, provider=loaded.provider)
             if float(raw.min()) < 0.0 or float(raw.max()) > 1.0:
                 raw = 1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
-            resized = cv2.resize(np.clip(raw, 0.0, 1.0), (w, h), interpolation=cv2.INTER_LINEAR)
-            refined = _edge_refine_matte(image, resized)
-            _ensure_finite_output(refined, label="matte", model_id=loaded.model_id, provider=loaded.provider)
+            refined = _refine(raw, loaded.model_id, loaded.provider)
+            used_source = use_source
+            if use_source and raw.shape == (th, tw):
+                # A cache snapshot is optional. Keep the completed MLX prediction
+                # if the extra allocation fails instead of restarting it on CPU.
+                with suppress(MemoryError, OSError):
+                    self.manager.map_cache.put(grid_digest, "matte", primary_id, {"alpha": raw}, key)
             return refined
 
         res = self.manager.pool.run_with_oom_guard(
@@ -598,6 +668,10 @@ class HeavyAIVisionSuite:
         if res is None:
             return None
         matte = res.value
+        if matte_source is not None and not used_source:
+            # A smaller tile, fallback model or CPU retry saw fit pixels only.
+            # Keep it out of the namespace for the full-resolution prediction.
+            variant = f"source-v2_{h}x{w}"
         self.manager.map_cache.put(sha, "matte", res.model_id, {"matte": matte}, variant)
         return matte, res.model_id
 
@@ -732,14 +806,23 @@ class HeavyAIVisionSuite:
         sha = crop_sha256 or compute_array_sha256(crop_rgb)
         primary_id = candidates[0][0].id
         ch, cw = crop_rgb.shape[:2]
-        cached = self.manager.map_cache.get(sha, "face_parsing", primary_id, f"{ch}x{cw}")
-        if cached is not None and "logits_small" in cached and np.all(np.isfinite(cached["logits_small"])):
+        # MLX returns FP32 logits. Rounding them on disk can flip the winning
+        # face class near a boundary when opening the same image after a tier switch.
+        snap = self.manager.snapshot
+        exact = snap.gpu.vendor == "apple"
+        variant = f"fp32_{ch}x{cw}" if exact else f"{ch}x{cw}"
+        cached = self.manager.map_cache.get(sha, "face_parsing", primary_id, variant)
+        stored = cached.get("logits_small") if cached else None
+        if (
+            stored is not None and stored.ndim == 3 and stored.shape[0] == 19
+            and min(stored.shape[1:]) > 1
+            and (stored.dtype == np.float32 or (not exact and stored.dtype == np.float16))
+            and np.all(np.isfinite(stored))
+        ):
             scheme = candidates[0][0].preprocess.get("label_scheme", "celeba_segformer")
             return _build_face_parsing_maps(
-                crop_rgb, cached["logits_small"], scheme=scheme, model_id=primary_id,
+                crop_rgb, stored, scheme=scheme, model_id=primary_id,
             )
-
-        snap = self.manager.snapshot
 
         def _run_parse(loaded: LoadedSession, _tile: int) -> tuple[NDArray[np.float32], ModelSpec]:
             spec = self.manager.catalog.get(loaded.model_id)
@@ -768,7 +851,7 @@ class HeavyAIVisionSuite:
         logits, used_spec = res.value
         scheme = str(used_spec.preprocess.get("label_scheme", "celeba_segformer"))
         self.manager.map_cache.put(
-            sha, "face_parsing", used_spec.id, {"logits_small": logits.astype(np.float16)}, f"{ch}x{cw}",
+            sha, "face_parsing", used_spec.id, {"logits_small": logits if exact else logits.astype(np.float16)}, variant,
         )
         return _build_face_parsing_maps(crop_rgb, logits, scheme=scheme, model_id=used_spec.id)
 
@@ -854,9 +937,27 @@ class HeavyAIVisionSuite:
             return out
 
         providers = self._providers()
-        if local_only and any(spec.id == "lama-inpaint-large" for spec, _ in candidates):
+        if any(spec.id == "lama-inpaint-large" for spec, _ in candidates):
             # The Fourier MatMul in this LaMa graph can abort the process on DirectML.
             providers = tuple(p for p in providers if p != "DmlExecutionProvider") or ("CPUExecutionProvider",)
+        # Resolve cloud routing, licensing and installed weights *before* looking
+        # up a local prediction. The downstream feather depends on local_only.
+        cache = preview_maps.get()
+        key = None
+        if cache is not None and patch_rgb.nbytes <= cache.max_memory_bytes:
+            primary, path = candidates[0]
+            route = apple_providers(primary.id, providers) if self.manager.pool.unified_memory else providers
+            with suppress(OSError, MemoryError):
+                stat = path.stat()
+                variant = (
+                    primary.sha256, str(path), stat.st_size, stat.st_mtime_ns,
+                    route[0], self.manager.config.commercial_only, engine_mode, local_only,
+                    compute_array_sha256(binary),
+                )
+                key = (compute_array_sha256(patch_rgb), "inpaint", primary.id, repr(variant))
+                hit = cache.get(*key)
+                if hit is not None:
+                    return unpack_preview_crop(patch_rgb, hit), primary.id
         res = self.manager.pool.run_with_oom_guard(
             candidates,
             _run_inpaint,
@@ -865,6 +966,15 @@ class HeavyAIVisionSuite:
         )
         if res is None:
             return None
+        if (
+            cache is not None and key is not None
+            and res.model_id == primary.id and res.provider == route[0]
+            and res.downgraded_from is None
+        ):
+            # Do not pin a fallback or turn a successful repair into a failed
+            # preview when memory is tight.
+            with suppress(MemoryError):
+                cache.put(*key[:3], pack_preview_crop(patch_rgb, res.value), variant=key[3])
         return res.value, res.model_id
 
     def predict_surface_normals(
@@ -1127,10 +1237,13 @@ class HeavyAIVisionSuite:
                 else cv2.resize(run_res.image, (w, h), interpolation=cv2.INTER_CUBIC)
             )
             restored_f32 = np.ascontiguousarray(out_rgb.astype(np.float32) / 255.0, dtype=np.float32)
-            self.manager.map_cache.put(sha, "restore", spec.id, {"restored_rgb": restored_f32.copy()}, variant)
+            self.manager.map_cache.put(sha, "restore", spec.id, {"restored_rgb": restored_f32}, variant)
             return restored_f32, spec.id, run_res.size_used
         except Exception:
             return None
+
+    def _apple_restore_limit(self, ram_mb: int) -> int:
+        return 256 if ram_mb < 16384 else (384 if ram_mb < 24576 else 512)
 
     def restore_image_tiled(
         self,
@@ -1158,7 +1271,7 @@ class HeavyAIVisionSuite:
                 )
                 if cloud_out is not None:
                     self.manager.map_cache.put(
-                        sha, "restore", cloud_out[1], {"restored_rgb": cloud_out[0].copy()}, variant
+                        sha, "restore", cloud_out[1], {"restored_rgb": cloud_out[0]}, variant
                     )
                     return cloud_out[0], cloud_out[1], cloud_spec.max_input_size
 
@@ -1190,13 +1303,26 @@ class HeavyAIVisionSuite:
                 + [c for c in others if c[0].id != override_id]
             )
 
-        # Reuse input_sha/sha/variant computed above so cold and warm outputs stay lossless.
-        primary_id = candidates[0][0].id
-        cached = self.manager.map_cache.get(sha, "restore", primary_id, variant)
-        if cached is not None and "restored_rgb" in cached and np.all(np.isfinite(cached["restored_rgb"])):
-            return cached["restored_rgb"], primary_id, self.manager.snapshot.active_profile.tile_size
+        def local_variant(model: ModelSpec) -> str:
+            model_id = model.id
+            # Older SIDD cache entries can contain finite color spikes on dark fabrics.
+            key = variant
+            if model_id == "scunet-psnr-denoise":
+                key += "_scunet_texture_v1"
+            elif model_id == "nafnet-sidd-width64":
+                key += "_sidd_v7_apple" if snap.gpu.vendor == "apple" else "_sidd_v6"
+            if snap.gpu.vendor == "apple" and apple_providers(model_id, self._providers())[0] == MLX:
+                mode = denoiser_precision(model.filename, (1, 3, requested_edge, requested_edge))
+                if mode != "fp32":
+                    key += f"_mlx_{mode}_{requested_edge}_v1"
+            return key
 
         snap = self.manager.snapshot
+        requested_edge = snap.active_profile.tile_size
+        if snap.gpu.vendor == "apple":
+            # Apply this before building the OOM retry list. Clamping inside the loop
+            # repeats the same allocation for each nominally larger tile size.
+            requested_edge = min(requested_edge, self._apple_restore_limit(snap.ram_total_mb))
 
         def _run_tiled(loaded: LoadedSession, requested_tile: int) -> NDArray[np.float32]:
             spec = self.manager.catalog.get(loaded.model_id)
@@ -1212,11 +1338,14 @@ class HeavyAIVisionSuite:
                 and loaded.provider == "DmlExecutionProvider"
                 and snap.gpu.vram_total_mb <= 8192
             )
+            # The 8/16 GB Windows presets assume dedicated VRAM. Apple needs room for
+            # the input photo, overlapping tiles and the full-resolution blend buffers.
+            max_tile = 256 if small_dml_tiles else 1024
             tile_sz, overlap = select_adaptive_tile_size(
                 avail_mb,
                 requested_tile,
                 min_tile=max(256, align * 4),
-                max_tile=256 if small_dml_tiles else 1024,
+                max_tile=max_tile,
             )
             shape = getattr(input_meta, "shape", None)
             fixed_hw = (
@@ -1235,18 +1364,28 @@ class HeavyAIVisionSuite:
                 tile_sz = min(tile_sz, fixed_hw[0], fixed_hw[1])
                 overlap = min(overlap, tile_sz // 4)
 
-            def _infer_tile(patch_float: NDArray[np.float32]) -> NDArray[np.float32]:
-                ph, pw = patch_float.shape[:2]
-                work = patch_float
-                if fixed_hw is not None and (ph, pw) != fixed_hw:
-                    work = cv2.resize(patch_float, (fixed_hw[1], fixed_hw[0]), interpolation=cv2.INTER_LINEAR)
+            is_sidd = loaded.model_id == "nafnet-sidd-width64"
+            noise_mix = nafnet_noise_mix(image_float_rgb) if is_sidd else 0.0
+
+            def _predict(work: NDArray[np.float32]) -> NDArray[np.float32]:
                 nchw = np.ascontiguousarray(work.transpose(2, 0, 1)[None, ...].astype(dtype))
                 out_raw = np.asarray(loaded.session.run(None, {input_meta.name: nchw})[0], dtype=np.float32)
                 _ensure_finite_output(out_raw, label="restore", model_id=loaded.model_id, provider=loaded.provider)
                 if out_raw.ndim == 4:
                     out_raw = out_raw[0]
-                pred = out_raw.transpose(1, 2, 0) if out_raw.shape[0] == 3 else out_raw
-                if float(pred.max()) > 2.0:
+                return out_raw.transpose(1, 2, 0) if out_raw.shape[0] == 3 else out_raw
+
+            def _infer_tile(patch_float: NDArray[np.float32]) -> NDArray[np.float32]:
+                ph, pw = patch_float.shape[:2]
+                work = patch_float
+                if fixed_hw is not None and (ph, pw) != fixed_hw:
+                    work = cv2.resize(patch_float, (fixed_hw[1], fixed_hw[0]), interpolation=cv2.INTER_LINEAR)
+                pred = run_nafnet_tile(work, _predict, noise_mix) if is_sidd else _predict(work)
+                if loaded.model_id == "scunet-psnr-denoise":
+                    pred = preserve_scunet_texture(work, pred)
+                elif is_sidd and snap.gpu.vendor == "apple":
+                    pred = preserve_sidd_texture(work, pred, noise_mix)
+                elif not is_sidd and float(pred.max()) > 2.0:
                     pred = pred / 255.0
                 pred = np.clip(pred, 0.0, 1.0).astype(np.float32)
                 if pred.shape[:2] != (ph, pw):
@@ -1261,19 +1400,32 @@ class HeavyAIVisionSuite:
                 align_multiple=align,
             )
 
-        res = self.manager.pool.run_with_oom_guard(
-            candidates,
-            _run_tiled,
-            providers=self._providers(),
-            initial_tile_size=snap.active_profile.tile_size,
-        )
-        if res is None:
-            return None
-        restored_f32 = res.value
-        self.manager.map_cache.put(
-            sha, "restore", res.model_id, {"restored_rgb": restored_f32.copy()}, variant,
-        )
-        return restored_f32, res.model_id, res.tile_size
+        # Keep the preferred model first on every request. Only look up a lower
+        # tier after the previous model exhausted its own device and tile retries.
+        # A saved fallback must not masquerade as a successful higher-tier result.
+        for spec, path in candidates:
+            key = local_variant(spec)
+            cached = self.manager.map_cache.get(sha, "restore", spec.id, key)
+            if cached is not None and "restored_rgb" in cached and np.all(np.isfinite(cached["restored_rgb"])):
+                cached_size = cached.get("tile_size")
+                tile = int(cached_size.item()) if cached_size is not None else requested_edge
+                return cached["restored_rgb"], spec.id, tile
+
+            res = self.manager.pool.run_with_oom_guard(
+                [(spec, path)],
+                _run_tiled,
+                providers=self._providers(),
+                initial_tile_size=requested_edge,
+            )
+            if res is None:
+                continue
+            self.manager.map_cache.put(
+                sha, "restore", res.model_id,
+                {"restored_rgb": res.value, "tile_size": np.array([res.tile_size], dtype=np.int32)},
+                key,
+            )
+            return res.value, res.model_id, res.tile_size
+        return None
 
     def restore_face_crop(
         self,
@@ -1437,6 +1589,8 @@ class HeavyAIVisionSuite:
         *,
         source_sha256: str | None = None,
     ) -> HumanParsingMaps | None:
+        hp_maps: HumanParsingMaps | None = None
+        cloud_cache_meta: tuple[str, str, str] | None = None
         if self.cloud_bridge is not None:
             comm_only = self.manager.config.commercial_only
             cloud_spec = self.cloud_bridge.resolve_slot_model(
@@ -1457,7 +1611,7 @@ class HeavyAIVisionSuite:
                     "footwear",
                     "person",
                 }.issubset(cached_cloud):
-                    return HumanParsingMaps(
+                    hp_maps = HumanParsingMaps(
                         clothing=_dequantize_u8(cached_cloud["clothing"]),
                         body_skin=_dequantize_u8(cached_cloud["body_skin"]),
                         hands_skin=_dequantize_u8(cached_cloud["hands_skin"]),
@@ -1467,35 +1621,25 @@ class HeavyAIVisionSuite:
                         person=_dequantize_u8(cached_cloud["person"]),
                         model_id=cloud_id,
                     )
-                cloud_maps = self.cloud_bridge.predict_human_parsing(
-                    image, commercial_only=comm_only
-                )
-                if cloud_maps is not None:
-                    self.manager.map_cache.put(
-                        sha,
-                        "human_parsing",
-                        cloud_maps.model_id,
-                        {
-                            "clothing": _quantize_u8(cloud_maps.clothing),
-                            "body_skin": _quantize_u8(cloud_maps.body_skin),
-                            "hands_skin": _quantize_u8(cloud_maps.hands_skin),
-                            "face_neck_skin": _quantize_u8(cloud_maps.face_neck_skin),
-                            "hair": _quantize_u8(cloud_maps.hair),
-                            "footwear": _quantize_u8(cloud_maps.footwear),
-                            "person": _quantize_u8(cloud_maps.person),
-                        },
-                        variant,
+                else:
+                    cloud_maps = self.cloud_bridge.predict_human_parsing(
+                        image, commercial_only=comm_only
                     )
-                    return cloud_maps
+                    if cloud_maps is not None:
+                        hp_maps = cloud_maps
+                        cloud_cache_meta = (sha, cloud_maps.model_id, variant)
 
-        hp_maps = predict_human_parsing(
-            self.manager,
-            self._providers(),
-            image,
-            source_sha256=source_sha256,
-        )
+        if hp_maps is None:
+            hp_maps = predict_human_parsing(
+                self.manager,
+                self._providers(),
+                image,
+                source_sha256=source_sha256,
+            )
+
         if hp_maps is not None and float(hp_maps.hands_skin.max()) < 0.05:
-            # Enrich SCHP ATR-18 (which lacks a dedicated hands class) with Apache-2.0 21-pt HandLandmarker!
+            # Enrich SCHP ATR-18 (both cloud and local, which lack a dedicated hands class)
+            # with Apache-2.0 21-pt HandLandmarker!
             hand_masks = self._get_hand_analyzer().build_semantic_masks(image)
             if hand_masks is not None and hand_masks.hands_skin.shape == image.shape[:2]:
                 clean_hands = np.clip(
@@ -1513,6 +1657,24 @@ class HeavyAIVisionSuite:
                     person=np.maximum(hp_maps.person, clean_hands).astype(np.float32),
                     model_id=hp_maps.model_id,
                 )
+
+        if hp_maps is not None and cloud_cache_meta is not None:
+            sha_c, model_id_c, variant_c = cloud_cache_meta
+            self.manager.map_cache.put(
+                sha_c,
+                "human_parsing",
+                model_id_c,
+                {
+                    "clothing": _quantize_u8(hp_maps.clothing),
+                    "body_skin": _quantize_u8(hp_maps.body_skin),
+                    "hands_skin": _quantize_u8(hp_maps.hands_skin),
+                    "face_neck_skin": _quantize_u8(hp_maps.face_neck_skin),
+                    "hair": _quantize_u8(hp_maps.hair),
+                    "footwear": _quantize_u8(hp_maps.footwear),
+                    "person": _quantize_u8(hp_maps.person),
+                },
+                variant_c,
+            )
         return hp_maps
 
     def detect_faces(
@@ -1543,6 +1705,18 @@ class HeavyAIVisionSuite:
             self._providers(),
             face_crop_rgb,
             crop_sha256=crop_sha256,
+        )
+
+    def predict_scene_background(
+        self,
+        image: RGBImage,
+        *,
+        include_sky: bool,
+        source_sha256: str | None = None,
+    ) -> SceneBackground | None:
+        return predict_scene_background(
+            self.manager, self._providers(), image,
+            include_sky=include_sky, source_sha256=source_sha256,
         )
 
     def predict_scene_parsing(
@@ -1616,12 +1790,19 @@ class HeavyAIVisionSuite:
             enc_meta = loaded.session.get_inputs()[0]
             enc_dtype = _input_numpy_dtype(enc_meta)
             th, tw = _resolve_hw(enc_meta, spec.input_size, multiple_of=64)
-            embed_variant = f"embed_{th}x{tw}"
+            # Keep encoder precision across clicks. Rounding the shared features
+            # to half precision can flip mask edges on the next preview.
+            embed_variant = f"embed-f32-v2-{th}x{tw}"
             cached_embed = self.manager.map_cache.get(sha, "interactive_seg", spec.id, embed_variant)
-            if cached_embed is not None and {"image_embed", "high_res_0", "high_res_1"}.issubset(cached_embed):
-                image_embed = cached_embed["image_embed"].astype(np.float32)
-                high_res_0 = cached_embed["high_res_0"].astype(np.float32)
-                high_res_1 = cached_embed["high_res_1"].astype(np.float32)
+            keys = ("image_embed", "high_res_0", "high_res_1")
+            if cached_embed is not None and all(
+                name in cached_embed and cached_embed[name].dtype == np.float32
+                and cached_embed[name].size and np.isfinite(cached_embed[name]).all()
+                for name in keys
+            ):
+                image_embed = cached_embed["image_embed"]
+                high_res_0 = cached_embed["high_res_0"]
+                high_res_1 = cached_embed["high_res_1"]
             else:
                 mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
                 std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
@@ -1644,15 +1825,14 @@ class HeavyAIVisionSuite:
                     (v for k, v in named.items() if "1" in k and ("high" in k or "feat" in k)),
                     np.asarray(enc_outputs[2], dtype=np.float32) if len(enc_outputs) > 2 else image_embed,
                 )
+                # Detach the cache from session-owned buffers. The decoder
+                # can read the original arrays directly on the first call.
+                embeddings = (image_embed, high_res_0, high_res_1)
+                for name, feature in zip(keys, embeddings, strict=True):
+                    _ensure_finite_output(feature, label=name, model_id=spec.id, provider=loaded.provider)
                 self.manager.map_cache.put(
-                    sha,
-                    "interactive_seg",
-                    spec.id,
-                    {
-                        "image_embed": image_embed.astype(np.float16),
-                        "high_res_0": high_res_0.astype(np.float16),
-                        "high_res_1": high_res_1.astype(np.float16),
-                    },
+                    sha, "interactive_seg", spec.id,
+                    {name: feature.copy() for name, feature in zip(keys, embeddings, strict=True)},
                     embed_variant,
                 )
 
@@ -1667,13 +1847,13 @@ class HeavyAIVisionSuite:
                 dname = str(dec_in.name).lower()
                 ddtype = _input_numpy_dtype(dec_in)
                 if "embed" in dname:
-                    dec_feeds[dec_in.name] = np.ascontiguousarray(image_embed.astype(ddtype))
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(image_embed, dtype=ddtype)
                 elif "0" in dname and ("high" in dname or "feat" in dname):
-                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_0.astype(ddtype))
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_0, dtype=ddtype)
                 elif "1" in dname and ("high" in dname or "feat" in dname):
-                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_1.astype(ddtype))
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_1, dtype=ddtype)
                 elif "coord" in dname:
-                    dec_feeds[dec_in.name] = np.ascontiguousarray(coords_f32.astype(ddtype))
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(coords_f32, dtype=ddtype)
                 elif "label" in dname:
                     t_str = str(getattr(dec_in, "type", "tensor(int64)")).lower()
                     if "int64" in t_str:

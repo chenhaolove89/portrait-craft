@@ -433,62 +433,18 @@ def _predict_siglip2_iqa_head(embedding: NDArray[np.float32] | None) -> tuple[fl
     )
 
 
-def analyze_photo_array(
-    path: str,
+def score_native_faces(rgb: RGBImage, faces: list[AnalyzedFace]) -> list[FaceCullMetrics]:
+    """Score already detected faces in native coordinates and the caller's exact order."""
+    return _score_faces(rgb, rgb, [(f.landmarks, f.bounds, f) for f in faces])
+
+
+def _score_faces(
     rgb: RGBImage,
-    face_analyzer: FaceAnalyzer,
-    *,
-    captured_at: datetime | None = None,
-    is_raw: bool = False,
-    cached: bool = False,
-    vision_suite: HeavyAIVisionSuite | None = None,
-    micro_suite: BuiltinMicroModelSuite | None = None,
-) -> tuple[PhotoCullAnalysis, _VisualSignature]:
-    """Analyze one decoded image using neural blendshapes, 3D pose, SigLIP 2 & micro-IQA."""
-    t0 = time.perf_counter()
+    det_img: RGBImage,
+    prepared_faces: list[tuple[Landmarks, tuple[int, int, int, int], AnalyzedFace]],
+) -> list[FaceCullMetrics]:
     h, w = rgb.shape[:2]
-    resolved_micro = micro_suite if micro_suite is not None else get_builtin_micro_suite()
-
-    # Always run 478-landmark detection on bounded downsampled views (<=1600px, retry <=2400px)
-    # Never resize per-face skin masks back to full native (w, h) or allocate full-frame float32 gray.
-    det_img = _resize_rgb_max_edge(rgb, _CULL_DETECTION_MAX_EDGE)
-    det_faces = face_analyzer.analyze(det_img)
-    need_retry = (
-        max(h, w) > _CULL_DETECTION_MAX_EDGE
-        and (
-            not det_faces
-            or max((f.bounds[2] - f.bounds[0]) / float(max(1, det_img.shape[1])) for f in det_faces) < 0.11
-        )
-    )
-    if need_retry:
-        retry_img = _resize_rgb_max_edge(rgb, _CULL_TINY_FACE_MAX_EDGE)
-        retry_faces = face_analyzer.analyze(retry_img)
-        if retry_faces or not det_faces:
-            det_img = retry_img
-            det_faces = retry_faces
-
-    dh, dw = det_img.shape[:2]
-    inv = np.array([w / float(max(1, dw)), h / float(max(1, dh))], dtype=np.float32)
-
-    prepared_faces: list[tuple[Landmarks, tuple[int, int, int, int], AnalyzedFace]] = []
-    for f in det_faces:
-        lm_native = f.landmarks * inv
-        bx0 = max(0, int(round(f.bounds[0] * inv[0])))
-        by0 = max(0, int(round(f.bounds[1] * inv[1])))
-        bx1 = min(w, int(round(f.bounds[2] * inv[0])))
-        by1 = min(h, int(round(f.bounds[3] * inv[1])))
-        prepared_faces.append((lm_native, (bx0, by0, bx1, by1), f))
-
-    # Sort faces left-to-right (and largest first if nearly aligned) for deterministic labeling
-    prepared_faces.sort(
-        key=lambda item: (round((item[1][0] + item[1][2]) * 0.5 / max(1, w), 2), -(item[1][2] - item[1][0]))
-    )
-
     face_metrics: list[FaceCullMetrics] = []
-    closed_faces: list[int] = []
-    blurry_faces: list[int] = []
-    awkward_faces: list[int] = []
-    any_blendshapes = False
 
     for idx, (lm, face_bounds, det_face) in enumerate(prepared_faces):
         euler_3d = extract_head_euler_degrees(det_face.pose_matrix)
@@ -534,7 +490,6 @@ def analyze_photo_array(
         )
         bs = det_face.blendshapes
         if bs:
-            any_blendshapes = True
             blink_l = float(bs.get("eyeBlinkLeft", 0.0))
             blink_r = float(bs.get("eyeBlinkRight", 0.0))
             squint_l = float(bs.get("eyeSquintLeft", 0.0))
@@ -624,17 +579,14 @@ def analyze_photo_array(
         issues: list[str] = []
         if eye_status == "closed":
             issues.append("闭眼")
-            closed_faces.append(idx)
         elif eye_status == "squint":
             issues.append("微笑眯眼")
         if focus_status == "blurry":
             issues.append("眼部跑焦")
-            blurry_faces.append(idx)
         elif focus_status == "soft":
             issues.append("轻微柔焦")
         if awkward_mouth:
             issues.append("张嘴抓拍")
-            awkward_faces.append(idx)
         if over_ratio > 0.12:
             issues.append("面部过曝")
         if under_ratio > 0.25:
@@ -677,6 +629,65 @@ def analyze_photo_array(
                 issues=issues,
             )
         )
+
+    return face_metrics
+
+
+def analyze_photo_array(
+    path: str,
+    rgb: RGBImage,
+    face_analyzer: FaceAnalyzer,
+    *,
+    captured_at: datetime | None = None,
+    is_raw: bool = False,
+    cached: bool = False,
+    vision_suite: HeavyAIVisionSuite | None = None,
+    micro_suite: BuiltinMicroModelSuite | None = None,
+) -> tuple[PhotoCullAnalysis, _VisualSignature]:
+    """Analyze one decoded image using neural blendshapes, 3D pose, SigLIP 2 & micro-IQA."""
+    t0 = time.perf_counter()
+    h, w = rgb.shape[:2]
+    resolved_micro = micro_suite if micro_suite is not None else get_builtin_micro_suite()
+
+    # Always run 478-landmark detection on bounded downsampled views (<=1600px, retry <=2400px)
+    # Never resize per-face skin masks back to full native (w, h) or allocate full-frame float32 gray.
+    det_img = _resize_rgb_max_edge(rgb, _CULL_DETECTION_MAX_EDGE)
+    det_faces = face_analyzer.analyze(det_img)
+    need_retry = (
+        max(h, w) > _CULL_DETECTION_MAX_EDGE
+        and (
+            not det_faces
+            or max((f.bounds[2] - f.bounds[0]) / float(max(1, det_img.shape[1])) for f in det_faces) < 0.11
+        )
+    )
+    if need_retry:
+        retry_img = _resize_rgb_max_edge(rgb, _CULL_TINY_FACE_MAX_EDGE)
+        retry_faces = face_analyzer.analyze(retry_img)
+        if retry_faces or not det_faces:
+            det_img = retry_img
+            det_faces = retry_faces
+
+    dh, dw = det_img.shape[:2]
+    inv = np.array([w / float(max(1, dw)), h / float(max(1, dh))], dtype=np.float32)
+
+    prepared_faces: list[tuple[Landmarks, tuple[int, int, int, int], AnalyzedFace]] = []
+    for f in det_faces:
+        lm_native = f.landmarks * inv
+        bx0 = max(0, int(round(f.bounds[0] * inv[0])))
+        by0 = max(0, int(round(f.bounds[1] * inv[1])))
+        bx1 = min(w, int(round(f.bounds[2] * inv[0])))
+        by1 = min(h, int(round(f.bounds[3] * inv[1])))
+        prepared_faces.append((lm_native, (bx0, by0, bx1, by1), f))
+
+    # Match face rescue and identity extraction exactly. Rounding horizontal
+    # position to 1% and sorting by area can swap front and back rows.
+    prepared_faces.sort(key=lambda item: item[1][0] + item[1][2])
+
+    face_metrics = _score_faces(rgb, det_img, prepared_faces)
+    closed_faces = [fm.face_index for fm in face_metrics if fm.eye_status == "closed"]
+    blurry_faces = [fm.face_index for fm in face_metrics if fm.focus_status == "blurry"]
+    awkward_faces = [fm.face_index for fm in face_metrics if fm.awkward_mouth]
+    any_blendshapes = any(f.blendshapes for f in det_faces)
 
     # Aggregate photo-level scores (group portrait rule: primary subjects' worst eye/focus pulls down photo)
     if face_metrics:

@@ -408,16 +408,28 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                     <span>原片（支持 2MB 分片续传）</span>
                   </button>
                 </div>
-                <button
-                  type="button"
-                  className="pc-btn pc-btn-primary"
-                  disabled={Boolean(busyText) || !currentPhoto?.localFile}
-                  onClick={() => handleUploadClick(false)}
-                >
-                  <span>
-                    {currentPhoto?.localFile ? `发送 ${currentPhoto.name}` : "请先导入照片"}
-                  </span>
-                </button>
+                {(() => {
+                  const canUploadCurrentPhoto = Boolean(
+                    currentPhoto?.localFile || currentPhoto?.hasPersistedOriginal,
+                  );
+                  const uploadLabel = canUploadCurrentPhoto
+                    ? `发送 ${currentPhoto!.name}`
+                    : !currentPhoto
+                      ? "请先导入照片"
+                      : currentPhoto.origin === "home_folder"
+                        ? "当前照片已在电脑端"
+                        : "本地原片缺失，请重新导入";
+                  return (
+                    <button
+                      type="button"
+                      className="pc-btn pc-btn-primary"
+                      disabled={Boolean(busyText) || !canUploadCurrentPhoto}
+                      onClick={() => handleUploadClick(false)}
+                    >
+                      <span>{uploadLabel}</span>
+                    </button>
+                  );
+                })()}
               </div>
 
               <div className="pc-workflow-card">
@@ -643,7 +655,11 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
             </div>
           )}
 
-          {errorText && <div className="pc-feedback pc-feedback-error">{errorText}</div>}
+          {(errorText || (!connection.connected ? connection.lastError : null)) && (
+            <div className="pc-feedback pc-feedback-error">
+              {errorText || connection.lastError}
+            </div>
+          )}
         </div>
       </div>
     </div>

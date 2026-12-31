@@ -26,6 +26,7 @@ from portrait_craft.ai_runtime.sdcpp_runner import (
     SdCppHardwarePlan,
     build_hardware_plan,
     resolve_sdcpp_binary,
+    supports_recipe,
     verify_runtime_directory,
 )
 
@@ -230,7 +231,7 @@ def run_personal_doctor(
                 slot=spec.slot,
                 license=spec.license,
                 license_tier=spec.license_tier,
-                ready=runtime_ready and missing_required == 0 and not sha_failed,
+                ready=runtime_ready and supports_recipe(cli_path, recipe) and missing_required == 0 and not sha_failed,
                 missing_count=missing_required,
                 supports_rgba_output=recipe.supports_rgba_output,
                 supports_ref_images=recipe.supports_ref_images,

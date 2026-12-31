@@ -366,6 +366,17 @@ describe("Route C2 full-stack parameter alignment & UX guarantees", () => {
     expect(failedMarkup).toContain("重试失败项");
     expect(failedMarkup).not.toContain("取消任务");
 
+    const pendingManifest: BatchJobStatus = {
+      ...baseJob, kind: "selection", status: "failed", delivery_manifest_path: "out/manifest.json",
+      completed_images: baseJob.total_images, succeeded_images: baseJob.total_images,
+    };
+    const recovery = renderToStaticMarkup(
+      <DeliveryJobs jobs={[pendingManifest]} activeJob={pendingManifest}
+        onSelectJob={vi.fn()} onOpenInPhotoCraft={vi.fn()} onEdit={vi.fn()} onRetryJob={vi.fn()} />,
+    );
+    expect(recovery).toContain("恢复清单");
+    expect(recovery).not.toContain("重试失败项");
+
     const exportMarkup = renderToStaticMarkup(
       <ExportSettings recipe={fromPreset(makePreset(false))} onChange={vi.fn()} />,
     );

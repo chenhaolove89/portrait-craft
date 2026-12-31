@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DodgeBurnEditorState } from "../components/DodgeBurnCanvas";
 import { DEFAULT_FREQ_SEP_STATE } from "../components/FrequencySeparationCanvas";
 import type { FrequencySeparationEditorState } from "../components/FrequencySeparationCanvas";
 import type { LiquifyEditorState } from "../components/LiquifyCanvas";
 import type { LocalEditorState } from "../components/LocalBrushControls";
-import { sampleWhiteBalance } from "./client";
+import { sampleLocalColor, sampleWhiteBalance } from "./client";
 import { normalizeFraming } from "./framing";
 import { createLocalLayer, defaultRangeMask, updateLocalLayer } from "./local";
 import type { RepairEditorState } from "./manualRepair";
@@ -156,23 +156,49 @@ export function useManualCanvasTools({
     }, label, !doCommit);
   }, [commit, recipe]);
 
-  const handlePickRangeColor = useCallback((rgb: [number, number, number]) => {
-    const layerId = localEditorState.layerId;
-    if (!layerId) return;
-    const nextLayers = updateLocalLayer(recipe.adjustments.local_adjustments, layerId, (layer) => ({
-      ...layer,
-      range_mask: {
-        ...(layer.range_mask ?? defaultRangeMask()),
-        mode: "color",
-        target_rgb: rgb,
-      },
-    }));
-    commit(
-      { ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: nextLayers } },
-      "颜色范围吸管取色",
-    );
-    setLocalEditorState((current) => ({ ...current, colorRangePicker: false, showMask: true }));
-  }, [commit, localEditorState.layerId, recipe]);
+  const rangeAbortRef = useRef<AbortController | null>(null);
+  const rangeLayerId = localEditorState.colorRangePicker && localEditorState.toolActive && !cropMode && !wbEyedropperActive
+    ? localEditorState.layerId
+    : null;
+
+  // A pending pick belongs to one photo, recipe and selected layer. Cancel
+  // before a new canvas can accept input, including Escape and undo.
+  useLayoutEffect(() => () => {
+    rangeAbortRef.current?.abort();
+    rangeAbortRef.current = null;
+  }, [previewSource, recipe, rangeLayerId, commit]);
+
+  const handlePickRangeColor = useCallback(async (point: SourcePoint, fullResolutionRoi: boolean) => {
+    if (!previewSource || !rangeLayerId) return;
+    const layers = recipe.adjustments.local_adjustments;
+    const selected = layers.find((layer) => layer.id === rangeLayerId);
+    if (selected?.range_mask?.mode !== "color") return;
+    rangeAbortRef.current?.abort();
+    const controller = new AbortController();
+    rangeAbortRef.current = controller;
+    try {
+      const rgb = await sampleLocalColor(
+        previewSource, recipe, rangeLayerId, point, fullResolutionRoi, controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      const nextLayers = updateLocalLayer(layers, rangeLayerId, (layer) => ({
+        ...layer,
+        range_mask: { ...(layer.range_mask ?? defaultRangeMask()), mode: "color", target_rgb: rgb },
+      }));
+      commit(
+        { ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: nextLayers } },
+        "颜色范围吸管取色",
+        false,
+      );
+      setLocalEditorState((current) => ({ ...current, colorRangePicker: false, showMask: true }));
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setEditorFeedback(err instanceof Error ? err.message : "取色失败，请重试。");
+      }
+    } finally {
+      if (rangeAbortRef.current === controller) rangeAbortRef.current = null;
+    }
+  }, [commit, previewSource, rangeLayerId, recipe, setEditorFeedback]);
 
   const updateLocalEditorState = useCallback((patch: Partial<LocalEditorState>) => {
     if (patch.toolActive) {

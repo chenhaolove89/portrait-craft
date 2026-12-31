@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import App from "../App";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import {
   ApiHttpError,
   cancelAIModelDownloads,
@@ -40,9 +40,11 @@ import {
 } from "../services/projects";
 import { projectPathKey } from "../services/projectSnapshots";
 import {
+  buildProjectWorkspaceUpdatePayload,
   projectWorkspaceToAppInitialState,
   syncProjectMetadataFromSavedWorkspace,
 } from "../services/projectWorkspaceAdapter";
+import { persistWorkspace, type WorkspaceCheckpoint } from "../services/projectWorkspaceSync";
 import { draftWriter, openWorkbench } from "../services/desktopWorkspace";
 import { useDeepLinkInstall } from "../services/useDeepLinkInstall";
 import { recipeForNewPhoto } from "../services/workflowPipeline";
@@ -61,7 +63,6 @@ import type {
   ProjectStatus,
   ProjectSummary,
   ProjectUpdateRequest,
-  ProjectWorkspaceState,
   ProjectWorkspaceUpdateRequest,
 } from "../types/project";
 import { AIModelCenterDialog } from "./AIModelCenterDialog";
@@ -74,6 +75,11 @@ import { MobileP2pDialog } from "./MobileP2pDialog";
 import { ProjectHubView } from "./ProjectHubView";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 
+// Keep the editor off the project hub's startup path. Fetch it alongside the
+// workspace so opening a project does not add a second network round trip.
+const loadEditor = () => import("../App");
+const App = lazy(loadEditor);
+
 export interface DesktopProjectShellProps {
   legacyWorkspace: PersistedWorkspace | null;
   legacyWorkspaceError: string | null;
@@ -82,7 +88,7 @@ export interface DesktopProjectShellProps {
 interface ActiveSession {
   sessionId: number;
   project: ProjectSummary;
-  workspaceState: ProjectWorkspaceState;
+  checkpoint: WorkspaceCheckpoint;
   initialAppWorkspace: PersistedWorkspace;
   initialCulling: CullingState;
   offlinePaths: string[];
@@ -212,7 +218,10 @@ export function DesktopProjectShell({
   const [writer] = useState(() => new WorkspaceWriter<{
     projectId: string; payload: ProjectWorkspaceUpdateRequest; seq: number;
   }>(async ({ projectId, payload, seq }) => {
-    const saved = await saveProjectWorkspace(projectId, payload);
+    const current = activeSessionRef.current;
+    if (current?.project.project_id !== projectId) throw new Error("当前项目已切换。");
+    const checkpoint = await persistWorkspace(current.checkpoint, payload);
+    const saved = checkpoint.server;
     const curRef = activeSessionRef.current;
     if (curRef?.project.project_id === projectId) {
       activeSessionRef.current = {
@@ -221,7 +230,7 @@ export function DesktopProjectShell({
           saveSeqRef.current === seq
             ? syncProjectMetadataFromSavedWorkspace(curRef.project, saved)
             : curRef.project,
-        workspaceState: saved,
+        checkpoint,
         offlinePaths: saved.offline_paths,
       };
     }
@@ -233,7 +242,7 @@ export function DesktopProjectShell({
               saveSeqRef.current === seq
                 ? syncProjectMetadataFromSavedWorkspace(cur.project, saved)
                 : cur.project,
-            workspaceState: saved,
+            checkpoint,
             offlinePaths: saved.offline_paths,
           }
         : cur,
@@ -293,8 +302,8 @@ export function DesktopProjectShell({
       .then(([tsRes, irohRes]) => {
         const tsOn =
           tsRes.status === "fulfilled" &&
-          ((tsRes.value.running && tsRes.value.backendState === "Running") ||
-            tsRes.value.systemTailscale.running);
+          tsRes.value.running &&
+          tsRes.value.backendState === "Running";
         const irohOn = irohRes.status === "fulfilled" && irohRes.value.running;
         setMobileP2pActive(tsOn || irohOn);
       })
@@ -419,11 +428,9 @@ export function DesktopProjectShell({
         try {
           await flushPendingWorkspaceSave();
         } catch {
-          const discard = await import("@tauri-apps/plugin-dialog")
-            .then(({ confirm }) => confirm("最新修改尚未保存，仍要退出并放弃这些修改吗？", {
-              kind: "warning", okLabel: "放弃修改并退出", cancelLabel: "返回编辑",
-            }))
-            .catch(() => false);
+          const discard = await confirm("最新修改尚未保存，仍要退出并放弃这些修改吗？", {
+            kind: "warning", okLabel: "放弃修改并退出", cancelLabel: "返回编辑",
+          }).catch(() => false);
           if (!discard) event.preventDefault();
         }
       });
@@ -446,9 +453,18 @@ export function DesktopProjectShell({
         const [ws, updatedProj] = await Promise.all([
           fetchProjectWorkspace(project.project_id),
           updateProject(project.project_id, { mark_opened: true }).catch(() => project),
+          loadEditor(),
         ]);
         if (openProjectSeqRef.current !== seq) return;
         const hydrated = projectWorkspaceToAppInitialState(updatedProj, ws);
+        const initial = hydrated.workspace;
+        const editor = buildProjectWorkspaceUpdatePayload({
+          inputDir: initial.input_dir, outputDir: initial.output_dir, sourceDirs: updatedProj.source_dirs,
+          computeMode: initial.compute_mode, previewPath: initial.preview_path,
+          importScope: initial.import_scope ?? "folder", importedPaths: initial.imported_paths ?? [],
+          histories: initial.histories, images: [], activeRecipe: initial.active_recipe,
+          culling: hydrated.culling, lastSync: initial.last_sync, existingPhotos: ws.photos,
+        });
         const nextPrefs = saveProjectHubPreferences({ lastProjectId: updatedProj.project_id });
         setPrefs(nextPrefs);
         projectsSeqRef.current += 1;
@@ -460,7 +476,7 @@ export function DesktopProjectShell({
         setActiveSession({
           sessionId: ++sessionCounter.current,
           project: updatedProj,
-          workspaceState: ws,
+          checkpoint: { server: ws, editor, merged: false },
           initialAppWorkspace: hydrated.workspace,
           initialCulling: hydrated.culling,
           offlinePaths: hydrated.offlinePaths,
@@ -1108,7 +1124,7 @@ export function DesktopProjectShell({
       setHubError(null);
       try {
         await flushPendingWorkspaceSave();
-        const loaded = await openWorkbench();
+        const [loaded] = await Promise.all([openWorkbench(), loadEditor()]);
         if (openProjectSeqRef.current !== seq) return;
         setActiveSession(null);
         setQuickDraftMode({
@@ -1281,7 +1297,8 @@ export function DesktopProjectShell({
           activeProject={activeSession.project}
           initialProjectCulling={activeSession.initialCulling}
           projectOfflinePaths={activeSession.offlinePaths}
-          existingProjectPhotos={activeSession.workspaceState.photos}
+          existingProjectPhotos={activeSession.checkpoint.merged
+            ? activeSession.checkpoint.editor.photos : activeSession.checkpoint.server.photos}
           initialAssistantOpen={activeSession.initialAssistantOpen}
           onPersistProjectWorkspace={handleScheduleWorkspaceSave}
           onBackToProjectHub={() => void handleBackToHub()}
@@ -1291,7 +1308,13 @@ export function DesktopProjectShell({
           }
           onProjectUpdated={handleProjectUpdated}
         />
-        {saveAlert}
+        {saveAlert || (activeSession.checkpoint.merged && (
+          <div className="hub-save-alert" role="status">
+            <span>已合并其他设备的修改</span>
+            <button type="button" className="btn btn-glass btn-xs"
+              onClick={() => void openProjectByRecord(activeSession.project)}>刷新图库</button>
+          </div>
+        ))}
         <ProjectSettingsDialog
           open={Boolean(settingsProject)}
           project={settingsProject}

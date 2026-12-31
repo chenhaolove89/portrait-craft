@@ -111,6 +111,7 @@ export interface PortraitRetouchSectionsProps {
   onSelectFace: (faceIndex: number | null) => void;
   clothingCoverage?: number | null;
   clothingMaskAvailable?: boolean;
+  clothingModelAvailable?: boolean;
   showClothingMask?: boolean;
   onShowClothingMask?: (visible: boolean) => void;
   onJumpClothingColor?: () => void;
@@ -133,6 +134,7 @@ export function PortraitRetouchSections({
   onSelectFace,
   clothingCoverage = null,
   clothingMaskAvailable = false,
+  clothingModelAvailable = true,
   showClothingMask = false,
   onShowClothingMask,
   onJumpClothingColor,
@@ -171,11 +173,16 @@ export function PortraitRetouchSections({
     : recipe.face_edits.find((edit) => edit.face_index === selectedFace);
   const geometryEnabled = geometryAvailable && recipe.strength_overrides.allow_face_reshape;
   const bodyGeometryEnabled = geometryAvailable && recipe.strength_overrides.allow_body_reshape;
-  const bodyUnavailable = selectedFace !== null && bodyFaceIndices.length > 0 && !bodyFaceIndices.includes(selectedFace);
+  const hasBodyPoseSubject = selectedFace === null
+    ? bodyFaceIndices.length > 0
+    : bodyFaceIndices.includes(selectedFace);
+  const bodyUnavailable = !bodyToneAvailable || (previewReady && !hasBodyPoseSubject);
   const hasBodyToneSubject = selectedFace === null
     ? bodyFaceIndices.some((index) => index !== null)
     : bodyFaceIndices.includes(selectedFace);
   const bodyToneDisabled = !bodyToneAvailable || (previewReady && !hasBodyToneSubject);
+  const clothingUnavailable =
+    !clothingModelAvailable || (previewReady && clothingCoverage !== null && clothingCoverage < 0.001);
 
   const isGlobalOnlyPortraitField = (field: PortraitField): field is "warmth_shift" | "highlight_recovery" | "shadow_lift" =>
     field === "warmth_shift" || field === "highlight_recovery" || field === "shadow_lift";
@@ -186,6 +193,11 @@ export function PortraitRetouchSections({
     }
     return recipe.strength_overrides[field] ?? 0;
   };
+
+  const hasSmoothingActive =
+    portraitValue("skin_smoothing") > 1e-4 || portraitValue("fine_wrinkle_removal") > 1e-4;
+  const teethTakenOverByDetail =
+    selectedFace === null && settings.facial_details.teeth_whitening.enabled;
 
   const portraitDefault = (field: PortraitField): number => {
     if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
@@ -272,27 +284,61 @@ export function PortraitRetouchSections({
       const childSafeCap = !geometryAvailable && !lockedByChildSafe ? CHILD_SAFE_MAX_BY_FIELD[field] : undefined;
       const boundedMax = childSafeCap !== undefined ? Math.min(max, childSafeCap) : max;
       const cappedByChildSafe = childSafeCap !== undefined && childSafeCap < max;
+      const isBodyDep = BODY_DEPENDENT_PORTRAIT_FIELDS.has(field);
+      const isClothingDep = field === "clothing_dewrinkle" || field === "clothing_lint_removal";
+      const isTeethOverridden = field === "teeth_whitening" && teethTakenOverByDetail;
+      const isPreserveTextureIdle = field === "preserve_texture" && !hasSmoothingActive;
       const disabled =
         lockedByChildSafe
           ? true
           : field === "body_skin_tone" ? bodyToneDisabled
-            : BODY_DEPENDENT_PORTRAIT_FIELDS.has(field) ? bodyUnavailable
-              : false;
+            : isBodyDep ? bodyUnavailable
+              : isClothingDep ? clothingUnavailable
+                : isTeethOverridden ? true
+                  : isPreserveTextureIdle ? true
+                    : false;
       const defaultVal = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitDefault(field));
       const val = lockedByChildSafe ? 0 : Math.min(boundedMax, portraitValue(field));
       const displayScale = range.scale ?? 100;
+      const reasonLabel =
+        lockedByChildSafe
+          ? "护童锁定"
+          : cappedByChildSafe
+            ? `护童 ≤${Math.round(boundedMax * displayScale)}`
+            : isBodyDep && bodyUnavailable
+              ? (!bodyToneAvailable ? "需姿态模型" : "未检出体态")
+              : field === "body_skin_tone" && bodyToneDisabled
+                ? (!bodyToneAvailable ? "需姿态模型" : "未检出体态")
+                : isClothingDep && clothingUnavailable
+                  ? (clothingModelAvailable ? "未检出衣物" : "需衣物模型")
+                  : isTeethOverridden
+                    ? "已由亮白增强接管"
+                    : isPreserveTextureIdle
+                      ? "开启磨皮后生效"
+                      : undefined;
+      const reasonTitle =
+        lockedByChildSafe
+          ? "专属「幼童柔护」预设已锁定此项，切换任意常规预设即可解锁"
+          : cappedByChildSafe
+            ? "专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程"
+            : isBodyDep && bodyUnavailable
+              ? (!bodyToneAvailable ? "需待人体姿态模型就绪后启用" : "当前照片未检出可靠人体姿态，该滑块暂不可用")
+              : field === "body_skin_tone" && bodyToneDisabled
+                ? (!bodyToneAvailable ? "需待人体姿态模型就绪后启用" : "当前照片未检出可靠人体姿态，该滑块暂不可用")
+                : isClothingDep && clothingUnavailable
+                  ? (clothingModelAvailable ? "未检出衣物区域" : "衣物识别模型不可用")
+                  : isTeethOverridden
+                    ? "已开启「牙齿亮白增强」，当前由该模块统一控制美白强度"
+                    : isPreserveTextureIdle
+                      ? "请先调高「水润磨皮」强度，原生肤质保留比例才会生效"
+                      : undefined;
       return (
         <OpticalSlider
           key={field}
           {...range}
           max={boundedMax}
-          capLabel={
-            lockedByChildSafe
-              ? "护童锁定"
-              : cappedByChildSafe
-                ? `护童 ≤${Math.round(boundedMax * displayScale)}`
-                : undefined
-          }
+          capLabel={reasonLabel}
+          capTitle={reasonTitle}
           defaultValue={defaultVal}
           value={val}
           disabled={disabled}
@@ -643,6 +689,7 @@ export function PortraitRetouchSections({
                       min={0}
                       max={outerCap}
                       capLabel={outerCap < 1 ? `护童 ≤${Math.round(outerCap * 100)}` : undefined}
+                      capTitle={outerCap < 1 ? "专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程" : undefined}
                       defaultValue={
                         settings.facial_details[field].enabled
                           ? fallbackStrength
@@ -746,6 +793,13 @@ export function PortraitRetouchSections({
                 </div>
               </div>
             )}
+            {bodyUnavailable && (
+              <div role="status" className="person-hint text-warn">
+                {!bodyToneAvailable
+                  ? "全身美型、手部美肤与腋下/副乳修护需待人体姿态模型就绪后启用。"
+                  : "当前照片未检出可靠人体姿态（如近景特写），美体相关滑块已自动禁用。"}
+              </div>
+            )}
             {renderPortraitSpecs(bodyCleanupSpecs)}
             <label className="geometry-toggle atelier-switch-row" title="常规预设可用，幼童柔护预设默认锁定。">
               <span>开启全身美型</span>
@@ -802,6 +856,13 @@ export function PortraitRetouchSections({
                       ? "护童锁定"
                       : cappedByChildSafe
                         ? `护童 ≤${Math.round(boundedMax * 100)}`
+                        : undefined
+                  }
+                  capTitle={
+                    lockedByChildSafe
+                      ? "专属「幼童柔护」预设已锁定此项，切换任意常规预设即可解锁"
+                      : cappedByChildSafe
+                        ? "专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程"
                         : undefined
                   }
                   defaultValue={defaultVal}
@@ -911,8 +972,8 @@ export function PortraitRetouchSections({
               <div className="edit-subdivider">衣物区域语义识别</div>
               <div className="semantic-clothing-controls">
                 <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`} role="status">
-                  {clothingCoverage === null
-                    ? "刷新预览以检测衣物区域。"
+                  {!clothingModelAvailable ? "衣物识别模型不可用" : clothingCoverage === null
+                    ? (previewReady ? "衣物蒙版不可用" : "正在识别衣物…")
                     : clothingCoverage < 0.001
                       ? "未检测到可靠的衣物区域。"
                       : `已识别衣物区域，覆盖画面 ${(clothingCoverage * 100).toFixed(1)}%。`}
@@ -922,7 +983,7 @@ export function PortraitRetouchSections({
                   <input
                     type="checkbox"
                     aria-label="显示衣物蒙版叠加"
-                    disabled={!clothingMaskAvailable}
+                    disabled={!clothingMaskAvailable || clothingUnavailable}
                     checked={showClothingMask}
                     onChange={(event) => onShowClothingMask(event.target.checked)}
                   />

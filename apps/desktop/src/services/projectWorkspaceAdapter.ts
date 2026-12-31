@@ -349,6 +349,7 @@ export function buildProjectWorkspaceUpdatePayload(params: {
       "photo";
 
     photos[sourcePath] = {
+      photo_id: prev?.photo_id,
       source_path: sourcePath,
       filename,
       origin: prev?.origin ?? (params.importScope === "paths" ? "local_file" : "local_folder"),

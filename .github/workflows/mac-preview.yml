@@ -1,0 +1,107 @@
+name: Apple Silicon Preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: macos-latest
+    timeout-minutes: 280
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify native arm64 runner
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          cache-on-failure: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/tsnet-bridge/go.mod
+          cache-dependency-path: native/tsnet-bridge/go.sum
+      - name: Install locked dependencies
+        run: |
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          npm ci --prefix apps/desktop
+      - name: Check live portrait sliders and precision fallback
+        working-directory: apps/desktop
+        run: |
+          npm run typecheck
+          npm test -- --maxWorkers=2 src/services/retouchPreview.test.ts src/services/routeCExperience.test.tsx \
+            src/components/StrictAuditRound22Regressions.test.tsx src/services/macPreviewTransport.test.ts
+      - name: Compile Metal and check Apple inference paths
+        run: |
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_silicon_gpu.py backend/tests/test_apple_cli.py backend/tests/test_apple_check.py backend/tests/test_apple_precision.py \
+            backend/tests/test_preview_retouch_cache.py backend/tests/test_apple_map_cache.py \
+            backend/tests/test_apple_mask_ops.py backend/tests/test_apple_inpaint_lab.py \
+            backend/tests/test_apple_matte_reuse.py backend/tests/test_apple_face_planes.py backend/tests/test_apple_normals.py \
+            backend/tests/test_apple_target_tiles.py backend/tests/test_apple_workbench_lab.py \
+            backend/tests/test_apple_preview_profile.py backend/tests/test_auto_updater.py backend/tests/test_mac_bundle.py
+      - name: Freeze and test the offline engine and Go bridge
+        run: bash scripts/build_offline_installer_macos.sh --sidecar-only
+      - name: Check Metal and MLX inside the frozen engine before packaging
+        env:
+          PORTRAIT_CRAFT_PREVIEW_SMOKE: "1"
+        run: |
+          backend/.venv/bin/python scripts/verify_mac_preview.py --engine apps/desktop/src-tauri/binaries/portrait-craft-backend-aarch64-apple-darwin
+      - name: Package the ad hoc signed app and disk image
+        run: bash scripts/package_mac_preview.sh
+      - name: Prepare verified AI models outside the application
+        run: |
+          export PORTRAIT_CRAFT_DATA_DIR="$GITHUB_WORKSPACE/backend/build/apple-lab/preparation"
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier" --slot face_restore
+          done
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier pro_max --slot culling_iq
+      - name: Verify both 24 MP workloads, CPU parity, preview, export and desktop startup from the DMG
+        env:
+          PC_TEST_MODELS: ${{ github.workspace }}/backend/build/apple-lab/models
+          PC_TEST_REPORT: ${{ github.workspace }}/backend/build/apple-lab/packaged.json
+        run: backend/.venv/bin/python scripts/verify_mac_preview.py release-mac/*.dmg
+      - name: Store the measured packaged model runs without model data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-packaged-models-${{ github.run_attempt }}
+          path: backend/build/apple-lab/packaged*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Store the built-in portrait comparisons only
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-packaged-samples-${{ github.run_attempt }}
+          path: backend/build/apple-lab/packaged-*-full-samples/*.png
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload verified testing package
+        uses: actions/upload-artifact@v4
+        with:
+          name: portrait-craft-mac-preview
+          path: release-mac/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

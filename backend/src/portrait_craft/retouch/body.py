@@ -14,6 +14,10 @@ from portrait_craft.retouch.body_pro import (
     apply_accessory_breast_cleanup,
     apply_hand_beautify,
 )
+from portrait_craft.retouch.demographics import (
+    FaceDemographics,
+    adapt_strengths_for_demographics,
+)
 from portrait_craft.retouch.face import AnalyzedFace, Mask, RGBImage
 from portrait_craft.retouch.pose import LEFT_ARM, LEFT_LEG, RIGHT_ARM, RIGHT_LEG, BodyPose
 from portrait_craft.retouch.skin import smooth_skin
@@ -589,14 +593,18 @@ def build_body_geometry_warp(
     if not np.any(person_weight):
         return None
     shoulders = _points(pose, (11, 12))
-    hips = _points(pose, (23, 24))
-    if shoulders is None or hips is None:
+    if shoulders is None:
         return None
+    hips = _points(pose, (23, 24))
     warp = _BodyWarp(shape, person_weight)
     shoulder_center = np.mean(shoulders, axis=0)
-    hip_center = np.mean(hips, axis=0)
     shoulder_width = max(8.0, float(np.linalg.norm(shoulders[1] - shoulders[0])))
-    torso_height = max(12.0, float(hip_center[1] - shoulder_center[1]))
+    if hips is not None:
+        hip_center: NDArray[np.float32] | None = np.mean(hips, axis=0)
+        torso_height = max(12.0, float(hip_center[1] - shoulder_center[1]))
+    else:
+        hip_center = None
+        torso_height = max(12.0, shoulder_width * 1.25)
 
     if strengths.head_scale != 0 and pose.landmarks[0, 2] >= 0.55:
         nose = pose.landmarks[0, :2]
@@ -617,7 +625,7 @@ def build_body_geometry_warp(
             (shoulder_width * 1.25, torso_height * 0.36),
             1.0 + strengths.shoulder_width * 0.14,
         )
-    if strengths.waist_slim > 0:
+    if hip_center is not None and strengths.waist_slim > 0:
         center = (shoulder_center + hip_center) / 2
         center[1] += torso_height * 0.17
         warp.scale(
@@ -625,13 +633,15 @@ def build_body_geometry_warp(
             (shoulder_width * 0.98, torso_height * 0.44),
             1.0 - strengths.waist_slim * 0.18,
         )
-    if strengths.hip_width != 0:
+    if hip_center is not None and strengths.hip_width != 0:
         warp.scale(
             (float(hip_center[0]), float(hip_center[1])),
             (shoulder_width * 0.96, torso_height * 0.37),
             1.0 + strengths.hip_width * 0.12,
         )
     for chain, leg in ((LEFT_ARM, False), (RIGHT_ARM, False), (LEFT_LEG, True), (RIGHT_LEG, True)):
+        if leg and hip_center is None:
+            continue
         points = _points(pose, chain)
         if points is None:
             continue
@@ -643,6 +653,8 @@ def build_body_geometry_warp(
 
     accumulate_pro_body_warps(warp, shape, pose, strengths)
 
+    if not np.any(warp.affected > 1e-4):
+        return None
     height, width = shape[:2]
     base_x, base_y = np.meshgrid(
         np.arange(width, dtype=np.float32),
@@ -745,15 +757,28 @@ def render_background_locked_warp(
             sub_u8 = np.rint(np.clip(sub_roi, 0.0, 1.0) * 255.0).astype(np.uint8)
             inpainted_u8: NDArray[np.uint8] | None = None
             if inpainter is not None and bool(getattr(inpainter, "available", False)):
+                pure_bg_ref = (inpaint_mask == 0).astype(np.uint8) * 255
                 inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
-                inpaint_fn = (
-                    inpaint_tiles_fn
-                    if (bool(getattr(inpainter, "has_neural_inpainter", False)) and callable(inpaint_tiles_fn))
-                    else getattr(inpainter, "inpaint", None)
-                )
-                if callable(inpaint_fn):
-                    pure_bg_ref = (inpaint_mask == 0).astype(np.uint8) * 255
-                    inpainted_u8 = inpaint_fn(sub_u8, inpaint_mask, 5.0, reference_mask=pure_bg_ref)
+                if bool(getattr(inpainter, "has_neural_inpainter", False)) and callable(inpaint_tiles_fn):
+                    try:
+                        inpainted_u8 = inpaint_tiles_fn(
+                            sub_u8,
+                            inpaint_mask,
+                            5.0,
+                            reference_mask=pure_bg_ref,
+                            clip_mask=inpaint_mask,
+                        )
+                    except TypeError:
+                        inpainted_u8 = inpaint_tiles_fn(
+                            sub_u8,
+                            inpaint_mask,
+                            5.0,
+                            reference_mask=pure_bg_ref,
+                        )
+                else:
+                    inpaint_fn = getattr(inpainter, "inpaint", None)
+                    if callable(inpaint_fn):
+                        inpainted_u8 = inpaint_fn(sub_u8, inpaint_mask, 5.0, reference_mask=pure_bg_ref)
             if inpainted_u8 is None:
                 inpainted_u8 = cv2.inpaint(sub_u8, inpaint_mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
             inpainted_f = inpainted_u8.astype(np.float32) * np.float32(1.0 / 255.0)
@@ -822,6 +847,8 @@ def apply_body_retouch(
     body_skin_mask: NDArray[np.float32] | None = None,
     hands_skin_mask: NDArray[np.float32] | None = None,
     hand_ring_nail_guard: NDArray[np.float32] | None = None,
+    demographics_by_face: dict[int, FaceDemographics] | None = None,
+    allow_hand_auto_detect: bool = True,
 ) -> BodyRetouchResult:
     """Resolve body parameters per matched face, falling back to global settings."""
     output = image.copy()
@@ -829,17 +856,48 @@ def apply_body_retouch(
     reshaped_poses = 0
     resolved_plans: list[tuple[BodyPose, AnalyzedFace | None, RetouchStrengths]] = []
     for body_index, pose in enumerate(bodies):
+        face_index = associations.get(body_index)
         strengths = global_strengths
-        local = overrides.get(associations.get(body_index, -1))
+        local = overrides.get(face_index) if face_index is not None else None
+        explicit_keys: set[str] = set()
+        role_override = None
         if local is not None:
             values = local.strength_updates()
             values.pop("allow_face_reshape", None)
-            strengths = strengths.model_copy(update=values)
+            role_override = local.subject_role_override
+            explicit_keys = set(values.keys())
+            if values:
+                strengths = strengths.model_copy(update=values)
+        if face_index is not None and demographics_by_face is not None and face_index in demographics_by_face:
+            eff_for_adapt = (
+                strengths
+                if strengths.auto_subject_adaptation
+                else strengths.model_copy(update={"auto_subject_adaptation": True})
+            )
+            strengths = adapt_strengths_for_demographics(
+                eff_for_adapt,
+                demographics_by_face[face_index],
+                explicit_override_keys=explicit_keys,
+            )
+        elif role_override is not None and role_override != "auto":
+            demo = FaceDemographics(
+                age_group="child"
+                if role_override == "child"
+                else ("senior" if role_override == "senior" else "adult"),
+                gender_hint="male"
+                if role_override == "male"
+                else ("female" if role_override == "female" else "neutral"),
+                source="manual-override",
+            )
+            strengths = adapt_strengths_for_demographics(
+                strengths.model_copy(update={"auto_subject_adaptation": True}),
+                demo,
+                explicit_override_keys=explicit_keys,
+            )
         if not geometry_allowed:
             strengths = strengths.model_copy(update={"allow_body_reshape": False})
         if not body_processing_requested(strengths):
             continue
-        face_index = associations.get(body_index)
         face = faces[face_index] if face_index is not None and face_index < len(faces) else None
         resolved_plans.append((pose, face, strengths))
 
@@ -873,6 +931,7 @@ def apply_body_retouch(
                     clothing_matte=clothing_matte,
                     hands_skin_mask=hands_skin_mask,
                     hand_ring_nail_guard=hand_ring_nail_guard,
+                    allow_auto_detect=allow_hand_auto_detect,
                 )
             skin_poses += int(skin_changed or underarm_changed or acc_changed or hand_changed)
 

@@ -400,6 +400,8 @@ export interface MobilePhotoSource {
   sizeBytes?: number;
   isRaw?: boolean;
   rawExif?: RawExifSummary | null;
+  /** Time of the edit, independent of upload and retry delays. */
+  editedAt?: string;
   /** Per-photo independent recipe inside a shoot project. */
   recipe?: MobileColorRecipe;
   strengths?: MobilePortraitStrengths;
@@ -420,6 +422,8 @@ export interface MobileProjectPhotoRecord {
   sizeBytes?: number;
   rawExif?: RawExifSummary | null;
   remotePath?: string | null;
+  remoteSha256?: string | null;
+  uploadedFullRaw?: boolean;
   persistedPreviewDataUrl?: string | null;
   hasPersistedOriginal?: boolean;
   recipe: MobileColorRecipe;
@@ -431,6 +435,7 @@ export interface MobileProjectPhotoRecord {
   backendPreset: string;
   v2Selection?: MobileV2PresetSelection | null;
   addedAt: string;
+  editedAt?: string;
 }
 
 export interface MobileProject {

@@ -11,6 +11,7 @@ import {
   SCENE_SCOPES,
 } from "../services/presetStack";
 import { createNeutralRecipe, localizePresetName } from "../services/recipes";
+import type { AutoPilotScope } from "../services/useAutoPilot";
 import type { VirtualCopy } from "../services/virtualCopies";
 import type { EditHistoryEntry } from "../services/workspace";
 import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
@@ -173,6 +174,8 @@ export interface EditWorkbenchProps {
   previewReady: boolean;
   clothingCoverage: number | null;
   clothingMaskAvailable: boolean;
+  clothingModelAvailable?: boolean;
+  onClothingPanelActive?: (active: boolean) => void;
   showClothingMask: boolean;
   onShowClothingMask: (visible: boolean) => void;
   onRequestSemanticMask?: () => void;
@@ -183,6 +186,7 @@ export interface EditWorkbenchProps {
   wbEyedropperActive?: boolean;
   onToggleWbEyedropper?: () => void;
   autoPilotBusy?: boolean;
+  autoPilotScope?: AutoPilotScope;
   onRunAutoPilot?: () => void;
   cropMode?: boolean;
   draftFraming?: Framing | null;
@@ -255,6 +259,8 @@ export function EditWorkbench({
   previewReady,
   clothingCoverage,
   clothingMaskAvailable,
+  clothingModelAvailable = true,
+  onClothingPanelActive,
   showClothingMask,
   onShowClothingMask,
   onRequestSemanticMask,
@@ -265,6 +271,7 @@ export function EditWorkbench({
   wbEyedropperActive = false,
   onToggleWbEyedropper,
   autoPilotBusy = false,
+  autoPilotScope,
   onRunAutoPilot,
   cropMode = false,
   draftFraming = null,
@@ -305,6 +312,12 @@ export function EditWorkbench({
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
   const [colorSubTab, setColorSubTab] = useState<ColorSubTab>("tone");
   const [scope, setScope] = useState<DarkroomColorScope>("color");
+  const clothingDisabled = !clothingModelAvailable || (previewReady && clothingCoverage !== null && clothingCoverage < 0.001);
+  const clothingPanelActive = activeCategory === "clothing" || (activeCategory === "color" && scope === "clothing");
+  useEffect(() => {
+    onClothingPanelActive?.(clothingPanelActive);
+    return () => onClothingPanelActive?.(false);
+  }, [clothingPanelActive, onClothingPanelActive]);
   const [hue, setHue] = useState<Hue>("blue");
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -553,7 +566,7 @@ export function EditWorkbench({
   );
 
   return (
-    <section className="edit-workbench accordion-workbench has-icon-rail" aria-label="人像精修控制台">
+    <section className="edit-workbench accordion-workbench has-icon-rail" data-preview-on-release aria-label="人像精修控制台">
       <div className="atelier-main-column">
         <div className="adjustments-head">
           <div className="section-header-row">
@@ -669,6 +682,7 @@ export function EditWorkbench({
             onSelectFace={onSelectFace}
             clothingCoverage={clothingCoverage}
             clothingMaskAvailable={clothingMaskAvailable}
+            clothingModelAvailable={clothingModelAvailable}
             showClothingMask={showClothingMask}
             onShowClothingMask={onShowClothingMask}
             onJumpClothingColor={() => {
@@ -715,8 +729,8 @@ export function EditWorkbench({
               {scope === "clothing" && (colorSubTab === "tone" || colorSubTab === "regions") && (
                 <div className="semantic-clothing-controls">
                   <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`} role="status">
-                    {clothingCoverage === null
-                      ? "刷新预览以检测衣物区域。"
+                    {!clothingModelAvailable ? "衣物识别模型不可用" : clothingCoverage === null
+                      ? (previewReady ? "衣物蒙版不可用" : "正在识别衣物…")
                       : clothingCoverage < 0.001
                         ? "未检测到可靠的衣物区域。"
                         : `衣物覆盖画面的 ${(clothingCoverage * 100).toFixed(1)}%。`}
@@ -726,7 +740,7 @@ export function EditWorkbench({
                     <input
                       type="checkbox"
                       aria-label="显示衣物蒙版"
-                      disabled={!clothingMaskAvailable}
+                      disabled={!clothingMaskAvailable || clothingDisabled}
                       checked={showClothingMask}
                       onChange={(event) => onShowClothingMask(event.target.checked)}
                     />
@@ -739,6 +753,7 @@ export function EditWorkbench({
                   recipe={recipe}
                   presetDefaults={effectivePresetDefaults}
                   scope={scope}
+                  scopeDisabled={scope === "clothing" && clothingDisabled}
                   histogram={histogram}
                   previewReady={previewReady}
                   wbEyedropperActive={wbEyedropperActive}
@@ -777,40 +792,61 @@ export function EditWorkbench({
                       />
                     ))}
                   </div>
-                  <OpticalSlider
-                    label="色相 (°)"
-                    min={-45}
-                    max={45}
-                    step={1}
-                    scale={1}
-                    defaultValue={defaultBand.hue}
-                    value={band.hue}
-                    onChange={(value) => updateBand("hue", value)}
-                  />
-                  <OpticalSlider
-                    label="饱和度"
-                    min={-1}
-                    max={1}
-                    defaultValue={defaultBand.saturation}
-                    value={band.saturation}
-                    onChange={(value) => updateBand("saturation", value)}
-                  />
-                  <OpticalSlider
-                    label="明度"
-                    min={-1}
-                    max={1}
-                    defaultValue={defaultBand.lightness}
-                    value={band.lightness}
-                    onChange={(value) => updateBand("lightness", value)}
-                  />
-                  <OpticalSlider
-                    label="饱和度上限"
-                    min={0}
-                    max={1}
-                    defaultValue={defaultBand.saturation_limit}
-                    value={band.saturation_limit}
-                    onChange={(value) => updateBand("saturation_limit", value)}
-                  />
+                  {(() => {
+                    const hslDisabled = scope === "clothing" && clothingDisabled;
+                    const hslCap = hslDisabled ? (clothingModelAvailable ? "未检出衣物" : "需衣物模型") : undefined;
+                    const hslCapTitle = hslDisabled ? (clothingModelAvailable ? "未检出衣物区域" : "衣物识别模型不可用") : undefined;
+                    return (
+                      <>
+                        <OpticalSlider
+                          label="色相 (°)"
+                          min={-45}
+                          max={45}
+                          step={1}
+                          scale={1}
+                          disabled={hslDisabled}
+                          capLabel={hslCap}
+                          capTitle={hslCapTitle}
+                          defaultValue={defaultBand.hue}
+                          value={band.hue}
+                          onChange={(value) => updateBand("hue", value)}
+                        />
+                        <OpticalSlider
+                          label="饱和度"
+                          min={-1}
+                          max={1}
+                          disabled={hslDisabled}
+                          capLabel={hslCap}
+                          capTitle={hslCapTitle}
+                          defaultValue={defaultBand.saturation}
+                          value={band.saturation}
+                          onChange={(value) => updateBand("saturation", value)}
+                        />
+                        <OpticalSlider
+                          label="明度"
+                          min={-1}
+                          max={1}
+                          disabled={hslDisabled}
+                          capLabel={hslCap}
+                          capTitle={hslCapTitle}
+                          defaultValue={defaultBand.lightness}
+                          value={band.lightness}
+                          onChange={(value) => updateBand("lightness", value)}
+                        />
+                        <OpticalSlider
+                          label="饱和度上限"
+                          min={0}
+                          max={1}
+                          disabled={hslDisabled}
+                          capLabel={hslCap}
+                          capTitle={hslCapTitle}
+                          defaultValue={defaultBand.saturation_limit}
+                          value={band.saturation_limit}
+                          onChange={(value) => updateBand("saturation_limit", value)}
+                        />
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -847,6 +883,7 @@ export function EditWorkbench({
                 <>
                   <AiAdjustmentPanel
                     key={keys.quick}
+                    autoPilotBusy={autoPilotBusy} autoPilotScope={autoPilotScope}
                     inputPath={inputPath} recipe={recipe} disabled={cleanupDisabled} onChange={onChange}
                   />
                   {allowExperimentalGenerativeUi() && (

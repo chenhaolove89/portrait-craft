@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -15,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse, urlunparse
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, Field
@@ -29,6 +31,7 @@ from portrait_craft.ai_runtime.hardware import (
     HardwareSnapshot,
     HardwareTier,
     TierMode,
+    live_apple_memory,
 )
 from portrait_craft.ai_runtime.manifest import (
     ALLOWED_DOWNLOAD_HOSTS,
@@ -40,7 +43,7 @@ from portrait_craft.ai_runtime.manifest import (
     load_extended_onnx_manifest,
     validate_commercial_compliance,
 )
-from portrait_craft.ai_runtime.pool import ModelPool, tier_downgrade_order
+from portrait_craft.ai_runtime.pool import ModelPool, PoolStats, tier_downgrade_order
 
 DownloadMirrorMode = Literal["auto", "official", "hf_mirror"]
 ModelPreference = Literal["quality", "efficiency"]
@@ -391,6 +394,7 @@ class ModelManager:
             max_loaded_models=max_loaded,
             keep_resident=keep_resident,
             serial_mode=serial_mode,
+            unified_memory=self._snapshot.gpu.vendor == "apple",
             idle_unload_seconds=self._config.idle_unload_seconds,
         )
         self.map_cache = map_cache or AssetMapCache(cache_dir=resolved_cache)
@@ -399,6 +403,8 @@ class ModelManager:
             ALLOWED_DOWNLOAD_HOSTS | {h.lower() for h in (allow_custom_url_hosts or set())}
         )
         self._download_lock = threading.Lock()
+        self._bundle_lock = threading.Lock()
+        self._bundle_status: dict[str, tuple[str, bool]] = {}
         self._downloads: dict[str, DownloadProgress] = {}
         self._download_tasks: dict[str, asyncio.Task[Any]] = {}
         self._download_semaphores: dict[int, asyncio.Semaphore] = {}
@@ -450,6 +456,13 @@ class ModelManager:
         """Derive (vram_budget_mb, max_loaded_models, keep_resident, serial_mode) from execution_mode."""
         active = snapshot.active_profile
         mode = self._config.execution_mode
+        if snapshot.gpu.vendor == "apple":
+            # Even a CPU retry allocates from the same physical pool as Metal and photo buffers.
+            # Keep a single active model on 8/16 GB Macs, including after importing a resident preset.
+            if snapshot.ram_total_mb < 24576:
+                return active.vram_budget_mb, 1, False, True
+            if mode == "serial":
+                return active.vram_budget_mb, min(active.max_loaded_models, 2), False, True
         if mode == "serial":
             vram = snapshot.gpu.vram_total_mb
             # Strict serial mode only runs one heavy GPU model at a time, so 8 GB cards
@@ -572,6 +585,8 @@ class ModelManager:
 
     def resolve_auxiliary_by_role(self, spec: ModelSpec, role: str) -> Path | None:
         """Return installed auxiliary weight path matching `role`, if present on disk."""
+        if not self._bundle_ready(spec):
+            return None
         for aux in spec.auxiliary_files:
             if aux.role == role:
                 path = self.resolve_auxiliary_path(spec, aux)
@@ -580,18 +595,93 @@ class ModelManager:
         return None
 
     def is_installed(self, model_id: str) -> bool:
-        spec = self.catalog.get(model_id)
-        if spec is None:
-            return False
-        path = self.resolve_model_path(spec)
-        return path.is_file() and path.stat().st_size > 0
+        return self.installed_path(model_id) is not None
+
+    def _weights(self, spec: ModelSpec) -> list[tuple[Path, ModelSpec | AuxiliaryWeightFile]]:
+        return [
+            (self.resolve_model_path(spec), spec),
+            *((self.resolve_auxiliary_path(spec, aux), aux) for aux in spec.auxiliary_files),
+        ]
+
+    def _resume_bytes(self, spec: ModelSpec) -> int:
+        """Include earlier components when resuming or cancelling a decoder download."""
+        completed = 0
+        weights = self._weights(spec)
+        for index, (path, item) in enumerate(weights):
+            partial = _read_part_progress(path.with_suffix(path.suffix + ".part"))
+            if partial or index == len(weights) - 1:
+                return completed + partial
+            try:
+                if path.stat().st_size != item.size_bytes:
+                    return completed
+            except OSError:
+                return completed
+            completed += item.size_bytes
+        return completed
+
+    @staticmethod
+    def _weight_stamp(path: Path, expected_sha: str) -> tuple[str, str, int, int, int, int]:
+        stat = path.stat()
+        return path.name, expected_sha, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+
+    # Diagnostics must not add or invalidate receipts in an existing model library.
+    _write_receipts = True
+
+    def _bundle_ready(
+        self, spec: ModelSpec, *, verified: list[tuple[str, str, int, int, int, int]] | None = None,
+    ) -> bool:
+        """An encoder and all its sidecars become usable as one verified set.
+
+        Receipts are keyed by the manifest hashes and the identity of every
+        file. Hand-copied bundles are verified once. Polling only stats files.
+        """
+        if not spec.auxiliary_files:
+            return True
+        weights = self._weights(spec)
+        receipt = weights[0][0].parent / ".installed.json"
+        with self._bundle_lock:
+            try:
+                stamps = [self._weight_stamp(path, item.sha256) for path, item in weights]
+                if any(stamp[2] != item.size_bytes for stamp, (_, item) in zip(stamps, weights, strict=True)):
+                    return False
+                fingerprint = json.dumps(stamps, separators=(",", ":"))
+                cached = self._bundle_status.get(spec.id)
+                if verified is not None:
+                    if stamps != verified:
+                        return False
+                    valid = True
+                elif cached and cached[0] == fingerprint:
+                    return cached[1]
+                elif receipt.is_file() and receipt.read_bytes() == fingerprint.encode():
+                    self._bundle_status[spec.id] = (fingerprint, True)
+                    return True
+                else:
+                    valid = all(_sha256_file(path) == item.sha256 for path, item in weights)
+                    if stamps != [self._weight_stamp(path, item.sha256) for path, item in weights]:
+                        return False
+                self._bundle_status[spec.id] = (fingerprint, valid)
+            except OSError:
+                return False
+            if valid and self._write_receipts:
+                tmp = receipt.with_suffix(f".{uuid4().hex}.tmp")
+                try:
+                    tmp.write_bytes(fingerprint.encode())
+                    os.replace(tmp, receipt)
+                except OSError:
+                    # Read-only manual installations can still use the in-memory result.
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
+            return valid
 
     def installed_path(self, model_id: str) -> Path | None:
         spec = self.catalog.get(model_id)
         if spec is None:
             return None
         path = self.resolve_model_path(spec)
-        return path if path.is_file() and path.stat().st_size > 0 else None
+        try:
+            return path if path.is_file() and path.stat().st_size > 0 and self._bundle_ready(spec) else None
+        except OSError:
+            return None
 
     def recommended_models_for_tier(
         self,
@@ -752,6 +842,13 @@ class ModelManager:
         2. Active tier recommended model (honoring commercial_only policy)
         3. Lower tiers descending (`T6 -> ... -> T0`) any installed model in the slot
         """
+        return [
+            (spec, path) for spec in self._slot_specs(slot, runtime)
+            if (path := self.installed_path(spec.id)) is not None
+        ]
+
+    def _slot_specs(self, slot: CapabilitySlot, runtime: ModelRuntime | None) -> list[ModelSpec]:
+        """Share preference and licensing order between inference and model status."""
         snap = self.snapshot
         enforce_commercial = self._config.commercial_only
         ordered_ids: list[str] = []
@@ -773,7 +870,7 @@ class ModelManager:
             if spec.id not in ordered_ids:
                 ordered_ids.append(spec.id)
 
-        candidates: list[tuple[ModelSpec, Path]] = []
+        candidates: list[ModelSpec] = []
         for mid in ordered_ids:
             spec = self.catalog.get(mid)
             if spec is None or spec.slot != slot:
@@ -782,15 +879,20 @@ class ModelManager:
                 continue
             if enforce_commercial and not spec.is_commercial_safe:
                 continue
-            path = self.installed_path(mid)
-            if path is not None:
-                candidates.append((spec, path))
+            # These GGUFs cannot run the pinned Metal program, even when carried
+            # over from a Windows installation. Keep them visible for file management.
+            if snap.gpu.vendor == "apple" and spec.preprocess.get("pipeline_style") == "seedvr2_gguf":
+                continue
+            candidates.append(spec)
         return candidates
 
-    def active_slot_states(self) -> dict[CapabilitySlot, dict[str, Any]]:
+    def active_slot_states(
+        self, *, pool_stats: PoolStats | None = None, installed_ids: set[str] | None = None,
+    ) -> dict[CapabilitySlot, dict[str, Any]]:
         snap = self.snapshot
         recommended_map = self.recommended_models_for_tier(snap.effective_tier)
-        pool_stats = self.pool.status()
+        if pool_stats is None:
+            pool_stats = self.pool.status()
         loaded_ids = {m["model_id"] for m in pool_stats.loaded_models}
         fallback_labels: dict[CapabilitySlot, str] = {
             "matte": "v3-mediapipe-opencv",
@@ -823,11 +925,11 @@ class ModelManager:
             "generative_retouch": "pc_skin_unet_v2",
         }
         states: dict[CapabilitySlot, dict[str, Any]] = {}
+        available = self.is_installed if installed_ids is None else installed_ids.__contains__
         for slot in ALL_CAPABILITY_SLOTS:
             override_id = self._config.slot_overrides.get(slot)
             target_id = override_id or recommended_map.get(slot)
-            candidates = self.resolve_slot_candidates(slot, runtime=None)
-            active_spec = candidates[0][0] if candidates else None
+            active_spec = next((spec for spec in self._slot_specs(slot, None) if available(spec.id)), None)
             states[slot] = {
                 "slot": slot,
                 "target_model_id": target_id,
@@ -907,7 +1009,7 @@ class ModelManager:
             )
         result: dict[str, Any] = {
             "model_id": model_id,
-            "installed": True,
+            "installed": primary_verified and aux_all_ok,
             "verified": primary_verified and aux_all_ok,
             "expected_sha256": spec.sha256,
             "actual_sha256": actual,
@@ -915,6 +1017,11 @@ class ModelManager:
         }
         if aux_results:
             result["auxiliary_files"] = aux_results
+            if not result["verified"] and self._write_receipts:
+                with self._bundle_lock:
+                    self._bundle_status.pop(spec.id, None)
+                    with contextlib.suppress(OSError):
+                        (path.parent / ".installed.json").unlink(missing_ok=True)
         return result
 
     def delete_model(self, model_id: str) -> dict[str, Any]:
@@ -943,6 +1050,10 @@ class ModelManager:
             aux_meta.unlink(missing_ok=True)
             aux_meta.with_suffix(aux_meta.suffix + ".tmp").unlink(missing_ok=True)
         model_dir = target.parent
+        if spec.auxiliary_files:
+            with self._bundle_lock:
+                self._bundle_status.pop(spec.id, None)
+                (model_dir / ".installed.json").unlink(missing_ok=True)
         if model_dir.is_dir() and not any(model_dir.iterdir()):
             model_dir.rmdir()
         with self._download_lock:
@@ -1471,8 +1582,7 @@ class ModelManager:
         if force:
             self.pool.unload(model_id)
 
-        part_path = target.with_suffix(target.suffix + ".part")
-        resume_from = 0 if force else _read_part_progress(part_path)
+        resume_from = 0 if force else self._resume_bytes(spec)
         progress = DownloadProgress(
             model_id=model_id,
             status="downloading",
@@ -1506,9 +1616,10 @@ class ModelManager:
                     total_bytes_all=total_expected,
                 )
                 cumulative_bytes = primary_size
+                checked = [self._weight_stamp(target, primary_sha)]
                 for aux in spec.auxiliary_files:
                     aux_target = self.resolve_auxiliary_path(spec, aux)
-                    _, aux_size = await self._download_single_file(
+                    aux_sha, aux_size = await self._download_single_file(
                         client,
                         model_id=model_id,
                         raw_url=aux.url,
@@ -1520,6 +1631,9 @@ class ModelManager:
                         total_bytes_all=total_expected,
                     )
                     cumulative_bytes += aux_size
+                    checked.append(self._weight_stamp(aux_target, aux_sha))
+                if not self._bundle_ready(spec, verified=checked):
+                    raise ValueError(f"模型 {model_id} 的文件不完整或已变化，请重试。")
 
             done = DownloadProgress(
                 model_id=model_id,
@@ -1535,7 +1649,7 @@ class ModelManager:
                 self._downloads[model_id] = done
             return done
         except asyncio.CancelledError:
-            partial_bytes = _read_part_progress(part_path)
+            partial_bytes = self._resume_bytes(spec)
             cancelled = DownloadProgress(
                 model_id=model_id,
                 status="cancelled",
@@ -1550,7 +1664,7 @@ class ModelManager:
                 self._downloads[model_id] = cancelled
             raise
         except Exception as exc:
-            partial_bytes = _read_part_progress(part_path)
+            partial_bytes = self._resume_bytes(spec)
             failed = DownloadProgress(
                 model_id=model_id,
                 status="failed",
@@ -1588,9 +1702,7 @@ class ModelManager:
                 f"Model {model_id!r} runs only on remote Cloud GPU workers (cloud_slot) and cannot be downloaded locally."
             )
         total_expected = spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
-        target = self.resolve_model_path(spec)
-        part_path = target.with_suffix(target.suffix + ".part")
-        resumed_bytes = 0 if force else _read_part_progress(part_path)
+        resumed_bytes = 0 if force else self._resume_bytes(spec)
         with self._download_lock:
             existing_task = self._download_tasks.get(model_id)
             if existing_task is not None and not existing_task.done():
@@ -1641,10 +1753,7 @@ class ModelManager:
         )
         partial_bytes = existing.downloaded_bytes if existing is not None else 0
         if spec is not None:
-            part_path = self.resolve_model_path(spec).with_suffix(
-                self.resolve_model_path(spec).suffix + ".part"
-            )
-            partial_bytes = max(partial_bytes, _read_part_progress(part_path))
+            partial_bytes = max(partial_bytes, self._resume_bytes(spec))
         cancelled = DownloadProgress(
             model_id=model_id,
             status="cancelled",
@@ -1757,12 +1866,13 @@ class ModelManager:
             ) and not allow_cloud_runtime:
                 continue
             if self.is_installed(model_id):
+                total_bytes = spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
                 queued.append(
                     DownloadProgress(
                         model_id=model_id,
                         status="completed",
-                        downloaded_bytes=spec.size_bytes,
-                        total_bytes=spec.size_bytes,
+                        downloaded_bytes=total_bytes,
+                        total_bytes=total_bytes,
                         progress=1.0,
                         verified_sha256=spec.sha256,
                     )
@@ -1796,19 +1906,28 @@ class ModelManager:
         recommended_map = self.recommended_models_for_tier(snap.effective_tier)
         pool_stats = self.pool.status()
         loaded_ids = {item["model_id"] for item in pool_stats.loaded_models}
-        active_slots = self.active_slot_states()
-        out: list[dict[str, Any]] = []
+        # The async downloader publishes "completed" after the files are ready.
+        # Read progress first, then resolve activation and installation from the
+        # same file snapshot. Never hold the download lock across disk access.
         with self._download_lock:
             dl_copy = {k: v.model_dump(mode="json") for k, v in self._downloads.items()}
-        for spec in self.catalog.models:
-            path = self.resolve_model_path(spec)
-            installed = path.is_file() and path.stat().st_size > 0
-            disk_bytes = path.stat().st_size if installed else 0
-            for aux in spec.auxiliary_files:
-                aux_path = self.resolve_auxiliary_path(spec, aux)
-                if aux_path.is_file():
-                    disk_bytes += aux_path.stat().st_size
+        models = self.catalog.models
+        paths = {spec.id: self.installed_path(spec.id) for spec in models}
+        installed_ids = {key for key, path in paths.items() if path is not None}
+        active_slots = self.active_slot_states(pool_stats=pool_stats, installed_ids=installed_ids)
+        out: list[dict[str, Any]] = []
+        for spec in models:
+            path = paths[spec.id]
+            installed = path is not None
+            disk_bytes = 0
+            for weight, _ in self._weights(spec):
+                try:
+                    disk_bytes += weight.stat().st_size
+                except OSError:
+                    continue
             dl = dl_copy.get(spec.id)
+            if not installed and dl and dl["status"] == "completed":
+                dl = None
             out.append(
                 {
                     **spec.model_dump(mode="json"),
@@ -1827,15 +1946,18 @@ class ModelManager:
 
     def acceleration_status(self) -> dict[str, Any]:
         snap = self.snapshot
+        if snap.gpu.vendor == "apple":
+            snap = live_apple_memory(snap)
         disk = self.disk_space_info()
+        pool_stats = self.pool.status()
         return {
             "hardware": snap.model_dump(mode="json"),
             "runtime_config": self._config.model_dump(mode="json"),
             "models_dir": str(self.models_dir),
             "disk_free_bytes": disk["disk_free_bytes"],
             "disk_total_bytes": disk["disk_total_bytes"],
-            "slots": self.active_slot_states(),
-            "pool": self.pool.status().model_dump(mode="json"),
+            "slots": self.active_slot_states(pool_stats=pool_stats),
+            "pool": pool_stats.model_dump(mode="json"),
             "map_cache": self.map_cache.stats(),
             "compliance": self.compliance_audit(),
         }

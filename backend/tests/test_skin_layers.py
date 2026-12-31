@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from unittest.mock import patch
+
 import cv2
 import numpy as np
+import pytest
 from PIL import Image
 
 from portrait_craft.compute.local_provider import LocalComputeProvider
@@ -14,11 +18,44 @@ from portrait_craft.core.models import (
     RetouchStrengths,
 )
 from portrait_craft.core.precision import WorkingImage
+from portrait_craft.retouch import skin_layers
 from portrait_craft.retouch.clothing import SemanticMatte, refine_semantic_matte
-from portrait_craft.retouch.engine import CachedFaceCrop
+from portrait_craft.retouch.engine import CachedFaceCrop, face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
 from portrait_craft.retouch.pose import BodyPose, StaticBodyAnalyzer
 from portrait_craft.retouch.skin_layers import apply_neutral_gray
+
+
+def test_native_gray_cache_reuses_only_identical_layer_inputs_and_reblends_strength() -> None:
+    rng = np.random.default_rng(777)
+    rgb = rng.random((48, 61, 3), dtype=np.float32)
+    skin = np.full(rgb.shape[:2], 255, np.uint8)
+    normals = rng.random(rgb.shape, dtype=np.float32)
+    cache = OrderedDict()
+    weak = apply_neutral_gray(rgb, skin, 0.2, normals=normals)
+    strong = apply_neutral_gray(rgb, skin, 0.8, normals=normals)
+    assert not np.array_equal(weak, strong)
+    with patch.object(skin_layers, "_without_directional_light", wraps=skin_layers._without_directional_light) as fit:
+        def render() -> np.ndarray:
+            return apply_neutral_gray(rgb, skin, 0.8, normals=normals, layer_cache=cache)
+
+        first = apply_neutral_gray(rgb, skin, 0.2, normals=normals, layer_cache=cache)
+        np.testing.assert_array_equal(first, weak)
+        np.testing.assert_array_equal(render(), strong)
+        assert fit.call_count == 1
+        rgb[5, 15] *= 0.5
+        render()
+        skin[:10] = 0
+        render()
+        normals[11, 12] *= 0.1
+        render()
+        normals = None
+        final = render()
+        assert fit.call_count == 5
+        assert len(cache) == 4
+        np.testing.assert_array_equal(render(), final)
+        assert fit.call_count == 5
+    np.testing.assert_array_equal(final, apply_neutral_gray(rgb, skin, 0.8))
 
 
 def test_neutral_gray_reduces_midtone_patch_without_smoothing_texture() -> None:
@@ -95,6 +132,160 @@ class _BodySkin:
         assert include_body_skin
         assert image.shape[:2] == self.mask.shape
         return SemanticMatte(np.zeros_like(self.mask), np.ones_like(self.mask), 0.0, self.mask)
+
+
+def test_body_tone_strips_match_unsplit_float_on_strided_crops() -> None:
+    rng = np.random.default_rng(51)
+    image = rng.random((329, 543, 3), dtype=np.float32)
+    image[::7, :, 0] = 1.0
+    image[::11, :, 2] = 0.0
+    shift = (rng.random((329, 546, 3), dtype=np.float32) - 0.5) * 0.4
+    shift[::31] = 0.0
+    shift.setflags(write=False)
+    expected = image.copy()
+    skin_layers._add_tone_strip(expected[:, 2:-2], shift[:, 3:-4])
+    skin_layers._add_tone_in_place(image[:, 2:-2], shift[:, 3:-4])
+    np.testing.assert_array_equal(image, expected)
+
+
+def test_skin_composite_reuse_preserves_original_and_pre_gray_psd_pixels() -> None:
+    yy, xx = np.mgrid[:202, :202].astype(np.float32)
+    base = 0.54 + 0.0004 * yy - 0.10 * np.exp(-((xx - 92)**2 + (yy - 89)**2) / 92)
+    rgb = base[..., None] + np.array([0.09, -0.01, -0.08], dtype=np.float32)
+    mask = np.full(base.shape, 255, np.uint8)
+    face = AnalyzedFace(np.zeros((468, 2), np.float32), mask, (1, 1, 201, 201))
+    provider = LocalComputeProvider(face_analyzer=_Faces([face]), body_analyzer=StaticBodyAnalyzer())
+    preset = PresetConfig(
+        name="gray", display_name="Gray", description="", child_safe=False,
+        strengths=RetouchStrengths(neutral_gray=0.85),
+    )
+    view = WorkingImage(rgb.copy()).to_image()
+    source = np.asarray(view)
+    working = WorkingImage(rgb.copy())
+    expected, layers = provider._skin_layers(working, source, [face], preset, working_mask_by_face={0: mask})
+    np.testing.assert_array_equal(working.rgb, rgb)
+    assert np.max(np.abs(expected.rgb - rgb)) > 0.001
+    canvas = skin_layers.render_neutral_gray_psd_canvas(rgb, [((0, 0, 202, 202), mask, 0.85)])
+    assert canvas is not None and np.ptp(canvas) > 1
+    for capture in (None, []):
+        composite = working.apply_8bit_edit(view, view)
+        rendered, result_layers = provider._skin_layers(
+            composite, source, [face], preset, working_mask_by_face={0: mask},
+            capture_gray_canvas=capture, reuse_composite=True,
+        )
+        np.testing.assert_array_equal(rendered.rgb, expected.rgb)
+        np.testing.assert_array_equal(working.rgb, rgb)
+        assert result_layers == layers
+        if capture is None:
+            assert np.shares_memory(rendered.rgb, composite.rgb)
+        else:
+            np.testing.assert_array_equal(composite.rgb, rgb)
+            assert len(capture) == 1
+            np.testing.assert_array_equal(capture[0], canvas)
+
+
+def test_zoomed_gray_preserves_the_first_cheek_under_a_neighboring_face_crop() -> None:
+    """The second crop's empty margin must not restore pre-gray pixels of the first face."""
+    yy, xx = np.mgrid[:224, :376].astype(np.float32)
+    base = 0.54 + 0.0004 * yy - 0.12 * np.exp(-((xx - 169)**2 + (yy - 103)**2) / 68)
+    rgb = base[..., None] + np.array([0.09, -0.01, -0.08], dtype=np.float32)
+    faces = []
+    masks = {}
+    for i, cx in enumerate((106, 257)):
+        mask = np.zeros(base.shape, np.uint8)
+        cv2.ellipse(mask, (cx, 110), (73, 88), 0, 0, 360, 255, -1)
+        face = AnalyzedFace(
+            np.zeros((468, 2), np.float32), mask, (cx - 73, 22, cx + 73, 198),
+        )
+        faces.append(face)
+        x0, y0, x1, y1 = face_crop_bounds(face, rgb.shape)
+        masks[i] = mask[y0:y1, x0:x1]
+    provider = LocalComputeProvider(face_analyzer=_Faces(faces), body_analyzer=StaticBodyAnalyzer())
+    preset = PresetConfig(
+        name="gray", display_name="Gray", description="", child_safe=False,
+        strengths=RetouchStrengths(neutral_gray=0.85),
+    )
+    original = WorkingImage(rgb.copy())
+    view = original.to_image()
+    source = np.asarray(view)
+    full, _ = provider._skin_layers(original, source, faces, preset, working_mask_by_face=masks)
+    assert abs(float(full.rgb[103, 169, 1] - rgb[103, 169, 1])) > 0.003
+
+    # First crop is fully visible, partly visible, or shares just a sliver of the viewport.
+    for left, top, right, bottom in ((0, 0, 230, 224), (72, 31, 311, 193), (163, 81, 194, 125)):
+        area = np.s_[top:bottom, left:right]
+        zoomed, _ = provider._skin_layers(
+            WorkingImage(rgb[area].copy()), source, faces, preset, working_mask_by_face=masks,
+            roi_bounds=(left, top, right, bottom), base_full_image=original, view_full_image=view,
+            cleaned_full_image=view, reuse_composite=True,
+        )
+        np.testing.assert_array_equal(zoomed.rgb, full.rgb[area])
+    np.testing.assert_array_equal(original.rgb, rgb)
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_gray_layer_ignores_another_person_in_its_margin(
+    target: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = np.full((224, 376, 3), (157, 129, 105), np.uint8)
+    faces = []
+    masks = {}
+    for i, cx in enumerate((106, 257)):
+        mask = np.zeros(raw.shape[:2], np.uint8)
+        cv2.ellipse(mask, (cx, 110), (73, 88), 0, 0, 360, 255, -1)
+        face = AnalyzedFace(np.zeros((468, 2), np.float32), mask, (cx - 73, 22, cx + 73, 198))
+        faces.append(face)
+        x0, y0, x1, y1 = face_crop_bounds(face, raw.shape)
+        masks[i] = mask[y0:y1, x0:x1]
+    other = 1 - target
+    left, top, right, bottom = face_crop_bounds(faces[target], raw.shape)
+    margin = faces[other].skin_mask[top:bottom, left:right] > 0
+    assert margin.sum() > 100 and not np.any(masks[target][margin])
+    provider = LocalComputeProvider(face_analyzer=_Faces(faces), body_analyzer=StaticBodyAnalyzer())
+    preset = PresetConfig(
+        name="gray", display_name="Gray", description="", child_safe=False,
+        strengths=RetouchStrengths(neutral_gray=0.85),
+        face_edits=[FaceEdit(face_index=other, overrides=FaceRetouchOverrides(neutral_gray=0.0))],
+    )
+    pristine = WorkingImage(raw.astype(np.float32) / 255)
+    initial = pristine.to_image()
+    current = raw.copy()
+    current[faces[other].skin_mask > 0] = (56, 92, 111)
+    current[faces[target].skin_mask > 0] = (187, 149, 125)
+    view = Image.fromarray(current)
+    edited = pristine.apply_8bit_edit(initial, view)
+    prior = edited.rgb.copy()
+    calls = []
+
+    def model(rgb: np.ndarray, skin: np.ndarray, **kwargs: object) -> np.ndarray:
+        # Read all context, as the learned model does. Keep the current person's
+        # cleaned pixels while seeing the other person as they were originally.
+        expected = pristine.rgb[top:bottom, left:right]
+        np.testing.assert_array_equal(rgb[margin], expected[margin])
+        np.testing.assert_array_equal(rgb[skin > 0], prior[top:bottom, left:right][skin > 0])
+        calls.append(True)
+        return np.full(skin.shape, 0.58, dtype=np.float32)
+
+    monkeypatch.setattr(skin_layers, "neutral_gray_layer", model)
+    canvas = []
+    result, _ = provider._skin_layers(
+        edited, current, faces, preset, working_mask_by_face=masks, capture_gray_canvas=canvas,
+        parsing_source=raw, reuse_composite=True,
+    )
+    untouched = faces[target].skin_mask == 0
+    np.testing.assert_array_equal(edited.rgb, prior)
+    np.testing.assert_array_equal(result.rgb[untouched], prior[untouched])
+    assert np.any(result.rgb[~untouched] != prior[~untouched])
+    assert len(canvas) == 1 and np.ptp(canvas[0]) > 1
+    bounds = (132, 48, 223, 176)
+    area = np.s_[48:176, 132:223]
+    roi, _ = provider._skin_layers(
+        WorkingImage(prior[area].copy()), current, faces, preset, working_mask_by_face=masks,
+        roi_bounds=bounds, base_full_image=pristine, view_full_image=initial, cleaned_full_image=view,
+        parsing_source=raw, reuse_composite=True,
+    )
+    np.testing.assert_array_equal(roi.rgb, result.rgb[area])
+    assert len(calls) == 3  # Composite, PSD and partial crop.
 
 
 def test_precision_provider_matches_each_body_to_its_own_face_and_honors_local_zero() -> None:
@@ -220,6 +411,35 @@ def test_match_body_skin_tones_scales_native_poses_override_above_1024px() -> No
     assert float(native_pose.landmarks[0, 0]) == 700.0
 
 
+def test_native_gray_roi_reuses_read_only_rgb_without_full_frame_conversions() -> None:
+    provider = LocalComputeProvider(face_analyzer=_Faces([]), body_analyzer=StaticBodyAnalyzer())
+    working = WorkingImage(np.random.default_rng(23).random((92, 195, 3), dtype=np.float32))
+    view = working.to_image()
+    rgb = np.asarray(view)
+    assert not rgb.flags.writeable
+    preset = PresetConfig(
+        name="roi_gray", display_name="ROI", description="",
+        strengths=RetouchStrengths(neutral_gray=0.5, body_skin_tone=0),
+    )
+    summary = provider.inspect_image(view)
+    box = (40, 10, 95, 78)
+    original_bytes = Image.Image.tobytes
+
+    def crop_bytes(image: Image.Image, *args, **kwargs) -> bytes:
+        assert image.size != view.size
+        return original_bytes(image, *args, **kwargs)
+
+    with patch.object(Image.Image, "tobytes", crop_bytes):
+        roi, _ = provider.retouch_precision(
+            working, preset, summary, faces=[], bodies=[], source_view=view,
+            source_u8=rgb, roi_bounds=box,
+        )
+    np.testing.assert_array_equal(roi.rgb, working.rgb[10:78, 40:95])
+    np.testing.assert_array_equal(rgb, np.asarray(view))
+    with pytest.raises(ValueError, match="Cached RGB view"):
+        provider.retouch_precision(working, preset, summary, source_view=view, source_u8=rgb[:-1])
+
+
 def test_body_skin_tone_roi_offscreen_face_matches_full_retouch() -> None:
     full_h, full_w = 512, 320
     channels = np.broadcast_to(np.array([0.42, 0.50, 0.50], dtype=np.float32), (full_h, full_w, 3)).copy()
@@ -335,6 +555,7 @@ def test_body_skin_tone_roi_offscreen_face_matches_full_retouch() -> None:
         faces=[face],
         roi_bounds=body_only_roi,
         source_view=source_img,
+        source_u8=source_u8,
         face_crop_cache=face_crop_cache,
         bodies=[pose],
         body_skin_override=skin,

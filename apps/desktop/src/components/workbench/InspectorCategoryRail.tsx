@@ -33,6 +33,7 @@ import {
   defaultDefringe,
   defaultRelightSettings,
   defaultRestoreSettings,
+  effectiveColorMatchStrength,
 } from "../../services/recipes";
 import type { ColorWheelSettings, FaceRetouchOverrides, WorkbenchRecipe } from "../../types/api";
 
@@ -418,7 +419,7 @@ export function computeCategoryDirtyMap(
       Math.abs((settings.background_blur ?? 0) - (defaultSettings.background_blur ?? 0)) > 0.005 ||
       Math.abs((settings.dehaze ?? 0) - (defaultSettings.dehaze ?? 0)) > 0.5 ||
       lutDirty ||
-      Boolean(recipe.color_match?.reference_path?.trim() && (recipe.color_match?.strength ?? 0) > 1e-4),
+      effectiveColorMatchStrength(recipe.color_match) > 1e-4,
     local:
       settings.local_adjustments.length > 0 ||
       settings.repairs.length > 0 ||

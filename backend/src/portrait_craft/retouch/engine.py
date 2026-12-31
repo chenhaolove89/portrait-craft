@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 import cv2
@@ -15,6 +16,7 @@ from PIL import Image
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import FaceParsingMaps, HeavyAIVisionSuite
 
+from portrait_craft.ai_runtime.cache import cached_preview_filter, preview_maps
 from portrait_craft.core.edit_settings import BrushStroke, PortraitMask
 from portrait_craft.core.models import (
     FaceDetectionSummary,
@@ -23,6 +25,7 @@ from portrait_craft.core.models import (
     RetouchStrengths,
     SessionToneTarget,
 )
+from portrait_craft.core.preview_cancel import check_preview_cancelled
 
 try:
     from portrait_craft.retouch.beautygrpo import (
@@ -88,6 +91,7 @@ from portrait_craft.retouch.liquify import (
 from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
 from portrait_craft.retouch.makeup import apply_manual_makeup
 from portrait_craft.retouch.oral_and_eyes import refine_oral_details, remove_eye_redness
+from portrait_craft.retouch.portrait_light import FaceLighting, meter_portrait_light
 from portrait_craft.retouch.portrait_specials import (
     limit_skin_shadow_artifacts,
     reduce_eye_bags,
@@ -104,15 +108,74 @@ from portrait_craft.retouch.pose import (
 )
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
 from portrait_craft.retouch.skin_sculpt import build_accessory_guards, effective_face_width
+from portrait_craft.retouch.skin_spots import repair_skin_spots
 from portrait_craft.retouch.skin_tone import (
     apply_adaptive_skin_tone,
-    compute_group_skin_tone_target,
-    compute_ita_metrics,
     detect_makeup_and_contour_mask,
+    sample_whitening_curve,
 )
 from portrait_craft.retouch.tonal_math import rgb_to_lab
 
 _DEFAULT_REPAIR_RESIDUAL_BLEMISHES = repair_residual_blemishes
+
+
+@dataclass(frozen=True, slots=True)
+class WhiteningCurve:
+    offsets: tuple[tuple[float, float, float], ...]
+    group_lift: tuple[float, float, float] | None = None
+
+
+def _preview_whitening_curve(
+    source: RGBImage,
+    crop: RGBImage,
+    tone_mask: Mask,
+    mask: Mask,
+    eyeshadow: NDArray[np.float32],
+    makeup: NDArray[np.float32],
+    face_width: float,
+    group_target_l: float | None,
+    child_safe: bool,
+) -> WhiteningCurve | None:
+    if preview_maps.get() is None:
+        return None
+    # Sample contiguous patches with a halo. Downscaling smooths away
+    # pores, while isolated nearest samples create false creases at edges.
+    h, w = crop.shape[:2]
+    step = max(1, (max(h, w) + 159) // 160)
+    x, y, width, height = cv2.boundingRect(mask)
+
+    def axis(start: int, span: int, limit: int) -> tuple[NDArray[np.intp], NDArray[np.bool_]]:
+        if span <= 192:
+            left = max(0, min(start + span // 2 - 96, limit - 192))
+            index = np.arange(left, min(limit, left + 192), dtype=np.intp)
+            return index, np.ones(len(index), dtype=bool)
+        centers = start + np.array([1, 3, 5]) * span // 6
+        offsets = np.arange(-32, 32)
+        index = (centers[:, None] + offsets).ravel().astype(np.intp)
+        return index, np.tile(np.abs(offsets) < 20, 3)
+
+    try:
+        xs, x_valid = axis(x, width, w)
+        ys, y_valid = axis(y, height, h)
+
+        def sample(arr: NDArray[Any]) -> NDArray[Any]:
+            return arr[ys[:, None], xs]
+
+        valid_skin = sample(mask)
+        valid_skin[~(y_valid[:, None] & x_valid)] = 0
+        curve = cached_preview_filter(
+            sample_whitening_curve,
+            sample(source), sample(crop), sample(tone_mask), valid_skin, sample(eyeshadow), sample(makeup),
+            # Face-wide statistics remain independent of the patch locations.
+            crop[::step, ::step], tone_mask[::step, ::step],
+            face_width=min(384.0, face_width), group_target_l=group_target_l,
+            child_safe=child_safe,
+        )
+    except (MemoryError, cv2.error):
+        # Optional live hints must never block a full precision render.
+        return None
+    points = tuple((round(float(r), 3), round(float(g), 3), round(float(b), 3)) for r, g, b in curve)
+    return WhiteningCurve(points[:4], points[4] if len(points) == 5 else None)
 
 
 @dataclass(slots=True)
@@ -124,6 +187,17 @@ class CachedFaceCrop:
     flyaways: int
     teeth: int
     catchlights: int
+    whitening_curve: WhiteningCurve | None = None
+
+
+@dataclass(slots=True)
+class _CachedSkinRepair:
+    signature: tuple[object, ...]
+    skin_source: RGBImage
+    repaired: RGBImage
+    mark_guard: Mask | None
+    blemishes: int
+    flyaways: int
 
 
 @dataclass(slots=True)
@@ -135,6 +209,7 @@ class EngineResult:
         default_factory=dict
     )
     working_mask_by_face: dict[int, Mask] = field(default_factory=dict)
+    whitening_curves: dict[int, WhiteningCurve] = field(default_factory=dict)
     demographics_by_face: dict[int, FaceDemographics] = field(default_factory=dict)
 
 
@@ -158,8 +233,8 @@ def face_crop_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[
 def face_geometry_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
     """Expanded crop box ensuring wide smooth outer contour & head-tilt falloff never clips."""
     x0, y0, x1, y1 = face.bounds
-    pad_x = round((x1 - x0) * 0.40)
-    pad_y = round((y1 - y0) * 0.32)
+    pad_x = round((x1 - x0) * 0.44) + 4
+    pad_y = round((y1 - y0) * 0.42) + 4
     return (
         max(0, x0 - pad_x), max(0, y0 - pad_y),
         min(image_shape[1], x1 + pad_x), min(image_shape[0], y1 + pad_y),
@@ -186,6 +261,69 @@ def _boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -
     return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
 
 
+_SharedCrop = tuple[tuple[slice, slice], RGBImage]
+
+
+def _shared_face_inputs(
+    image: RGBImage,
+    bounds: list[tuple[int, int, int, int]],
+    *,
+    copy_pixels: bool,
+) -> list[list[_SharedCrop]]:
+    """Share one pre-retouch sample of each overlap, even in a tightly packed group."""
+    shared: list[list[_SharedCrop]] = [[] for _ in bounds]
+    if len(bounds) < 2:
+        return shared
+    # Split only at crop edges. The first face in each tile already reads clean
+    # pixels. Later faces reuse the same tile and keep earlier edits in the margin.
+    edges = sorted({x for left, _, right, _ in bounds for x in (left, right)})
+    for x0, x1 in pairwise(edges):
+        active = [i for i, (left, _, right, _) in enumerate(bounds) if left <= x0 and x1 <= right]
+        if len(active) < 2:
+            continue
+        rows = sorted({y for i in active for y in (bounds[i][1], bounds[i][3])})
+        for y0, y1 in pairwise(rows):
+            owners = [i for i in active if bounds[i][1] <= y0 and y1 <= bounds[i][3]]
+            if len(owners) < 2:
+                continue
+            pixels = image[y0:y1, x0:x1]
+            if copy_pixels:
+                pixels = pixels.copy()
+            for index in owners[1:]:
+                left, top, _, _ = bounds[index]
+                area = (slice(y0 - top, y1 - top), slice(x0 - left, x1 - left))
+                shared[index].append((area, pixels))
+    return shared
+
+
+def _skin_repair_key(
+    s: RetouchStrengths, preset: PresetConfig, role_override: str | None,
+) -> tuple[object, ...]:
+    """Inputs through smooth_skin, before adaptive tone, lighting and makeup."""
+    details = preset.adjustments.facial_details
+    corr = preset.adjustments.mask_corrections
+    return (
+        preset.look,
+        preset.child_safe,
+        role_override,
+        s.auto_subject_adaptation,
+        s.eyeglass_glare_removal,
+        s.blemish_removal,
+        s.freckle_reduction,
+        s.mole_removal,
+        s.shine_removal,
+        s.eye_bag_removal,
+        s.fine_wrinkle_removal,
+        s.nasolabial_fold,
+        s.smile_line_sculpt,
+        s.skin_smoothing,
+        s.preserve_texture,
+        details.flyaway_removal.enabled,
+        details.flyaway_removal.strength,
+        corr.model_dump_json(),
+    )
+
+
 def _face_cache_key(
     face_index: int,
     strengths: RetouchStrengths,
@@ -195,10 +333,12 @@ def _face_cache_key(
     background_luma: float,
     session_target: SessionToneTarget | None = None,
     group_target_l: float | None = None,
+    dodge_burn_strength: float = 0.0,
+    role_override: str | None = None,
+    portrait_fill: float = 0.0,
 ) -> tuple[object, ...]:
     s = strengths
     details = preset.adjustments.facial_details
-    corr = preset.adjustments.mask_corrections
     target_sig = (
         (
             round(session_target.target_l_med, 2),
@@ -211,32 +351,22 @@ def _face_cache_key(
     )
     return (
         face_index,
-        preset.look,
-        preset.child_safe,
+        _skin_repair_key(s, preset, role_override),
         round(face_light_strength, 4),
+        round(dodge_burn_strength, 4),
         round(background_luma, 4),
         use_detail_teeth,
         target_sig,
         round(group_target_l, 2) if group_target_l is not None else None,
-        s.skin_smoothing,
+        round(portrait_fill, 4),
         s.skin_whitening,
         s.skin_tone_unify,
-        s.blemish_removal,
-        s.freckle_reduction,
-        s.mole_removal,
-        s.shine_removal,
-        s.eyeglass_glare_removal,
-        s.eye_bag_removal,
-        s.nasolabial_fold,
-        s.fine_wrinkle_removal,
-        s.smile_line_sculpt,
         s.double_chin_removal,
         s.neck_wrinkle_removal,
         s.under_eye_cleanup,
         s.dodge_burn,
-        s.warmth_shift,
+        s.warmth_shift if preset.look == "vivid" else None,
         s.shadow_lift,
-        s.preserve_texture,
         s.eye_white,
         s.eye_redness_removal,
         s.teeth_whitening,
@@ -279,13 +409,10 @@ def _face_cache_key(
         s.contact_lens_shade,
         s.dewy_skin_highlight,
         s.allow_face_reshape,
-        s.auto_subject_adaptation,
         s.underarm_cleanup,
         s.hand_beautify,
         s.clothing_dewrinkle,
         s.clothing_lint_removal,
-        details.flyaway_removal.enabled,
-        details.flyaway_removal.strength,
         details.outer_flyaway_removal.enabled,
         details.outer_flyaway_removal.strength,
         details.teeth_whitening.enabled,
@@ -293,7 +420,6 @@ def _face_cache_key(
         details.catchlight.enabled,
         details.catchlight.strength,
         details.catchlight_style,
-        corr.model_dump_json(),
     )
 
 
@@ -430,7 +556,7 @@ class LocalRetouchEngine:
 
     def retouch(
         self,
-        image: Image.Image,
+        image: Image.Image | RGBImage,
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
         *,
@@ -446,9 +572,13 @@ class LocalRetouchEngine:
         clothing_matte: NDArray[np.float32] | None = None,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
         research_adult_faces: frozenset[int] = frozenset(),
+        perception_cache: dict[tuple[object, ...], Any] | None = None,
     ) -> EngineResult:
-        rgb_image = image.convert("RGB")
-        source = np.asarray(rgb_image, dtype=np.uint8)
+        # Precision rendering already has a read-only RGB view. Avoid another
+        # full image conversion when only a native-resolution crop is wanted.
+        source = np.asarray(image.convert("RGB"), dtype=np.uint8) if isinstance(image, Image.Image) else image
+        if source.ndim != 3 or source.shape[2] != 3 or source.dtype != np.uint8:
+            raise ValueError("Retouching requires an H x W x 3 uint8 RGB image.")
         if faces is None:
             faces = self.restore_faces(source, face_summary)
 
@@ -479,6 +609,31 @@ class LocalRetouchEngine:
         associations: dict[int, int] = {}
         human_maps: Any = None
         human_maps_queried = False
+        demographics_by_face: dict[int, FaceDemographics] = {}
+        needs_demographics = preset.strengths.auto_subject_adaptation or any(
+            edit.overrides.subject_role_override is not None and edit.overrides.subject_role_override != "auto"
+            for edit in preset.face_edits
+        )
+        if needs_demographics and faces:
+            for face_index, face in enumerate(faces):
+                local_ov = overrides.get(face_index)
+                role_override = local_ov.subject_role_override if local_ov is not None else None
+                if preset.strengths.auto_subject_adaptation or (
+                    role_override is not None and role_override != "auto"
+                ):
+                    demo_key = ("demo", face_index, role_override)
+                    if perception_cache is not None and demo_key in perception_cache:
+                        face_demo = perception_cache[demo_key]
+                    else:
+                        face_demo = estimate_face_demographics(
+                            source,
+                            face,
+                            classifier=self.attribute_classifier,
+                            role_override=role_override,
+                        )
+                        if perception_cache is not None:
+                            perception_cache[demo_key] = face_demo
+                    demographics_by_face[face_index] = face_demo
         if body_result_override is not None:
             body_result = body_result_override
             output = body_result.image.copy()
@@ -488,20 +643,30 @@ class LocalRetouchEngine:
                 key=lambda body: body.center_x,
             )
             associations = associate_bodies_to_faces(resolved_bodies, faces)
-            human_maps = (
-                self.vision_suite.predict_human_parsing(source)
-                if self.vision_suite is not None
-                else None
-            )
+            if self.vision_suite is not None:
+                if perception_cache is not None and ("human_parsing",) in perception_cache:
+                    human_maps = perception_cache[("human_parsing",)]
+                else:
+                    human_maps = self.vision_suite.predict_human_parsing(source)
+                    if perception_cache is not None:
+                        perception_cache[("human_parsing",)] = human_maps
+            else:
+                human_maps = None
             human_maps_queried = True
             hand_beautify_req = preset.strengths.hand_beautify > 0 or any(
                 s.hand_beautify > 0 for s in local_strengths
             )
-            hand_sem = (
-                self.vision_suite._get_hand_analyzer().build_semantic_masks(source)
-                if (hand_beautify_req and self.vision_suite is not None)
-                else None
-            )
+            hand_detect_attempted = False
+            if hand_beautify_req and self.vision_suite is not None:
+                hand_detect_attempted = True
+                if perception_cache is not None and ("hand_sem",) in perception_cache:
+                    hand_sem = perception_cache[("hand_sem",)]
+                else:
+                    hand_sem = self.vision_suite._get_hand_analyzer().build_semantic_masks(source)
+                    if perception_cache is not None:
+                        perception_cache[("hand_sem",)] = hand_sem
+            else:
+                hand_sem = None
             eff_hands_mask = human_maps.hands_skin if human_maps is not None else None
             if hand_sem is not None and hand_sem.hands_skin.shape == source.shape[:2]:
                 eff_hands_mask = (
@@ -524,6 +689,8 @@ class LocalRetouchEngine:
                 body_skin_mask=human_maps.body_skin if human_maps is not None else None,
                 hands_skin_mask=eff_hands_mask,
                 hand_ring_nail_guard=hand_sem.nail_and_ring_guard if hand_sem is not None else None,
+                demographics_by_face=demographics_by_face or None,
+                allow_hand_auto_detect=not hand_detect_attempted,
             )
             output = body_result.image
         if clothing_dewrinkle_requested and clothing_matte is not None:
@@ -593,7 +760,7 @@ class LocalRetouchEngine:
         catchlight_eyes = 0
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] = {}
         working_mask_by_face: dict[int, Mask] = {}
-        demographics_by_face: dict[int, FaceDemographics] = {}
+        whitening_curves: dict[int, WhiteningCurve] = {}
         background_luma = (
             background_luma_override
             if background_luma_override is not None
@@ -611,6 +778,18 @@ class LocalRetouchEngine:
             if roi_bounds is not None
             else set()
         )
+        # Reuse immutable source views when no body/clothing operator ran. A
+        # processed body must be captured before the first overlapping face edit.
+        editable = body_result_override is not None or body_requested or clothing_dewrinkle_requested
+        shared_bounds = all_face_bounds
+        if roi_bounds is not None:
+            shared_bounds = [
+                box if i in body_tone_ref_faces or _boxes_overlap(box, roi_bounds) else (0, 0, 0, 0)
+                for i, box in enumerate(all_face_bounds)
+            ]
+        shared_inputs = _shared_face_inputs(
+            output if editable else source, shared_bounds, copy_pixels=editable,
+        )
         can_cache_face_crops = (
             face_crop_cache is not None
             and mask_preview is None
@@ -622,6 +801,7 @@ class LocalRetouchEngine:
             preset.strengths.body_skin_evenness,
             preset.strengths.hand_beautify,
             preset.strengths.underarm_cleanup,
+            preset.strengths.accessory_breast_removal,
             preset.strengths.clothing_dewrinkle,
             tuple(
                 (
@@ -630,6 +810,7 @@ class LocalRetouchEngine:
                     edit.overrides.body_skin_evenness,
                     edit.overrides.hand_beautify,
                     edit.overrides.underarm_cleanup,
+                    edit.overrides.accessory_breast_removal,
                     edit.overrides.clothing_dewrinkle,
                 )
                 for edit in preset.face_edits
@@ -638,20 +819,15 @@ class LocalRetouchEngine:
         tone_target_by_face = {
             t.face_index: t for t in (session_tone_targets or ())
         }
-        group_target_l: float | None = None
-        if len(faces) >= 2 and not preset.child_safe:
-            pre_metrics = []
-            for face_item, bounds_item in zip(faces, all_face_bounds, strict=True):
-                bx0, by0, bx1, by1 = bounds_item
-                if bx1 <= bx0 or by1 <= by0:
-                    continue
-                crop_pre = source[by0:by1, bx0:bx1]
-                mask_pre = face_item.skin_mask[by0:by1, bx0:bx1]
-                if np.any(mask_pre > 80):
-                    pre_metrics.append(compute_ita_metrics(rgb_to_lab(crop_pre), mask_pre))
-            group_target_l = compute_group_skin_tone_target(pre_metrics)
-        resolved: list[tuple[RetouchStrengths, float]] = []
+        face_lighting = [FaceLighting()] * len(faces)
+        if faces and not vivid and not preset.child_safe:
+            excluded = frozenset(
+                idx for idx, demo in demographics_by_face.items() if demo.age_group == "child"
+            )
+            face_lighting = meter_portrait_light(source, faces, excluded=excluded)
+        resolved: list[tuple[RetouchStrengths, float, float]] = []
         for face_index, face in enumerate(faces):
+            check_preview_cancelled()
             local_overrides = overrides.get(face_index)
             strengths = preset.strengths
             explicit_keys: set[str] = set()
@@ -662,39 +838,57 @@ class LocalRetouchEngine:
                 explicit_keys = set(ov_dict.keys())
                 if ov_dict:
                     strengths = strengths.model_copy(update=ov_dict)
-            face_demo: FaceDemographics | None = None
+            face_demo: FaceDemographics | None = demographics_by_face.get(face_index)
             if strengths.auto_subject_adaptation or (role_override is not None and role_override != "auto"):
-                face_demo = estimate_face_demographics(
-                    source,
-                    face,
-                    classifier=self.attribute_classifier,
-                    role_override=role_override,
+                if face_demo is None:
+                    demo_key = ("demo", face_index, role_override)
+                    if perception_cache is not None and demo_key in perception_cache:
+                        face_demo = perception_cache[demo_key]
+                    else:
+                        face_demo = estimate_face_demographics(
+                            source,
+                            face,
+                            classifier=self.attribute_classifier,
+                            role_override=role_override,
+                        )
+                        if perception_cache is not None:
+                            perception_cache[demo_key] = face_demo
+                    demographics_by_face[face_index] = face_demo
+                eff_for_adapt = (
+                    strengths
+                    if strengths.auto_subject_adaptation
+                    else strengths.model_copy(update={"auto_subject_adaptation": True})
                 )
-                demographics_by_face[face_index] = face_demo
-                if strengths.auto_subject_adaptation or (role_override is not None and role_override != "auto"):
-                    eff_for_adapt = (
-                        strengths
-                        if strengths.auto_subject_adaptation
-                        else strengths.model_copy(update={"auto_subject_adaptation": True})
-                    )
-                    strengths = adapt_strengths_for_demographics(
-                        eff_for_adapt,
-                        face_demo,
-                        explicit_override_keys=explicit_keys,
-                    )
-            face_light_strength = max(strengths.dodge_burn, strengths.shadow_lift)
+                strengths = adapt_strengths_for_demographics(
+                    eff_for_adapt,
+                    face_demo,
+                    explicit_override_keys=explicit_keys,
+                )
+            if strengths.mole_removal and (
+                preset.child_safe or role_override == "child"
+                or (face_demo is not None and face_demo.age_group == "child")
+            ):
+                # A per-face explicit slider can bypass demographic scaling.
+                strengths = strengths.model_copy(update={"mole_removal": 0.0})
+            lighting = face_lighting[face_index]
+            eff_dodge_burn = strengths.dodge_burn
+            face_light_strength = max(strengths.shadow_lift, strengths.dodge_burn * 0.35)
             if local_overrides is not None and local_overrides.dodge_burn is not None:
                 # The person-specific face-light slider replaces both local light controls.
                 # Global shadow recovery remains a separate, full-image grading operation.
-                face_light_strength = local_overrides.dodge_burn
-                strengths = strengths.model_copy(update={"shadow_lift": 0.0})
+                eff_dodge_burn = local_overrides.dodge_burn
+                if local_overrides.dodge_burn == 0.0:
+                    face_light_strength = 0.0
+                    strengths = strengths.model_copy(update={"shadow_lift": 0.0})
+                else:
+                    face_light_strength = max(strengths.shadow_lift, local_overrides.dodge_burn * 0.35)
             use_detail_teeth = details.teeth_whitening.enabled and (
                 local_overrides is None or local_overrides.teeth_whitening is None
             )
             if use_detail_teeth and strengths.teeth_whitening:
                 # The detail pack replaces global whitening for faces without an override.
                 strengths = strengths.model_copy(update={"teeth_whitening": 0.0})
-            resolved.append((strengths, face_light_strength))
+            resolved.append((strengths, face_light_strength, eff_dodge_burn))
 
             cx0, cy0, cx1, cy1 = all_face_bounds[face_index]
             if cx1 <= cx0 or cy1 <= cy0:
@@ -719,7 +913,10 @@ class LocalRetouchEngine:
                         use_detail_teeth,
                         background_luma,
                         session_target=session_target,
-                        group_target_l=group_target_l,
+                        group_target_l=lighting.target_l,
+                        portrait_fill=lighting.fill,
+                        dodge_burn_strength=eff_dodge_burn,
+                        role_override=role_override,
                     ),
                     False,
                     body_skin_sig,
@@ -728,6 +925,8 @@ class LocalRetouchEngine:
                 if cached_crop is not None and cached_crop.image.shape == (cy1 - cy0, cx1 - cx0, 3):
                     output[cy0:cy1, cx0:cx1] = cached_crop.image
                     working_mask_by_face[face_index] = cached_crop.working_mask
+                    if cached_crop.whitening_curve is not None:
+                        whitening_curves[face_index] = cached_crop.whitening_curve
                     if cached_crop.parsing is not None:
                         parsed_by_face[face_index] = cached_crop.parsing
                     candidate_count += cached_crop.blemishes
@@ -736,16 +935,28 @@ class LocalRetouchEngine:
                     catchlight_eyes += cached_crop.catchlights
                     continue
 
-            crop = output[cy0:cy1, cx0:cx1].copy()
+            destination_crop = output[cy0:cy1, cx0:cx1]
+            crop = destination_crop.copy()
+            # Neighbouring edits must not enter this face's inference or skin statistics.
+            intersections = shared_inputs[face_index]
+            for region, initial in intersections:
+                crop[region] = initial
+            raw_source_crop = source[cy0:cy1, cx0:cx1]
             mask = face.skin_mask[cy0:cy1, cx0:cx1]
             local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
             crop_parsing: FaceParsingMaps | None = None
             if self.vision_suite is not None and self.vision_suite.manager.resolve_slot_candidates("face_parsing"):
                 px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
                 if px1 > px0 and py1 > py0:
-                    parsed_wide = self.vision_suite.predict_face_parsing_for_crop(
-                        source[py0:py1, px0:px1],
-                    )
+                    fp_key = ("face_parsing_wide", face_index, px0, py0, px1, py1)
+                    if perception_cache is not None and fp_key in perception_cache:
+                        parsed_wide = perception_cache[fp_key]
+                    else:
+                        parsed_wide = self.vision_suite.predict_face_parsing_for_crop(
+                            source[py0:py1, px0:px1],
+                        )
+                        if perception_cache is not None:
+                            perception_cache[fp_key] = parsed_wide
                     if parsed_wide is not None:
                         parsed_by_face[face_index] = ((px0, py0, px1, py1), parsed_wide)
                         crop_parsing = _slice_face_parsing(
@@ -757,20 +968,37 @@ class LocalRetouchEngine:
                 or strengths.eyebrow_fill > 0
                 or strengths.eye_redness_removal > 0
             ):
-                crop_parsing = self.vision_suite.synthesize_foundation_face_parsing(
-                    crop, local_landmarks, mask,
-                )
+                sp_key = ("synth_parsing", face_index, cx0, cy0, cx1, cy1)
+                if perception_cache is not None and sp_key in perception_cache:
+                    crop_parsing = perception_cache[sp_key]
+                else:
+                    crop_parsing = self.vision_suite.synthesize_foundation_face_parsing(
+                        raw_source_crop, local_landmarks, mask,
+                    )
+                    if perception_cache is not None:
+                        perception_cache[sp_key] = crop_parsing
             if vivid:
-                mask = vivid_skin_mask(crop, mask, local_landmarks)
-            guards = build_accessory_guards(
-                crop,
-                local_landmarks,
-                mask,
-                face_parsing=crop_parsing,
+                mask = vivid_skin_mask(raw_source_crop, mask, local_landmarks)
+            guards_key = ("guards", face_index, cx0, cy0, cx1, cy1, bool(vivid), crop_parsing is not None)
+            if perception_cache is not None and not has_overlap_with_other_face and guards_key in perception_cache:
+                guards = perception_cache[guards_key]
+            else:
+                guards = build_accessory_guards(
+                    raw_source_crop if (perception_cache is not None and not has_overlap_with_other_face) else crop,
+                    local_landmarks,
+                    mask,
+                    face_parsing=crop_parsing,
+                )
+                if perception_cache is not None and not has_overlap_with_other_face:
+                    perception_cache[guards_key] = guards
+            check_preview_cancelled()
+            working_mask_by_face[face_index] = guards.working_skin_mask.copy()
+            raw_tone_mask = (
+                guards.tone_skin_mask.copy()
+                if guards.tone_skin_mask is not None
+                else guards.working_skin_mask.copy()
             )
-            working_mask_by_face[face_index] = guards.working_skin_mask
-            raw_tone_mask = guards.tone_skin_mask if guards.tone_skin_mask is not None else guards.working_skin_mask
-            raw_working_mask = guards.working_skin_mask
+            raw_working_mask = guards.working_skin_mask.copy()
             if corrections.skin:
                 raw_tone_mask = corrected_face_skin(
                     raw_tone_mask, local_landmarks, corrections.skin, source_size, (cx0, cy0),
@@ -803,169 +1031,277 @@ class LocalRetouchEngine:
                 face_parsing=crop_parsing,
             )
 
-            flyaways = remove_flyaways(
-                crop,
-                local_landmarks,
-                enabled=details.flyaway_removal.enabled,
-                strength=details.flyaway_removal.strength,
-                edit_mask=partial(
-                    correct_mask, strokes=corrections.hairline,
-                    size=source_size, origin=(cx0, cy0),
-                ) if corrections.hairline else None,
-                face_parsing=crop_parsing,
-                inpainter=self.inpainter,
-            )
-            if mask_preview is not None and in_roi:
-                target, destination = mask_preview
-                if target in ("skin", "hairline"):
-                    area = destination[cy0:cy1, cx0:cx1]
-                    shown_mask = tone_mask if target == "skin" else flyaways.mask
-                    if corrections.protect:
-                        shown_mask = np.rint(shown_mask * (1.0 - protect_float)).astype(np.uint8)
-                    np.maximum(area, shown_mask, out=area)
-            flyaway_candidates += flyaways.candidates
-            crop = flyaways.image
-            special_limit = 0.45 if preset.child_safe else 1.0
-            if strengths.eyeglass_glare_removal > 0:
-                crop = remove_eyeglass_glare(
+            # One previous repair per non-overlapping face in the fit preview.
+            # Never retain native-size crops or share results across body edits,
+            # mask inspection, research runs or other photos.
+            repair_slot = ("skin_repair", face_index)
+            repair_sig = None
+            cached_repair: _CachedSkinRepair | None = None
+            if (
+                cache_key is not None
+                and perception_cache is not None
+                and roi_bounds is None
+                and not body_requested
+                and body_result_override is None
+                and not clothing_dewrinkle_requested
+            ):
+                repair_sig = (guards_key, _skin_repair_key(strengths, preset, role_override))
+                previous = perception_cache.get(repair_slot)
+                if previous is not None and previous.signature == repair_sig:
+                    cached_repair = previous
+
+            if cached_repair is not None:
+                skin_source = cached_repair.skin_source
+                crop = cached_repair.repaired.copy()
+                mark_guard = cached_repair.mark_guard
+                face_blemishes = cached_repair.blemishes
+                face_flyaways = cached_repair.flyaways
+            else:
+                flyaways = remove_flyaways(
                     crop,
                     local_landmarks,
-                    tone_mask,
-                    strength=strengths.eyeglass_glare_removal * special_limit,
+                    enabled=details.flyaway_removal.enabled,
+                    strength=details.flyaway_removal.strength,
+                    edit_mask=partial(
+                        correct_mask, strokes=corrections.hairline,
+                        size=source_size, origin=(cx0, cy0),
+                    ) if corrections.hairline else None,
                     face_parsing=crop_parsing,
-                    eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
-                    sticker_mask=guards.sticker_mask,
                     inpainter=self.inpainter,
                 )
-            skin_source = crop
-            blemishes = remove_blemishes(
-                crop,
-                working_mask,
-                strength=strengths.blemish_removal,
-                child_safe=preset.child_safe,
-                freckle_reduction=strengths.freckle_reduction * special_limit,
-                mole_removal=0.0 if preset.child_safe else strengths.mole_removal,
-                inpainter=self.inpainter,
-                makeup_protect_map=makeup_guard.makeup_mask,
-            )
-            candidate_count += blemishes.candidate_count
-            crop = blemishes.image
-            guide = self.beautygrpo_guide
-            eligible = (
-                guide is not None
-                and face_index in research_adult_faces
-                and strengths.blemish_removal > 0.0
-                and not preset.child_safe
-                and not has_overlap_with_other_face
-                and role_override not in ("child", "senior")
-                and (face_demo is None or face_demo.age_group == "adult")
-            )
-            # The normal retouch preset may skip demographics or override age
-            # with a gender role. A known child or senior still vetoes research.
-            research_demo = face_demo
-            if (
-                eligible
-                and self.attribute_classifier is not None
-                and (face_demo is None or role_override in ("female", "male"))
-            ):
-                research_demo = self.attribute_classifier.classify(source, face)
-            if (
-                eligible
-                and guide is not None
-                and (
-                    research_demo is None
-                    or (
-                        research_demo.age_group == "adult"
-                        and (research_demo.estimated_years is None or research_demo.estimated_years >= 18.0)
-                    )
-                )
-            ):
-                protection = np.maximum(guards.anatomy_protect_mask, makeup_guard.eyeshadow_mask)
-                np.maximum(protection, makeup_guard.nose_highlight_mask, out=protection)
-                np.maximum(protection, protect_float, out=protection)
-                if guards.makeup_protect_mask is not None:
-                    np.maximum(protection, guards.makeup_protect_mask, out=protection)
-                if blemishes.protected_mole_mask is not None:
-                    protection[blemishes.protected_mole_mask > 0] = 1.0
-                if repair_residual_blemishes is _DEFAULT_REPAIR_RESIDUAL_BLEMISHES:
-                    gen_strength = max(
-                        strengths.blemish_removal,
-                        strengths.skin_smoothing * 0.85,
-                        strengths.under_eye_cleanup * 0.75,
-                        strengths.nasolabial_fold * 0.75,
-                    )
-                    improved = fuse_generative_portrait_guide(
-                        source[cy0:cy1, cx0:cx1],
+                if mask_preview is not None and in_roi:
+                    target, destination = mask_preview
+                    if target in ("skin", "hairline"):
+                        area = destination[cy0:cy1, cx0:cx1]
+                        shown_mask = tone_mask if target == "skin" else flyaways.mask
+                        if corrections.protect:
+                            shown_mask = np.rint(shown_mask * (1.0 - protect_float)).astype(np.uint8)
+                        np.maximum(area, shown_mask, out=area)
+                crop = flyaways.image
+                special_limit = 0.45 if preset.child_safe else 1.0
+                if strengths.eyeglass_glare_removal > 0:
+                    crop = remove_eyeglass_glare(
                         crop,
-                        working_mask,
-                        protection,
-                        face_height=face.face_height,
-                        strength=gen_strength,
-                        preserve_texture=strengths.preserve_texture,
-                        generate=guide,
-                        blush=makeup_guard.blush_mask,
+                        local_landmarks,
+                        tone_mask,
+                        strength=strengths.eyeglass_glare_removal * special_limit,
+                        face_parsing=crop_parsing,
+                        eyeglass_frame_mask=guards.eyeglass_frame_mask,
+                        eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+                        sticker_mask=guards.sticker_mask,
+                        inpainter=self.inpainter,
                     )
-                else:
-                    improved = repair_residual_blemishes(
-                        source[cy0:cy1, cx0:cx1],
-                        crop,
-                        working_mask,
-                        protection,
-                        face_height=face.face_height,
-                        strength=strengths.blemish_removal,
-                        generate=guide,
-                        blush=makeup_guard.blush_mask,
+                skin_source = crop
+                check_preview_cancelled()
+                mark_guard = None
+                spot_count = 0
+                pigment_requested = max(strengths.freckle_reduction, strengths.mole_removal) > 0
+                spot_skin = None
+                if pigment_requested or (not preset.child_safe and max(
+                    strengths.blemish_removal, strengths.skin_smoothing, strengths.fine_wrinkle_removal,
+                ) > 0):
+                    spot_skin = working_mask.copy()
+                    spot_skin[
+                        (guards.anatomy_protect_mask > 0.25)
+                        | (guards.sticker_mask > 0)
+                        | (guards.eyeglass_frame_mask > 0)
+                        | (guards.eyeglass_shadow_mask > 0.30)
+                    ] = 0
+                    # A red highlight in eye makeup or a lens reflection can
+                    # look like a small blemish. Keep the same exclusion when
+                    # either pigment slider crosses zero.
+                    cosmetics = makeup_guard.eyeshadow_mask > 0.15
+                    if guards.makeup_protect_mask is not None:
+                        cosmetics |= guards.makeup_protect_mask > 0.5
+                    spot_skin[cosmetics] = 0
+                if not preset.child_safe and spot_skin is not None:
+                    # Allow relief corrections in cheek blush only, never over
+                    # eye makeup, parsed cosmetics or an accessory.
+                    blush = makeup_guard.blush_mask.copy()
+                    blush[cosmetics] = 0
+                    crop, mark_guard, spot_count = repair_skin_spots(
+                        crop, spot_skin, makeup_guard.makeup_mask, blush,
+                        face_height=face.face_height, strength=strengths.blemish_removal,
+                        preserve_marks=strengths.mole_removal == 0,
+                        mole_strength=strengths.mole_removal,
                     )
-                if improved is not None:
-                    crop = improved
-                    beautygrpo_faces += 1
-            if strengths.shine_removal > 0:
-                crop = remove_facial_shine(
+                    if mark_guard is not None:
+                        working_mask[mark_guard > 0] = 0
+                blemishes = remove_blemishes(
                     crop,
                     working_mask,
-                    local_landmarks,
-                    strength=strengths.shine_removal * special_limit,
-                    nose_highlight_mask=makeup_guard.nose_highlight_mask,
+                    strength=strengths.blemish_removal,
+                    child_safe=preset.child_safe,
+                    freckle_reduction=strengths.freckle_reduction * special_limit,
+                    mole_removal=strengths.mole_removal,
+                    pigment_skin_mask=spot_skin if pigment_requested else None,
+                    inpainter=self.inpainter,
+                    makeup_protect_map=makeup_guard.makeup_mask,
                 )
-            eff_eye_wrinkle = max(strengths.fine_wrinkle_removal, strengths.eye_bag_removal * 0.85)
-            if max(strengths.eye_bag_removal, strengths.fine_wrinkle_removal) > 0:
-                crop = reduce_eye_bags(
+                crop = blemishes.image
+                if strengths.mole_removal > 0 and not preset.child_safe:
+                    # Shadow suppression compares edits to a source baseline.
+                    # Keep the requested repair at its chosen strength even
+                    # when nearby highlights would otherwise restore the mole.
+                    repaired = mark_guard
+                    if blemishes.protected_mole_mask is not None and blemishes.candidate_count:
+                        small = cv2.bitwise_and(blemishes.protected_mole_mask, blemishes.candidate_mask)
+                        repaired = small if repaired is None else cv2.max(repaired, small)
+                    if repaired is not None and np.any(repaired):
+                        skin_source = cv2.copyTo(crop, repaired, skin_source.copy())
+                guide = self.beautygrpo_guide
+                eligible = (
+                    guide is not None
+                    and face_index in research_adult_faces
+                    and strengths.blemish_removal > 0.0
+                    and not preset.child_safe
+                    and not has_overlap_with_other_face
+                    and role_override not in ("child", "senior")
+                    and (face_demo is None or face_demo.age_group == "adult")
+                )
+                # The normal retouch preset may skip demographics or override age
+                # with a gender role. A known child or senior still vetoes research.
+                research_demo = face_demo
+                if (
+                    eligible
+                    and self.attribute_classifier is not None
+                    and (face_demo is None or role_override in ("female", "male"))
+                ):
+                    research_demo = self.attribute_classifier.classify(source, face)
+                if (
+                    eligible
+                    and guide is not None
+                    and (
+                        research_demo is None
+                        or (
+                            research_demo.age_group == "adult"
+                            and (research_demo.estimated_years is None or research_demo.estimated_years >= 18.0)
+                        )
+                    )
+                ):
+                    protection = np.maximum(guards.anatomy_protect_mask, makeup_guard.eyeshadow_mask)
+                    np.maximum(protection, makeup_guard.nose_highlight_mask, out=protection)
+                    np.maximum(protection, protect_float, out=protection)
+                    if guards.makeup_protect_mask is not None:
+                        np.maximum(protection, guards.makeup_protect_mask, out=protection)
+                    if mark_guard is not None:
+                        protection[mark_guard > 0] = 1.0
+                    if blemishes.protected_mole_mask is not None:
+                        protection[blemishes.protected_mole_mask > 0] = 1.0
+                    if blemishes.protected_pigment_mask is not None:
+                        protection[blemishes.protected_pigment_mask > 0] = 1.0
+                    if repair_residual_blemishes is _DEFAULT_REPAIR_RESIDUAL_BLEMISHES:
+                        gen_strength = max(
+                            strengths.blemish_removal,
+                            strengths.skin_smoothing * 0.85,
+                            strengths.under_eye_cleanup * 0.75,
+                            strengths.nasolabial_fold * 0.75,
+                        )
+                        improved = fuse_generative_portrait_guide(
+                            source[cy0:cy1, cx0:cx1],
+                            crop,
+                            working_mask,
+                            protection,
+                            face_height=face.face_height,
+                            strength=gen_strength,
+                            preserve_texture=strengths.preserve_texture,
+                            generate=guide,
+                            blush=makeup_guard.blush_mask,
+                        )
+                    else:
+                        improved = repair_residual_blemishes(
+                            source[cy0:cy1, cx0:cx1],
+                            crop,
+                            working_mask,
+                            protection,
+                            face_height=face.face_height,
+                            strength=strengths.blemish_removal,
+                            generate=guide,
+                            blush=makeup_guard.blush_mask,
+                        )
+                    if improved is not None:
+                        crop = improved
+                        beautygrpo_faces += 1
+                check_preview_cancelled()
+                if strengths.shine_removal > 0:
+                    crop = cached_preview_filter(
+                        remove_facial_shine,
+                        crop,
+                        working_mask,
+                        local_landmarks,
+                        strength=strengths.shine_removal * special_limit,
+                        nose_highlight_mask=makeup_guard.nose_highlight_mask,
+                    )
+                eff_eye_wrinkle = max(strengths.fine_wrinkle_removal, strengths.eye_bag_removal * 0.85)
+                if max(strengths.eye_bag_removal, strengths.fine_wrinkle_removal) > 0:
+                    check_preview_cancelled()
+                    crop = cached_preview_filter(
+                        reduce_eye_bags,
+                        crop,
+                        local_landmarks,
+                        working_mask,
+                        strength=strengths.eye_bag_removal * special_limit,
+                        fine_wrinkle_strength=eff_eye_wrinkle * special_limit,
+                        eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+                        anatomy_protect_map=guards.anatomy_protect_mask,
+                        dimple_protect_map=guards.dimple_protect_mask,
+                        makeup_protect_map=makeup_guard.makeup_mask,
+                    )
+                eff_smile = max(strengths.smile_line_sculpt, strengths.nasolabial_fold * 0.85)
+                if max(strengths.nasolabial_fold, strengths.smile_line_sculpt) > 0:
+                    check_preview_cancelled()
+                    crop = cached_preview_filter(
+                        soften_nasolabial_folds,
+                        crop,
+                        local_landmarks,
+                        working_mask,
+                        strength=strengths.nasolabial_fold * special_limit,
+                        smile_line_strength=eff_smile * special_limit,
+                        anatomy_protect_map=guards.anatomy_protect_mask,
+                        dimple_protect_map=guards.dimple_protect_mask,
+                        makeup_protect_map=makeup_guard.makeup_mask,
+                    )
+                check_preview_cancelled()
+                crop = cached_preview_filter(
+                    smooth_skin,
                     crop,
-                    local_landmarks,
                     working_mask,
-                    strength=strengths.eye_bag_removal * special_limit,
-                    fine_wrinkle_strength=eff_eye_wrinkle * special_limit,
+                    strength=strengths.skin_smoothing,
+                    preserve_texture=strengths.preserve_texture,
+                    face_width=face_width,
+                    wrinkle_strength=strengths.fine_wrinkle_removal * special_limit,
                     eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
                     anatomy_protect_map=guards.anatomy_protect_mask,
                     dimple_protect_map=guards.dimple_protect_mask,
                     makeup_protect_map=makeup_guard.makeup_mask,
                 )
-            eff_smile = max(strengths.smile_line_sculpt, strengths.nasolabial_fold * 0.85)
-            if max(strengths.nasolabial_fold, strengths.smile_line_sculpt) > 0:
-                crop = soften_nasolabial_folds(
-                    crop,
-                    local_landmarks,
-                    working_mask,
-                    strength=strengths.nasolabial_fold * special_limit,
-                    smile_line_strength=eff_smile * special_limit,
-                    anatomy_protect_map=guards.anatomy_protect_mask,
-                    dimple_protect_map=guards.dimple_protect_mask,
-                    makeup_protect_map=makeup_guard.makeup_mask,
-                )
-            crop = smooth_skin(
-                crop,
-                working_mask,
-                strength=strengths.skin_smoothing,
-                preserve_texture=strengths.preserve_texture,
-                face_width=face_width,
-                wrinkle_strength=strengths.fine_wrinkle_removal * special_limit,
-                eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
-                anatomy_protect_map=guards.anatomy_protect_mask,
-                dimple_protect_map=guards.dimple_protect_mask,
-                makeup_protect_map=makeup_guard.makeup_mask,
-            )
+                face_blemishes = blemishes.candidate_count + spot_count
+                face_flyaways = flyaways.candidates
+                if repair_sig is not None and perception_cache is not None:
+                    perception_cache[repair_slot] = _CachedSkinRepair(
+                        repair_sig, skin_source.copy(), crop.copy(), mark_guard, face_blemishes, face_flyaways,
+                    )
+            check_preview_cancelled()
+            fill_skin_mask = None
+            if mark_guard is not None:
+                if lighting.fill > 0 and not vivid:
+                    # Keep the same broad fill across a retained mark and its
+                    # neighbours. Exclude it from smoothing and skin tone edits.
+                    fill_skin_mask = tone_mask
+                    tone_mask = tone_mask.copy()
+                working_mask_by_face[face_index][mark_guard > 0] = 0
+                working_mask[mark_guard > 0] = 0
+                tone_mask[mark_guard > 0] = 0
+            candidate_count += face_blemishes
+            flyaway_candidates += face_flyaways
             eff_whiten = min(0.25, strengths.skin_whitening) if preset.child_safe else strengths.skin_whitening
             eff_unify = min(0.35, strengths.skin_tone_unify) if preset.child_safe else strengths.skin_tone_unify
+            curve = _preview_whitening_curve(
+                skin_source, crop, tone_mask, mask, makeup_guard.eyeshadow_mask, makeup_guard.makeup_mask,
+                face_width, lighting.target_l, preset.child_safe,
+            )
+            if curve is not None:
+                whitening_curves[face_index] = curve
             apply_vibrance = (not preset.child_safe) and (
                 max(eff_whiten, eff_unify, strengths.skin_smoothing) > 0.25
             )
@@ -978,8 +1314,9 @@ class LocalRetouchEngine:
                     unify_strength=eff_unify,
                     makeup_guard=makeup_guard,
                     apply_makeup_vibrance=apply_vibrance,
-                    group_target_l=group_target_l,
+                    group_target_l=lighting.target_l,
                 )
+            check_preview_cancelled()
             if vivid:
                 crop = apply_vivid_face_light(crop, local_landmarks, tone_mask, strengths)
             else:
@@ -990,6 +1327,9 @@ class LocalRetouchEngine:
                     under_eye_strength=strengths.under_eye_cleanup,
                     face_light_strength=face_light_strength,
                     background_luma=background_luma,
+                    dodge_burn_strength=eff_dodge_burn * (0.35 if preset.child_safe else 1.0),
+                    portrait_fill=lighting.fill,
+                    fill_skin_mask=fill_skin_mask,
                 )
             crop = limit_skin_shadow_artifacts(skin_source, crop, face_width)
             if session_target is not None:
@@ -1049,15 +1389,21 @@ class LocalRetouchEngine:
             crop = catchlights.image
             if cache_key is not None and face_crop_cache is not None:
                 face_crop_cache[cache_key] = CachedFaceCrop(
-                    image=crop.copy(), working_mask=guards.working_skin_mask,
-                    parsing=parsed_by_face.get(face_index), blemishes=blemishes.candidate_count,
-                    flyaways=flyaways.candidates, teeth=teeth.candidates, catchlights=catchlights.candidates,
+                    image=crop.copy(), working_mask=working_mask_by_face[face_index],
+                    whitening_curve=curve, parsing=parsed_by_face.get(face_index), blemishes=face_blemishes,
+                    flyaways=face_flyaways, teeth=teeth.candidates, catchlights=catchlights.candidates,
                 )
-            output[cy0:cy1, cx0:cx1] = crop
+            # Do not reset another face through the unchanged margin of this crop.
+            for region, initial in intersections:
+                unchanged = np.all(crop[region] == initial, axis=2)
+                np.copyto(crop[region], destination_crop[region], where=unchanged[..., None])
+            destination_crop[:] = crop
+            intersections.clear()
 
+        check_preview_cancelled()
         # Extended neck/submental & hair crown region pass (reuses wide FaceParsing maps, zero extra AI cost).
         for face_index, face in enumerate(faces):
-            strengths, _ = resolved[face_index]
+            strengths, _, _ = resolved[face_index]
             eff_chin = 0.0 if preset.child_safe else strengths.double_chin_removal
             eff_neck = (
                 min(0.25, strengths.neck_wrinkle_removal)
@@ -1088,9 +1434,15 @@ class LocalRetouchEngine:
                 if self.vision_suite is not None and self.vision_suite.manager.resolve_slot_candidates("face_parsing"):
                     px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
                     if px1 > px0 and py1 > py0:
-                        wide_parsing = self.vision_suite.predict_face_parsing_for_crop(
-                            source[py0:py1, px0:px1],
-                        )
+                        fp_key = ("face_parsing_wide", face_index, px0, py0, px1, py1)
+                        if perception_cache is not None and fp_key in perception_cache:
+                            wide_parsing = perception_cache[fp_key]
+                        else:
+                            wide_parsing = self.vision_suite.predict_face_parsing_for_crop(
+                                source[py0:py1, px0:px1],
+                            )
+                            if perception_cache is not None:
+                                perception_cache[fp_key] = wide_parsing
                         if wide_parsing is not None:
                             nx0, ny0, nx1, ny1 = px0, py0, px1, py1
                             parsed_by_face[face_index] = ((nx0, ny0, nx1, ny1), wide_parsing)
@@ -1200,9 +1552,15 @@ class LocalRetouchEngine:
                 ):
                     px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
                     if px1 > px0 and py1 > py0:
-                        parsed_extra = self.vision_suite.predict_face_parsing_for_crop(
-                            source[py0:py1, px0:px1],
-                        )
+                        fp_key = ("face_parsing_wide", face_index, px0, py0, px1, py1)
+                        if perception_cache is not None and fp_key in perception_cache:
+                            parsed_extra = perception_cache[fp_key]
+                        else:
+                            parsed_extra = self.vision_suite.predict_face_parsing_for_crop(
+                                source[py0:py1, px0:px1],
+                            )
+                            if perception_cache is not None:
+                                perception_cache[fp_key] = parsed_extra
                         if parsed_extra is not None:
                             parsed_by_face[face_index] = ((px0, py0, px1, py1), parsed_extra)
                 if face_index in parsed_by_face:
@@ -1226,6 +1584,17 @@ class LocalRetouchEngine:
             has_per_person_lint = any(
                 edit.overrides.clothing_lint_removal is not None for edit in preset.face_edits
             )
+            if has_per_person_lint and faces:
+                if resolved_bodies is None:
+                    resolved_bodies = sorted(
+                        self.analyze_bodies(source),
+                        key=lambda body: body.center_x,
+                    )
+                else:
+                    resolved_bodies = sorted(
+                        resolved_bodies,
+                        key=lambda body: body.center_x,
+                    )
             if has_per_person_lint and resolved_bodies and faces:
                 if not associations:
                     associations = associate_bodies_to_faces(resolved_bodies, faces)
@@ -1354,7 +1723,7 @@ class LocalRetouchEngine:
 
         has_faces = bool(faces)
         texture_keep = min(
-            (max(0.85, strengths.preserve_texture) for strengths, _ in resolved),
+            (max(0.85, strengths.preserve_texture) for strengths, _, _ in resolved),
             default=max(0.85, preset.strengths.preserve_texture),
         )
         lighting_opacity = max(
@@ -1362,16 +1731,17 @@ class LocalRetouchEngine:
                 max(
                     strengths.under_eye_cleanup,
                     face_light_strength,
+                    eff_dodge_burn,
                     strengths.skin_whitening,
                     strengths.skin_tone_unify,
                     abs(strengths.warmth_shift) if vivid else 0.0,
                 )
-                for strengths, face_light_strength in resolved
+                for strengths, face_light_strength, eff_dodge_burn in resolved
             ),
             default=0.0,
         )
         blemish_opacity = max(
-            (max(strengths.blemish_removal, strengths.freckle_reduction, strengths.mole_removal) for strengths, _ in resolved),
+            (max(strengths.blemish_removal, strengths.freckle_reduction, strengths.mole_removal) for strengths, _, _ in resolved),
             default=0.0,
         )
         specials_opacity = max(
@@ -1383,12 +1753,12 @@ class LocalRetouchEngine:
                     strengths.fine_wrinkle_removal,
                     strengths.smile_line_sculpt,
                 )
-                for strengths, _ in resolved
+                for strengths, _, _ in resolved
             ),
             default=0.0,
         )
         smoothing_strength = max(
-            (max(strengths.skin_smoothing, strengths.fine_wrinkle_removal * 0.5) for strengths, _ in resolved),
+            (max(strengths.skin_smoothing, strengths.fine_wrinkle_removal * 0.5) for strengths, _, _ in resolved),
             default=0.0,
         )
         feature_opacity = max(
@@ -1402,7 +1772,7 @@ class LocalRetouchEngine:
                     strengths.lip_color,
                     strengths.eyebrow_detail,
                 )
-                for strengths, _ in resolved
+                for strengths, _, _ in resolved
             ),
             default=0.0,
         )
@@ -1419,7 +1789,7 @@ class LocalRetouchEngine:
                     0.0 if preset.child_safe else strengths.contact_lens_tint,
                     0.0 if preset.child_safe else strengths.dewy_skin_highlight,
                 )
-                for strengths, _ in resolved
+                for strengths, _, _ in resolved
             ),
             default=0.0,
         )
@@ -1428,7 +1798,7 @@ class LocalRetouchEngine:
             reshape_opacity = max(
                 (
                     face_geometry_strength(strengths)
-                    for strengths, _ in resolved
+                    for strengths, _, _ in resolved
                     if strengths.allow_face_reshape
                 ),
                 default=0.0,
@@ -1611,6 +1981,7 @@ class LocalRetouchEngine:
             blemish_candidates=candidate_count,
             parsed_by_face=parsed_by_face,
             working_mask_by_face=working_mask_by_face,
+            whitening_curves=whitening_curves,
             demographics_by_face=demographics_by_face,
         )
 
@@ -1669,12 +2040,48 @@ class LocalRetouchEngine:
                 ai_affected = np.zeros((full_h, full_w), dtype=np.float32)
                 ai_bounds = (0, 0, full_w, full_h)
                 for body_index, pose in enumerate(resolved_bodies):
+                    face_index = resolved_assoc.get(body_index)
                     strengths = preset.strengths
-                    local_ov = overrides.get(resolved_assoc.get(body_index, -1))
+                    local_ov = overrides.get(face_index) if face_index is not None else None
+                    explicit_keys: set[str] = set()
+                    role_override = None
                     if local_ov is not None:
                         vals = local_ov.strength_updates()
                         vals.pop("allow_face_reshape", None)
-                        strengths = strengths.model_copy(update=vals)
+                        role_override = local_ov.subject_role_override
+                        explicit_keys = set(vals.keys())
+                        if vals:
+                            strengths = strengths.model_copy(update=vals)
+                    if (
+                        face_index is not None
+                        and demographics_by_face is not None
+                        and face_index in demographics_by_face
+                    ):
+                        eff_for_adapt = (
+                            strengths
+                            if strengths.auto_subject_adaptation
+                            else strengths.model_copy(update={"auto_subject_adaptation": True})
+                        )
+                        strengths = adapt_strengths_for_demographics(
+                            eff_for_adapt,
+                            demographics_by_face[face_index],
+                            explicit_override_keys=explicit_keys,
+                        )
+                    elif role_override is not None and role_override != "auto":
+                        demo = FaceDemographics(
+                            age_group="child"
+                            if role_override == "child"
+                            else ("senior" if role_override == "senior" else "adult"),
+                            gender_hint="male"
+                            if role_override == "male"
+                            else ("female" if role_override == "female" else "neutral"),
+                            source="manual-override",
+                        )
+                        strengths = adapt_strengths_for_demographics(
+                            strengths.model_copy(update={"auto_subject_adaptation": True}),
+                            demo,
+                            explicit_override_keys=explicit_keys,
+                        )
                     built = build_body_geometry_warp((full_h, full_w), pose, strengths)
                     if built is not None:
                         bdx, bdy, baff = built
@@ -1688,12 +2095,17 @@ class LocalRetouchEngine:
                                     body_person_matte = pose.segmentation.astype(np.float32).copy()
                                 else:
                                     np.maximum(body_person_matte, pose.segmentation.astype(np.float32), out=body_person_matte)
+                if reshaped_bodies == 0:
+                    ai_dx = None
+                    ai_dy = None
+                    ai_affected = None
+                    ai_bounds = roi_bounds if roi_bounds is not None else (0, 0, full_w, full_h)
 
             face_plans: list[tuple[int, AnalyzedFace, RetouchStrengths, tuple[int, int, int, int]]] = []
             for face_index, face in enumerate(faces):
                 local_overrides = overrides.get(face_index)
                 strengths = preset.strengths
-                explicit_keys: set[str] = set()
+                explicit_keys = set()
                 role_override = None
                 if local_overrides is not None:
                     ov_dict = local_overrides.model_dump(exclude_none=True)
@@ -1716,6 +2128,7 @@ class LocalRetouchEngine:
                     demo = FaceDemographics(
                         age_group="child" if role_override == "child" else ("senior" if role_override == "senior" else "adult"),
                         gender_hint="male" if role_override == "male" else ("female" if role_override == "female" else "neutral"),
+                        source="manual-override",
                     )
                     strengths = adapt_strengths_for_demographics(
                         strengths.model_copy(update={"auto_subject_adaptation": True}),
@@ -1736,27 +2149,44 @@ class LocalRetouchEngine:
                 face_plans.append((face_index, face, strengths, (cx0, cy0, cx1, cy1)))
 
             if face_plans:
+                compute_bounds: tuple[int, int, int, int]
                 if ai_dx is None:
+                    plan_union = (
+                        min(b[0] for _, _, _, b in face_plans),
+                        min(b[1] for _, _, _, b in face_plans),
+                        max(b[2] for _, _, _, b in face_plans),
+                        max(b[3] for _, _, _, b in face_plans),
+                    )
                     if roi_bounds is not None:
                         ai_bounds = roi_bounds
-                    else:
-                        ai_bounds = (
-                            min(b[0] for _, _, _, b in face_plans),
-                            min(b[1] for _, _, _, b in face_plans),
-                            max(b[2] for _, _, _, b in face_plans),
-                            max(b[3] for _, _, _, b in face_plans),
+                        compute_bounds = (
+                            min(roi_bounds[0], plan_union[0]),
+                            min(roi_bounds[1], plan_union[1]),
+                            max(roi_bounds[2], plan_union[2]),
+                            max(roi_bounds[3], plan_union[3]),
                         )
-                    ah = ai_bounds[3] - ai_bounds[1]
-                    aw = ai_bounds[2] - ai_bounds[0]
+                    else:
+                        ai_bounds = plan_union
+                        compute_bounds = plan_union
+                    ah = compute_bounds[3] - compute_bounds[1]
+                    aw = compute_bounds[2] - compute_bounds[0]
                     ai_dx = np.zeros((ah, aw), dtype=np.float32)
                     ai_dy = np.zeros((ah, aw), dtype=np.float32)
                     ai_affected = np.zeros((ah, aw), dtype=np.float32)
+                else:
+                    compute_bounds = ai_bounds
                 has_face_parsing = bool(
                     self.vision_suite is not None
                     and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
                 )
                 ox_img, oy_img = image_origin
-                for face_index, face, strengths, _ in face_plans:
+                for face_index, face, strengths, (fx0, fy0, fx1, fy1) in face_plans:
+                    # Jaw smoothing uses a reduced grid. Its sampling phase must
+                    # depend only on this face, never on the viewport or other faces.
+                    face_region = np.s_[
+                        fy0 - compute_bounds[1] : fy1 - compute_bounds[1],
+                        fx0 - compute_bounds[0] : fx1 - compute_bounds[0],
+                    ]
                     rigid_protect: NDArray[np.float32] | None = None
                     parsed_g: FaceParsingMaps | None = None
                     px0 = py0 = px1 = py1 = 0
@@ -1785,24 +2215,31 @@ class LocalRetouchEngine:
                             )
                             / 255.0
                         )
-                        rigid_protect = np.zeros(ai_dx.shape, dtype=np.float32)
-                        ix0, iy0 = max(px0, ai_bounds[0]), max(py0, ai_bounds[1])
-                        ix1, iy1 = min(px1, ai_bounds[2]), min(py1, ai_bounds[3])
+                        rigid_protect = np.zeros((fy1 - fy0, fx1 - fx0), dtype=np.float32)
+                        ix0, iy0 = max(px0, fx0), max(py0, fy0)
+                        ix1, iy1 = min(px1, fx1), min(py1, fy1)
                         if ix1 > ix0 and iy1 > iy0:
-                            rigid_protect[
-                                iy0 - ai_bounds[1] : iy1 - ai_bounds[1],
-                                ix0 - ai_bounds[0] : ix1 - ai_bounds[0],
-                            ] = rim_soft[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
+                            rigid_protect[iy0 - fy0 : iy1 - fy0, ix0 - fx0 : ix1 - fx0] = rim_soft[
+                                iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0
+                            ]
                     accumulate_face_reshape_displacement(
-                        ai_dx,
-                        ai_dy,
-                        ai_affected,
+                        ai_dx[face_region],
+                        ai_dy[face_region],
+                        ai_affected[face_region],
                         face.landmarks,
                         strengths,
-                        offset=(ai_bounds[0], ai_bounds[1]),
+                        offset=(fx0, fy0),
                         rigid_protect_mask=rigid_protect,
                         pose_matrix=face.pose_matrix,
                     )
+                if compute_bounds != ai_bounds:
+                    sx0 = ai_bounds[0] - compute_bounds[0]
+                    sy0 = ai_bounds[1] - compute_bounds[1]
+                    sx1 = ai_bounds[2] - compute_bounds[0]
+                    sy1 = ai_bounds[3] - compute_bounds[1]
+                    ai_dx = np.ascontiguousarray(ai_dx[sy0:sy1, sx0:sx1])
+                    ai_dy = np.ascontiguousarray(ai_dy[sy0:sy1, sx0:sx1])
+                    ai_affected = np.ascontiguousarray(ai_affected[sy0:sy1, sx0:sx1])
 
         manual_strokes = preset.adjustments.liquify_strokes
         man_patch = (
@@ -1976,19 +2413,43 @@ class LocalRetouchEngine:
         return Image.fromarray(warped, mode="RGB"), reshaped_bodies, body_op, face_op
 
 
+def _warp_landmarks(landmarks: NDArray[np.float32], patch: DisplacementPatch) -> NDArray[np.float32]:
+    """Solve destination + inverse_offset(destination) = source at each landmark."""
+    if not len(landmarks):
+        return landmarks.copy()
+    offset = np.asarray(patch.bounds[:2], dtype=np.float32)
+    source = landmarks[:, :2] - offset
+    target = source.copy()
+    for _ in range(8):
+        coords = np.ascontiguousarray(target[:, None, :], dtype=np.float32)
+        active = cv2.remap(patch.affected, coords, None, cv2.INTER_NEAREST)[:, 0] > 1e-4
+        next_target = source.copy()
+        for axis, field_map in enumerate((patch.dx, patch.dy)):
+            delta = cv2.remap(field_map, coords, None, cv2.INTER_LINEAR)[:, 0]
+            next_target[active, axis] -= delta[active]
+        if np.max(np.abs(next_target - target)) < 1 / 32:
+            target = next_target
+            break
+        target = next_target
+    result = landmarks.copy()
+    result[:, :2] += target - source
+    return result
+
+
 def warp_analyzed_faces(
     faces: list[AnalyzedFace],
     patch: DisplacementPatch,
 ) -> list[AnalyzedFace]:
-    """Warp each face's skin_mask and bounds with the exact inverse geometry displacement field."""
+    """Move all pixel-space face data while preserving measured pose and blendshapes."""
     warped_faces: list[AnalyzedFace] = []
     for face in faces:
         new_mask = warp_mask_by_displacement(face.skin_mask, patch)
         bx, by, bw, bh = cv2.boundingRect((new_mask > 24).astype(np.uint8))
         new_bounds = (bx, by, bx + bw, by + bh) if bw > 0 and bh > 0 else face.bounds
         warped_faces.append(
-            AnalyzedFace(
-                landmarks=face.landmarks.copy(),
+            replace(
+                face,
+                landmarks=_warp_landmarks(face.landmarks, patch),
                 skin_mask=new_mask,
                 bounds=new_bounds,
             )

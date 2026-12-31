@@ -11,9 +11,11 @@ Provides:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import math
 import re
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -107,6 +109,49 @@ class SkinLesionSegMaps:
     mole_nevus: FloatMap
     decal_sequin: FloatMap
     oil_shine: FloatMap
+
+
+def _crop_bytes(value: NDArray[Any] | tuple[NDArray[Any], ...]) -> int:
+    return sum(item.nbytes for item in value) if isinstance(value, tuple) else value.nbytes
+
+
+def _expand_map(values: FloatMap, shape: tuple[int, int]) -> FloatMap:
+    """Give each caller private, writable pixels while retaining just the model grid."""
+    if values.shape[:2] == shape:
+        return values.copy()
+    return cv2.resize(values, (shape[1], shape[0]), interpolation=cv2.INTER_LINEAR)
+
+
+def _expand_residual(
+    maps: tuple[FloatMap, FloatMap],
+    shape: tuple[int, int],
+    limits: tuple[float, float] = (0.0, 1.0),
+) -> tuple[FloatMap, FloatMap]:
+    # Clip after interpolation. Clipping the small grid first changes boundary pixels.
+    mask = _expand_map(maps[0], shape)
+    np.clip(mask, limits[0], limits[1], out=mask)
+    return mask, _expand_map(maps[1], shape)
+
+
+def _expand_lesions(probs: FloatMap, mask: FloatMap) -> SkinLesionSegMaps:
+    def masked(index: int) -> FloatMap:
+        channel = _expand_map(probs[index], mask.shape[:2])
+        channel *= mask
+        return channel
+
+    return SkinLesionSegMaps(
+        acne_redness=masked(0),
+        freckle_pigment=masked(1),
+        mole_nevus=masked(2),
+        decal_sequin=masked(3),
+        oil_shine=masked(4),
+    )
+
+
+def _expand_folds(residual: FloatMap, shape: tuple[int, int]) -> FloatMap:
+    out = _expand_map(residual, shape)
+    np.clip(out, -0.20, 0.20, out=out)
+    return out
 
 
 @dataclass(slots=True)
@@ -587,9 +632,9 @@ def _pad_multiple(arr: NDArray[np.float32], mult: int = 8) -> tuple[NDArray[np.f
 
 
 class BuiltinMicroModelSuite:
-    """Thread-safe lazy ONNX Runtime executor for Portrait Craft's 5 built-in micro-models."""
+    """Thread-safe lazy ONNX Runtime executor for the built-in micro-models."""
 
-    # Only DirectML has a 5D tensor reshape driver bug on `(B, N, N, N, 3)`; CUDA & CoreML run on GPU!
+    # DirectML has a 5D tensor reshape driver bug on `(B, N, N, N, 3)`.
     _DML_EXCLUDED_MODELS: frozenset[str] = frozenset(
         {"pc_neural_color_lut_v1.onnx", "pc_fivek_adaptive_3dlut_v1.onnx"}
     )
@@ -610,6 +655,58 @@ class BuiltinMicroModelSuite:
         self._model_locks: dict[str, threading.Lock] = {}
         self._failed: set[str] = set()
         self._meta_lock = threading.Lock()
+        self._crop_cache_lock = threading.Lock()
+        self._crop_infer_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        # Retain inference grids, never a full-size set of maps for every face
+        # in a batch. Also bound custom inference sizes independently of count.
+        self._crop_cache_max_entries = 48
+        self._crop_cache_max_bytes = 96 * 1024 * 1024
+        self._crop_cache_bytes = 0
+
+    @staticmethod
+    def _array_digest(arr: NDArray[Any] | None) -> tuple[Any, ...] | None:
+        if arr is None:
+            return None
+        return (
+            arr.shape,
+            str(arr.dtype),
+            hashlib.blake2b(np.ascontiguousarray(arr), digest_size=12).digest(),
+        )
+
+    @staticmethod
+    def _crop_cache_key(
+        model_name: str,
+        crop_rgb: NDArray[Any],
+        mask: NDArray[Any],
+        max_infer_edge: int,
+    ) -> tuple[Any, ...]:
+        crop_h = hashlib.blake2b(np.ascontiguousarray(crop_rgb), digest_size=12).digest()
+        mask_h = hashlib.blake2b(np.ascontiguousarray(mask), digest_size=12).digest()
+        return (model_name, crop_rgb.shape, str(crop_rgb.dtype), mask.shape, str(mask.dtype), max_infer_edge, crop_h, mask_h)
+
+    def _crop_cache_get(self, key: tuple[Any, ...]) -> Any | None:
+        with self._crop_cache_lock:
+            hit = self._crop_infer_cache.get(key)
+            if hit is not None:
+                self._crop_infer_cache.move_to_end(key)
+            return hit
+
+    def _crop_cache_put(self, key: tuple[Any, ...], value: NDArray[Any] | tuple[NDArray[Any], ...]) -> None:
+        size = _crop_bytes(value)
+        with self._crop_cache_lock:
+            previous = self._crop_infer_cache.pop(key, None)
+            if previous is not None:
+                self._crop_cache_bytes -= _crop_bytes(previous)
+            if size > self._crop_cache_max_bytes:
+                return
+            self._crop_infer_cache[key] = value
+            self._crop_cache_bytes += size
+            while (
+                len(self._crop_infer_cache) > self._crop_cache_max_entries
+                or self._crop_cache_bytes > self._crop_cache_max_bytes
+            ):
+                _, evicted = self._crop_infer_cache.popitem(last=False)
+                self._crop_cache_bytes -= _crop_bytes(evicted)
 
     def _is_strict_commercial_provenance(self) -> bool:
         if self._strict_commercial_provenance is not None:
@@ -657,13 +754,34 @@ class BuiltinMicroModelSuite:
             if not path.is_file():
                 return None
             try:
+                from portrait_craft.ai_runtime.coreml import (
+                    COREML,
+                    maybe_specialize_crops,
+                    micro_coreml,
+                )
                 from portrait_craft.ai_runtime.cuda_loader import preload_nvidia_cuda_runtime
 
                 preload_nvidia_cuda_runtime()
                 import onnxruntime as ort
 
+                from portrait_craft.ai_runtime.mlx_provider import MLX, AppleSession, micro_provider
+
                 avail = list(ort.get_available_providers())
-                if self._prefer_cpu or filename in self._cpu_fallback_models:
+                cpu_requested = self._prefer_cpu or filename in self._cpu_fallback_models
+                route = None if cpu_requested else micro_provider(path)
+                if route == MLX:
+                    try:
+                        accelerated = AppleSession(path)
+                    except Exception:
+                        self._cpu_fallback_models.add(filename)
+                        cpu_requested = True
+                    else:
+                        self._sessions[filename] = accelerated
+                        self._session_uses_dml[filename] = False
+                        return accelerated
+                opts = ort.SessionOptions()
+                source: str | bytes = str(path)
+                if cpu_requested or route == "CPUExecutionProvider":
                     provs: list[Any] = ["CPUExecutionProvider"]
                     uses_dml = False
                 else:
@@ -690,9 +808,11 @@ class BuiltinMicroModelSuite:
                                     },
                                 )
                             )
+                        elif p == COREML:
+                            source, provider = micro_coreml(opts, path)
+                            provs.append(provider)
                         else:
                             provs.append(p)
-                opts = ort.SessionOptions()
                 opts.log_severity_level = 3
                 cpu_only = provs == ["CPUExecutionProvider"]
                 opts.enable_mem_pattern = not (cpu_only or uses_dml)
@@ -702,11 +822,13 @@ class BuiltinMicroModelSuite:
                     if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
                         opts.execution_mode = exec_mode.ORT_SEQUENTIAL
                 try:
-                    sess = ort.InferenceSession(str(path), sess_options=opts, providers=provs)
+                    sess = ort.InferenceSession(source, sess_options=opts, providers=provs)
                 except Exception:
                     sess = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
                     uses_dml = False
                 actual_provs = list(sess.get_providers())
+                if actual_provs[:1] == [COREML]:
+                    sess = maybe_specialize_crops(ort, path, sess)
                 self._session_uses_dml[filename] = bool(actual_provs and actual_provs[0] == "DmlExecutionProvider")
                 self._sessions[filename] = sess
                 return sess
@@ -715,7 +837,7 @@ class BuiltinMicroModelSuite:
                 return None
 
     def _force_cpu_session(self, filename: str) -> Any | None:
-        """Replace a GPU micro-model session with CPUExecutionProvider after a non-finite output."""
+        """Replace a GPU session after an execution failure or non-finite output."""
         model_lock = self._lock_for(filename)
         with model_lock:
             self._cpu_fallback_models.add(filename)
@@ -759,13 +881,20 @@ class BuiltinMicroModelSuite:
     def _run_session(self, filename: str, sess: Any, feeds: dict[str, Any]) -> list[Any]:
         # CUDAExecutionProvider & CPUExecutionProvider C++ sessions are thread-safe for concurrent Run().
         # DirectML ORT_SEQUENTIAL requires per-session serialization.
-        if self._session_uses_dml.get(filename, False):
-            with self._lock_for(filename):
+        try:
+            if self._session_uses_dml.get(filename, False):
+                with self._lock_for(filename):
+                    outs = list(sess.run(None, feeds))
+            else:
                 outs = list(sess.run(None, feeds))
-        else:
-            outs = list(sess.run(None, feeds))
-        if self._outputs_are_finite(outs):
-            return outs
+            if self._outputs_are_finite(outs):
+                return outs
+        except Exception:
+            # Some Apple graphs only reject particular input shapes at run time.
+            if not hasattr(sess, "get_providers") or sess.get_providers()[:1] not in (
+                ["CoreMLExecutionProvider"], ["MLXExecutionProvider"],
+            ):
+                raise
         provs = list(sess.get_providers()) if hasattr(sess, "get_providers") else []
         if provs and provs[0] != "CPUExecutionProvider":
             cpu_sess = self._force_cpu_session(filename)
@@ -798,6 +927,11 @@ class BuiltinMicroModelSuite:
         if sess is None:
             return None
 
+        cache_key = self._crop_cache_key("pc_skin_unet_v2.onnx", crop_rgb, skin_mask_u8, max_infer_edge)
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return _expand_residual(cached, crop_rgb.shape[:2])
+
         h, w = crop_rgb.shape[:2]
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
         if scale < 1.0:
@@ -821,10 +955,9 @@ class BuiltinMicroModelSuite:
 
         prob = np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_orig, :iw_orig]
         res = np.asarray(outs[1], dtype=np.float32)[0, :, :ih_orig, :iw_orig].transpose(1, 2, 0)
-        if (ih_orig, iw_orig) != (h, w):
-            prob = cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR)
-            res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
-        return np.clip(prob, 0.0, 1.0).astype(np.float32), res.astype(np.float32)
+        result = (prob.copy(), res.copy())
+        self._crop_cache_put(cache_key, result)
+        return _expand_residual(result, (h, w))
 
     def predict_neural_color_lut(
         self,
@@ -863,6 +996,11 @@ class BuiltinMicroModelSuite:
         if sess is None:
             return None
 
+        cache_key = self._crop_cache_key("pc_eyeglass_deglare_v1.onnx", crop_rgb, lens_mask_01, max_infer_edge)
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return _expand_residual(cached, crop_rgb.shape[:2])
+
         h, w = crop_rgb.shape[:2]
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
         if scale < 1.0:
@@ -886,10 +1024,9 @@ class BuiltinMicroModelSuite:
 
         prob = np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_orig, :iw_orig]
         res = np.asarray(outs[1], dtype=np.float32)[0, :, :ih_orig, :iw_orig].transpose(1, 2, 0)
-        if (ih_orig, iw_orig) != (h, w):
-            prob = cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR)
-            res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
-        return np.clip(prob, 0.0, 1.0).astype(np.float32), res.astype(np.float32)
+        result = (prob.copy(), res.copy())
+        self._crop_cache_put(cache_key, result)
+        return _expand_residual(result, (h, w))
 
     def predict_portrait_iqa(
         self,
@@ -938,9 +1075,18 @@ class BuiltinMicroModelSuite:
         sess = self._get_session("pc_face_restore_unet_v1.onnx")
         if sess is None:
             return None
+        clamped_w = round(float(np.clip(fidelity_w, 0.65, 0.95)), 3)
+        cache_key = (
+            "pc_face_restore_unet_v1.onnx",
+            self._array_digest(aligned_512_rgb),
+            clamped_w,
+        )
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return cached.copy()
         h, w = aligned_512_rgb.shape[:2]
         rgb_f = aligned_512_rgb.astype(np.float32) / 255.0 - 0.5
-        fid_f = np.full((h, w, 1), float(np.clip(fidelity_w, 0.65, 0.95)), dtype=np.float32)
+        fid_f = np.full((h, w, 1), clamped_w, dtype=np.float32)
         nchw = np.concatenate([rgb_f, fid_f], axis=2).transpose(2, 0, 1)[None, ...]
         padded, ih_orig, iw_orig = _pad_multiple(np.ascontiguousarray(nchw, dtype=np.float32), 8)
         try:
@@ -950,7 +1096,9 @@ class BuiltinMicroModelSuite:
         except Exception:
             return None
         pred = out_raw[0, :, :ih_orig, :iw_orig].transpose(1, 2, 0)
-        return np.rint(np.clip(pred, 0.0, 1.0) * 255.0).astype(np.uint8)
+        res_u8 = np.rint(np.clip(pred, 0.0, 1.0) * 255.0).astype(np.uint8)
+        self._crop_cache_put(cache_key, res_u8)
+        return res_u8.copy()
 
     def predict_fivek_adaptive_3dlut(
         self,
@@ -994,6 +1142,20 @@ class BuiltinMicroModelSuite:
             return None
 
         h, w = rgb.shape[:2]
+        valid_normals = (
+            normals_xyz if (normals_xyz is not None and normals_xyz.shape[:2] == (h, w)) else None
+        )
+        cache_key = (
+            "pc_nafnet_face_sculpt_v1.onnx",
+            self._array_digest(rgb),
+            self._array_digest(skin_mask_01),
+            self._array_digest(valid_normals),
+            max_infer_edge,
+        )
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return _expand_residual(cached, (h, w), (0.34, 0.66))
+
         rgb_01 = (
             np.clip(rgb, 0.0, 1.0).astype(np.float32)
             if rgb.dtype == np.float32
@@ -1007,15 +1169,15 @@ class BuiltinMicroModelSuite:
             rgb_s = cv2.resize(rgb_01, (iw, ih), interpolation=cv2.INTER_AREA)
             msk_s = cv2.resize(msk_01, (iw, ih), interpolation=cv2.INTER_AREA)
             norm_s = (
-                cv2.resize(normals_xyz, (iw, ih), interpolation=cv2.INTER_LINEAR)
-                if normals_xyz is not None and normals_xyz.shape[:2] == (h, w)
+                cv2.resize(valid_normals, (iw, ih), interpolation=cv2.INTER_LINEAR)
+                if valid_normals is not None
                 else None
             )
         else:
             ih, iw = h, w
             rgb_s = rgb_01
             msk_s = msk_01
-            norm_s = normals_xyz if (normals_xyz is not None and normals_xyz.shape[:2] == (h, w)) else None
+            norm_s = valid_normals
 
         if norm_s is None:
             # Smooth anatomical convexity proxy normal field when 3D Metric3D normals were not precomputed
@@ -1038,10 +1200,9 @@ class BuiltinMicroModelSuite:
 
         ng = np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_o, :iw_o]
         fold = np.asarray(outs[1], dtype=np.float32)[0, :, :ih_o, :iw_o].transpose(1, 2, 0)
-        if (ih_o, iw_o) != (h, w):
-            ng = cv2.resize(ng, (w, h), interpolation=cv2.INTER_LINEAR)
-            fold = cv2.resize(fold, (w, h), interpolation=cv2.INTER_LINEAR)
-        return np.clip(ng, 0.34, 0.66).astype(np.float32), fold.astype(np.float32)
+        result = (ng.copy(), fold.copy())
+        self._crop_cache_put(cache_key, result)
+        return _expand_residual(result, (h, w), (0.34, 0.66))
 
     def predict_nafnet_clothing_dewrinkle(
         self,
@@ -1057,6 +1218,17 @@ class BuiltinMicroModelSuite:
         sess = self._get_session("pc_nafnet_dewrinkle_v1.onnx")
         if sess is None:
             return None
+
+        cache_key = (
+            "pc_nafnet_dewrinkle_v1.onnx",
+            self._array_digest(crop_rgb),
+            self._array_digest(cloth_mask_01),
+            self._array_digest(print_guard_01),
+            max_infer_edge,
+        )
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return _expand_folds(cached, crop_rgb.shape[:2])
 
         h, w = crop_rgb.shape[:2]
         rgb_01 = crop_rgb.astype(np.float32) / 255.0
@@ -1086,9 +1258,9 @@ class BuiltinMicroModelSuite:
         except Exception:
             return None
         res = np.asarray(outs[0], dtype=np.float32)[0, :, :ih_o, :iw_o].transpose(1, 2, 0)
-        if (ih_o, iw_o) != (h, w):
-            res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
-        return np.clip(res, -0.20, 0.20).astype(np.float32)
+        result = res.copy()
+        self._crop_cache_put(cache_key, result)
+        return _expand_folds(result, (h, w))
 
     def predict_skin_lesion_seg(
         self,
@@ -1104,9 +1276,14 @@ class BuiltinMicroModelSuite:
         if sess is None:
             return None
 
+        cache_key = self._crop_cache_key("pc_skin_lesion_seg_v1.onnx", crop_rgb, skin_mask_u8, max_infer_edge)
+        cached = self._crop_cache_get(cache_key)
+        msk_01 = np.clip(skin_mask_u8.astype(np.float32) / 255.0, 0.0, 1.0)
+        if cached is not None:
+            return _expand_lesions(cached, msk_01)
+
         h, w = crop_rgb.shape[:2]
         rgb_01 = crop_rgb.astype(np.float32) / 255.0
-        msk_01 = np.clip(skin_mask_u8.astype(np.float32) / 255.0, 0.0, 1.0)
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
         if scale < 1.0:
             iw, ih = max(16, round(w * scale)), max(16, round(h * scale))
@@ -1124,19 +1301,8 @@ class BuiltinMicroModelSuite:
         except Exception:
             return None
         probs = np.clip(np.asarray(outs[0], dtype=np.float32)[0, :, :ih_o, :iw_o], 0.0, 1.0)
-        channels: list[FloatMap] = []
-        for c_i in range(5):
-            ch = probs[c_i]
-            if (ih_o, iw_o) != (h, w):
-                ch = cv2.resize(ch, (w, h), interpolation=cv2.INTER_LINEAR)
-            channels.append((ch * msk_01).astype(np.float32))
-        return SkinLesionSegMaps(
-            acne_redness=channels[0],
-            freckle_pigment=channels[1],
-            mole_nevus=channels[2],
-            decal_sequin=channels[3],
-            oil_shine=channels[4],
-        )
+        self._crop_cache_put(cache_key, probs)
+        return _expand_lesions(probs, msk_01)
 
     def predict_pair_parameters(
         self,
@@ -1204,6 +1370,21 @@ class BuiltinMicroModelSuite:
             return None
 
         h, w = rgb_01.shape[:2]
+        valid_depth = (
+            depth_01
+            if (depth_01 is not None and depth_01.shape[:2] == (h, w) and np.all(np.isfinite(depth_01)))
+            else None
+        )
+        cache_key = (
+            "pc_neural_dehaze_v1.onnx",
+            self._array_digest(rgb_01),
+            self._array_digest(valid_depth),
+            max_infer_edge,
+        )
+        cached = self._crop_cache_get(cache_key)
+        if cached is not None:
+            return _expand_map(cached[0], (h, w)), cached[1].copy()
+
         scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
         iw, ih = (max(16, round(w * scale)), max(16, round(h * scale))) if scale < 1.0 else (w, h)
         rgb_s = (
@@ -1211,11 +1392,11 @@ class BuiltinMicroModelSuite:
             if (ih, iw) != (h, w)
             else np.clip(rgb_01, 0.0, 1.0).astype(np.float32)
         )
-        if depth_01 is not None and depth_01.shape[:2] == (h, w) and np.all(np.isfinite(depth_01)):
+        if valid_depth is not None:
             dep_s = (
-                cv2.resize(np.clip(depth_01, 0.0, 1.0).astype(np.float32), (iw, ih), interpolation=cv2.INTER_AREA)
+                cv2.resize(np.clip(valid_depth, 0.0, 1.0).astype(np.float32), (iw, ih), interpolation=cv2.INTER_AREA)
                 if (ih, iw) != (h, w)
-                else np.clip(depth_01, 0.0, 1.0).astype(np.float32)
+                else np.clip(valid_depth, 0.0, 1.0).astype(np.float32)
             )
         else:
             dep_s = np.full((ih, iw), 0.5, dtype=np.float32)
@@ -1229,12 +1410,8 @@ class BuiltinMicroModelSuite:
             return None
         t_small = np.clip(np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_o, :iw_o], 0.12, 1.0)
         air = np.clip(np.asarray(outs[1], dtype=np.float32).reshape(3), 0.55, 0.99)
-        t_full = (
-            cv2.resize(t_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-            if (ih_o, iw_o) != (h, w)
-            else t_small.astype(np.float32)
-        )
-        return t_full, air.astype(np.float32)
+        self._crop_cache_put(cache_key, (t_small, air))
+        return _expand_map(t_small, (h, w)), air.copy()
 
     def predict_auto_upright(
         self,
@@ -1327,6 +1504,9 @@ class BuiltinMicroModelSuite:
                         with contextlib.suppress(Exception):
                             close_fn()
                     del sess
+        with self._crop_cache_lock:
+            self._crop_infer_cache.clear()
+            self._crop_cache_bytes = 0
         return count
 
     def close(self) -> None:

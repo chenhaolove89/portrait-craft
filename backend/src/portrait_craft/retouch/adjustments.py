@@ -19,6 +19,7 @@ from portrait_craft.core.edit_settings import (
     ToneCurvePoints,
 )
 from portrait_craft.core.luts import CubeLUT, apply_lut_float
+from portrait_craft.core.precision import analysis_rgb8
 from portrait_craft.retouch.backdrop import apply_backdrop_refinement, backdrop_is_active
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.pro_color import (
@@ -48,12 +49,14 @@ if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
     from portrait_craft.retouch.clothing import SemanticMatte
     from portrait_craft.retouch.liquify import DisplacementPatch
+    from portrait_craft.retouch.local_masks import LocalMaskPreview
 
 _NEUTRAL_COLOR = ColorAdjustments()
 _NEUTRAL_DETAIL = DetailAdjustments()
 _IDENTITY_CURVE: ToneCurvePoints = (0.0, 0.25, 0.5, 0.75, 1.0)
 _CURVE_LUT_SIZE = 4096
 _CURVE_LUT_X = np.linspace(0.0, 1.0, _CURVE_LUT_SIZE, dtype=np.float32)
+_LIGHTNESS_GRID = np.linspace(0.0, 100.0, _CURVE_LUT_SIZE, dtype=np.float32)
 _HUE_RANGES = {
     "red": (0, 31), "orange": (30, 31), "yellow": (59, 35), "green": (120, 55),
     "aqua": (180, 39), "blue": (226, 42), "purple": (276, 37), "magenta": (323, 39),
@@ -138,23 +141,53 @@ def _tone_lut(
     curve: ToneCurvePoints,
 ) -> NDArray[np.float32]:
     """Precompute exact 1D tone transfer curve at 4096-point precision over L* in [0, 100]."""
-    light = np.linspace(0.0, 100.0, _CURVE_LUT_SIZE, dtype=np.float32)
+    light = _LIGHTNESS_GRID
     level = light / np.float32(100.0)
     linear = np.where(level > 0.08, ((level + 0.16) / 1.16) ** 3, light / 903.3)
-    exposed = np.clip(linear * (2**exposure), 0.0, 1.0)
+    exposed = linear * np.float32(2**exposure)
     level = np.where(exposed > 0.008856, 1.16 * np.cbrt(exposed) - 0.16, exposed * 9.033).astype(np.float32)
+    # Keep the ordering of bright samples during an exposure push. A later
+    # highlight or whites reduction can bring them back into display range.
+    overflow = None
+    if exposure > 0 and (highlights < 0 or whites < 0):
+        overflow = np.maximum(level - 1.0, 0.0) * np.float32(2**contrast)
+    np.minimum(level, 1.0, out=level)
     level = (level - np.float32(0.5)) * np.float32(2**contrast) + np.float32(0.5)
     # Anchor pure blacks (hair/pupils/rims) when lifting shadows; use `blacks` for black-point shifts.
     shadow_bell = smoothstep(level, 0.015, 0.14) * (np.float32(1.0) - smoothstep(level, 0.12, 0.68))
-    level += np.float32(0.32 * shadows) * shadow_bell
+    shadow_delta = np.float32(0.32 * shadows) * shadow_bell
+    if shadows < 0:
+        # A strong cut can reverse the rising side of the shadow bell,
+        # putting a light outline around deep blacks. Preserve at least
+        # 15% of the incoming slope. Leave all unaffected LUT nodes exact.
+        free_slope = np.float32(0.85) * level + shadow_delta
+        shadow_delta += np.maximum.accumulate(free_slope) - free_slope
+    level += shadow_delta
     level += np.float32(0.27 * highlights) * smoothstep(level, 0.37, 0.98)
     level += np.float32(0.17 * blacks) * (np.float32(1.0) - smoothstep(level, 0.0, 0.28))
     level += np.float32(0.17 * whites) * smoothstep(level, 0.71, 1.0)
+    if overflow is not None:
+        # Use only the headroom created by the recovery sliders. The bounded
+        # shoulder leaves black/white points, gamma and user curves downstream.
+        recovery = -0.27 * min(0.0, highlights) - 0.17 * min(0.0, whites)
+        room = np.float32(min(recovery, 1.0 - float(level[-1])))
+        if room > 0:
+            level += room * overflow / (room + overflow)
     normalized = np.clip((level - black_point) / (white_point - black_point), 0.0, 1.0).astype(np.float32)
     normalized = np.power(normalized, np.float32(1.0 / gamma))
     lut = _pchip_curve_lut(curve)
     curved = normalized if lut is None else np.interp(normalized, _CURVE_LUT_X, lut).astype(np.float32)
     return (curved * np.float32(100.0)).astype(np.float32)
+
+
+def lightness_before_tone(
+    target: float, *, contrast: float, shadows: float, highlights: float, blacks: float, whites: float,
+) -> float:
+    """Find the post-exposure L* that produces a metered midtone with neutral curves."""
+    lut = _tone_lut(
+        0.0, contrast, shadows, highlights, blacks, whites, 0.0, 1.0, 1.0, _IDENTITY_CURVE,
+    )
+    return float(np.interp(target, lut, _LIGHTNESS_GRID))
 
 
 def _adjust_tone(light: NDArray[np.float32], settings: ColorAdjustments) -> NDArray[np.float32]:
@@ -221,6 +254,27 @@ def _adjust_hsl(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
     return rgb.astype(np.uint8)
 
 
+def _balance_lab(
+    lab: NDArray[np.float32], graded_light: NDArray[np.float32], da: float, db: float,
+) -> None:
+    """Allow a neutralising correction on white fabric without tinting clipped highlights."""
+    light, red, yellow = lab.transpose(2, 0, 1)
+    weight = smoothstep(graded_light, 2, 22) * (1 - 0.50 * smoothstep(graded_light, 90, 100))
+    length_sq = da * da + db * db
+    if length_sq > 1e-10 and np.any(light > 91):
+        # Use source lightness. Pulling the whites slider down doesn't bring
+        # back colour information that was clipped in the original exposure.
+        guard = smoothstep(light, 91, 99.5)
+        guard *= 1 - smoothstep(red * red + yellow * yellow, 2**2, 9**2)
+        # Project onto the requested direction in Lab. Stop at the point
+        # closest to neutral, keeping the full shift on already coloured areas.
+        neutral = -(da * red + db * yellow) / length_sq
+        np.clip(neutral, 0, weight, out=neutral)
+        weight -= guard * (weight - neutral)
+    red += da * weight
+    yellow += db * weight
+
+
 def _adjust_color(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
     if settings == _NEUTRAL_COLOR:
         return image
@@ -228,16 +282,18 @@ def _adjust_color(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
     floating = image.dtype == np.float32
     to_lab = rgb_to_lab_float if floating else rgb_to_lab
     from_lab = lab_to_rgb_float if floating else lab_to_rgb
+    # Only mix in gamut compression when the photographer requests both
+    # an exposure push and highlight recovery. Fade it in near zero.
+    rolloff = max(0.0, min(1.0, settings.exposure * 6, -min(settings.highlights, settings.whites) * 8))
     output = np.empty_like(image)
     for top in range(0, image.shape[0], 192):
         tile = image[top : top + 192]
         lab = to_lab(tile)
-        light, red, yellow = lab.transpose(2, 0, 1)
-        light[:] = _adjust_tone(light, settings)
-        weight = smoothstep(light, 2, 22) * (1 - 0.50 * smoothstep(light, 90, 100))
-        red += (10 * settings.tint + 2.5 * settings.temperature) * weight
-        yellow += 20 * settings.temperature * weight
-        tile = from_lab(lab)
+        graded_light = _adjust_tone(lab[..., 0], settings)
+        if settings.tint or settings.temperature:
+            _balance_lab(lab, graded_light, 10 * settings.tint + 2.5 * settings.temperature, 20 * settings.temperature)
+        lab[..., 0] = graded_light
+        tile = from_lab(lab, highlight_rolloff=rolloff)
         if settings.hsl or settings.vibrance or settings.saturation:
             tile = _adjust_hsl(tile, settings)
         tile = _apply_channel_curves(tile, settings)
@@ -388,8 +444,7 @@ def apply_vignette(
     if abs(amount) < 1e-4:
         return rgb
     floating = rgb.dtype == np.float32
-    arr = rgb if floating else (rgb.astype(np.float32) / 255.0)
-    h, w = arr.shape[:2]
+    h, w = rgb.shape[:2]
     fw, fh = full_size if full_size is not None else (w, h)
     ox, oy = origin
 
@@ -400,25 +455,30 @@ def apply_vignette(
 
     xs = (ox + np.arange(w, dtype=np.float32))[None, :]
     ys = (oy + np.arange(h, dtype=np.float32))[:, None]
-    dist = (np.sqrt(((xs - cx) / rx) ** 2 + ((ys - cy) / ry) ** 2) / math.sqrt(2.0)).astype(np.float32)
+    dx2 = ((xs - cx) / rx) ** 2
+    dy2 = ((ys - cy) / ry) ** 2
 
     midpoint = float(np.clip(settings.vignette_midpoint / 100.0, 0.0, 1.0))
     feather = float(np.clip(settings.vignette_feather / 100.0, 0.0, 1.0))
     r_mid = 0.18 + 0.72 * midpoint
     soft = 0.10 + 0.70 * feather
-    weight = smoothstep(dist, r_mid - soft * 0.5, r_mid + soft * 0.5)
-
-    if amount < 0:
-        gain = np.power(2.0, amount * 2.4 * weight)[..., None]
-        linear = np.power(np.clip(arr, 0.0, 1.0), 2.2) * gain
-        out = np.power(np.clip(linear, 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
-    else:
-        lift = (amount * 0.65 * weight)[..., None]
-        out = np.clip(arr + (1.0 - arr) * lift, 0.0, 1.0).astype(np.float32)
-
-    if floating:
-        return out
-    return np.rint(out * 255.0).astype(np.uint8)
+    # Geometry stays in framed coordinates when processing a crop.
+    # Bound the radial field and gamma conversions to a strip.
+    output = np.empty_like(rgb)
+    for top in range(0, h, 128):
+        rows = slice(top, top + 128)
+        arr = rgb[rows] if floating else rgb[rows].astype(np.float32) / 255.0
+        dist = np.sqrt(dx2 + dy2[rows]) / math.sqrt(2.0)
+        weight = smoothstep(dist, r_mid - soft * 0.5, r_mid + soft * 0.5)
+        if amount < 0:
+            gain = np.power(2.0, amount * 2.4 * weight)[..., None]
+            linear = np.power(np.clip(arr, 0.0, 1.0), 2.2) * gain
+            out = np.power(np.clip(linear, 0.0, 1.0), 1.0 / 2.2)
+        else:
+            lift = (amount * 0.65 * weight)[..., None]
+            out = np.clip(arr + (1.0 - arr) * lift, 0.0, 1.0)
+        output[rows] = out if floating else np.rint(out * 255.0)
+    return output
 
 
 def solve_white_balance_for_patch(
@@ -569,6 +629,41 @@ def _adjust_detail(
         light += grain * (settings.grain * 2.4)
     lab[:, :, 0] = np.clip(light, 0, 100)
     return lab_to_rgb_float(lab) if floating else lab_to_rgb(lab)
+
+
+def _mix_subject_background(
+    graded: RGBImage,
+    matte: NDArray[np.float32],
+    settings: EditSettings,
+    sign_probability: NDArray[np.float32] | None,
+    *,
+    reuse_graded: bool,
+) -> RGBImage:
+    """Blend matching bands while retaining the unmodified analysis source."""
+    output = graded if reuse_graded else np.empty_like(graded)
+    floating = graded.dtype == np.float32
+    # Preserve the photographer's exposure, tint and tone controls on
+    # signs. Only the background cooling is suppressed, with a soft onset.
+    no_cooling = (
+        settings.background.model_copy(update={"temperature": 0.0})
+        if sign_probability is not None else None
+    )
+    strength = min(1.0, max(0.0, (-settings.background.temperature - 0.02) / 0.06))
+    for top in range(0, graded.shape[0], 192):
+        rows = slice(top, top + 192)
+        tile = graded[rows]
+        fg = _adjust_color(tile, settings.subject)
+        bg = _adjust_color(tile, settings.background)
+        if sign_probability is not None and no_cooling is not None:
+            signs = sign_probability[rows]
+            if np.any(signs > 0.15):
+                weight = smoothstep(signs, 0.15, 0.55)[:, :, None] * strength
+                protected = bg * (1.0 - weight) + _adjust_color(tile, no_cooling) * weight
+                bg = protected if floating else np.rint(protected).astype(np.uint8)
+        alpha = matte[rows, :, None]
+        mixed = fg * alpha + bg * (1 - alpha)
+        output[rows] = mixed if floating else np.rint(mixed).astype(np.uint8)
+    return output
 
 
 def _adjust_clothing(
@@ -791,6 +886,9 @@ def _apply_adjustment_array(
     faces: Sequence[AnalyzedFace] | None = None,
     full_source_u8: RGBImage | None = None,
     displacement: DisplacementPatch | None = None,
+    scene_source_fn: Callable[[], RGBImage] | None = None,
+    source_faces: Sequence[AnalyzedFace] | None = None,
+    local_preview: LocalMaskPreview | None = None,
     source_sha256: str | None = None,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
@@ -826,7 +924,7 @@ def _apply_adjustment_array(
 
     # 2. Optical defringe (high-contrast edge CA removal) & Camera Calibration (front of color pipeline)
     if defringe_is_active(settings.defringe):
-        working = apply_defringe(working, settings.defringe)
+        working = apply_defringe(working, settings.defringe, reference_size=reference_size)
     if camera_calibration_is_active(settings.camera_calibration):
         working = apply_camera_calibration(working, settings.camera_calibration)
 
@@ -836,24 +934,58 @@ def _apply_adjustment_array(
     matte: NDArray[np.float32] | None = None
     resolved_depth: NDArray[np.float32] | None = None
     analysis_view: RGBImage | None = None
+
+    from portrait_craft.retouch.local_masks import (
+        apply_local_adjustments,
+        local_layers_need_semantic_context,
+        local_layers_need_sky,
+        local_layers_need_subject_matte,
+    )
+    from portrait_craft.retouch.semantic_masks import SemanticMaskContext
+
+    preview_id = local_preview.layer_id if local_preview else None
+    local_semantics = local_layers_need_semantic_context(settings.local_adjustments, preview_layer_id=preview_id)
+    protect_signs = settings.background.temperature < -0.02 and vision_suite is not None
+    semantic_ctx: SemanticMaskContext | None = None
+    post_geometry = displacement is not None and full_source_u8 is not None
+
+    def analysis() -> RGBImage:
+        nonlocal analysis_view
+        if analysis_view is None:
+            if post_geometry and semantic_ctx is not None and reference_size is None:
+                analysis_view = semantic_ctx.scene_source
+            if analysis_view is None:
+                analysis_view = analysis_rgb8(working)
+        return analysis_view
+
+    if local_semantics or protect_signs or post_geometry:
+        canvas_wh = (working.shape[1], working.shape[0])
+        semantic_ctx = SemanticMaskContext(
+            full_size=reference_size or canvas_wh,
+            origin=origin,
+            crop_size=canvas_wh if reference_size is not None else None,
+            full_source_u8=full_source_u8 if full_source_u8 is not None else analysis(),
+            scene_source_fn=scene_source_fn,
+            clothing_matte_fn=semantic_matte_fn,
+            depth_map_fn=depth_map_full_fn or depth_map,
+            faces=source_faces if source_faces is not None else faces,
+            face_displacement=displacement if full_source_u8 is not None else None,
+            vision_suite=vision_suite,
+            parsed_by_face=parsed_by_face,
+            source_sha256=source_sha256,
+        )
+
     if settings.subject != _NEUTRAL_COLOR or settings.background != _NEUTRAL_COLOR:
-        analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
-        matte = subject_matte(analysis_view)
-        foreground = _adjust_color(graded, settings.subject) if settings.subject != _NEUTRAL_COLOR else graded
-        backdrop = _adjust_color(graded, settings.background) if settings.background != _NEUTRAL_COLOR else graded
-        # When cooling the background (e.g. enhancing sky blue) and ADE20K scene parsing is installed,
-        # keep detected signboards/posters neutral so white street signs never turn cyan-blue.
-        if (
-            backdrop is not graded
-            and settings.background.temperature < -0.02
-            and vision_suite is not None
-        ):
-            scene_src = full_source_u8 if full_source_u8 is not None else analysis_view
-            scene_maps = vision_suite.predict_scene_parsing(scene_src, source_sha256=source_sha256)
-            if scene_maps is not None and float(scene_maps.signboard.max()) > 0.15:
+        matte = subject_matte(analysis())
+        # Keep white signs neutral when cooling the background.
+        sign_probability = None
+        if protect_signs and semantic_ctx is not None:
+            sign_full = semantic_ctx.predict_signboard(
+                keep_sky=local_layers_need_sky(settings.local_adjustments, preview_layer_id=preview_id),
+            )
+            if sign_full is not None and float(sign_full.max()) > 0.15:
                 ch_h, ch_w = working.shape[:2]
                 ox, oy = origin
-                sign_full = scene_maps.signboard
                 if (
                     ox >= 0
                     and oy >= 0
@@ -861,33 +993,16 @@ def _apply_adjustment_array(
                     and ox + ch_w <= sign_full.shape[1]
                     and (reference_size is None or (sign_full.shape[1], sign_full.shape[0]) == reference_size)
                 ):
-                    sign_crop = sign_full[oy : oy + ch_h, ox : ox + ch_w]
+                    sign_probability = sign_full[oy : oy + ch_h, ox : ox + ch_w]
                 else:
-                    sign_crop = cv2.resize(sign_full, (ch_w, ch_h), interpolation=cv2.INTER_LINEAR)
-                sign_w = smoothstep(np.clip(sign_crop.astype(np.float32), 0.0, 1.0), 0.15, 0.55)
-                if float(sign_w.max()) > 0.01:
-                    protected_bg = np.empty_like(backdrop)
-                    for top in range(0, ch_h, 192):
-                        sw = sign_w[top : top + 192, :, None]
-                        mixed_bg = backdrop[top : top + 192] * (1.0 - sw) + graded[top : top + 192] * sw
-                        protected_bg[top : top + 192] = (
-                            mixed_bg if working.dtype == np.float32 else np.rint(mixed_bg).astype(np.uint8)
-                        )
-                    backdrop = protected_bg
-        # Reuse a newly allocated buffer instead of keeping 4 full-frame float32 buffers live at once.
-        blended = foreground if foreground is not graded else (backdrop if backdrop is not graded else np.empty_like(graded))
-        for top in range(0, working.shape[0], 192):
-            alpha = matte[top : top + 192, :, None]
-            fg, bg = foreground[top : top + 192], backdrop[top : top + 192]
-            mixed = fg * alpha + bg * (1 - alpha)
-            blended[top : top + 192] = (
-                mixed if working.dtype == np.float32 else np.rint(mixed).astype(np.uint8)
-            )
-        graded = blended
+                    sign_probability = cv2.resize(sign_full, (ch_w, ch_h), interpolation=cv2.INTER_LINEAR)
+            del sign_full
+        graded = _mix_subject_background(
+            graded, matte, settings, sign_probability, reuse_graded=graded is not working,
+        )
+        del sign_probability
     if settings.clothing != _NEUTRAL_COLOR and clothing_matte is not None:
-        if analysis_view is None:
-            analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
-        graded = _adjust_clothing(graded, settings.clothing, clothing_matte(analysis_view))
+        graded = _adjust_clothing(graded, settings.clothing, clothing_matte(analysis()))
     if settings.lut is not None and settings.lut.strength > 0:
         if lut is None:
             raise ValueError("A validated 3D LUT is required for the selected creative look.")
@@ -899,9 +1014,7 @@ def _apply_adjustment_array(
             ).astype(np.uint8)
     if backdrop_is_active(settings.backdrop):
         if matte is None:
-            if analysis_view is None:
-                analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
-            matte = subject_matte(analysis_view)
+            matte = subject_matte(analysis())
         from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 
         bd_inpainter = OptionalOnnxLamaInpainter(vision_suite=vision_suite) if vision_suite is not None else None
@@ -912,16 +1025,14 @@ def _apply_adjustment_array(
             reference_size=reference_size,
             origin=origin,
             inpainter=bd_inpainter,
+            full_source_u8=full_source_u8,
+            full_subject_matte=subject_matte_full,
         )
     if settings.background_blur > 0:
         if matte is None:
-            if analysis_view is None:
-                analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
-            matte = subject_matte(analysis_view)
+            matte = subject_matte(analysis())
         if settings.background_blur_mode == "depth_3d" and depth_map is not None:
-            if analysis_view is None:
-                analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
-            resolved_depth = depth_map(analysis_view)
+            resolved_depth = depth_map(analysis())
         if resolved_depth is not None and resolved_depth.shape == graded.shape[:2]:
             focal_override: float | None = None
             if (
@@ -931,7 +1042,7 @@ def _apply_adjustment_array(
                 and subject_matte_full is not None
                 and depth_map_full_fn is not None
             ):
-                full_depth = depth_map_full_fn(full_source_u8 if full_source_u8 is not None else analysis_view)
+                full_depth = depth_map_full_fn(full_source_u8 if full_source_u8 is not None else analysis())
                 if (
                     full_depth is not None
                     and full_depth.shape == subject_matte_full.shape
@@ -958,9 +1069,7 @@ def _apply_adjustment_array(
             )
     if abs(settings.dehaze) > 1e-4:
         if resolved_depth is None and depth_map is not None:
-            if analysis_view is None:
-                analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
-            resolved_depth = depth_map(analysis_view)
+            resolved_depth = depth_map(analysis())
         graded = _apply_dehaze(
             graded,
             settings.dehaze,
@@ -970,13 +1079,11 @@ def _apply_adjustment_array(
         )
 
     if relight_is_active(settings.relight):
-        if analysis_view is None:
-            analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
         if matte is None:
-            matte = subject_matte(analysis_view)
+            matte = subject_matte(analysis())
         if resolved_depth is None and depth_map is not None:
-            resolved_depth = depth_map(analysis_view)
-        normals = surface_normals(analysis_view) if surface_normals is not None else None
+            resolved_depth = depth_map(analysis())
+        normals = surface_normals(analysis()) if surface_normals is not None else None
         face_boxes = [face.bounds for face in faces] if faces else None
         graded = apply_low_frequency_relight(
             graded,
@@ -988,13 +1095,6 @@ def _apply_adjustment_array(
             reference_size=reference_size,
             origin=origin,
         )
-
-    from portrait_craft.retouch.local_masks import (
-        apply_local_adjustments,
-        local_layers_need_semantic_context,
-        local_layers_need_subject_matte,
-    )
-    from portrait_craft.retouch.semantic_masks import SemanticMaskContext
 
     skin_protect_mask = (
         _build_skin_protect_mask(faces, graded.shape[:2], origin=origin)
@@ -1008,43 +1108,17 @@ def _apply_adjustment_array(
         origin=origin,
         skin_protect_mask=skin_protect_mask,
     )
-    if local_layers_need_subject_matte(settings.local_adjustments) and matte is None:
-        if analysis_view is None:
-            analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
-        matte = subject_matte(analysis_view)
+    if local_layers_need_subject_matte(settings.local_adjustments, preview_layer_id=preview_id) and matte is None:
+        matte = subject_matte(analysis())
 
-    semantic_ctx: SemanticMaskContext | None = None
-    if local_layers_need_semantic_context(settings.local_adjustments):
-        if analysis_view is None:
-            analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
-        canvas_wh = (detailed.shape[1], detailed.shape[0])
-        ref_wh = reference_size if reference_size is not None else canvas_wh
-        src_full = full_source_u8 if full_source_u8 is not None else analysis_view
-        subj_full = (
-            subject_matte_full
-            if subject_matte_full is not None
-            else (matte if matte is not None and matte.shape == (ref_wh[1], ref_wh[0]) else None)
-        )
-        depth_full = (
-            resolved_depth
-            if resolved_depth is not None and resolved_depth.shape == (ref_wh[1], ref_wh[0])
-            else None
-        )
-        semantic_ctx = SemanticMaskContext(
-            full_size=ref_wh,
-            origin=origin,
-            crop_size=canvas_wh if reference_size is not None else None,
-            full_source_u8=src_full,
-            subject_matte_full=subj_full,
-            subject_matte_crop=matte,
-            clothing_matte_fn=semantic_matte_fn,
-            depth_map_full=depth_full,
-            depth_map_fn=depth_map_full_fn or depth_map,
-            faces=faces,
-            vision_suite=vision_suite,
-            parsed_by_face=parsed_by_face,
-            source_sha256=source_sha256,
-        )
+    if local_semantics and semantic_ctx is not None:
+        full_shape = semantic_ctx.full_size[::-1]
+        semantic_ctx.subject_matte_crop = matte
+        semantic_ctx.subject_matte_full = subject_matte_full
+        if subject_matte_full is None and matte is not None and matte.shape == full_shape:
+            semantic_ctx.subject_matte_full = matte
+        if resolved_depth is not None and resolved_depth.shape == full_shape:
+            semantic_ctx.depth_map_full = resolved_depth
 
     localized = apply_local_adjustments(
         detailed,
@@ -1052,7 +1126,8 @@ def _apply_adjustment_array(
         full_size=reference_size,
         origin=origin,
         subject_matte=matte,
-        semantic_ctx=semantic_ctx,
+        semantic_ctx=semantic_ctx if local_semantics else None,
+        preview=local_preview,
         atmospheric_light=atmospheric_light,
     )
     if apply_post_crop_vignette and abs(settings.vignette_amount) > 1e-4:
@@ -1142,6 +1217,9 @@ def apply_adjustments_float(
     faces: Sequence[AnalyzedFace] | None = None,
     full_source_u8: RGBImage | None = None,
     displacement: DisplacementPatch | None = None,
+    scene_source_fn: Callable[[], RGBImage] | None = None,
+    source_faces: Sequence[AnalyzedFace] | None = None,
+    local_preview: LocalMaskPreview | None = None,
     source_sha256: str | None = None,
     lut: CubeLUT | None = None,
     reference_size: tuple[int, int] | None = None,
@@ -1157,7 +1235,7 @@ def apply_adjustments_float(
     """Apply the same controls to 0..1 float sRGB without intermediate quantization."""
     if _is_neutral(settings, include_vignette=apply_post_crop_vignette, include_restore=not skip_restore):
         return image
-    return _apply_adjustment_array(
+    result = _apply_adjustment_array(
         image,
         settings,
         subject_matte,
@@ -1169,6 +1247,8 @@ def apply_adjustments_float(
         faces=faces,
         full_source_u8=full_source_u8,
         displacement=displacement,
+        source_faces=source_faces,
+        local_preview=local_preview,
         source_sha256=source_sha256,
         reference_size=reference_size,
         origin=origin,
@@ -1179,4 +1259,9 @@ def apply_adjustments_float(
         semantic_matte_fn=semantic_matte_fn,
         subject_matte_full=subject_matte_full,
         depth_map_full_fn=depth_map_full_fn,
-    ).astype(np.float32)
+        scene_source_fn=scene_source_fn,
+    )
+    # An active adjustment can still return its input (e.g. no clothing matte).
+    # Preserve the independent, writable result in that case only.
+    copy = not result.flags.writeable or np.may_share_memory(result, image)
+    return result.astype(np.float32, copy=copy)

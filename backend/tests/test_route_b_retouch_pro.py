@@ -18,8 +18,9 @@ from mediapipe.python.solutions.face_mesh_connections import (
 
 from portrait_craft.core.edit_settings import CatchlightStyle
 from portrait_craft.core.models import RetouchStrengths
+from portrait_craft.core.presets import get_preset
 from portrait_craft.retouch.body import apply_body_retouch
-from portrait_craft.retouch.engine import face_geometry_bounds
+from portrait_craft.retouch.engine import LocalRetouchEngine, face_geometry_bounds
 from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace
 from portrait_craft.retouch.face_symmetry import compute_3d_yaw_near_far_boost
 from portrait_craft.retouch.facial_details import enhance_catchlights
@@ -186,6 +187,10 @@ def test_three_way_blemish_freckle_and_mole_classification() -> None:
     assert float(acne_lab[acne_pt[1], acne_pt[0], 1]) < float(orig_lab[acne_pt[1], acne_pt[0], 1]) - 4.0
     # True mole center luminance stays strictly protected
     assert abs(float(acne_lab[mole_pt[1], mole_pt[0], 0]) - float(orig_lab[mole_pt[1], mole_pt[0], 0])) < 3.0
+    for fx, fy in freckle_pts:
+        disk = (xx - fx) ** 2 + (yy - fy) ** 2 <= 4
+        np.testing.assert_array_equal(res_acne.image[disk], img[disk])
+        assert not np.any(res_acne.candidate_mask[disk])
 
     # Mode 2: Explicit mole_removal ON (adult) -> true mole is repaired cleanly
     res_mole = remove_blemishes(img, skin_mask, strength=0.0, child_safe=False, freckle_reduction=0.0, mole_removal=0.92)
@@ -286,6 +291,35 @@ def test_eye_redness_multi_catchlight_and_oral_retouch() -> None:
 # ---------------------------------------------------------------------------
 # 3. Facial symmetry, head-tilt zero-seam straightening & 3D yaw boost
 # ---------------------------------------------------------------------------
+
+
+def test_jaw_warp_matches_export_across_roi_widths_and_neighboring_faces() -> None:
+    engine = LocalRetouchEngine()
+    h, w = 400, 480
+    pixels = np.random.default_rng(392).random((h, 2 * w, 3), dtype=np.float32)
+    _, face = _make_detailed_face_landmarks(h, w, tilt_deg=7.5)
+    x0, y0, x1, y1 = face.bounds
+    neighbor = AnalyzedFace(
+        landmarks=face.landmarks + np.array([w, 0], dtype=np.float32),
+        skin_mask=np.pad(face.skin_mask, ((0, 0), (w, 0))),
+        bounds=(x0 + w, y0, x1 + w, y1),
+    )
+    face = AnalyzedFace(
+        landmarks=face.landmarks, skin_mask=np.pad(face.skin_mask, ((0, 0), (0, w))), bounds=face.bounds,
+    )
+    preset = get_preset("natural_portrait").model_copy(update={
+        "strengths": RetouchStrengths(allow_face_reshape=True, jaw_slim=0.95, face_scale=0.5, eye_size=0.65),
+    })
+    single = engine.apply_combined_geometry_array(pixels, preset, [face])[0]
+    group = engine.apply_combined_geometry_array(pixels, preset, [face, neighbor])[0]
+    assert not np.array_equal(single[:, :w], pixels[:, :w])
+    for left in (0, 11):
+        roi = engine.apply_combined_geometry_array(
+            pixels[:, left:w], preset, [face, neighbor],
+            roi_bounds=(left, 0, w, h), image_origin=(left, 0), full_size=(2 * w, h),
+        )[0]
+        np.testing.assert_array_equal(roi, single[:, left:w])
+        np.testing.assert_array_equal(roi, group[:, left:w])
 
 
 def test_face_symmetry_head_tilt_and_3d_yaw_boost() -> None:

@@ -1,9 +1,8 @@
 """Group-photo & burst-sequence Open-Eye Best-Face Rescue (合影/连拍一键睁眼换脸).
 
 Strictly identity-locked & non-destructive:
-- Matches the exact same person across burst frames using neural identity embeddings
-  (`VisionSuiteFaceEmbedder` / `extract_photo_identities`) + spatial layout proximity
-  (never pastes Person A's face onto Person B).
+- Checks all faces for a unique reciprocal match using compatible identity
+  embeddings and burst positions before considering sharpness and expression.
 - Aligns the sharpest open-eye donor face via sub-pixel orbital/facial anchor affine
   registration, harmonizes CIE Lab skin illumination in the boundary ring, and blends
   seamlessly via localized `cv2.seamlessClone` (Poisson multi-band integration).
@@ -12,7 +11,7 @@ Strictly identity-locked & non-destructive:
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import cv2
@@ -20,16 +19,21 @@ import numpy as np
 from numpy.typing import NDArray
 
 from portrait_craft.culling.models import FaceCullMetrics
-from portrait_craft.culling.scoring import analyze_photo_array
+from portrait_craft.culling.scoring import score_native_faces
 from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, FaceAnalyzer, RGBImage
-from portrait_craft.retouch.identity import VisionSuiteFaceEmbedder, extract_photo_identities
+from portrait_craft.retouch.identity import (
+    FaceIdentityFeature,
+    VisionSuiteFaceEmbedder,
+    cosine_similarity,
+    extract_photo_identities,
+)
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab
 
 SwapRegionMode = Literal["eyes_only", "full_face"]
 
 # Rigid outer orbital + nasal bridge + brow anchor indices in 468/478 FaceMesh topology
-_RIGHT_ORBITAL_ANCHORS: tuple[int, ...] = (33, 133, 159, 145, 46, 52, 65, 55, 70, 168, 6, 197, 195)
-_LEFT_ORBITAL_ANCHORS: tuple[int, ...] = (362, 263, 386, 374, 276, 282, 295, 285, 300, 168, 6, 197, 195)
+_RIGHT_ORBITAL_ANCHORS: tuple[int, ...] = (33, 133, 46, 52, 65, 55, 70, 168, 6, 197, 195)
+_LEFT_ORBITAL_ANCHORS: tuple[int, ...] = (362, 263, 276, 282, 295, 285, 300, 168, 6, 197, 195)
 _ORBITAL_ANCHOR_INDICES: tuple[int, ...] = (
     33, 133, 159, 145, 46, 52, 65, 55, 70,
     362, 263, 386, 374, 276, 282, 295, 285, 300,
@@ -60,77 +64,128 @@ class BurstEyeSwapResult:
     models_used: list[str] | None = None
 
 
-def _cosine_sim(a: NDArray[np.float32], b: NDArray[np.float32]) -> float:
-    if a.shape != b.shape or a.size == 0:
-        return 0.0
-    na = float(np.linalg.norm(a))
-    nb = float(np.linalg.norm(b))
-    if na <= 1e-6 or nb <= 1e-6:
-        return 0.0
-    return float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
-
-
-def _build_swap_region_mask(
-    shape_hw: tuple[int, int],
-    landmarks: NDArray[np.float32],
-    face: AnalyzedFace,
-    mode: SwapRegionMode,
-) -> NDArray[np.uint8]:
-    """Build a binary 0/255 mask in full target coordinates for the orbital or inner-face swap region."""
-    h, w = shape_hw
-    mask = np.zeros((h, w), dtype=np.uint8)
-    fw = max(16.0, float(face.bounds[2] - face.bounds[0]))
-
-    if len(landmarks) >= 468:
-        pts_i32 = np.rint(landmarks).astype(np.int32)
-        if mode == "eyes_only":
-            for poly_ids in (_RIGHT_ORBIT_POLY, _LEFT_ORBIT_POLY):
-                hull = cv2.convexHull(pts_i32[list(poly_ids)])
-                cv2.fillConvexPoly(mask, hull, 255, lineType=cv2.LINE_AA)
-            dil_r = max(3, round(fw * 0.045))
-            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_r * 2 + 1, dil_r * 2 + 1))
-            mask = cv2.dilate(mask, k)
-        else:
-            oval_pts = pts_i32[list(FACE_OVAL)]
-            center = np.mean(oval_pts.astype(np.float32), axis=0)
-            # Shrink oval inward by 8% to avoid hair fringe & background border seams
-            shrunk = np.rint(center + (oval_pts.astype(np.float32) - center) * 0.92).astype(np.int32)
-            cv2.fillPoly(mask, [shrunk], 255, lineType=cv2.LINE_AA)
-    else:
-        x0, y0, x1, y1 = face.bounds
-        cx = round(0.5 * (x0 + x1))
-        if mode == "eyes_only":
-            cy = round(y0 + (y1 - y0) * 0.38)
-            rx = max(6, round((x1 - x0) * 0.36))
-            ry = max(4, round((y1 - y0) * 0.16))
-        else:
-            cy = round(0.5 * (y0 + y1))
-            rx = max(8, round((x1 - x0) * 0.42))
-            ry = max(8, round((y1 - y0) * 0.44))
-        cv2.ellipse(mask, (cx, cy), (rx, ry), 0.0, 0.0, 360.0, 255, -1)
-    return mask
-
-
-def _extract_alignment_points(
-    landmarks: NDArray[np.float32],
-    face: AnalyzedFace,
-    mode: SwapRegionMode,
-) -> NDArray[np.float32]:
-    indices = _ORBITAL_ANCHOR_INDICES if mode == "eyes_only" else _FULL_FACE_ANCHORS
-    if len(landmarks) >= 468:
-        return landmarks[list(indices)].astype(np.float32)
+def _face_window(face: AnalyzedFace, shape: tuple[int, ...]) -> tuple[int, int, int, int]:
+    """Provide room for the dilated eye mask and Poisson border in native pixels."""
     x0, y0, x1, y1 = face.bounds
-    fw, fh = max(1.0, float(x1 - x0)), max(1.0, float(y1 - y0))
-    return np.array(
-        [
-            [x0 + fw * 0.32, y0 + fh * 0.38],
-            [x0 + fw * 0.68, y0 + fh * 0.38],
-            [x0 + fw * 0.50, y0 + fh * 0.54],
-            [x0 + fw * 0.36, y0 + fh * 0.74],
-            [x0 + fw * 0.64, y0 + fh * 0.74],
-        ],
-        dtype=np.float32,
+    pad = max(32, round(max(x1 - x0, y1 - y0) * 0.40))
+    # Even offsets preserve round-to-even for landmarks on half pixels.
+    return (
+        max(0, (x0 - pad) & ~1), max(0, (y0 - pad) & ~1),
+        min(shape[1], x1 + pad), min(shape[0], y1 + pad),
     )
+
+
+def _neighbour_mask(
+    face: AnalyzedFace, scene: Sequence[AnalyzedFace], shape: tuple[int, ...],
+) -> NDArray[np.uint8] | None:
+    """Reserve adjacent faces in this crop, including eyes and lips missing from skin masks."""
+    x0, y0, x1, y1 = _face_window(face, shape)
+    a, b, c, d = face.bounds
+    margin = max(8, round(max(c - a, d - b) * 0.12))
+    blocked = None
+    for other in scene:
+        if other is face:
+            continue
+        left, top, right, bottom = other.bounds
+        if left >= c + margin or right <= a - margin or top >= d + margin or bottom <= b - margin:
+            continue
+        if blocked is None:
+            blocked = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        np.maximum(blocked, other.skin_mask[y0:y1, x0:x1], out=blocked)
+        points = other.landmarks[:468]
+        if len(points) < 468 or not np.isfinite(points).all():
+            # An incomplete detection can obstruct the subject, even though
+            # it cannot be a source for facial alignment.
+            cv2.rectangle(blocked, (left - x0, top - y0), (right - x0, bottom - y0), 255, -1)
+            continue
+        valid = (
+            (points[:, 0] >= left) & (points[:, 0] <= right)
+            & (points[:, 1] >= top) & (points[:, 1] <= bottom)
+        )
+        if np.count_nonzero(valid) >= 3:
+            local = np.rint(points[valid]).astype(np.int32) - np.array([x0, y0], dtype=np.int32)
+            cv2.fillConvexPoly(blocked, cv2.convexHull(local), 255)
+    if blocked is not None:
+        cv2.threshold(blocked, 0, 255, cv2.THRESH_BINARY, dst=blocked)
+    return blocked
+
+
+def _crop_donor(
+    rgb: RGBImage, face: AnalyzedFace, scene: Sequence[AnalyzedFace],
+) -> tuple[RGBImage, AnalyzedFace, NDArray[np.uint8] | None]:
+    """Keep the winning face at source resolution without pinning its entire frame."""
+    x0, y0, x1, y1 = _face_window(face, rgb.shape)
+    roi = np.s_[y0:y1, x0:x1]
+    offset = np.array([x0, y0], dtype=np.float32)
+    left, top, right, bottom = face.bounds
+    local = replace(
+        face, landmarks=face.landmarks - offset, skin_mask=face.skin_mask[roi].copy(),
+        bounds=(left - x0, top - y0, right - x0, bottom - y0),
+    )
+    # A view, including a contiguous row slice, still owns its parent.
+    pixels = rgb[roi].copy()
+    blocked = _neighbour_mask(face, scene, rgb.shape)
+    if blocked is not None:
+        # Keep another person's colours out of both refinement and enhancement.
+        local.skin_mask[blocked > 0] = 0
+        pixels[blocked > 0] = np.rint(cv2.mean(pixels, mask=local.skin_mask)[:3])
+        cv2.dilate(blocked, np.ones((5, 5), dtype=np.uint8), dst=blocked)
+    return pixels, local, blocked
+
+
+def _blend_parts(
+    face: AnalyzedFace, metric: FaceCullMetrics, mode: SwapRegionMode,
+) -> Iterable[tuple[tuple[int, ...], tuple[int, ...]]]:
+    if mode == "full_face":
+        yield _FULL_FACE_ANCHORS, FACE_OVAL
+        return
+    # Use each blink independently. Basic face meshes may have no
+    # blendshapes, so preserve a clearly open eye for a frontal wink too.
+    bs = face.blendshapes or {}
+    if "eyeBlinkRight" in bs and "eyeBlinkLeft" in bs:
+        blink_r = float(bs["eyeBlinkRight"])
+        blink_l = float(bs["eyeBlinkLeft"])
+        keep_right = blink_r < 0.22 and blink_l >= 0.45
+        keep_left = blink_l < 0.22 and blink_r >= 0.45
+    else:
+        frontal = abs(metric.yaw_deg) < 25.0
+        keep_right = frontal and metric.ear_right >= 0.22 and metric.ear_left < 0.135
+        keep_left = frontal and metric.ear_left >= 0.22 and metric.ear_right < 0.135
+    if not keep_right:
+        yield _RIGHT_ORBITAL_ANCHORS, _RIGHT_ORBIT_POLY
+    if not keep_left:
+        yield _LEFT_ORBITAL_ANCHORS, _LEFT_ORBIT_POLY
+
+
+def _eye_visible(blocked: NDArray[np.uint8], landmarks: NDArray[np.float32], a: int, b: int) -> bool:
+    """Check the central aperture, not how much of the eyebrow is unobstructed."""
+    corners = landmarks[[a, b]]
+    cx, cy = np.rint(corners.mean(axis=0)).astype(int)
+    radius = max(1, round(float(np.linalg.norm(corners[1] - corners[0])) * 0.16))
+    h, w = blocked.shape
+    if not (0 <= cx < w and 0 <= cy < h):
+        return False
+    area = blocked[max(0, cy - radius):min(h, cy + radius + 1), max(0, cx - radius):min(w, cx + radius + 1)]
+    return area.size > 0 and cv2.countNonZero(area) < 0.70 * area.size
+
+
+def _build_component_mask(
+    shape: tuple[int, int], face: AnalyzedFace, indices: tuple[int, ...], mode: SwapRegionMode,
+    projected_lid: NDArray[np.float32] | None,
+) -> NDArray[np.uint8]:
+    points = np.rint(face.landmarks[list(indices)]).astype(np.int32)
+    mask = np.zeros(shape, dtype=np.uint8)
+    if mode == "full_face":
+        center = np.mean(points.astype(np.float32), axis=0)
+        shrunk = np.rint(center + (points.astype(np.float32) - center) * 0.92).astype(np.int32)
+        cv2.fillPoly(mask, [shrunk], 255, lineType=cv2.LINE_AA)
+        return mask
+    if projected_lid is not None:
+        points = np.vstack((points, np.rint(projected_lid).astype(np.int32)))
+    cv2.fillConvexPoly(mask, cv2.convexHull(points), 255, lineType=cv2.LINE_AA)
+    radius = max(3, round((face.bounds[2] - face.bounds[0]) * 0.045))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1, radius * 2 + 1))
+    return cv2.dilate(mask, kernel)
 
 
 def _harmonize_donor_lab_to_target(
@@ -192,21 +247,132 @@ def _estimate_well_conditioned_affine(
     return aff4
 
 
-def _build_single_orbit_mask(
-    shape_hw: tuple[int, int],
-    landmarks: NDArray[np.float32],
-    face: AnalyzedFace,
-    poly_ids: tuple[int, ...],
-) -> NDArray[np.uint8]:
-    h, w = shape_hw
-    mask = np.zeros((h, w), dtype=np.uint8)
-    fw = max(16.0, float(face.bounds[2] - face.bounds[0]))
-    pts_i32 = np.rint(landmarks).astype(np.int32)
-    hull = cv2.convexHull(pts_i32[list(poly_ids)])
-    cv2.fillConvexPoly(mask, hull, 255, lineType=cv2.LINE_AA)
-    dil_r = max(3, round(fw * 0.045))
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_r * 2 + 1, dil_r * 2 + 1))
-    return cv2.dilate(mask, k)
+def _orbital_correction(
+    target: RGBImage, warped: RGBImage, lid: NDArray[np.float32],
+) -> NDArray[np.float64] | None:
+    """Align nearby skin without tracking the moving lid or distorting the iris."""
+    a, b = lid[0], lid[8]
+    span = float(np.linalg.norm(b - a))
+    if span < 10.0:
+        return None
+    radius = int(np.ceil(span * 1.16))
+    cx, cy = np.rint((a + b) * 0.5).astype(int)
+    h, w = target.shape[:2]
+    x0, y0 = max(0, cx - radius), max(0, cy - radius)
+    x1, y1 = min(w, cx + radius), min(h, cy + radius)
+    if x1 - x0 < 1.6 * span or y1 - y0 < 1.6 * span:
+        return None
+    # Fit small eyes on a finer grid to avoid integer rounding in ECC's
+    # mask and gradients. The final colour samples still come from the donor.
+    scale = 2.0 if span < 20.0 else min(1.0, 160.0 / max(x1 - x0, y1 - y0))
+    shape = round((x1 - x0) * scale), round((y1 - y0) * scale)
+
+    def gray(rgb: RGBImage) -> NDArray[np.uint8]:
+        view = rgb[y0:y1, x0:x1]
+        if scale != 1.0:
+            interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+            view = cv2.resize(view, shape, interpolation=interpolation)
+        return cv2.cvtColor(view, cv2.COLOR_RGB2GRAY)
+
+    t, d = gray(target), gray(warped)
+    mask = np.zeros_like(t)
+    length = span * scale
+    center = (round((cx - x0) * scale), round((cy - y0) * scale))
+    cv2.circle(mask, center, round(length * 1.03), 255, -1)
+    cv2.ellipse(
+        mask, center, (round(0.74 * length), round(0.42 * length)),
+        float(np.degrees(np.arctan2(b[1] - a[1], b[0] - a[0]))), 0, 360, 0, -1,
+    )
+    if cv2.countNonZero(mask) < 160 or cv2.meanStdDev(t, mask=mask)[1][0, 0] < 8.0:
+        return None
+    before = cv2.computeECC(t, d, mask)
+    if not 0.0 < before < 0.998:
+        return None
+    coarse = before <= 0.60
+    if coarse:
+        # Fine strands can move farther than their own width between frames.
+        # Check the wider structures too, then require agreement again at
+        # native detail before accepting the alignment.
+        sigma = min(1.8, max(1.25, length * 0.025))
+        base = cv2.GaussianBlur(t, (0, 0), sigma)
+        ref = cv2.GaussianBlur(d, (0, 0), sigma)
+        if not cv2.computeECC(base, ref, mask) > 0.68:
+            return None
+    pivot = (a.astype(np.float64) + b) * 0.5
+    focus = (pivot - [x0, y0] + 0.5) * scale - 0.5
+    seed = np.eye(2, 3, dtype=np.float32)
+    best = before
+    correction = None
+    for model in (cv2.MOTION_TRANSLATION, cv2.MOTION_AFFINE):
+        if model == cv2.MOTION_AFFINE and (span < 16.0 or best > 0.996):
+            break
+        try:
+            _, transform = cv2.findTransformECC(
+                t, d, seed.copy(), model,
+                (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.003), mask, 5 if coarse else 3,
+            )
+        except cv2.error:
+            continue
+        if not np.isfinite(transform).all():
+            continue
+        # Keep only a similarity transform about the eye centre. A free
+        # affine fit could compensate for a blink by stretching the iris.
+        linear = transform[:, :2]
+        u = (linear[0, 0] + linear[1, 1]) * 0.5
+        v = (linear[1, 0] - linear[0, 1]) * 0.5
+        rigid = np.array([[u, -v], [v, u]], dtype=np.float64)
+        zoom = float(np.hypot(u, v))
+        if u <= 0 or abs(v) > 0.12 or np.linalg.norm(linear - rigid) > 0.09:
+            continue
+        delta = linear @ focus + transform[:, 2] - focus
+        displacement = float(np.linalg.norm(delta)) / length
+        if not 0.85 < zoom < 1.15 or displacement > 0.20:
+            continue
+        trial = np.column_stack((rigid, focus + delta - rigid @ focus))
+        shifted = cv2.warpAffine(d, trial, shape, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        score = cv2.computeECC(t, shifted, mask)
+        if not score > max(0.80, best + 0.002):
+            continue
+        if coarse and score < 0.86:
+            continue
+        if abs(zoom - 1.0) > 0.10 or displacement > 0.12:
+            # A frame rim or a brow on one side can dominate the whole
+            # fit. Require agreement on both sides for a larger correction.
+            halves = (np.s_[:, :center[0]], np.s_[:, center[0]:])
+            if score < 0.96 or not all(
+                cv2.meanStdDev(t[p], mask=mask[p])[1][0, 0] >= 8
+                and cv2.computeECC(t[p], shifted[p], mask[p]) > 0.92 for p in halves
+            ):
+                continue
+        best = score
+        seed = trial.astype(np.float32)
+        full = np.column_stack((rigid, pivot + delta / scale - rigid @ pivot))
+        correction = cv2.invertAffineTransform(full)
+    return correction
+
+
+def _preserve_open_lid(
+    target: RGBImage, source: RGBImage, blended: RGBImage, mask: NDArray[np.uint8], lid: NDArray[np.float32],
+) -> RGBImage:
+    """Keep donor detail at the lid and iris, fading to the seamless skin transition."""
+    width = max(3.0, float(np.linalg.norm(lid[0] - lid[8])))
+    contour = cv2.convexHull(np.rint(lid).astype(np.int32))
+    outer = np.full(mask.shape, 255, dtype=np.uint8)
+    cv2.fillConvexPoly(outer, contour, 0)
+    distance = cv2.distanceTransform(outer, cv2.DIST_L2, 5)
+    # A robust per-channel ratio on neighbouring pixels corrects small
+    # exposure/white balance changes without sampling the closed eyelid.
+    valid = (distance > width * 0.18) & (distance < width * 0.52) & (mask > 128)
+    if np.count_nonzero(valid) < 16:
+        return blended
+    gain = np.median((target[valid].astype(np.float32) + 4.0) / (source[valid] + np.float32(4.0)), axis=0)
+    gain = np.clip(gain, 0.72, 1.38)
+    corrected = np.clip((source.astype(np.float32) + 4.0) * gain - 4.0, 0.0, 255.0)
+    edge = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    alpha = np.clip((0.38 - distance / width) / 0.30, 0.0, 1.0)
+    alpha *= np.clip(edge / max(1.0, width * 0.10), 0.0, 1.0)
+    alpha = (alpha * alpha * (3.0 - 2.0 * alpha))[..., None]
+    return np.rint(blended + (corrected - blended) * alpha).astype(np.uint8)
 
 
 def _warp_and_poisson_blend_component(
@@ -215,18 +381,18 @@ def _warp_and_poisson_blend_component(
     affine: NDArray[np.float64],
     component_mask: NDArray[np.uint8],
     face_bounds: tuple[int, int, int, int],
+    projected_lid: NDArray[np.float32] | None,
+    donor_blocked: NDArray[np.uint8] | None,
 ) -> bool:
     """Warp donor into padded ROI and seamlessClone a single connected mask component with 0px offset."""
     th, tw = composite.shape[:2]
-    ys, xs = np.nonzero(component_mask > 0)
-    if ys.size < 16:
+    if cv2.countNonZero(component_mask) < 16:
         return False
 
     pad = max(24, round(max(face_bounds[2] - face_bounds[0], face_bounds[3] - face_bounds[1]) * 0.25))
-    rx0 = max(0, int(xs.min()) - pad)
-    ry0 = max(0, int(ys.min()) - pad)
-    rx1 = min(tw, int(xs.max()) + 1 + pad)
-    ry1 = min(th, int(ys.max()) + 1 + pad)
+    left, top, width, height = cv2.boundingRect(component_mask)
+    rx0, ry0 = max(0, left - pad), max(0, top - pad)
+    rx1, ry1 = min(tw, left + width + pad), min(th, top + height + pad)
     rw, rh = rx1 - rx0, ry1 - ry0
 
     local_affine = affine.copy()
@@ -250,6 +416,29 @@ def _warp_and_poisson_blend_component(
     if int(np.count_nonzero(mask_roi)) < 16:
         return False
 
+    lid = None
+    if projected_lid is not None:
+        lid = projected_lid - np.array([rx0, ry0], dtype=np.float32)
+        correction = _orbital_correction(target_roi, warped_roi, lid)
+        if correction is not None:
+            # Compose both steps before sampling the original donor.
+            local_affine = correction @ np.vstack((local_affine, [0.0, 0.0, 1.0]))
+            lid = cv2.transform(lid[None], correction)[0]
+            cv2.warpAffine(
+                chosen_rgb, local_affine, (rw, rh), dst=warped_roi,
+                flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT101,
+            )
+    if donor_blocked is not None:
+        # Project with the final transform, including the orbital refinement.
+        # Keep the four-tap cubic sampling footprint clear of the adjacent face.
+        foreign = cv2.warpAffine(donor_blocked, local_affine, (rw, rh), flags=cv2.INTER_NEAREST)
+        if lid is not None and not _eye_visible(foreign, lid, 0, 8):
+            return False
+        mask_roi[foreign > 0] = 0
+        if cv2.countNonZero(mask_roi) < 16:
+            return False
+        cv2.copyTo(target_roi, foreign, warped_roi)
+        component_mask[ry0:ry1, rx0:rx1] = mask_roi
     harmonized_roi = _harmonize_donor_lab_to_target(warped_roi, target_roi, mask_roi)
     # Match OpenCV seamlessClone's exact internal boundingRect integer-division center `(bx + bw // 2, by + bh // 2)`!
     bx, by, bw, bh = cv2.boundingRect(mask_roi)
@@ -262,7 +451,7 @@ def _warp_and_poisson_blend_component(
         cloned_roi = cv2.seamlessClone(
             cv2.cvtColor(harmonized_roi, cv2.COLOR_RGB2BGR),
             cv2.cvtColor(target_roi, cv2.COLOR_RGB2BGR),
-            mask_roi,
+            mask_roi.copy(),
             (cx_roi, cy_roi),
             cv2.NORMAL_CLONE,
         )
@@ -273,8 +462,253 @@ def _warp_and_poisson_blend_component(
             target_roi.astype(np.float32) * (1.0 - feather) + harmonized_roi.astype(np.float32) * feather
         ).astype(np.uint8)
 
-    composite[ry0:ry1, rx0:rx1] = blended_roi
+    if lid is not None:
+        blended_roi = _preserve_open_lid(target_roi, warped_roi, blended_roi, mask_roi, lid)
+
+    # Poisson solves the bounding rectangle and the fallback feathers its
+    # edges. Neither may write through a hole reserved for hair or frames.
+    cv2.copyTo(blended_roi, mask_roi, composite[ry0:ry1, rx0:rx1])
     return True
+
+
+@dataclass(slots=True)
+class _DonorMatch:
+    label: str
+    rank: float
+    similarity: float
+    metric: FaceCullMetrics
+    # Never retain a decoded preview or a preview-sized mask.
+    pixels: tuple[RGBImage, AnalyzedFace, NDArray[np.uint8] | None] | None
+
+
+def _burst_detail(
+    t: FaceIdentityFeature, d: FaceIdentityFeature, motion: float, *, expression_changed: bool,
+) -> float:
+    """Check aligned patches without treating a blink as a different identity."""
+    if t.local_signature is None or d.local_signature is None:
+        return 0.0
+    u = t.local_signature.astype(np.float32)
+    v = d.local_signature.astype(np.float32)
+    detail = cosine_similarity(u[0].ravel(), v[0].ravel())
+    if motion > 0.65:
+        return detail if detail >= 0.90 else 0.0
+    # Exclude the orbital band in the wider patch. A stationary subject
+    # may also have a frame crossing the brow or a change of expression.
+    outside = cosine_similarity(
+        np.concatenate((u[1, :3], u[1, 9:])).ravel(),
+        np.concatenate((v[1, :3], v[1, 9:])).ravel(),
+    )
+    if detail >= 0.86 or outside >= 0.89:
+        return max(detail, outside)
+    if motion <= 0.20:
+        lower = cosine_similarity(u[1, 9:].ravel(), v[1, 9:].ravel())
+        sides = cosine_similarity(
+            np.concatenate((u[1, :, :4], u[1, :, -4:])).ravel(),
+            np.concatenate((v[1, :, :4], v[1, :, -4:])).ravel(),
+        )
+        if lower >= 0.96 or sides >= 0.97:
+            return max(lower, sides)
+        if expression_changed:
+            # A changing mouth removes the lower-face evidence too. Require
+            # agreement on both the forehead and outer contours at the same
+            # position, without relying on the eye or mouth texture.
+            brow = cosine_similarity(u[1, :4].ravel(), v[1, :4].ravel())
+            edge = cosine_similarity(
+                np.concatenate((u[1, :, :3], u[1, :, -3:])).ravel(),
+                np.concatenate((v[1, :, :3], v[1, :, -3:])).ravel(),
+            )
+            if brow >= 0.97 and edge >= 0.90:
+                return min(brow, edge)
+    return 0.0
+
+
+def _face_pairs(
+    target_ids: list[FaceIdentityFeature],
+    donor_ids: list[FaceIdentityFeature],
+    target_metrics: list[FaceCullMetrics],
+    donor_metrics: list[FaceCullMetrics],
+) -> list[tuple[int, int, float, float]]:
+    """Require a unique mutual match before filtering by eye state or requested index."""
+    scores = np.full((len(target_ids), len(donor_ids)), -np.inf, dtype=np.float32)
+    evidence: dict[tuple[int, int], tuple[float, float]] = {}
+    for i, t in enumerate(target_ids):
+        for j, d in enumerate(donor_ids):
+            if t.embedding_model != d.embedding_model or t.norm_center is None or d.norm_center is None:
+                continue
+            sim = cosine_similarity(t.embedding, d.embedding)
+            minimum = 0.54 if max(scores.shape) > 1 else 0.45
+            if not np.isfinite(sim) or sim < minimum:
+                continue
+            dx, dy = t.norm_center[0] - d.norm_center[0], t.norm_center[1] - d.norm_center[1]
+            distance = float(np.hypot(dx, dy))
+            if distance > 0.35 and sim < 0.78:
+                continue
+            # Frame-relative distance alone makes adjacent people on a wide
+            # group shot look co-located. Measure motion in face widths too.
+            a, b = target_metrics[i].face_box, donor_metrics[j].face_box
+            motion = float(np.hypot(dx / max(1e-5, (a[2] + b[2]) * 0.5), dy / max(1e-5, (a[3] + b[3]) * 0.5)))
+            if t.embedding_model is None:
+                detail = _burst_detail(
+                    t, d, motion, expression_changed=target_metrics[i].awkward_mouth != donor_metrics[j].awkward_mouth,
+                )
+                if detail <= 0.0 or (motion > 0.65 and sim < 0.78):
+                    continue
+                score = 0.5 * sim + 0.5 * detail
+            else:
+                score = sim
+            scores[i, j] = score - 0.12 * min(motion, 1.5)
+            evidence[i, j] = (sim, distance)
+
+    # A closed or unrequested neighbour still owns its reference. Skip ties
+    # instead of resolving them by iteration order or assigning a second choice.
+    pairs = []
+    for (i, j), (sim, distance) in evidence.items():
+        threshold = scores[i, j] - 0.02
+        if np.count_nonzero(scores[i] >= threshold) == 1 and np.count_nonzero(scores[:, j] >= threshold) == 1:
+            pairs.append((i, j, sim, distance))
+    return pairs
+
+
+def _burst_faces(
+    rgb: RGBImage, analyzer: FaceAnalyzer, *, scene: list[AnalyzedFace] | None = None,
+) -> tuple[list[AnalyzedFace], list[FaceCullMetrics]]:
+    ordered = sorted(analyzer.analyze(rgb), key=lambda f: f.bounds[0] + f.bounds[2])
+    if scene is not None:
+        scene.extend(ordered)
+    # A partial mesh cannot safely supply eyelid anchors. Do not let a
+    # missing face shift the requested index onto its neighbour.
+    indices = [
+        i for i, face in enumerate(ordered)
+        if len(face.landmarks) >= 468 and np.isfinite(face.landmarks).all()
+        and face.bounds[2] > face.bounds[0] and face.bounds[3] > face.bounds[1]
+    ]
+    faces = [ordered[i] for i in indices]
+    metrics = score_native_faces(rgb, faces)
+    for source, metric in zip(indices, metrics, strict=True):
+        metric.face_index = source
+        metric.label = f"人物 {source + 1}"
+    return faces, metrics
+
+
+def _has_clearer_eyes(
+    target: FaceCullMetrics,
+    donor: FaceCullMetrics,
+    target_face: AnalyzedFace,
+    donor_face: AnalyzedFace,
+    mode: SwapRegionMode,
+    *,
+    requested: bool,
+) -> bool:
+    """An eligible open eye still needs a better frame, not just another exposure."""
+    if donor.eye_status == "closed":
+        return False
+    gain = donor.ear_effective - target.ear_effective
+    more_open = gain >= max(0.04, 0.18 * target.ear_effective)
+    left = donor.ear_left - target.ear_left
+    right = donor.ear_right - target.ear_right
+    # Small changes in aperture can be caused by compression or head
+    # motion. Require independent evidence from both blink scores.
+    before, after = target_face.blendshapes or {}, donor_face.blendshapes or {}
+    if not more_open and gain >= 0.025 and min(left, right) > 0:
+        def both_improved(signal: str, minimum: float) -> bool:
+            return all(
+                key in before and key in after and float(before[key]) - float(after[key]) >= minimum
+                for key in (signal + "Left", signal + "Right")
+            )
+
+        if min(left, right) > 0.01:
+            more_open = both_improved("eyeBlink", 0.02)
+        else:
+            # With small eyes a lens rim can hide most of one aperture.
+            # Require both eyes to relax on both signals, with no closing lid.
+            more_open = both_improved("eyeBlink", 0.04) and both_improved("eyeSquint", 0.05)
+    sharper = (
+        gain >= -0.025 and min(left, right) >= -0.04
+        and donor.eye_sharpness - target.eye_sharpness >= max(6.0, target.eye_sharpness * 0.10)
+    )
+    if donor.eye_status == "squint":
+        # A smile can leave both eyes visible. Do not borrow a half-blink.
+        blink = max(float(after.get(key, 0.0)) for key in ("eyeBlinkRight", "eyeBlinkLeft"))
+        return (
+            (more_open or (target.eye_status == "open" and sharper))
+            and blink < 0.30 and abs(donor.yaw_deg) < 25.0
+            and donor.ear_effective >= 0.23 and min(donor.ear_left, donor.ear_right) >= 0.19
+        )
+    if target.eye_status == "closed" or (mode == "full_face" and target.awkward_mouth):
+        return True
+    if target.eye_status == "squint":
+        return more_open
+    # The workbench enables already-open faces for the whole group when
+    # culling sees no clear blinks. An explicit person request is narrower.
+    return requested or sharper or (more_open and donor.eye_sharpness >= 0.90 * target.eye_sharpness)
+
+
+def _choose_donors(
+    target_label: str,
+    target_rgb: RGBImage,
+    donors: Iterable[tuple[str, RGBImage]],
+    analyzer: FaceAnalyzer,
+    embedder: VisionSuiteFaceEmbedder | None,
+    target_face_indices: Sequence[int] | None,
+    allow_already_open: bool,
+    region_mode: SwapRegionMode,
+    *,
+    preview: bool,
+    scene: list[AnalyzedFace] | None = None,
+) -> tuple[list[AnalyzedFace], list[FaceCullMetrics], dict[int, _DonorMatch], list[str], bool]:
+    targets, metrics = _burst_faces(target_rgb, analyzer, scene=scene)
+    if not targets:
+        return [], [], {}, ["目标照片未检测到人脸。"], False
+    requested = set(target_face_indices) if target_face_indices else None
+    active = []
+    for i, metric in enumerate(metrics):
+        if requested is not None:
+            if metric.face_index in requested:
+                active.append(i)
+        elif allow_already_open or metric.eye_status != "open" or (region_mode == "full_face" and metric.awkward_mouth):
+            active.append(i)
+    missing = (requested or set()) - {metric.face_index for metric in metrics}
+    skipped = [f"人物 {idx + 1}：未检测到完整的眼部标记" for idx in sorted(missing)]
+    if not active:
+        return targets, metrics, {}, skipped, False
+
+    ids = extract_photo_identities(target_label, target_rgb, targets, embedder=embedder)
+    winners: dict[int, _DonorMatch] = {}
+    has_faces = False
+    for label, rgb in donors:
+        nearby: list[AnalyzedFace] = []
+        faces, quality = _burst_faces(rgb, analyzer, scene=nearby)
+        if not faces:
+            del nearby, rgb
+            continue
+        has_faces = True
+        refs = extract_photo_identities(label, rgb, faces, embedder=embedder)
+        for i, j, similarity, distance in _face_pairs(ids.faces, refs.faces, metrics, quality):
+            t, d = metrics[i], quality[j]
+            if i not in active or (region_mode == "full_face" and d.awkward_mouth):
+                continue
+            if not _has_clearer_eyes(t, d, targets[i], faces[j], region_mode, requested=requested is not None):
+                continue
+            if d.focus_status == "blurry" and d.eye_sharpness < max(16.0, t.eye_sharpness * 0.72):
+                continue
+            pose = abs(t.yaw_deg - d.yaw_deg) + abs(t.pitch_deg - d.pitch_deg)
+            if pose > 24.0:
+                continue
+            rank = (
+                d.face_score + d.eye_sharpness * 0.35 + d.ear_effective * 40.0
+                + similarity * 22.0 - pose * 1.1 - distance * 18.0
+            )
+            if i not in winners or rank > winners[i].rank:
+                pixels = None if preview else _crop_donor(rgb, faces[j], nearby)
+                winners[i] = _DonorMatch(label, rank, similarity, d, pixels)
+        del nearby, faces, rgb
+
+    if not has_faces:
+        return targets, metrics, {}, ["同组参考照片中均未检测到可用人脸。"], True
+    for i in active:
+        if i not in winners:
+            skipped.append(f"人物 {metrics[i].face_index + 1}：同组连拍中未找到更合适的睁眼帧")
+    return targets, metrics, winners, skipped, True
 
 
 def select_best_donor_labels_streaming(
@@ -286,102 +720,20 @@ def select_best_donor_labels_streaming(
     vision_suite: Any = None,
     target_face_indices: Sequence[int] | None = None,
     allow_already_open: bool = False,
+    region_mode: SwapRegionMode = "eyes_only",
 ) -> tuple[list[str], list[str], bool]:
     """Phase-1 bounded-RAM streaming donor selector for 60MP+ multi-frame RAW bursts.
 
     Streams donor previews one frame at a time (never holding 24 full-res frames in RAM) and returns
     `(unique_winning_donor_labels, skipped_reasons, target_needs_any_rescue)`.
     """
-    th, tw = target_preview_rgb.shape[:2]
-    target_faces = sorted(face_analyzer.analyze(target_preview_rgb), key=lambda f: (f.bounds[0] + f.bounds[2]) * 0.5)
-    if not target_faces:
-        return [], ["目标照片未检测到人脸。"], False
-
-    target_cull, _ = analyze_photo_array(
-        target_label, target_preview_rgb, _PrecomputedFaceAnalyzer(target_faces), vision_suite=vision_suite,
-    )
     embedder = VisionSuiteFaceEmbedder(vision_suite) if vision_suite is not None else None
-    target_ids = extract_photo_identities(target_label, target_preview_rgb, target_faces, embedder=embedder)
-
-    requested_set = set(target_face_indices) if target_face_indices else None
-    active_targets: list[tuple[int, AnalyzedFace, FaceCullMetrics, Any]] = []
-    for f_idx, t_face in enumerate(target_faces):
-        if f_idx >= len(target_cull.faces) or f_idx >= len(target_ids.faces):
-            continue
-        if requested_set is not None and f_idx not in requested_set:
-            continue
-        t_metric = target_cull.faces[f_idx]
-        needs_rescue = (
-            t_metric.eye_status != "open"
-            or t_metric.awkward_mouth
-            or requested_set is not None
-            or allow_already_open
-        )
-        if needs_rescue:
-            active_targets.append((f_idx, t_face, t_metric, target_ids.faces[f_idx]))
-
-    if not active_targets:
-        return [], [], False
-
-    best_per_target: dict[int, tuple[float, str]] = {}
-    any_donor_had_faces = False
-
-    for d_label, d_rgb in donor_previews:
-        d_faces = sorted(face_analyzer.analyze(d_rgb), key=lambda f: (f.bounds[0] + f.bounds[2]) * 0.5)
-        if not d_faces:
-            continue
-        any_donor_had_faces = True
-        d_cull, _ = analyze_photo_array(
-            d_label, d_rgb, _PrecomputedFaceAnalyzer(d_faces), vision_suite=vision_suite,
-        )
-        d_ids = extract_photo_identities(d_label, d_rgb, d_faces, embedder=embedder)
-        dh, dw = d_rgb.shape[:2]
-
-        for f_idx, t_face, t_metric, t_id_feat in active_targets:
-            tx_norm = 0.5 * (t_face.bounds[0] + t_face.bounds[2]) / max(1.0, float(tw))
-            ty_norm = 0.5 * (t_face.bounds[1] + t_face.bounds[3]) / max(1.0, float(th))
-            for df_idx, d_face in enumerate(d_faces):
-                if df_idx >= len(d_cull.faces) or df_idx >= len(d_ids.faces):
-                    continue
-                d_met = d_cull.faces[df_idx]
-                if d_met.eye_status != "open":
-                    continue
-                if d_met.focus_status == "blurry" and d_met.eye_sharpness < max(16.0, t_metric.eye_sharpness * 0.72):
-                    continue
-                sim = _cosine_sim(t_id_feat.embedding, d_ids.faces[df_idx].embedding)
-                dx_norm = 0.5 * (d_face.bounds[0] + d_face.bounds[2]) / max(1.0, float(dw))
-                dy_norm = 0.5 * (d_face.bounds[1] + d_face.bounds[3]) / max(1.0, float(dh))
-                spatial_dist = float(np.hypot(tx_norm - dx_norm, ty_norm - dy_norm))
-                min_sim = 0.54 if len(target_faces) > 1 else 0.45
-                if sim < min_sim or (len(target_faces) > 1 and spatial_dist > 0.35 and sim < 0.78):
-                    continue
-                pose_diff = abs(t_metric.yaw_deg - d_met.yaw_deg) + abs(t_metric.pitch_deg - d_met.pitch_deg)
-                if pose_diff > 24.0:
-                    continue
-                rank_score = (
-                    d_met.face_score
-                    + d_met.eye_sharpness * 0.35
-                    + d_met.ear_effective * 40.0
-                    + sim * 22.0
-                    - pose_diff * 1.1
-                    - spatial_dist * 18.0
-                )
-                prev = best_per_target.get(f_idx)
-                if prev is None or rank_score > prev[0]:
-                    best_per_target[f_idx] = (rank_score, d_label)
-
-    if not any_donor_had_faces:
-        return [], ["同组参考照片中均未检测到可用人脸。"], True
-
-    skipped: list[str] = []
-    winners: list[str] = []
-    for f_idx, _, _, _ in active_targets:
-        hit = best_per_target.get(f_idx)
-        if hit is None:
-            skipped.append(f"人物 {f_idx + 1}：同组连拍中未找到同一人的清晰睁眼帧")
-        elif hit[1] not in winners:
-            winners.append(hit[1])
-    return winners, skipped, True
+    _, _, matches, skipped, needed = _choose_donors(
+        target_label, target_preview_rgb, donor_previews, face_analyzer, embedder,
+        target_face_indices, allow_already_open, region_mode, preview=True,
+    )
+    winners = list(dict.fromkeys(matches[i].label for i in sorted(matches)))
+    return winners, skipped, needed
 
 
 _RIGHT_EYE_CORE_IDS: tuple[int, ...] = (33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246)
@@ -407,7 +759,6 @@ def _compute_neural_occlusion_exclusion(
     """Use neural 19-class FaceParsing (SegFormer/BiSeNet) or MediaPipeHairSegmenter to exclude bangs & eyeglass rims."""
     if vision_suite is None or not hasattr(vision_suite, "face_parsing_crop_bounds"):
         return None
-    h, w = target_rgb.shape[:2]
     px0, py0, px1, py1 = vision_suite.face_parsing_crop_bounds(t_face, target_rgb.shape)
     if px1 <= px0 or py1 <= py0:
         return None
@@ -430,15 +781,16 @@ def _compute_neural_occlusion_exclusion(
     if not np.any(occ_crop):
         return None
 
-    full_occ = np.zeros((h, w), dtype=np.uint8)
-    full_occ[py0:py1, px0:px1] = occ_crop
-
-    # Always keep the tight palpebral eyeball aperture unblocked so open pupils are never clipped by halo
-    if len(t_face.landmarks) >= 468:
-        pts_i32 = np.rint(t_face.landmarks).astype(np.int32)
-        for core_ids in (_RIGHT_EYE_CORE_IDS, _LEFT_EYE_CORE_IDS):
-            cv2.fillPoly(full_occ, [pts_i32[list(core_ids)]], 0)
-    return full_occ
+    # Keep only this face's working window, not a full image for each person.
+    x0, y0, x1, y1 = _face_window(t_face, target_rgb.shape)
+    left, top, right, bottom = max(x0, px0), max(y0, py0), min(x1, px1), min(y1, py1)
+    if right <= left or bottom <= top:
+        return None
+    blocked = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    blocked[top - y0:bottom - y0, left - x0:right - x0] = occ_crop[
+        top - py0:bottom - py0, left - px0:right - px0,
+    ]
+    return blocked
 
 
 def _enhance_soft_donor_face_neural(
@@ -494,7 +846,7 @@ def _enhance_soft_donor_face_neural(
         local_inv,
         (rx1 - rx0, ry1 - ry0),
         flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_TRANSPARENT,
+        borderMode=cv2.BORDER_REPLICATE,
     )
     mask_512 = np.zeros((512, 512), dtype=np.float32)
     cv2.circle(mask_512, (256, 260), 195, 1.0, -1)
@@ -560,7 +912,7 @@ def _collect_high_residual_seam_ring(
 def swap_open_eyes_from_donors(
     target_label: str,
     target_rgb: RGBImage,
-    donors: Sequence[tuple[str, RGBImage]],
+    donors: Iterable[tuple[str, RGBImage]],
     face_analyzer: FaceAnalyzer,
     *,
     vision_suite: Any = None,
@@ -574,222 +926,126 @@ def swap_open_eyes_from_donors(
         raise ValueError("请至少提供 1 张同组连拍参考照片用于睁眼换脸。")
 
     th, tw = target_rgb.shape[:2]
-    target_faces = sorted(face_analyzer.analyze(target_rgb), key=lambda f: (f.bounds[0] + f.bounds[2]) * 0.5)
-    if not target_faces:
-        return BurstEyeSwapResult(target_rgb.copy(), [], ["目标照片未检测到人脸。"])
-
-    static_target_an = _PrecomputedFaceAnalyzer(target_faces)
-    target_cull, _ = analyze_photo_array(
-        target_label, target_rgb, static_target_an, vision_suite=vision_suite,
-    )
     embedder = VisionSuiteFaceEmbedder(vision_suite) if vision_suite is not None else None
-    target_ids = extract_photo_identities(target_label, target_rgb, target_faces, embedder=embedder)
-
-    # Pre-analyze all donor frames
-    donor_records: list[tuple[str, RGBImage, list[AnalyzedFace], list[FaceCullMetrics], Any]] = []
-    for d_label, d_rgb in donors:
-        d_faces = sorted(face_analyzer.analyze(d_rgb), key=lambda f: (f.bounds[0] + f.bounds[2]) * 0.5)
-        if not d_faces:
-            continue
-        d_cull, _ = analyze_photo_array(
-            d_label, d_rgb, _PrecomputedFaceAnalyzer(d_faces), vision_suite=vision_suite,
-        )
-        d_ids = extract_photo_identities(d_label, d_rgb, d_faces, embedder=embedder)
-        donor_records.append((d_label, d_rgb, d_faces, d_cull.faces, d_ids))
-
-    if not donor_records:
-        return BurstEyeSwapResult(target_rgb.copy(), [], ["同组参考照片中均未检测到可用人脸。"])
-
-    requested_set = set(target_face_indices) if target_face_indices else None
+    scene: list[AnalyzedFace] = []
+    target_faces, metrics, matches, skipped, _ = _choose_donors(
+        target_label, target_rgb, donors, face_analyzer, embedder,
+        target_face_indices, allow_already_open, region_mode, preview=False, scene=scene,
+    )
     composite = target_rgb.copy()
     rescued: list[RescuedFaceDetail] = []
-    skipped: list[str] = []
     models_used: list[str] = []
     if embedder is not None and embedder.name != "vision-suite-face-embed":
         models_used.append(embedder.name)
 
-    # Collect all matched face jobs first so heavy GPU models run in Stage-First (Model-Major) batches
-    # without VRAM eviction thrashing in serial_mode!
-    planned_jobs: list[
-        tuple[int, AnalyzedFace, FaceCullMetrics, SwapRegionMode, str, RGBImage, AnalyzedFace, FaceCullMetrics, float]
-    ] = []
-
-    for f_idx, t_face in enumerate(target_faces):
-        if f_idx >= len(target_cull.faces) or f_idx >= len(target_ids.faces):
+    # Keep model routing batched per stage. Each pass holds local crops only.
+    occlusion_by_face = {
+        i: _compute_neural_occlusion_exclusion(vision_suite, target_rgb, target_faces[i], models_used)
+        for i in matches
+    }
+    # Work at full pixel resolution within each face. Distant subjects in a
+    # group must not inflate the seam gradient buffers to the full canvas.
+    inpaint = getattr(inpainter, "inpaint_native_tiles", None)
+    heal = callable(inpaint) and bool(getattr(inpainter, "has_neural_inpainter", False))
+    seam_mask: NDArray[np.uint8] | None = None
+    for i in sorted(matches):
+        match = matches.pop(i)
+        if match.pixels is None:
             continue
-        if requested_set is not None and f_idx not in requested_set:
-            continue
-
-        t_metric = target_cull.faces[f_idx]
-        t_id_feat = target_ids.faces[f_idx]
-        needs_rescue = (
-            t_metric.eye_status != "open"
-            or t_metric.awkward_mouth
-            or requested_set is not None
-            or allow_already_open
-        )
-        if not needs_rescue:
-            continue
-
-        effective_mode: SwapRegionMode = (
-            "full_face" if (region_mode == "full_face" or t_metric.awkward_mouth) else "eyes_only"
-        )
-
-        # Search all donor frames for the sharpest OPEN-EYE match of THIS EXACT PERSON
-        best_match: tuple[float, str, RGBImage, AnalyzedFace, FaceCullMetrics, float] | None = None
-        tx_norm = 0.5 * (t_face.bounds[0] + t_face.bounds[2]) / max(1.0, float(tw))
-        ty_norm = 0.5 * (t_face.bounds[1] + t_face.bounds[3]) / max(1.0, float(th))
-
-        for d_label, d_rgb, d_faces, d_metrics, d_ids in donor_records:
-            dh, dw = d_rgb.shape[:2]
-            for df_idx, d_face in enumerate(d_faces):
-                if df_idx >= len(d_metrics) or df_idx >= len(d_ids.faces):
-                    continue
-                d_met = d_metrics[df_idx]
-                if d_met.eye_status != "open":
-                    continue
-                if d_met.focus_status == "blurry" and d_met.eye_sharpness < max(16.0, t_metric.eye_sharpness * 0.72):
-                    continue
-
-                d_id_feat = d_ids.faces[df_idx]
-                sim = _cosine_sim(t_id_feat.embedding, d_id_feat.embedding)
-                dx_norm = 0.5 * (d_face.bounds[0] + d_face.bounds[2]) / max(1.0, float(dw))
-                dy_norm = 0.5 * (d_face.bounds[1] + d_face.bounds[3]) / max(1.0, float(dh))
-                spatial_dist = float(np.hypot(tx_norm - dx_norm, ty_norm - dy_norm))
-
-                # Group-photo safety gate: require strong identity match AND plausible burst position
-                min_sim = 0.54 if len(target_faces) > 1 else 0.45
-                if sim < min_sim or (len(target_faces) > 1 and spatial_dist > 0.35 and sim < 0.78):
-                    continue
-                pose_diff = abs(t_metric.yaw_deg - d_met.yaw_deg) + abs(t_metric.pitch_deg - d_met.pitch_deg)
-                if pose_diff > 24.0:
-                    continue
-
-                rank_score = (
-                    d_met.face_score
-                    + d_met.eye_sharpness * 0.35
-                    + d_met.ear_effective * 40.0
-                    + sim * 22.0
-                    - pose_diff * 1.1
-                    - spatial_dist * 18.0
-                )
-                if best_match is None or rank_score > best_match[0]:
-                    best_match = (rank_score, d_label, d_rgb, d_face, d_met, sim)
-
-        if best_match is None:
-            skipped.append(f"人物 {f_idx + 1}：同组连拍中未找到同一人的清晰睁眼帧")
-            continue
-
-        _score, chosen_label, chosen_rgb, chosen_face, chosen_met, chosen_sim = best_match
-        planned_jobs.append(
-            (f_idx, t_face, t_metric, effective_mode, chosen_label, chosen_rgb, chosen_face, chosen_met, chosen_sim)
-        )
-
-    if not planned_jobs:
-        return BurstEyeSwapResult(composite, rescued, skipped, models_used=models_used)
-
-    # --- Model Stage 1: Neural Occlusion Parsing (SegFormer-B5 / BiSeNet / MediaPipeHairSegmenter) ---
-    # Batched across all active target faces so bangs/forehead hair strands & eyeglass rims are never ghosted!
-    occlusion_by_face: dict[int, NDArray[np.uint8] | None] = {}
-    for f_idx, t_face, *_ in planned_jobs:
-        occlusion_by_face[f_idx] = _compute_neural_occlusion_exclusion(vision_suite, target_rgb, t_face, models_used)
-
-    # --- Model Stage 2: Neural Clarity Alignment (CodeFormer high-fidelity w=0.84) ---
-    # Batched across any donor face that is noticeably softer than target focus!
-    enhanced_donors: dict[int, RGBImage] = {}
-    for f_idx, _t_face, t_metric, _eff_mode, _c_lbl, chosen_rgb, chosen_face, chosen_met, _sim in planned_jobs:
+        t_face, t_metric = target_faces[i], metrics[i]
+        f_idx = t_metric.face_index
+        donor_work_rgb, chosen_face, donor_blocked = match.pixels
+        chosen_met = match.metric
         if chosen_met.eye_sharpness < max(22.0, t_metric.eye_sharpness * 0.86):
-            enhanced_donors[f_idx] = _enhance_soft_donor_face_neural(vision_suite, chosen_rgb, chosen_face, models_used)
-        else:
-            enhanced_donors[f_idx] = chosen_rgb
-
-    # --- Stage 3A: Per-Orbit / Affine Geometric Registration + Poisson Fusion ---
-    combined_applied_masks = np.zeros((th, tw), dtype=np.uint8)
-
-    for f_idx, t_face, t_metric, effective_mode, chosen_label, _orig_d_rgb, chosen_face, chosen_met, chosen_sim in planned_jobs:
-        donor_work_rgb = enhanced_donors[f_idx]
-        occ_excl = occlusion_by_face.get(f_idx)
+            donor_work_rgb = _enhance_soft_donor_face_neural(vision_suite, donor_work_rgb, chosen_face, models_used)
+        blocked = occlusion_by_face.pop(i)
+        adjacent = _neighbour_mask(t_face, scene, target_rgb.shape)
+        if adjacent is not None:
+            if blocked is None:
+                blocked = adjacent
+            else:
+                cv2.bitwise_or(blocked, adjacent, dst=blocked)
+        x0, y0, x1, y1 = _face_window(t_face, target_rgb.shape)
+        roi = np.s_[y0:y1, x0:x1]
+        local_rgb = composite[roi]
+        offset = np.array([x0, y0], dtype=np.float32)
+        left, top, right, bottom = t_face.bounds
+        local_face = replace(
+            t_face, landmarks=t_face.landmarks - offset, skin_mask=t_face.skin_mask[roi],
+            bounds=(left - x0, top - y0, right - x0, bottom - y0),
+        )
+        applied = np.zeros(local_rgb.shape[:2], dtype=np.uint8) if heal else None
         blended_any = False
-
-        if effective_mode == "eyes_only" and len(t_face.landmarks) >= 468 and len(chosen_face.landmarks) >= 468:
-            bs = t_face.blendshapes or {}
-            blink_r = float(bs.get("eyeBlinkRight", 0.5))
-            blink_l = float(bs.get("eyeBlinkLeft", 0.5))
-            skip_right = (not allow_already_open) and bool(bs) and blink_r < 0.22 and blink_l >= 0.45
-            skip_left = (not allow_already_open) and bool(bs) and blink_l < 0.22 and blink_r >= 0.45
-
-            for skip_orb, anchor_ids, poly_ids in (
-                (skip_right, _RIGHT_ORBITAL_ANCHORS, _RIGHT_ORBIT_POLY),
-                (skip_left, _LEFT_ORBITAL_ANCHORS, _LEFT_ORBIT_POLY),
+        full = region_mode == "full_face"
+        for anchors, polygon in _blend_parts(t_face, t_metric, region_mode):
+            if blocked is not None:
+                if full:
+                    if not t_metric.awkward_mouth and not (
+                        _eye_visible(blocked, local_face.landmarks, 33, 133)
+                        or _eye_visible(blocked, local_face.landmarks, 362, 263)
+                    ):
+                        continue
+                elif not _eye_visible(blocked, local_face.landmarks, anchors[0], anchors[1]):
+                    continue
+            src = chosen_face.landmarks[list(anchors)].astype(np.float32)
+            dst = t_face.landmarks[list(anchors)].astype(np.float32)
+            affine = _estimate_well_conditioned_affine(src, dst, allow_full_affine=full)
+            if affine is None:
+                continue
+            affine[:, 2] -= offset
+            projected_lid = None
+            if not full:
+                core = _RIGHT_EYE_CORE_IDS if anchors[0] == 33 else _LEFT_EYE_CORE_IDS
+                projected_lid = cv2.transform(chosen_face.landmarks[None, list(core)], affine)[0]
+                corners = local_face.landmarks[[core[0], core[8]]]
+                span = float(np.linalg.norm(corners[0] - corners[1]))
+                error = np.linalg.norm(projected_lid[[0, 8]] - corners, axis=1)
+                if span < 3.0 or error.max() > max(1.5, 0.25 * span):
+                    continue
+            mask = _build_component_mask(local_rgb.shape[:2], local_face, polygon, region_mode, projected_lid)
+            if blocked is not None:
+                mask[blocked > 0] = 0
+                if cv2.countNonZero(mask) < (32 if full else 24):
+                    continue
+            if _warp_and_poisson_blend_component(
+                local_rgb, donor_work_rgb, affine, mask, t_face.bounds, projected_lid, donor_blocked,
             ):
-                if skip_orb:
-                    continue
-                s_pts = chosen_face.landmarks[list(anchor_ids)].astype(np.float32)
-                d_pts = t_face.landmarks[list(anchor_ids)].astype(np.float32)
-                orb_aff = _estimate_well_conditioned_affine(s_pts, d_pts, allow_full_affine=False)
-                if orb_aff is None:
-                    continue
-                orb_mask = _build_single_orbit_mask((th, tw), t_face.landmarks, t_face, poly_ids)
-                if occ_excl is not None:
-                    trimmed = np.where(occ_excl > 0, 0, orb_mask).astype(np.uint8)
-                    if int(np.count_nonzero(trimmed)) >= 24:
-                        orb_mask = trimmed
-                if _warp_and_poisson_blend_component(composite, donor_work_rgb, orb_aff, orb_mask, t_face.bounds):
-                    blended_any = True
-                    combined_applied_masks = np.maximum(combined_applied_masks, orb_mask)
-        else:
-            src_pts = _extract_alignment_points(chosen_face.landmarks, chosen_face, effective_mode)
-            dst_pts = _extract_alignment_points(t_face.landmarks, t_face, effective_mode)
-            affine = _estimate_well_conditioned_affine(
-                src_pts, dst_pts, allow_full_affine=(effective_mode == "full_face"),
-            )
-            if affine is not None:
-                swap_mask = _build_swap_region_mask((th, tw), t_face.landmarks, t_face, effective_mode)
-                if occ_excl is not None:
-                    trimmed = np.where(occ_excl > 0, 0, swap_mask).astype(np.uint8)
-                    if int(np.count_nonzero(trimmed)) >= 32:
-                        swap_mask = trimmed
-                if _warp_and_poisson_blend_component(composite, donor_work_rgb, affine, swap_mask, t_face.bounds):
-                    blended_any = True
-                    combined_applied_masks = np.maximum(combined_applied_masks, swap_mask)
+                blended_any = True
+                if applied is not None:
+                    np.maximum(applied, mask, out=applied)
 
         if not blended_any:
-            skipped.append(f"人物 {f_idx + 1}：姿态差异过大，放弃几何对齐")
+            skipped.append(f"人物 {f_idx + 1}：遮挡或姿态差异过大，未进行融合")
             continue
+
+        if applied is not None:
+            seam = _collect_high_residual_seam_ring(target_rgb[roi], local_rgb, applied, [local_face])
+            if seam is not None:
+                if blocked is not None:
+                    seam[blocked > 0] = 0
+                if np.any(seam):
+                    if seam_mask is None:
+                        seam_mask = np.zeros((th, tw), dtype=np.uint8)
+                    np.maximum(seam_mask[roi], seam, out=seam_mask[roi])
 
         rescued.append(
             RescuedFaceDetail(
                 target_face_index=f_idx,
-                donor_source=chosen_label,
+                donor_source=match.label,
                 donor_face_index=chosen_met.face_index,
-                identity_similarity=round(chosen_sim, 3),
+                identity_similarity=round(match.similarity, 3),
                 before_eye_status=t_metric.eye_status,
                 after_eye_status=chosen_met.eye_status,
                 donor_sharpness=chosen_met.eye_sharpness,
-                region_mode=effective_mode,
+                region_mode=region_mode,
             )
         )
 
-    # --- Model Stage 3B: Neural Seam Healing (1:1 Tiled LaMa / MI-GAN) ---
-    # Batched in one pass across any residual lighting/crease seam rings!
-    if rescued and inpainter is not None and bool(getattr(inpainter, "has_neural_inpainter", False)):
-        seam_mask = _collect_high_residual_seam_ring(target_rgb, composite, combined_applied_masks, target_faces)
-        inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
-        if seam_mask is not None and callable(inpaint_tiles_fn):
-            composite = inpaint_tiles_fn(composite, seam_mask, 3.0)
-            inp_id = getattr(inpainter, "active_model_id", None)
-            if inp_id and inp_id not in models_used:
-                models_used.append(str(inp_id))
+    if seam_mask is not None and callable(inpaint):
+        repaired = inpaint(composite, seam_mask, 3.0)
+        cv2.copyTo(repaired, seam_mask, composite)
+        inp_id = getattr(inpainter, "active_model_id", None)
+        if inp_id and inp_id not in models_used:
+            models_used.append(str(inp_id))
 
     return BurstEyeSwapResult(composite, rescued, skipped, models_used=models_used)
-
-
-class _PrecomputedFaceAnalyzer(FaceAnalyzer):
-    name = "precomputed-faces"
-
-    def __init__(self, faces: list[AnalyzedFace]) -> None:
-        self._faces = faces
-
-    def analyze(self, image: RGBImage) -> list[AnalyzedFace]:
-        del image
-        return self._faces
