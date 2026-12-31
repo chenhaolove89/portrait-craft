@@ -1627,5 +1627,3 @@ async def test_geometry_local_mask_no_cache_poisoning_cgnat_ssrf_demographics_so
     # Every call that populated the warped subject_matte cache must have received a warped image (different from unwarped view_arr)
     assert len(matte_inputs) >= 1
     assert any(not np.array_equal(arr, unwarped_view_arr) for arr in matte_inputs)
-
-

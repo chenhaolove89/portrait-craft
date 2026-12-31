@@ -330,4 +330,3 @@ func TestStatusIsNonBlockingSnapshotUpdatedByBackgroundProbe(t *testing.T) {
 		t.Fatalf("expected clean disconnected snapshot after Stop, got %+v", stopped)
 	}
 }
-

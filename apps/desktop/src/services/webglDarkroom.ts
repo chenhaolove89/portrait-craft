@@ -3321,8 +3321,16 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.uniform1i(uniforms.grayTex, 7);
       const samples = delta.retouchDelta?.faces?.graySamples;
       if (samples && samples !== uploadedGray) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, GRAY_TILE_EDGE, samples.length / GRAY_TILE_EDGE,
-          0, gl.RED, gl.UNSIGNED_BYTE, samples);
+        // A failed replacement leaves the old texture (or undefined storage).
+        // Invalidate both identities until a complete upload succeeds.
+        uploadedGray = null;
+        try {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, GRAY_TILE_EDGE, samples.length / GRAY_TILE_EDGE,
+            0, gl.RED, gl.UNSIGNED_BYTE, samples);
+        } catch {
+          return false;
+        }
+        if (!checkGlHealthy()) return false;
         uploadedGray = samples;
       }
 

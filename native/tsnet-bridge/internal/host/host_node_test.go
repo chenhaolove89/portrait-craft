@@ -203,4 +203,3 @@ func TestControlUpdateBackendInPlace(t *testing.T) {
 		t.Fatalf("expected 400 Bad Request for malformed backendAddr, got %d", badRes.StatusCode)
 	}
 }
-

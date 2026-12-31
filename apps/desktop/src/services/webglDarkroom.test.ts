@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ColorAdjustments, WorkbenchRecipe } from "../types/api";
 import { FALLBACK_PRESETS } from "./fallbackPresets";
 import { createNeutralRecipe, fromPreset } from "./recipes";
+import { GRAY_TILE_EDGE } from "./retouchPreview";
 import {
   buildInverseCompositionLut256,
   buildPchipCurveLut,
@@ -477,7 +478,14 @@ describe("WebGL preview resources", () => {
     let lostWrite: "error" | "throw" | null = null;
     let glError = 0;
     let ready = -1;
-    const write = () => {
+    let grayUploads = 0;
+    let grayFault: null | "throw" | "error" = null;
+    const write = (...args: unknown[]) => {
+      if (args[3] === GRAY_TILE_EDGE && args[4] === GRAY_TILE_EDGE) {
+        grayUploads++;
+        lostWrite = grayFault;
+        grayFault = null;
+      }
       const mode = lostWrite;
       lostWrite = null;
       if (mode === "throw") throw new Error("texture source rejected");
@@ -513,12 +521,14 @@ describe("WebGL preview resources", () => {
       live,
       rejectNext(mode: "error" | "throw") { lostWrite = mode; },
       ready: () => ready,
+      rejectGray(mode: "error" | "throw") { grayFault = mode; },
+      grayUploads: () => grayUploads,
     };
   }
 
   it("releases every remaining allocation when creation stops partway through", () => {
-    // Two shaders, one program, one vertex array, one buffer and seven textures.
-    for (let slot = 1; slot <= 12; slot += 1) {
+    // Two shaders, one program, one vertex array, one buffer and eight textures.
+    for (let slot = 1; slot <= 13; slot += 1) {
       const { renderer, live } = tryRenderer(slot);
       expect(renderer).toBeNull();
       expect(live.size).toBe(0);
@@ -558,13 +568,42 @@ describe("WebGL preview resources", () => {
     expect(probe.live.size).toBe(0);
   });
 
+  it.each(["error", "throw"] as const)("retries the same gray tile after a GL %s", (mode) => {
+    const probe = tryRenderer(-1);
+    const gpu = probe.renderer!;
+    const image = {} as TexImageSource;
+    gpu.uploadBaseImage(image, 64, 48);
+    gpu.uploadSemanticMask(image);
+    gpu.uploadBeforeImage(image);
+    const base = grade({});
+    const next = grade({});
+    base.strength_overrides.neutral_gray = 0;
+    next.strength_overrides.neutral_gray = 0.5;
+    const delta = computeDarkroomGpuDelta(next, base, {
+      ...options,
+      faceDiagnostics: [{
+        face_index: 0, box: { face_index: 0, x: 0, y: 0, width: 0.4, height: 0.4 },
+        skin_tone_tier: "intermediate", whitening_hint: "", effective_whitening_gain: 1,
+        l_med: 63, ita_deg: 34, neutral_gray_map: btoa("a".repeat(GRAY_TILE_EDGE ** 2)),
+      }],
+    })!;
+    expect(delta.retouchDelta?.faces?.graySamples).toHaveLength(GRAY_TILE_EDGE ** 2);
+    probe.rejectGray(mode);
+    expect(gpu.render(delta)).toBe(false);
+    expect(gpu.render(delta)).toBe(true);
+    expect(gpu.render(delta)).toBe(true);
+    expect(probe.grayUploads()).toBe(2);
+    gpu.dispose();
+    expect(probe.live.size).toBe(0);
+  });
+
   it("detects failed texture storage and cleans up a successful renderer only once", () => {
     const failed = tryRenderer(-1, true);
     expect(failed.renderer).toBeNull();
     expect(failed.live.size).toBe(0);
     const { renderer, live } = tryRenderer(-1);
     expect(renderer?.supported).toBe(true);
-    expect(live.size).toBe(10);
+    expect(live.size).toBe(11);
     renderer!.dispose();
     renderer!.dispose();
     expect(live.size).toBe(0);

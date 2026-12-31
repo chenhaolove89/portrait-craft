@@ -218,3 +218,34 @@ def test_lut_strips_respect_channel_order_clipping_and_non_finite_input(strength
         data[-1, -1, -1] = invalid
         with pytest.raises(ValueError, match="finite"):
             apply_lut_float(data, transformed, strength=strength)
+
+
+@pytest.mark.parametrize("accelerated", [True, False])
+def test_metal_lut_uses_validated_tiles_and_can_fall_back_to_cpu(
+    monkeypatch: pytest.MonkeyPatch, accelerated: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from portrait_craft.core import luts, metal_lut
+
+    src = np.random.default_rng(77).uniform(-0.2, 1.2, (263, 256, 3)).astype(np.float32)[:, ::-1]
+    lut = parse_cube(IDENTITY_CUBE)
+    calls = []
+
+    def dispatch(image, cube, strength):
+        calls.append(strength)
+        assert image.dtype == np.float32 and image.flags.c_contiguous
+        np.testing.assert_array_equal(image, src.clip(0, 1))
+        assert cube is lut
+        return np.full_like(image, 0.25) if accelerated else None
+
+    monkeypatch.setattr(luts, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(metal_lut, "try_metal_lut", dispatch)
+    actual = apply_lut_float(src, lut, 0.63)
+    expected = np.full_like(src, 0.25) if accelerated else luts._apply_lut_cpu(src, lut, 0.63)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(apply_lut_float(src, lut, 0), src.clip(0, 1))
+    src[-1, -1, -1] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        apply_lut_float(src, lut)
+    assert calls == [0.63]
