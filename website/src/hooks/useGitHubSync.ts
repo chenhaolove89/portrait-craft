@@ -9,6 +9,7 @@ export const LATEST_APK_FALLBACK_URL = `${RELEASES_URL}/latest/download/Portrait
 
 interface MacDownload {
   version: string;
+  metal?: boolean;
   dmgUrl: string;
   dmgSize: string;
   releaseUrl: string;
@@ -101,9 +102,22 @@ const MAC_PREFIX = "mac-preview-";
 const MAC_STABLE_VERSION = "0.4.1";
 const MAC_STABLE_BASE = `${RELEASES_URL}/download/v${MAC_STABLE_VERSION}`;
 const MAC_STABLE_GUIDE = `${REPO_URL}/blob/mac-stable-${MAC_STABLE_VERSION}/docs/apple-silicon-gpu.md`;
-const MAC_FALLBACK_VERSION = "0.4.2-beta.2";
-const MAC_FALLBACK_TAG = `${MAC_PREFIX}${MAC_FALLBACK_VERSION}`;
-const MAC_FALLBACK_BASE = `${RELEASES_URL}/download/${MAC_FALLBACK_TAG}`;
+
+// Only this tested Metal build is public on the site. Other mac-metal tags
+// are independent experiments, even when they share the same version.
+const METAL_VERSION = "0.4.2-beta.2";
+const METAL_BUILD = "b7b9d2e4";
+const METAL_TAG = `mac-metal-${METAL_VERSION}-${METAL_BUILD}`;
+const METAL_BASE = `${RELEASES_URL}/download/${METAL_TAG}`;
+const METAL_BYTES = 450767310;
+const METAL_PREVIEW: MacDownload = {
+  version: METAL_VERSION,
+  metal: true,
+  dmgUrl: `${METAL_BASE}/Portrait-Craft-Preview-${METAL_VERSION}-metal-${METAL_BUILD}-arm64.dmg`,
+  dmgSize: formatFileSize(METAL_BYTES),
+  releaseUrl: `${RELEASES_URL}/tag/${METAL_TAG}`,
+  shaUrl: `${METAL_BASE}/SHA256SUMS.txt`,
+};
 
 function newestMacDownload(releases: GhRelease[], preview: boolean): MacDownload | null {
   let latest: MacDownload | null = null;
@@ -135,7 +149,17 @@ function newestMacDownload(releases: GhRelease[], preview: boolean): MacDownload
   return latest;
 }
 
-const CACHE_KEY = "pc-site-gh-sync-v3";
+function newestMacPreview(releases: GhRelease[]): MacDownload | null {
+  const preview = newestMacDownload(releases, true);
+  if (preview && compareSemverTags(preview.version, METAL_VERSION) > 0) return preview;
+
+  const assets = releases.find((r) => r.tag_name === METAL_TAG && r.prerelease && !r.draft)?.assets;
+  const hasDmg = assets?.some((a) => a.browser_download_url === METAL_PREVIEW.dmgUrl && a.size === METAL_BYTES);
+  const hasSum = assets?.some((a) => a.browser_download_url === METAL_PREVIEW.shaUrl && a.size > 0);
+  return hasDmg && hasSum ? METAL_PREVIEW : preview;
+}
+
+const CACHE_KEY = "pc-site-gh-sync-v4";
 
 const DEFAULT_STATE: GitHubSyncState = {
   latestTag: "v0.4.1",
@@ -155,13 +179,7 @@ const DEFAULT_STATE: GitHubSyncState = {
     releaseUrl: MAC_STABLE_GUIDE,
     shaUrl: `${MAC_STABLE_BASE}/SHA256SUMS_macOS.txt`,
   },
-  macPreview: {
-    version: MAC_FALLBACK_VERSION,
-    dmgUrl: `${MAC_FALLBACK_BASE}/Portrait-Craft-Preview-${MAC_FALLBACK_VERSION}-arm64.dmg`,
-    dmgSize: formatFileSize(397391046),
-    releaseUrl: `${RELEASES_URL}/tag/${MAC_FALLBACK_TAG}`,
-    shaUrl: `${MAC_FALLBACK_BASE}/SHA256SUMS.txt`,
-  },
+  macPreview: METAL_PREVIEW,
   beta: null,
   totalDownloads: null,
   stars: null,
@@ -213,7 +231,7 @@ export function applyReleasesToState(
   const stableReleases = releases.filter((r) => !r.draft && !r.prerelease);
   const latest = stableReleases[0];
   const macStable = newestMacDownload(releases, false) ?? prev.macStable;
-  const candidate = newestMacDownload(releases, true);
+  const candidate = newestMacPreview(releases);
   const macPreview = candidate && compareSemverTags(candidate.version, macStable.version) > 0
     ? candidate
     : null;
