@@ -214,9 +214,27 @@ def _portrait_preview_mask(mask: MaskPreview, frame: Frame) -> Image.Image:
     return overlay
 
 
-def _local_preview_mask(mask: NDArray[np.float32], frame: Frame) -> Image.Image:
-    u8 = np.rint(np.clip(mask, 0.0, 1.0) * 255.0).astype(np.uint8)
-    alpha = frame.apply(Image.fromarray(u8)).point(lambda value: round(value * 0.56))
+def _local_preview_mask(
+    mask: NDArray[np.float32],
+    frame: Frame,
+    *,
+    framed_box: tuple[int, int, int, int] | None = None,
+    source_box: tuple[int, int, int, int] | None = None,
+) -> Image.Image:
+    # Limit conversion scratch space for a large loupe, without changing a shared mask.
+    u8 = np.empty(mask.shape, dtype=np.uint8)
+    for top in range(0, mask.shape[0], 128):
+        rows = slice(top, top + 128)
+        band = np.clip(mask[rows], 0.0, 1.0)
+        band *= 255.0
+        u8[rows] = np.rint(band, out=band)
+    patch = Image.fromarray(u8)
+    if framed_box is None:
+        framed = frame.apply(patch)
+    else:
+        assert source_box is not None
+        framed = frame.apply_to_roi(patch, framed_box, source_box)
+    alpha = framed.point(lambda value: round(value * 0.56))
     overlay = Image.new("RGBA", alpha.size, (238, 108, 92))
     overlay.putalpha(alpha)
     return overlay

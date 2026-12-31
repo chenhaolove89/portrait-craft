@@ -886,6 +886,37 @@ export function prefetchPreview(
   });
 }
 
+export async function sampleLocalColor(
+  inputPath: string,
+  recipe: WorkbenchRecipe,
+  layerId: string,
+  point: SourcePoint,
+  fullResolutionRoi = false,
+  signal?: AbortSignal,
+): Promise<[number, number, number]> {
+  const remoteAsset = await resolveRemoteAssetForPath(inputPath, fullResolutionRoi ? "original" : "proxy_2k");
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const { target_rgb: rgb } = await requestJson<{ target_rgb: [number, number, number] }>(
+    "/edit/sample-local-color",
+    {
+      method: "POST",
+      signal,
+      body: JSON.stringify({
+        ...recipe,
+        input_path: remoteAsset ? "" : inputPath,
+        ...(remoteAsset ? { asset: remoteAsset } : {}),
+        local_mask_layer_id: layerId,
+        full_resolution_roi: fullResolutionRoi,
+        point,
+      }),
+    },
+  );
+  if (!Array.isArray(rgb) || rgb.length !== 3 || !rgb.every((v) => Number.isFinite(v) && v >= 0 && v <= 1)) {
+    throw new Error("取色结果无效，请重新取色。");
+  }
+  return rgb;
+}
+
 export function sampleWhiteBalance(
   inputPath: string,
   recipe: WorkbenchRecipe,

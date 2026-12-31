@@ -726,6 +726,7 @@ class LocalComputeProvider(ComputeProvider):
         clothing_matte: NDArray[np.float32] | None = None,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
         capture_geometry_outputs: dict[str, Any] | None = None,
+        capture_warped_subject: bool = True,
         research_adult_faces: frozenset[int] = frozenset(),
         perception_cache: dict[tuple[object, ...], Any] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
@@ -863,7 +864,10 @@ class LocalComputeProvider(ComputeProvider):
                     patch = displacement_capture[-1]
                     capture_geometry_outputs["displacement_patch"] = patch
                     capture_geometry_outputs["warped_faces"] = warp_analyzed_faces(resolved_faces, patch)
-                    if resolved_subject_matte is not None and resolved_subject_matte.shape == composited.rgb.shape[:2]:
+                    if (
+                        capture_warped_subject and resolved_subject_matte is not None
+                        and resolved_subject_matte.shape == composited.rgb.shape[:2]
+                    ):
                         capture_geometry_outputs["warped_subject_matte"] = warp_mask_by_displacement(
                             resolved_subject_matte, patch
                         )

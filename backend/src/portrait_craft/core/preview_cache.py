@@ -19,7 +19,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from portrait_craft.core.edit_settings import Framing, FreqSepSoloView
+from portrait_craft.core.edit_settings import PREVIEW_MAX_EDGE, Framing, FreqSepSoloView
 from portrait_craft.core.framing import Frame
 from portrait_craft.core.models import (
     FaceDetectionSummary,
@@ -52,6 +52,7 @@ from portrait_craft.retouch.liquify import (
 from portrait_craft.retouch.local_masks import estimate_local_masks_roi_halo
 from portrait_craft.retouch.pose import BodyPose
 from portrait_craft.retouch.pro_color import defringe_is_active
+from portrait_craft.retouch.relight import relight_is_active
 from portrait_craft.retouch.restore import restore_is_active
 from portrait_craft.retouch.skin_tone import (
     SkinToneMetrics,
@@ -61,7 +62,7 @@ from portrait_craft.retouch.skin_tone import (
 )
 from portrait_craft.retouch.tonal_math import rgb_to_lab
 
-_PREVIEW_MAX_EDGE = 1440
+_PREVIEW_MAX_EDGE = PREVIEW_MAX_EDGE
 _ROI_MAX_EDGE = 2200
 
 
@@ -84,6 +85,14 @@ class PreviewRender:
     local_mask: Image.Image | None = None
     semantic_mask: str | None = None
     semantic_mask_key: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PreviewGeometry:
+    key: tuple[Any, ...]
+    faces: list[AnalyzedFace]
+    displacement: DisplacementPatch | None
+    restored_source: RGBImage | None
 
 
 @dataclass(slots=True)
@@ -115,7 +124,7 @@ class _PreviewCacheEntry:
     stage1_geom_outputs: dict[str, Any] | None = None
     stage1_pre_restored: bool = False
     stage1_restored_u8: RGBImage | None = None
-    semantic_geometry: tuple[tuple[Any, ...], list[AnalyzedFace], DisplacementPatch | None] | None = None
+    semantic_geometry: _PreviewGeometry | None = None
     semantic_pack: tuple[tuple[Any, ...], Image.Image] | None = None
     analyzed_bodies: list[BodyPose] = field(default_factory=list)
     background_luma: float | None = None
@@ -266,9 +275,14 @@ def _roi_halo_pixels(
     source_size: tuple[int, int],
     *,
     freq_sep_view: FreqSepSoloView = "composite",
+    local_mask_layer_id: str | None = None,
 ) -> int:
     w, h = source_size
     halo = 0
+    if relight_is_active(preset.adjustments.relight):
+        # Include the depth gradient, key-light occlusion and final EV smoothing
+        # around the requested crop. Otherwise, edges reflect into the light.
+        halo = max(20, int(math.ceil(min(w, h) * 0.082)))
     if preset.adjustments.background_blur > 0:
         scale = 0.018 if preset.adjustments.background_blur_mode == "depth_3d" else 0.015
         sigma = min(80.0, max(1.2, min(w, h) * scale * preset.adjustments.background_blur))
@@ -302,7 +316,9 @@ def _roi_halo_pixels(
     )
     if fs_halo > 0:
         halo = max(halo, fs_halo)
-    local_halo = estimate_local_masks_roi_halo(preset.adjustments.local_adjustments, source_size)
+    local_halo = estimate_local_masks_roi_halo(
+        preset.adjustments.local_adjustments, source_size, preview_layer_id=local_mask_layer_id,
+    )
     if local_halo > 0:
         halo = max(halo, local_halo)
     return min(480, halo)
@@ -345,11 +361,18 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
         )
         for st in preset.adjustments.liquify_freeze_strokes
     )
-    return (
+    geometry = (
         build_geometry_strength_signature(preset),
         manual_liquify,
         manual_freeze,
     )
+    # Segmentation sees the original until geometry is enabled. A displaced
+    # canvas is restored first, so different restore settings must not share
+    # clothing, depth, normals or packed WebGL masks.
+    restore = preset.adjustments.restore
+    if restore_is_active(restore) and _geometry_is_active(preset):
+        return (*geometry, restore.mode, restore.strength, restore.detail_preserve)
+    return geometry
 
 
 def build_stage1_retouch_signature(preset: PresetConfig) -> tuple[Any, ...]:
@@ -506,12 +529,13 @@ def build_session_identities_response(
 
 
 def preview_semantic_mask_key(entry: _PreviewCacheEntry, preset: PresetConfig, epoch: int) -> str:
-    identity = (
-        epoch,
-        entry.source_sha256,
-        _geometry_signature(preset),
-        preset.adjustments.framing.model_dump_json(),
-    )
+    return semantic_mask_key_for_geometry(entry, _geometry_signature(preset), preset.adjustments.framing, epoch)
+
+
+def semantic_mask_key_for_geometry(
+    entry: _PreviewCacheEntry, geometry: tuple[Any, ...], framing: Framing, epoch: int,
+) -> str:
+    identity = (epoch, entry.source_sha256, geometry, framing.model_dump_json())
     return sha256(repr(identity).encode("utf-8")).hexdigest()
 
 
@@ -542,17 +566,19 @@ def build_packed_semantic_mask_b64(
         if cached is not None and cached[0] == geometry_key:
             packed_image = cached[1]
         else:
-            if geometry is not None and geometry[0] != geometry_key:
+            if geometry is not None and geometry.key != geometry_key:
                 # A delayed request for a superseded preview must not be
                 # satisfied with the newer preview's geometry.
                 return None
-            faces = geometry[1] if geometry is not None else entry.analyzed_faces
-            patch = geometry[2] if geometry is not None else None
+            faces = geometry.faces if geometry is not None else entry.analyzed_faces
+            patch = geometry.displacement if geometry is not None else None
             vw, vh = entry.view.size
             scale = min(1.0, float(max_edge) / float(max(1, vw, vh)))
             sw = max(8, int(round(vw * scale)))
             sh = max(8, int(round(vh * scale)))
-            source = np.asarray(entry.view, dtype=np.uint8)
+            source = geometry.restored_source if geometry is not None else None
+            if source is None:
+                source = np.asarray(entry.view, dtype=np.uint8)
             if patch is not None and (cached_subj is None or cached_cloth is None):
                 source = apply_displacement_single_remap(
                     source, patch.dx, patch.dy, patch.affected, bounds=patch.bounds,

@@ -553,3 +553,236 @@ def test_cuda_preloader_micro_vram_unload_data_dir_isolation_and_binary_preview(
         assert frame_resp.status_code == 200
         assert frame_resp.headers["content-type"] == "image/jpeg"
         assert frame_resp.content[:2] == b"\xff\xd8"
+
+
+def test_interactive_preview_uses_displayed_geometry_opacity_and_gpu_queue(tmp_path: Path, monkeypatch) -> None:
+    import base64
+    import io
+    from types import SimpleNamespace
+
+    def alpha(uri):
+        with Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[1]))) as image:
+            return np.asarray(image.getchannel("A"))
+
+    h, w = 183, 271
+    pixels = np.full((h, w, 3), (61, 104, 154), dtype=np.uint8)
+    pixels[61:111, 97:151] = (224, 92, 120)
+    photo = tmp_path / "target.png"
+    other = tmp_path / "other.png"
+    Image.fromarray(pixels).save(photo)
+    Image.fromarray(pixels[:, ::-1]).save(other)
+    container = create_container(data_dir=tmp_path / "work", read_roots=[tmp_path], write_roots=[tmp_path])
+    calls = []
+
+    def predict(rgb, *, points, labels, box, source_sha256):
+        calls.append((rgb.copy(), container.gpu_scheduler.stats()["active_count"]))
+        selected = (rgb[:, :, 0] > 140).astype(np.float32)
+        return SimpleNamespace(mask=selected, model_id="test-seg", iou_score=0.83)
+
+    monkeypatch.setattr(container.pipeline.local_compute.vision_suite, "predict_interactive_mask", predict)
+    frame = {"rotation": 90, "flip_horizontal": True}
+    stroke = {"points": [[0.42, 0.47], [0.63, 0.47]], "radius": 0.31, "strength": 0.98}
+    url = "/api/preview/interactive-mask"
+    with TestClient(create_app(container), client=("127.0.0.1", 50000)) as client:
+        for prompt, invert in [
+            ({"points": [[0.52, 0.45], [0.21, 0.1]], "labels": [1, 0]}, False),
+            ({"points": [], "labels": [], "box": [0.38, 0.25, 0.71, 0.81]}, True),
+        ]:
+            mask_args = {"opacity": 0.45, "feather": 0.64, "invert": invert}
+            layer = {
+                "id": "selection", "mask_type": "interactive_ai", "interactive_prompt": prompt,
+                "adjustments": {"exposure": 0.47}, **mask_args,
+            }
+            request = {
+                "input_path": str(photo), "preset": "child_safe", "local_mask_layer_id": "selection",
+                "adjustments": {"framing": frame, "liquify_strokes": [stroke], "local_adjustments": [layer]},
+            }
+            edit = client.post("/edit/preview?include_semantic_mask=false", json=request)
+            assert edit.status_code == 200
+            full = edit.json()
+            token = full["semantic_mask_key"]
+            assert token and calls
+            rendered = calls[-1][0]
+            assert np.any(rendered != pixels)
+            payload = {
+                "input_path": str(photo), "semantic_mask_key": token, "framing": frame,
+                **prompt, **mask_args,
+            }
+            before = len(calls)
+            response = client.post(url, json=payload)
+            assert response.status_code == 200
+            assert len(calls) == before + 1 and calls[-1][1] == 1
+            assert container.gpu_scheduler.stats()["active_count"] == 0
+            np.testing.assert_array_equal(calls[-1][0], rendered)
+            result = response.json()
+            assert result["model_id"] == "test-seg" and result["iou_score"] == 0.83
+            quick = alpha(result["mask_png"])
+            assert 0 == quick.min() < quick.max() <= 65
+            np.testing.assert_array_equal(quick, alpha(full["local_mask"]))
+        before = len(calls)
+        for patch in (
+            {"input_path": str(other)}, {"framing": {}}, {"semantic_mask_key": "0" * 64},
+            {"opacity": 1.1}, {"cleanup_id": "bad"},
+        ):
+            assert client.post(url, json={**payload, **patch}).status_code == 422
+        container.pipeline.clear_preview_cache()
+        assert client.post(url, json=payload).status_code == 422
+        assert len(calls) == before
+        legacy = client.post(url, json={"input_path": str(photo), **prompt})
+        assert legacy.status_code == 200
+        np.testing.assert_array_equal(calls[-1][0], pixels)
+
+
+def test_interactive_preview_rechecks_displayed_geometry_after_prediction(tmp_path: Path, monkeypatch) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    photo = tmp_path / "current.png"
+    Image.new("RGB", (161, 107), (36, 60, 84)).save(photo)
+    container = create_container(data_dir=tmp_path / "work", read_roots=[tmp_path], write_roots=[tmp_path])
+    pipeline = container.pipeline
+    url = "/api/preview/interactive-mask"
+    request = {"input_path": str(photo), "preset": "child_safe"}
+    calls = []
+
+    def predict(rgb, *, points, labels, box, source_sha256):
+        # Invalidate the displayed fit preview while inference has the old pixels.
+        calls.append(change)
+        if change == "clear":
+            pipeline.clear_preview_cache()
+        elif change == "save":
+            Image.new("RGB", (179, 131), (204, 91, 50)).save(photo)
+        elif change == "evict":
+            with pipeline._preview_cache_lock:
+                pipeline._preview_cache.popitem()
+        else:
+            with entry.lock:
+                geometry = entry.semantic_geometry
+                assert geometry is not None
+                key = geometry.key if change == "refresh" else ("new-pose",)
+                entry.semantic_geometry = replace(geometry, key=key)
+        return SimpleNamespace(mask=np.ones(rgb.shape[:2], np.float32), model_id="test-seg", iou_score=0.9)
+
+    monkeypatch.setattr(pipeline.local_compute.vision_suite, "predict_interactive_mask", predict)
+    statuses = {}
+    with TestClient(create_app(container), client=("127.0.0.1", 50000)) as client:
+        for change in ("refresh", "geometry", "clear", "evict", "save"):
+            pipeline.clear_preview_cache()
+            preview = client.post("/edit/preview?include_semantic_mask=false", json=request)
+            assert preview.status_code == 200
+            token = preview.json()["semantic_mask_key"]
+            assert token
+            with pipeline._preview_cache_lock:
+                entry, = pipeline._preview_cache.values()
+            result = client.post(url, json={
+                "input_path": str(photo), "semantic_mask_key": token,
+                "points": [[0.5, 0.4]], "labels": [1],
+            })
+            assert container.gpu_scheduler.stats()["active_count"] == 0
+            statuses[change] = result.status_code
+            assert ("mask_png" in result.json()) == (result.status_code == 200)
+    assert calls == list(statuses)
+    assert statuses == {"refresh": 200, "geometry": 422, "clear": 422, "evict": 422, "save": 422}
+
+
+def test_sample_local_color_matches_mask_input_after_framing_and_liquify(tmp_path: Path, monkeypatch) -> None:
+    from portrait_craft.core.framing import Frame
+    from portrait_craft.retouch import local_masks
+
+    h, w = 181, 251
+    y, x = np.indices((h, w))
+    pixels = np.stack([x * 3 % 223, (y + 50) % 243, (x + y) % 199], axis=-1).astype(np.uint8)
+    photo = tmp_path / "range.png"
+    Image.fromarray(pixels).save(photo)
+    container = create_container(data_dir=tmp_path / "state", read_roots=[tmp_path], write_roots=[tmp_path])
+    stroke = {"points": [[0.5, 0.5]], "size": 0.5, "feather": 0, "flow": 1}
+    layer = {"mask_type": "brush", "invert": True}
+    target = {
+        **layer, "id": "target",
+        "range_mask": {"mode": "color", "tolerance": 3},
+        "adjustments": {"hue_shift": 80},
+    }
+    settings = {
+        "framing": {"rotation": 90, "flip_horizontal": True, "aspect_ratio": "free", "crop_box": [0.1, 0.2, 0.9, 0.7]},
+        "liquify_strokes": [{"points": [[0.35, 0.51], [0.57, 0.52]], "radius": 0.33, "strength": 0.95}],
+        "color": {"exposure": 0.19},
+        "local_adjustments": [
+            {"id": "prior", "strokes": [stroke], "adjustments": {"hue_shift": 53}},
+            target,
+            {**layer, "id": "later", "adjustments": {"saturation": -0.94}},
+        ],
+    }
+    payload = {"input_path": str(photo), "preset": "child_safe", "local_mask_layer_id": "target", "adjustments": settings}
+    frame = Frame.create((w, h), EditSettings.model_validate(settings).framing)
+    ids = Image.fromarray(np.arange(w * h, dtype=np.int32).reshape(h, w))
+    indices = np.asarray(frame.apply(ids))
+    point = [0.47, 0.59]
+    iy = round(point[1] * (indices.shape[0] - 1))
+    ix = round(point[0] * (indices.shape[1] - 1))
+    sy, sx = divmod(int(indices[iy, ix]), w)
+    assert (sx, sy) != (round(point[0] * (w - 1)), round(point[1] * (h - 1)))
+    calls = []
+    rasterize = local_masks.rasterize_local_mask
+
+    def record(layer, *args, **kwargs):
+        weight = rasterize(layer, *args, **kwargs)
+        calls.append((layer.id, kwargs["source_rgb"][sy, sx].copy(), float(weight[sy, sx])))
+        return weight
+
+    monkeypatch.setattr(local_masks, "rasterize_local_mask", record)
+    preview = "/edit/preview?include_semantic_mask=false"
+    with TestClient(create_app(container), client=("127.0.0.1", 50000)) as client:
+        assert client.post(preview, json=payload).status_code == 200
+        assert [row[0] for row in calls] == ["prior", "target", "later"]
+        expected = calls[1][1]
+        assert np.max(np.abs(expected - calls[0][1])) > 0.02
+        calls.clear()
+        response = client.post("/edit/sample-local-color", json={**payload, "point": point})
+        assert response.status_code == 200
+        assert set(response.json()) == {"target_rgb"}
+        picked = response.json()["target_rgb"]
+        np.testing.assert_array_equal(picked, expected)
+        assert [row[0] for row in calls] == ["prior"]
+        target["range_mask"]["target_rgb"] = picked
+        calls.clear()
+        assert client.post(preview, json=payload).status_code == 200
+        assert calls[1][2] == 1
+        assert np.max(np.abs(calls[2][1] - expected)) > 0.02
+        container.pipeline.clear_preview_cache()
+        again = client.post("/api/edit/sample-local-color", json={**payload, "point": point})
+        assert again.status_code == 200 and again.json() == response.json()
+        for patch in [
+            {"local_mask_layer_id": "missing"}, {"local_mask_layer_id": "later"},
+            {"local_mask_layer_id": ""}, {"point": [-0.1, 0]}, {"point": [1, 1.1]}, {"point": [1]},
+            {"input_path": ""}, {"adjustments": {"local_adjustments": [target, target]}},
+        ]:
+            assert client.post("/edit/sample-local-color", json={**payload, "point": point, **patch}).status_code == 422
+
+
+def test_sample_local_color_resolves_assets_and_uses_interactive_scheduler(tmp_path: Path, monkeypatch) -> None:
+    photo = tmp_path / "range.png"
+    Image.new("RGB", (64, 53)).save(photo)
+    container = create_container(
+        data_dir=tmp_path / "state", read_roots=[tmp_path], write_roots=[tmp_path],
+        allow_local_asset_paths=False, nas_mounts={"studio": tmp_path},
+    )
+    calls = []
+
+    async def sample(source, preset, layer_id, point, **kwargs):
+        calls.append((source, layer_id, point, container.gpu_scheduler.stats()["active_count"]))
+        return (0.0012, 0.12345, 1.0)
+
+    monkeypatch.setattr(container.pipeline, "sample_local_color", sample)
+    route = "/edit/sample-local-color"
+    data = {"point": [0.0, 1.0], "local_mask_layer_id": "layer"}
+    asset = {"kind": "nas_path", "nas_mount": "studio", "rel_path": photo.name, "variant": "proxy_2k"}
+    with TestClient(create_app(container), client=("127.0.0.1", 50000)) as client:
+        assert client.post(route, json={**data, "input_path": str(photo)}).status_code == 403
+        assert client.post(route, json={**data, "asset": {"kind": "local_path", "path": str(photo)}}).status_code == 403
+        assert client.post(route, json={**data, "asset": {**asset, "rel_path": "unknown.png"}}).status_code == 404
+        match = {"reference_path": str(tmp_path.parent / "outside.png")}
+        assert client.post(route, json={**data, "asset": asset, "color_match": match}).status_code == 403
+        assert not calls
+        result = client.post(route, json={**data, "asset": asset})
+        assert result.status_code == 200 and result.json() == {"target_rgb": [0.0012, 0.12345, 1.0]}
+        assert calls == [(photo.resolve(), "layer", (0.0, 1.0), 1)]

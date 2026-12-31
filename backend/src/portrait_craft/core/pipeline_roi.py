@@ -49,7 +49,7 @@ from portrait_craft.core.preview_cache import (
     _resolve_framed_roi,
     _roi_halo_pixels,
 )
-from portrait_craft.core.proofs import _clothing_coverage
+from portrait_craft.core.proofs import _clothing_coverage, _local_preview_mask
 from portrait_craft.retouch.adjustments import (
     apply_adjustments_float,
     apply_vignette,
@@ -81,6 +81,7 @@ from portrait_craft.retouch.freq_sep import (
 )
 from portrait_craft.retouch.lighting import estimate_background_luma
 from portrait_craft.retouch.local_masks import (
+    LocalMaskPreview,
     local_layers_need_dehaze,
     local_layers_need_semantic_context,
     local_layers_need_subject_matte,
@@ -135,7 +136,9 @@ async def render_fullres_roi_preview(
     color_match: PreparedColorMatch | None = None,
     crop_rect: PreviewCropRect | None = None,
     freq_sep_view: FreqSepSoloView = "composite",
-) -> PreviewRender:
+    local_mask_layer_id: str | None = None,
+    color_pick: tuple[str, tuple[float, float]] | None = None,
+) -> PreviewRender | tuple[float, float, float]:
     """Render a padded native-resolution ROI matching full-image export semantics."""
     del portrait_mask  # Full-res ROI currently focuses on pixel-accurate loupe inspection.
     pre_cm_key = pipeline._color_sample_key(source, preset) if color_match is not None else None
@@ -174,16 +177,27 @@ async def render_fullres_roi_preview(
     if need_whole_view_cm and pre_cm_key is not None:
         whole_view = await pipeline._whole_color_sample(source, preset, pre_cm_key)
 
-    def _compute_roi_sync() -> PreviewRender:
+    def _compute_roi_sync() -> PreviewRender | tuple[float, float, float]:
         with original.lock, entry.lock:
             native_size = entry.before.size
             frame = Frame.create(native_size, preset.adjustments.framing)
             framed_size = frame.framed_size
-            fx0, fy0, fx1, fy1 = _resolve_framed_roi(framed_size, crop_rect)
-            roi_box = (fx0, fy0, fx1 - fx0, fy1 - fy0)
-
-            sx0, sy0, sx1, sy1 = frame.unmap_framed_box((fx0, fy0, fx1, fy1))
-            halo = _roi_halo_pixels(preset, native_size, freq_sep_view=freq_sep_view)
+            halo = _roi_halo_pixels(
+                preset, native_size, freq_sep_view=freq_sep_view, local_mask_layer_id=local_mask_layer_id,
+            )
+            preview = LocalMaskPreview(local_mask_layer_id) if local_mask_layer_id else None
+            if color_pick is not None:
+                # Use the same native pipeline and filter margin as the loupe.
+                # Do not retain a new cached retouch tile for every click.
+                preview = LocalMaskPreview.for_color(*color_pick, frame)
+                assert preview.sample_at is not None
+                sx0, sy0 = preview.sample_at
+                sx1, sy1 = sx0 + 1, sy0 + 1
+                halo = max(48, halo)
+            else:
+                fx0, fy0, fx1, fy1 = _resolve_framed_roi(framed_size, crop_rect)
+                roi_box = (fx0, fy0, fx1 - fx0, fy1 - fy0)
+                sx0, sy0, sx1, sy1 = frame.unmap_framed_box((fx0, fy0, fx1, fy1))
             w, h = native_size
             cx0 = max(0, sx0 - halo)
             cy0 = max(0, sy0 - halo)
@@ -198,12 +212,11 @@ async def render_fullres_roi_preview(
             geometry_active = _geometry_is_active(preset)
             map_entry = entry if geometry_active else original
             map_source_sha = None if geometry_active else original.source_sha256
-            entry_source_sha = None if geometry_active else entry.source_sha256
             reshaped_full_cache: list[RGBImage] = []
 
-            def _segmentation_source_full(*, use_unwarped_original: bool = False) -> RGBImage:
+            def _segmentation_source_full() -> RGBImage:
                 if not geometry_active:
-                    return original.source_u8 if use_unwarped_original else entry.source_u8
+                    return original.source_u8
                 if not reshaped_full_cache:
                     warped_image, _, _, _ = pipeline.local_compute.engine.apply_geometry_pass(
                         entry.view,
@@ -252,7 +265,7 @@ async def render_fullres_roi_preview(
                     else:
                         map_entry.subject_matte = _invoke_subject_matte(
                             pipeline.local_compute.subject_masker,
-                            _segmentation_source_full(use_unwarped_original=True),
+                            _segmentation_source_full(),
                             source_sha256=map_source_sha,
                         )
                     map_entry.subject_geometry_key = geometry_key
@@ -265,7 +278,7 @@ async def render_fullres_roi_preview(
                     or map_entry.depth_geometry_key != geometry_key
                 ):
                     map_entry.depth_map = pipeline.local_compute.depth_map(
-                        _segmentation_source_full(use_unwarped_original=True),
+                        _segmentation_source_full(),
                         source_sha256=map_source_sha,
                     )
                     map_entry.depth_geometry_key = geometry_key
@@ -278,7 +291,7 @@ async def render_fullres_roi_preview(
                     or map_entry.surface_normals_geometry_key != geometry_key
                 ):
                     map_entry.surface_normals = pipeline.local_compute.surface_normals(
-                        _segmentation_source_full(use_unwarped_original=True),
+                        _segmentation_source_full(),
                         source_sha256=map_source_sha,
                     )
                     map_entry.surface_normals_geometry_key = geometry_key
@@ -286,37 +299,37 @@ async def render_fullres_roi_preview(
 
             def cached_clothing_matte_full(*, include_body_skin: bool = False) -> SemanticMatte:
                 if (
-                    entry.clothing_matte is None
-                    or entry.clothing_matte.clothing.shape != (h, w)
-                    or entry.clothing_geometry_key != geometry_key
-                    or (include_body_skin and entry.clothing_matte.body_skin is None)
+                    map_entry.clothing_matte is None
+                    or map_entry.clothing_matte.clothing.shape != (h, w)
+                    or map_entry.clothing_geometry_key != geometry_key
+                    or (include_body_skin and map_entry.clothing_matte.body_skin is None)
                 ):
                     if (
                         not geometry_active
-                        and entry.pre_clothing_matte is not None
-                        and entry.pre_clothing_matte.clothing.shape == (h, w)
-                        and (not include_body_skin or entry.pre_clothing_matte.body_skin is not None)
+                        and map_entry.pre_clothing_matte is not None
+                        and map_entry.pre_clothing_matte.clothing.shape == (h, w)
+                        and (not include_body_skin or map_entry.pre_clothing_matte.body_skin is not None)
                     ):
-                        entry.clothing_matte = entry.pre_clothing_matte
+                        map_entry.clothing_matte = map_entry.pre_clothing_matte
                     elif not pipeline.local_compute.clothing_segmenter.available:
                         empty_mask = np.zeros((h, w), dtype=np.float32)
-                        entry.clothing_matte = SemanticMatte(
+                        map_entry.clothing_matte = SemanticMatte(
                             clothing=empty_mask,
                             person=empty_mask.copy(),
                             clothing_coverage=0.0,
                             body_skin=empty_mask.copy() if include_body_skin else None,
                         )
                     else:
-                        entry.clothing_matte = _invoke_clothing_matte(
+                        map_entry.clothing_matte = _invoke_clothing_matte(
                             pipeline.local_compute.clothing_segmenter,
                             _segmentation_source_full(),
                             include_body_skin=include_body_skin,
-                            source_sha256=entry_source_sha,
+                            source_sha256=map_source_sha,
                         )
-                    entry.clothing_geometry_key = geometry_key
+                    map_entry.clothing_geometry_key = geometry_key
                 if clothing_results is not None:
-                    clothing_results.append(entry.clothing_matte)
-                return entry.clothing_matte
+                    clothing_results.append(map_entry.clothing_matte)
+                return map_entry.clothing_matte
 
             def cached_semantic_matte_full(_img: RGBImage) -> SemanticMatte | None:
                 if not pipeline.local_compute.clothing_segmenter.available:
@@ -521,6 +534,7 @@ async def render_fullres_roi_preview(
                 box: tuple[int, int, int, int],
                 *,
                 use_cache: bool,
+                local_preview: LocalMaskPreview | None = None,
             ) -> NDArray[np.float32]:
                 bx0, by0, bx1, by1 = box
                 box_cache_key = (box, retouch_sig)
@@ -557,6 +571,7 @@ async def render_fullres_roi_preview(
                         subject_matte=full_subject_for_roi,
                         clothing_matte=full_clothing_for_roi,
                         capture_geometry_outputs=geom_meta,
+                        capture_warped_subject=False,
                         perception_cache=entry.perception_cache,
                     )
                     if use_cache:
@@ -598,8 +613,13 @@ async def render_fullres_roi_preview(
                         displacement=geom_meta.get("displacement_patch"),
                     )
 
-                local_needs_sem = local_layers_need_semantic_context(preset.adjustments.local_adjustments)
-                local_needs_subj = local_layers_need_subject_matte(preset.adjustments.local_adjustments)
+                preview_id = local_preview.layer_id if local_preview is not None else None
+                local_needs_sem = local_layers_need_semantic_context(
+                    preset.adjustments.local_adjustments, preview_layer_id=preview_id,
+                )
+                local_needs_subj = local_layers_need_subject_matte(
+                    preset.adjustments.local_adjustments, preview_layer_id=preview_id,
+                )
                 bokeh_needs_full_focal = (
                     preset.adjustments.background_blur > 0
                     and preset.adjustments.background_blur_mode == "depth_3d"
@@ -632,9 +652,11 @@ async def render_fullres_roi_preview(
                         ),
                         vision_suite=pipeline.local_compute.vision_suite,
                         faces=roi_faces,
+                        local_preview=local_preview,
                         # Original-space face parsing and restoration use the same
                         # pre-geometry source as full export, even for a cropped ROI.
                         full_source_u8=entry.source_u8,
+                        scene_source_fn=_segmentation_source_full,
                         source_faces=entry.analyzed_faces,
                         displacement=geom_meta.get("displacement_patch"),
                         source_sha256=entry.source_sha256 if not geometry_active else None,
@@ -719,9 +741,24 @@ async def render_fullres_roi_preview(
                 sample_cache[cache_key] = result
                 return result
 
-            adjusted_rgb = _render_adjusted_box(comp_box, use_cache=True)
+            # Only the visible tile owns the preview. Clone and frequency-separation
+            # source patches can be elsewhere in the image, with a different shape.
+            adjusted_rgb = _render_adjusted_box(comp_box, use_cache=color_pick is None, local_preview=preview)
             while len(entry.face_crop_cache) > 24:
                 entry.face_crop_cache.popitem(last=False)
+            if color_pick is not None:
+                assert preview is not None
+                return preview.require_sample()
+
+            local_overlay = None
+            if preview is not None and preview.mask is not None:
+                local_overlay = _local_preview_mask(
+                    preview.mask[sy0 - cy0 : sy1 - cy0, sx0 - cx0 : sx1 - cx0],
+                    frame,
+                    framed_box=(fx0, fy0, fx1, fy1),
+                    source_box=(sx0, sy0, sx1, sy1),
+                )
+                preview.mask = None
 
             adjusted = WorkingImage(
                 apply_repairs(
@@ -860,6 +897,7 @@ async def render_fullres_roi_preview(
                 full_resolution_roi=True,
                 face_diagnostics=diagnostics,
                 portrait_mask=None,
+                local_mask=local_overlay,
                 clothing_coverage=(
                     _clothing_coverage(clothing_results[-1].clothing, frame)
                     if clothing_results

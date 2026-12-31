@@ -81,6 +81,8 @@ class AssetMapCache:
         slot: str,
         model_id: str,
         variant: str = "default",
+        *,
+        memory_only: bool = False,
     ) -> dict[str, NDArray[Any]] | None:
         key = self.make_key(source_sha256, slot, model_id, variant)
         with self._lock:
@@ -90,7 +92,7 @@ class AssetMapCache:
                 self._hits += 1
                 return {k: v.copy() for k, v in entry[1].items()}
 
-        disk_path = self._disk_path(key)
+        disk_path = None if memory_only else self._disk_path(key)
         if disk_path is not None and disk_path.is_file():
             try:
                 with np.load(disk_path, allow_pickle=False) as loaded:
@@ -119,14 +121,17 @@ class AssetMapCache:
         model_id: str,
         arrays: dict[str, NDArray[Any]],
         variant: str = "default",
+        *,
+        memory_only: bool = False,
     ) -> str:
+        """Use a distinct variant for memory-only intermediate results."""
         if not arrays:
             raise ValueError("Cannot cache an empty array dictionary.")
         key = self.make_key(source_sha256, slot, model_id, variant)
         copied = {name: np.ascontiguousarray(arr) for name, arr in arrays.items()}
         self._insert_memory(key, copied)
         disk_path = self._disk_path(key)
-        if disk_path is not None and self.max_disk_bytes > 0:
+        if not memory_only and disk_path is not None and self.max_disk_bytes > 0:
             disk_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path: Path | None = None
             try:

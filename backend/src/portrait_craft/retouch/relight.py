@@ -500,7 +500,7 @@ def _compute_depth_shadow_occlusion(
 
     ux = dir_x / dir_len
     uy = dir_y / dir_len
-    max_reach = max(4.0, min(float(min(h, w)) * 0.12, ref_min * 0.042))
+    max_reach = max(4.0, ref_min * 0.042)
     elevation_atten = 1.0 / (0.35 + max(0.08, lz_pos) * 1.15)
 
     depth_f = np.clip(depth_map, 0.0, 1.0).astype(np.float32)
@@ -815,7 +815,7 @@ def apply_low_frequency_relight(
 
     # Compute strictly low-frequency illumination ratio field on a ref_min-bound proxy grid
     # (invariant between full-frame and ROI crops) so 24MP+ images never allocate multi-GB float buffers.
-    grid_scale = min(1.0, 1024.0 / float(ref_min)) if min(h, w) > 256 else 1.0
+    grid_scale = min(1.0, 1024.0 / float(ref_min))
     if grid_scale < 0.99:
         sw = max(16, int(round(w * grid_scale)))
         sh = max(16, int(round(h * grid_scale)))

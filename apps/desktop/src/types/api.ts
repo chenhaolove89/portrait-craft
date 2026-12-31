@@ -373,6 +373,9 @@ export interface InteractiveMaskPrompt {
 
 export interface InteractiveMaskRequest extends InteractiveMaskPrompt {
   input_path: string;
+  semantic_mask_key?: string | null;
+  cleanup_id?: string | null;
+  opacity?: number;
   framing?: Framing | null;
   invert?: boolean;
   feather?: number;
@@ -846,6 +849,8 @@ export interface EditPreview {
   portrait_mask_target?: PortraitMask | null;
   local_mask?: string | null;
   local_mask_layer_id?: string | null;
+  /** After merging a loupe tile, local_mask stays in full-frame coordinates. */
+  roi_local_mask?: { layerId: string; src: string } | null;
   active_lut_3d_b64?: string | null;
   active_lut_asset_id?: string | null;
   active_color_match_lut_b64?: string | null;

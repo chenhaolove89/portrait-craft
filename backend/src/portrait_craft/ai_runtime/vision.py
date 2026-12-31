@@ -19,12 +19,15 @@ from portrait_craft.ai_runtime.heavy_perception import (
     DemographicsPrediction,
     DetectedFaceBox,
     HumanParsingMaps,
+    SceneBackground,
     SceneParsingMaps,
     _dequantize_u8,
     _quantize_u8,
+    _softmax_logits,
     detect_faces,
     predict_face_demographics,
     predict_human_parsing,
+    predict_scene_background,
     predict_scene_parsing,
 )
 from portrait_craft.ai_runtime.manager import ModelManager
@@ -191,12 +194,6 @@ def _prepare_imagenet_nchw(
 def _ensure_finite_output(arr: NDArray[Any], *, label: str, model_id: str, provider: str) -> None:
     if arr.size == 0 or not np.all(np.isfinite(arr)):
         raise NonFiniteOutputError(f"Non-finite {label} output from {model_id} ({provider})")
-
-
-def _softmax_logits(logits: NDArray[np.float32]) -> NDArray[np.float32]:
-    shifted = logits - np.max(logits, axis=0, keepdims=True)
-    exp = np.exp(np.clip(shifted, -30.0, 30.0))
-    return (exp / np.maximum(np.sum(exp, axis=0, keepdims=True), 1e-6)).astype(np.float32)
 
 
 def _build_face_parsing_maps(
@@ -1555,6 +1552,18 @@ class HeavyAIVisionSuite:
             crop_sha256=crop_sha256,
         )
 
+    def predict_scene_background(
+        self,
+        image: RGBImage,
+        *,
+        include_sky: bool,
+        source_sha256: str | None = None,
+    ) -> SceneBackground | None:
+        return predict_scene_background(
+            self.manager, self._providers(), image,
+            include_sky=include_sky, source_sha256=source_sha256,
+        )
+
     def predict_scene_parsing(
         self,
         image: RGBImage,
@@ -1626,12 +1635,19 @@ class HeavyAIVisionSuite:
             enc_meta = loaded.session.get_inputs()[0]
             enc_dtype = _input_numpy_dtype(enc_meta)
             th, tw = _resolve_hw(enc_meta, spec.input_size, multiple_of=64)
-            embed_variant = f"embed_{th}x{tw}"
+            # Keep encoder precision across clicks. Rounding the shared features
+            # to half precision can flip mask edges on the next preview.
+            embed_variant = f"embed-f32-v2-{th}x{tw}"
             cached_embed = self.manager.map_cache.get(sha, "interactive_seg", spec.id, embed_variant)
-            if cached_embed is not None and {"image_embed", "high_res_0", "high_res_1"}.issubset(cached_embed):
-                image_embed = cached_embed["image_embed"].astype(np.float32)
-                high_res_0 = cached_embed["high_res_0"].astype(np.float32)
-                high_res_1 = cached_embed["high_res_1"].astype(np.float32)
+            keys = ("image_embed", "high_res_0", "high_res_1")
+            if cached_embed is not None and all(
+                name in cached_embed and cached_embed[name].dtype == np.float32
+                and cached_embed[name].size and np.isfinite(cached_embed[name]).all()
+                for name in keys
+            ):
+                image_embed = cached_embed["image_embed"]
+                high_res_0 = cached_embed["high_res_0"]
+                high_res_1 = cached_embed["high_res_1"]
             else:
                 mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
                 std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
@@ -1654,15 +1670,14 @@ class HeavyAIVisionSuite:
                     (v for k, v in named.items() if "1" in k and ("high" in k or "feat" in k)),
                     np.asarray(enc_outputs[2], dtype=np.float32) if len(enc_outputs) > 2 else image_embed,
                 )
+                # Detach the cache from session-owned buffers. The decoder
+                # can read the original arrays directly on the first call.
+                embeddings = (image_embed, high_res_0, high_res_1)
+                for name, feature in zip(keys, embeddings, strict=True):
+                    _ensure_finite_output(feature, label=name, model_id=spec.id, provider=loaded.provider)
                 self.manager.map_cache.put(
-                    sha,
-                    "interactive_seg",
-                    spec.id,
-                    {
-                        "image_embed": image_embed.astype(np.float16),
-                        "high_res_0": high_res_0.astype(np.float16),
-                        "high_res_1": high_res_1.astype(np.float16),
-                    },
+                    sha, "interactive_seg", spec.id,
+                    {name: feature.copy() for name, feature in zip(keys, embeddings, strict=True)},
                     embed_variant,
                 )
 
@@ -1677,13 +1692,13 @@ class HeavyAIVisionSuite:
                 dname = str(dec_in.name).lower()
                 ddtype = _input_numpy_dtype(dec_in)
                 if "embed" in dname:
-                    dec_feeds[dec_in.name] = np.ascontiguousarray(image_embed.astype(ddtype))
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(image_embed, dtype=ddtype)
                 elif "0" in dname and ("high" in dname or "feat" in dname):
-                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_0.astype(ddtype))
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_0, dtype=ddtype)
                 elif "1" in dname and ("high" in dname or "feat" in dname):
-                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_1.astype(ddtype))
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_1, dtype=ddtype)
                 elif "coord" in dname:
-                    dec_feeds[dec_in.name] = np.ascontiguousarray(coords_f32.astype(ddtype))
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(coords_f32, dtype=ddtype)
                 elif "label" in dname:
                     t_str = str(getattr(dec_in, "type", "tensor(int64)")).lower()
                     if "int64" in t_str:

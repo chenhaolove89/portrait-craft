@@ -187,6 +187,19 @@ function normalizeRadialGradient(value: unknown): RadialGradientMask {
   };
 }
 
+export function normalizeInteractiveBox(value: unknown): [number, number, number, number] | null {
+  if (!Array.isArray(value) || value.length !== 4) return null;
+  const [x0, y0, x1, y1] = value;
+  if (!isPoint([x0, y0]) || !isPoint([x1, y1])) return null;
+  const left = Math.min(x0, x1);
+  const top = Math.min(y0, y1);
+  const right = Math.max(x0, x1);
+  const bottom = Math.max(y0, y1);
+  // Match InteractiveMaskPrompt, allowing for roundoff at exactly 0.5%.
+  if (Math.min(right - left, bottom - top) < 0.005 - 1e-12) return null;
+  return [left, top, right, bottom];
+}
+
 function normalizeInteractivePrompt(value: unknown): InteractiveMaskPrompt {
   if (!isRecord(value)) {
     return { points: [], labels: [], box: null };
@@ -203,20 +216,7 @@ function normalizeInteractivePrompt(value: unknown): InteractiveMaskPrompt {
       labels.push(rawLbls[i] === 0 ? 0 : 1);
     }
   }
-  let box: [number, number, number, number] | null = null;
-  if (Array.isArray(value.box) && value.box.length === 4) {
-    const x0 = bounded(value.box[0], 0, 0, 1);
-    const y0 = bounded(value.box[1], 0, 0, 1);
-    const x1 = bounded(value.box[2], 1, 0, 1);
-    const y1 = bounded(value.box[3], 1, 0, 1);
-    const minX = Math.min(x0, x1);
-    const maxX = Math.max(x0, x1);
-    const minY = Math.min(y0, y1);
-    const maxY = Math.max(y0, y1);
-    if (maxX - minX >= 0.005 && maxY - minY >= 0.005) {
-      box = [minX, minY, maxX, maxY];
-    }
-  }
+  const box = normalizeInteractiveBox(value.box);
   return { points, labels, box };
 }
 

@@ -635,22 +635,31 @@ def _mix_subject_background(
     graded: RGBImage,
     matte: NDArray[np.float32],
     settings: EditSettings,
-    sign_weight: NDArray[np.float32] | None,
+    sign_probability: NDArray[np.float32] | None,
     *,
     reuse_graded: bool,
 ) -> RGBImage:
     """Blend matching bands while retaining the unmodified analysis source."""
     output = graded if reuse_graded else np.empty_like(graded)
     floating = graded.dtype == np.float32
+    # Preserve the photographer's exposure, tint and tone controls on
+    # signs. Only the background cooling is suppressed, with a soft onset.
+    no_cooling = (
+        settings.background.model_copy(update={"temperature": 0.0})
+        if sign_probability is not None else None
+    )
+    strength = min(1.0, max(0.0, (-settings.background.temperature - 0.02) / 0.06))
     for top in range(0, graded.shape[0], 192):
         rows = slice(top, top + 192)
         tile = graded[rows]
         fg = _adjust_color(tile, settings.subject)
         bg = _adjust_color(tile, settings.background)
-        if sign_weight is not None:
-            weight = sign_weight[rows, :, None]
-            protected = bg * (1.0 - weight) + tile * weight
-            bg = protected if floating else np.rint(protected).astype(np.uint8)
+        if sign_probability is not None and no_cooling is not None:
+            signs = sign_probability[rows]
+            if np.any(signs > 0.15):
+                weight = smoothstep(signs, 0.15, 0.55)[:, :, None] * strength
+                protected = bg * (1.0 - weight) + _adjust_color(tile, no_cooling) * weight
+                bg = protected if floating else np.rint(protected).astype(np.uint8)
         alpha = matte[rows, :, None]
         mixed = fg * alpha + bg * (1 - alpha)
         output[rows] = mixed if floating else np.rint(mixed).astype(np.uint8)
@@ -877,6 +886,7 @@ def _apply_adjustment_array(
     faces: Sequence[AnalyzedFace] | None = None,
     full_source_u8: RGBImage | None = None,
     displacement: DisplacementPatch | None = None,
+    scene_source_fn: Callable[[], RGBImage] | None = None,
     source_faces: Sequence[AnalyzedFace] | None = None,
     local_preview: LocalMaskPreview | None = None,
     source_sha256: str | None = None,
@@ -925,23 +935,57 @@ def _apply_adjustment_array(
     resolved_depth: NDArray[np.float32] | None = None
     analysis_view: RGBImage | None = None
 
+    from portrait_craft.retouch.local_masks import (
+        apply_local_adjustments,
+        local_layers_need_semantic_context,
+        local_layers_need_sky,
+        local_layers_need_subject_matte,
+    )
+    from portrait_craft.retouch.semantic_masks import SemanticMaskContext
+
+    preview_id = local_preview.layer_id if local_preview else None
+    local_semantics = local_layers_need_semantic_context(settings.local_adjustments, preview_layer_id=preview_id)
+    protect_signs = settings.background.temperature < -0.02 and vision_suite is not None
+    semantic_ctx: SemanticMaskContext | None = None
+    post_geometry = displacement is not None and full_source_u8 is not None
+
     def analysis() -> RGBImage:
         nonlocal analysis_view
         if analysis_view is None:
-            analysis_view = analysis_rgb8(working)
+            if post_geometry and semantic_ctx is not None and reference_size is None:
+                analysis_view = semantic_ctx.scene_source
+            if analysis_view is None:
+                analysis_view = analysis_rgb8(working)
         return analysis_view
+
+    if local_semantics or protect_signs or post_geometry:
+        canvas_wh = (working.shape[1], working.shape[0])
+        semantic_ctx = SemanticMaskContext(
+            full_size=reference_size or canvas_wh,
+            origin=origin,
+            crop_size=canvas_wh if reference_size is not None else None,
+            full_source_u8=full_source_u8 if full_source_u8 is not None else analysis(),
+            scene_source_fn=scene_source_fn,
+            clothing_matte_fn=semantic_matte_fn,
+            depth_map_fn=depth_map_full_fn or depth_map,
+            faces=source_faces if source_faces is not None else faces,
+            face_displacement=displacement if full_source_u8 is not None else None,
+            vision_suite=vision_suite,
+            parsed_by_face=parsed_by_face,
+            source_sha256=source_sha256,
+        )
 
     if settings.subject != _NEUTRAL_COLOR or settings.background != _NEUTRAL_COLOR:
         matte = subject_matte(analysis())
         # Keep white signs neutral when cooling the background.
-        sign_weight = None
-        if settings.background.temperature < -0.02 and vision_suite is not None:
-            scene_src = full_source_u8 if full_source_u8 is not None else analysis()
-            scene_maps = vision_suite.predict_scene_parsing(scene_src, source_sha256=source_sha256)
-            if scene_maps is not None and float(scene_maps.signboard.max()) > 0.15:
+        sign_probability = None
+        if protect_signs and semantic_ctx is not None:
+            sign_full = semantic_ctx.predict_signboard(
+                keep_sky=local_layers_need_sky(settings.local_adjustments, preview_layer_id=preview_id),
+            )
+            if sign_full is not None and float(sign_full.max()) > 0.15:
                 ch_h, ch_w = working.shape[:2]
                 ox, oy = origin
-                sign_full = scene_maps.signboard
                 if (
                     ox >= 0
                     and oy >= 0
@@ -949,15 +993,14 @@ def _apply_adjustment_array(
                     and ox + ch_w <= sign_full.shape[1]
                     and (reference_size is None or (sign_full.shape[1], sign_full.shape[0]) == reference_size)
                 ):
-                    sign_crop = sign_full[oy : oy + ch_h, ox : ox + ch_w]
+                    sign_probability = sign_full[oy : oy + ch_h, ox : ox + ch_w]
                 else:
-                    sign_crop = cv2.resize(sign_full, (ch_w, ch_h), interpolation=cv2.INTER_LINEAR)
-                sign_w = smoothstep(np.clip(sign_crop.astype(np.float32), 0.0, 1.0), 0.15, 0.55)
-                if float(sign_w.max()) > 0.01:
-                    sign_weight = sign_w
+                    sign_probability = cv2.resize(sign_full, (ch_w, ch_h), interpolation=cv2.INTER_LINEAR)
+            del sign_full
         graded = _mix_subject_background(
-            graded, matte, settings, sign_weight, reuse_graded=graded is not working,
+            graded, matte, settings, sign_probability, reuse_graded=graded is not working,
         )
+        del sign_probability
     if settings.clothing != _NEUTRAL_COLOR and clothing_matte is not None:
         graded = _adjust_clothing(graded, settings.clothing, clothing_matte(analysis()))
     if settings.lut is not None and settings.lut.strength > 0:
@@ -1053,13 +1096,6 @@ def _apply_adjustment_array(
             origin=origin,
         )
 
-    from portrait_craft.retouch.local_masks import (
-        apply_local_adjustments,
-        local_layers_need_semantic_context,
-        local_layers_need_subject_matte,
-    )
-    from portrait_craft.retouch.semantic_masks import SemanticMaskContext
-
     skin_protect_mask = (
         _build_skin_protect_mask(faces, graded.shape[:2], origin=origin)
         if faces and (settings.detail.sharpening > 0 or settings.detail.clarity > 0)
@@ -1072,41 +1108,17 @@ def _apply_adjustment_array(
         origin=origin,
         skin_protect_mask=skin_protect_mask,
     )
-    preview_id = local_preview.layer_id if local_preview else None
     if local_layers_need_subject_matte(settings.local_adjustments, preview_layer_id=preview_id) and matte is None:
         matte = subject_matte(analysis())
 
-    semantic_ctx: SemanticMaskContext | None = None
-    if local_layers_need_semantic_context(settings.local_adjustments, preview_layer_id=preview_id):
-        canvas_wh = (detailed.shape[1], detailed.shape[0])
-        ref_wh = reference_size if reference_size is not None else canvas_wh
-        src_full = full_source_u8 if full_source_u8 is not None else analysis()
-        subj_full = (
-            subject_matte_full
-            if subject_matte_full is not None
-            else (matte if matte is not None and matte.shape == (ref_wh[1], ref_wh[0]) else None)
-        )
-        depth_full = (
-            resolved_depth
-            if resolved_depth is not None and resolved_depth.shape == (ref_wh[1], ref_wh[0])
-            else None
-        )
-        semantic_ctx = SemanticMaskContext(
-            full_size=ref_wh,
-            origin=origin,
-            crop_size=canvas_wh if reference_size is not None else None,
-            full_source_u8=src_full,
-            subject_matte_full=subj_full,
-            subject_matte_crop=matte,
-            clothing_matte_fn=semantic_matte_fn,
-            depth_map_full=depth_full,
-            depth_map_fn=depth_map_full_fn or depth_map,
-            faces=source_faces if source_faces is not None else faces,
-            face_displacement=displacement,
-            vision_suite=vision_suite,
-            parsed_by_face=parsed_by_face,
-            source_sha256=source_sha256,
-        )
+    if local_semantics and semantic_ctx is not None:
+        full_shape = semantic_ctx.full_size[::-1]
+        semantic_ctx.subject_matte_crop = matte
+        semantic_ctx.subject_matte_full = subject_matte_full
+        if subject_matte_full is None and matte is not None and matte.shape == full_shape:
+            semantic_ctx.subject_matte_full = matte
+        if resolved_depth is not None and resolved_depth.shape == full_shape:
+            semantic_ctx.depth_map_full = resolved_depth
 
     localized = apply_local_adjustments(
         detailed,
@@ -1114,7 +1126,7 @@ def _apply_adjustment_array(
         full_size=reference_size,
         origin=origin,
         subject_matte=matte,
-        semantic_ctx=semantic_ctx,
+        semantic_ctx=semantic_ctx if local_semantics else None,
         preview=local_preview,
         atmospheric_light=atmospheric_light,
     )
@@ -1205,6 +1217,7 @@ def apply_adjustments_float(
     faces: Sequence[AnalyzedFace] | None = None,
     full_source_u8: RGBImage | None = None,
     displacement: DisplacementPatch | None = None,
+    scene_source_fn: Callable[[], RGBImage] | None = None,
     source_faces: Sequence[AnalyzedFace] | None = None,
     local_preview: LocalMaskPreview | None = None,
     source_sha256: str | None = None,
@@ -1246,6 +1259,7 @@ def apply_adjustments_float(
         semantic_matte_fn=semantic_matte_fn,
         subject_matte_full=subject_matte_full,
         depth_map_full_fn=depth_map_full_fn,
+        scene_source_fn=scene_source_fn,
     )
     # An active adjustment can still return its input (e.g. no clothing matte).
     # Preserve the independent, writable result in that case only.

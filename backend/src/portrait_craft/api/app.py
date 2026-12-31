@@ -95,6 +95,8 @@ from portrait_craft.core.models import (
     InteractiveMaskResponse,
     PreviewPrefetchRequest,
     PreviewPrefetchResponse,
+    PreviewSourceRequest,
+    SampleLocalColorRequest,
     SampleWhiteBalanceRequest,
     SingleRetouchRequest,
     TetherRequest,
@@ -2171,6 +2173,40 @@ def create_app(
             },
         )
 
+    def _resolve_preview_input(request: PreviewSourceRequest) -> str | Path:
+        if request.asset is not None and deps.asset_gateway is not None:
+            resolved_input: str | Path = deps.asset_gateway.resolve_to_local_path(request.asset)
+        else:
+            _ensure_remote_local_paths_allowed(request.input_path, require_asset=True)
+            resolved_input = request.input_path
+        if request.color_match is not None and request.color_match.reference_path.strip():
+            _ensure_remote_local_paths_allowed(request.color_match.reference_path)
+        return resolved_input
+
+    @api.post("/edit/sample-local-color")
+    @api.post("/api/edit/sample-local-color")
+    async def sample_local_color(request: SampleLocalColorRequest) -> dict[str, tuple[float, float, float]]:
+        try:
+            source = _resolve_preview_input(request)
+            preset = resolve_preset(
+                request.preset,
+                request.strength_overrides,
+                adjustments=request.adjustments,
+                face_edits=request.face_edits,
+            )
+            async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="sample_local_color"):
+                rgb = await deps.pipeline.sample_local_color(
+                    source, preset, request.local_mask_layer_id, request.point,
+                    full_resolution_roi=request.full_resolution_roi,
+                )
+            return {"target_rgb": rgb}
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @api.post("/edit/preview")
     @api.post("/api/edit/preview")
     async def edit_preview(
@@ -2198,13 +2234,7 @@ def create_app(
                         )
                     }
                 )
-            if request.asset is not None and deps.asset_gateway is not None:
-                resolved_input: str | Path = deps.asset_gateway.resolve_to_local_path(request.asset)
-            else:
-                _ensure_remote_local_paths_allowed(request.input_path, require_asset=True)
-                resolved_input = request.input_path
-            if request.color_match is not None and request.color_match.reference_path.strip():
-                _ensure_remote_local_paths_allowed(request.color_match.reference_path)
+            resolved_input = _resolve_preview_input(request)
             color_luts: list[CubeLUT] = []
             color_masks: list[Image.Image] = []
             async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="edit_preview"):
@@ -2385,21 +2415,27 @@ def create_app(
 
     @api.post("/preview/interactive-mask", response_model=InteractiveMaskResponse)
     @api.post("/api/preview/interactive-mask", response_model=InteractiveMaskResponse)
-    async def preview_interactive_mask(payload: InteractiveMaskRequest) -> InteractiveMaskResponse:
+    async def preview_interactive_mask(payload: InteractiveMaskRequest, request: Request) -> InteractiveMaskResponse:
         from portrait_craft.core.pipeline_layers import predict_interactive_mask_overlay
 
         try:
             _ensure_remote_local_paths_allowed(payload.input_path)
-            overlay, iou_score, model_id, source_size, coverage = await predict_interactive_mask_overlay(
-                deps.pipeline,
-                payload.input_path,
-                points=payload.points,
-                labels=payload.labels,
-                box=payload.box,
-                framing=payload.framing,
-                invert=payload.invert,
-                feather=payload.feather,
-            )
+            async with deps.gpu_scheduler.acquire(PriorityLevel.INTERACTIVE_PREVIEW, label="interactive_mask"):
+                if await request.is_disconnected():
+                    raise HTTPException(status_code=499, detail="Interactive mask request cancelled.")
+                overlay, iou_score, model_id, source_size, coverage = await predict_interactive_mask_overlay(
+                    deps.pipeline,
+                    payload.input_path,
+                    points=payload.points,
+                    labels=payload.labels,
+                    box=payload.box,
+                    framing=payload.framing,
+                    semantic_mask_key=payload.semantic_mask_key,
+                    cleanup_id=payload.cleanup_id,
+                    opacity=payload.opacity,
+                    invert=payload.invert,
+                    feather=payload.feather,
+                )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:

@@ -10,8 +10,10 @@ ROI-consistent [0, 1] float32 masks for:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import cv2
@@ -27,13 +29,23 @@ from numpy.typing import NDArray
 
 from portrait_craft.retouch.clothing import SemanticMatte
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
-from portrait_craft.retouch.liquify import DisplacementPatch, warp_mask_by_displacement
+from portrait_craft.retouch.interactive_masks import _fallback_edge_guided_interactive_mask
+from portrait_craft.retouch.liquify import (
+    DisplacementPatch,
+    apply_displacement_single_remap,
+    warp_mask_by_displacement,
+)
+from portrait_craft.retouch.sky_masks import _estimate_sky_mask_full
+from portrait_craft.retouch.sky_masks import limit_sky_to_background as limit_sky_to_background
 from portrait_craft.retouch.tonal_math import rgb_to_lab, smoothstep
 
 if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.heavy_perception import SceneBackground, SceneParsingMaps
     from portrait_craft.ai_runtime.vision import FaceParsingMaps, HeavyAIVisionSuite
 
 FloatMask = NDArray[np.float32]
+_InteractiveResult = tuple[FloatMask, str, float]
+_INTERACTIVE_CACHE_BYTES = 64 * 1024 * 1024
 
 SEMANTIC_LOCAL_MASK_TYPES: tuple[str, ...] = (
     "face_skin",
@@ -112,237 +124,6 @@ def _draw_landmark_hull_or_loop(
     cv2.fillPoly(canvas, [pts], int(value), lineType=cv2.LINE_AA)
 
 
-def _guided_refine(guide_u8: RGBImage, mask: FloatMask, *, radius_scale: float = 1 / 220) -> FloatMask:
-    h, w = mask.shape[:2]
-    if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
-        guide = cv2.cvtColor(guide_u8, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-        r = max(2, min(12, round(min(h, w) * radius_scale)))
-        refined = cv2.ximgproc.guidedFilter(guide, mask.astype(np.float32), r, 1e-3)
-        return np.clip(refined, 0.0, 1.0).astype(np.float32)
-    return np.clip(cv2.GaussianBlur(mask.astype(np.float32), (0, 0), 1.2), 0.0, 1.0).astype(np.float32)
-
-
-def _estimate_sky_mask_full(
-    source_u8: RGBImage,
-    subject_matte: FloatMask | None,
-    depth_map: FloatMask | None,
-) -> FloatMask:
-    """Estimate a clean, edge-aware sky mask from background, depth, color, and top-edge connectivity."""
-    h, w = source_u8.shape[:2]
-    max_side = max(h, w)
-    scale = min(1.0, 512.0 / max(1, max_side))
-    sw, sh = max(16, round(w * scale)), max(16, round(h * scale))
-    small_u8 = (
-        cv2.resize(source_u8, (sw, sh), interpolation=cv2.INTER_AREA)
-        if scale < 0.99
-        else source_u8
-    )
-
-    if subject_matte is not None and subject_matte.shape == (h, w):
-        subj_s = cv2.resize(subject_matte, (sw, sh), interpolation=cv2.INTER_AREA)
-        bg_weight = np.clip(1.0 - subj_s, 0.0, 1.0).astype(np.float32)
-    else:
-        bg_weight = np.ones((sh, sw), dtype=np.float32)
-
-    has_depth = depth_map is not None and depth_map.shape == (h, w)
-    if has_depth and depth_map is not None:
-        depth_s = cv2.resize(depth_map, (sw, sh), interpolation=cv2.INTER_AREA)
-        # Depth Anything V2: 1=near, 0=far; real sky sits tightly in the farthest background band.
-        far_weight = (1.0 - smoothstep(depth_s, 0.14, 0.38)).astype(np.float32)
-    else:
-        far_weight = np.ones((sh, sw), dtype=np.float32)
-
-    # Spatial vertical prior: sky lives primarily in the upper 65% of the frame.
-    ys = np.linspace(0.0, 1.0, sh, dtype=np.float32)[:, None]
-    vertical_prior = np.broadcast_to(1.0 - smoothstep(ys, 0.35, 0.70), (sh, sw)).astype(np.float32)
-
-    # Chromatic & smoothness sky score in CIE Lab + HSV (covers blue sky, overcast clouds, sunset sky).
-    lab = rgb_to_lab(small_u8)
-    l_ch = lab[:, :, 0]
-    a_ch = lab[:, :, 1]
-    b_ch = lab[:, :, 2]
-
-    hsv = cv2.cvtColor(small_u8, cv2.COLOR_RGB2HSV).astype(np.float32)
-    hue_deg = hsv[:, :, 0] * 2.0  # [0, 360]
-    sat_n = hsv[:, :, 1] / 255.0
-
-    # Local texture smoothness (sky has low high-frequency texture compared to foliage/buildings)
-    gray = cv2.cvtColor(small_u8, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) * 0.25
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) * 0.25
-    grad_mag = cv2.GaussianBlur(np.hypot(gx, gy), (0, 0), max(1.0, min(sw, sh) * 0.008))
-    smooth_score = (1.0 - smoothstep(grad_mag, 0.035, 0.14)).astype(np.float32)
-
-    # 1) Blue / cyan clear sky: b* negative or hue in [175, 250], bright & low-texture
-    blue_hue = (1.0 - smoothstep(np.abs(((hue_deg - 210.0 + 180.0) % 360.0) - 180.0), 22.0, 52.0))
-    blue_sky = (
-        np.maximum(smoothstep(-b_ch, 2.0, 18.0), blue_hue * smoothstep(sat_n, 0.08, 0.30))
-        * smoothstep(l_ch, 34.0, 58.0)
-        * (0.25 + 0.75 * smooth_score)
-    )
-    # 2) Bright overcast / white-gray sky: high L*, low chroma, low texture, strictly upper frame
-    chroma = np.hypot(a_ch, b_ch)
-    overcast_sky = (
-        smoothstep(l_ch, 68.0, 86.0)
-        * (1.0 - smoothstep(chroma, 7.0, 18.0))
-        * smooth_score
-        * (1.0 - smoothstep(ys, 0.26, 0.50))
-    )
-    # 3) Sunset / golden-hour / pastel pink sky in upper frame: bright warm low-texture sky
-    sunset_sky = (
-        smoothstep(l_ch, 50.0, 74.0)
-        * smoothstep(b_ch, 6.0, 22.0)
-        * (1.0 - smoothstep(a_ch, 34.0, 52.0))
-        * smooth_score
-        * (1.0 - smoothstep(ys, 0.22, 0.52))
-    )
-
-    color_sky = np.clip(np.maximum.reduce([blue_sky, overcast_sky * 0.88, sunset_sky * 0.85]), 0.0, 1.0)
-    depth_gate = (0.08 + 0.92 * far_weight) if has_depth else far_weight
-    raw_sky = (
-        color_sky
-        * bg_weight
-        * depth_gate
-        * (0.10 + 0.90 * vertical_prior)
-    ).astype(np.float32)
-
-    # Top-down horizon occlusion gate: real sky sits above solid roofs/structures.
-    # If a column passes through a thick non-sky band (> 8% of height), anything underneath
-    # (e.g. white railings, bright glass floors below an opaque dome/building) is rejected.
-    non_sky_bin = (raw_sky < 0.22).astype(np.int32)
-    occluder_run = np.cumsum(non_sky_bin, axis=0)
-    # Allow only minor overhead gaps (tree branches/wires < 7% height) before closing horizon
-    max_overhead_gap = max(4, int(round(sh * 0.07)))
-    above_horizon = (occluder_run <= max_overhead_gap).astype(np.float32)
-    above_horizon = cv2.GaussianBlur(above_horizon, (0, 0), max(1.0, min(sw, sh) * 0.008))
-    raw_sky = raw_sky * np.clip(above_horizon * 1.35, 0.0, 1.0)
-
-    # Keep 4-connected components anchored to the top border (top 8% rows)
-    candidate_bin = (raw_sky > 0.34).astype(np.uint8)
-    top_band_h = max(2, int(round(sh * 0.08)))
-    num_labels, labels = cv2.connectedComponents(candidate_bin, connectivity=4)
-    if num_labels > 1:
-        top_labels = set(np.unique(labels[:top_band_h, :]).tolist())
-        top_labels.discard(0)
-        if top_labels:
-            keep = np.isin(labels, list(top_labels)).astype(np.float32)
-            keep = cv2.GaussianBlur(keep, (0, 0), max(1.2, min(sw, sh) * 0.009))
-            raw_sky = raw_sky * np.clip(keep * 1.45, 0.0, 1.0)
-        else:
-            raw_sky = raw_sky * 0.0
-
-    refined_s = _guided_refine(small_u8, raw_sky, radius_scale=1 / 140)
-    refined_s = np.clip(refined_s * bg_weight, 0.0, 1.0).astype(np.float32)
-    if scale < 0.99:
-        return cv2.resize(refined_s, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-    return refined_s
-
-
-def _fallback_edge_guided_interactive_mask(
-    source_u8: RGBImage,
-    points_px: list[tuple[float, float]],
-    labels: list[int],
-    box_px: tuple[float, float, float, float] | None,
-) -> tuple[FloatMask, float]:
-    """Fast edge-aware CIE-Lab + GrabCut/geodesic fallback when SAM 2.1 ONNX is not yet installed."""
-    h, w = source_u8.shape[:2]
-    max_side = max(h, w)
-    scale = min(1.0, 512.0 / max(1, max_side))
-    sw, sh = max(16, round(w * scale)), max(16, round(h * scale))
-    small = cv2.resize(source_u8, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 0.99 else source_u8
-    lab = rgb_to_lab(small)
-    yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
-
-    pos_pts = [(px * scale, py * scale) for (px, py), lb in zip(points_px, labels, strict=False) if lb == 1]
-    neg_pts = [(px * scale, py * scale) for (px, py), lb in zip(points_px, labels, strict=False) if lb == 0]
-
-    # Try OpenCV GrabCut when a valid non-degenerate box or positive seed exists
-    if box_px is not None:
-        bx0 = max(0, min(sw - 2, int(round(box_px[0] * scale))))
-        by0 = max(0, min(sh - 2, int(round(box_px[1] * scale))))
-        bx1 = max(bx0 + 2, min(sw, int(round(box_px[2] * scale))))
-        by1 = max(by0 + 2, min(sh, int(round(box_px[3] * scale))))
-    elif pos_pts:
-        xs_p = [p[0] for p in pos_pts]
-        ys_p = [p[1] for p in pos_pts]
-        pad = max(18, round(min(sw, sh) * 0.22))
-        bx0 = max(0, int(round(min(xs_p) - pad)))
-        by0 = max(0, int(round(min(ys_p) - pad)))
-        bx1 = min(sw, int(round(max(xs_p) + pad)))
-        by1 = min(sh, int(round(max(ys_p) + pad)))
-    else:
-        return np.zeros((h, w), dtype=np.float32), 0.0
-
-    # Color + spatial affinity from positive seeds minus negative seeds
-    fg_scores = np.zeros((sh, sw), dtype=np.float32)
-    if pos_pts:
-        for sx, sy in pos_pts:
-            ix = max(0, min(sw - 1, int(round(sx))))
-            iy = max(0, min(sh - 1, int(round(sy))))
-            r0, r1 = max(0, iy - 2), min(sh, iy + 3)
-            c0, c1 = max(0, ix - 2), min(sw, ix + 3)
-            seed_lab = np.median(lab[r0:r1, c0:c1].reshape(-1, 3), axis=0)
-            de = np.sqrt(
-                0.35 * (lab[:, :, 0] - seed_lab[0]) ** 2
-                + (lab[:, :, 1] - seed_lab[1]) ** 2
-                + (lab[:, :, 2] - seed_lab[2]) ** 2
-            )
-            sp = np.hypot((xx - sx) / max(1.0, sw), (yy - sy) / max(1.0, sh))
-            aff = (1.0 - smoothstep(de, 8.0, 28.0)) * (1.0 - smoothstep(sp, 0.16, 0.55))
-            fg_scores = np.maximum(fg_scores, aff)
-    else:
-        # Box-only: compare interior center 50% vs outer border ring
-        cx0 = bx0 + max(1, (bx1 - bx0) // 4)
-        cx1 = max(cx0 + 1, bx1 - (bx1 - bx0) // 4)
-        cy0 = by0 + max(1, (by1 - by0) // 4)
-        cy1 = max(cy0 + 1, by1 - (by1 - by0) // 4)
-        seed_lab = np.median(lab[cy0:cy1, cx0:cx1].reshape(-1, 3), axis=0)
-        de = np.sqrt(
-            0.35 * (lab[:, :, 0] - seed_lab[0]) ** 2
-            + (lab[:, :, 1] - seed_lab[1]) ** 2
-            + (lab[:, :, 2] - seed_lab[2]) ** 2
-        )
-        fg_scores = 1.0 - smoothstep(de, 10.0, 32.0)
-
-    if box_px is not None:
-        in_box = (xx >= bx0) & (xx < bx1) & (yy >= by0) & (yy < by1)
-        fg_scores *= in_box.astype(np.float32)
-
-    for nx, ny in neg_pts:
-        ix = max(0, min(sw - 1, int(round(nx))))
-        iy = max(0, min(sh - 1, int(round(ny))))
-        neg_lab = lab[iy, ix]
-        de_n = np.sqrt(
-            0.35 * (lab[:, :, 0] - neg_lab[0]) ** 2
-            + (lab[:, :, 1] - neg_lab[1]) ** 2
-            + (lab[:, :, 2] - neg_lab[2]) ** 2
-        )
-        sp_n = np.hypot((xx - nx) / max(1.0, sw), (yy - ny) / max(1.0, sh))
-        repel = (1.0 - smoothstep(de_n, 5.0, 18.0)) * (1.0 - smoothstep(sp_n, 0.08, 0.30))
-        fg_scores *= 1.0 - np.clip(repel * 1.15, 0.0, 1.0)
-
-    # Keep connected components touching positive points (when points are given)
-    cand_bin = (fg_scores >= 0.36).astype(np.uint8)
-    if pos_pts and np.any(cand_bin):
-        n_cc, cc_lbls = cv2.connectedComponents(cand_bin, connectivity=8)
-        if n_cc > 1:
-            kept = np.zeros_like(cand_bin)
-            for sx, sy in pos_pts:
-                lb = int(cc_lbls[max(0, min(sh - 1, int(round(sy)))), max(0, min(sw - 1, int(round(sx))))])
-                if lb > 0:
-                    kept[cc_lbls == lb] = 1
-            if np.any(kept):
-                keep_soft = cv2.GaussianBlur(kept.astype(np.float32), (0, 0), 2.0)
-                fg_scores *= np.clip(keep_soft * 1.4, 0.0, 1.0)
-
-    refined = _guided_refine(small, fg_scores, radius_scale=1 / 160)
-    if scale < 0.99:
-        full_m = cv2.resize(refined, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-    else:
-        full_m = refined
-    return np.ascontiguousarray(np.clip(full_m, 0.0, 1.0), dtype=np.float32), 0.72
-
-
 @dataclass
 class SemanticMaskContext:
     """Lazy, ROI-consistent provider for all 8 fine-grained AI semantic local masks."""
@@ -365,6 +146,28 @@ class SemanticMaskContext:
     _full_cache: dict[str, FloatMask] = field(default_factory=dict)
     _parsed_cache: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] = field(default_factory=dict)
 
+    scene_source_fn: Callable[[], RGBImage] | None = None
+    _interactive_cache: OrderedDict[tuple[object, ...], _InteractiveResult] = field(
+        default_factory=OrderedDict, init=False,
+    )
+    _scene_checked: bool = field(default=False, init=False)
+    _scene_sky: FloatMask | None = field(default=None, init=False)
+
+    @cached_property
+    def scene_source(self) -> RGBImage | None:
+        """Ungraded canvas for segmentation. Face parsing still needs the original crop."""
+        if self.scene_source_fn is not None:
+            # A loupe's displacement covers only the requested area. Estimating
+            # a horizon, depth or garment from that partial warp changes the mask.
+            return self.scene_source_fn()
+        pixels = self.full_source_u8
+        patch = self.face_displacement
+        if pixels is None or patch is None:
+            return pixels
+        return apply_displacement_single_remap(
+            pixels, patch.dx, patch.dy, patch.affected, bounds=patch.bounds,
+        )
+
     def _target_hw(self) -> tuple[int, int]:
         if self.crop_size is not None:
             return self.crop_size[1], self.crop_size[0]
@@ -385,15 +188,15 @@ class SemanticMaskContext:
     def _ensure_clothing_full(self) -> SemanticMatte | None:
         if self.clothing_matte_full is not None:
             return self.clothing_matte_full
-        if self.clothing_matte_fn is not None and self.full_source_u8 is not None:
-            self.clothing_matte_full = self.clothing_matte_fn(self.full_source_u8)
+        if self.clothing_matte_fn is not None and self.scene_source is not None:
+            self.clothing_matte_full = self.clothing_matte_fn(self.scene_source)
         return self.clothing_matte_full
 
     def _ensure_depth_full(self) -> FloatMask | None:
         if self.depth_map_full is not None:
             return self.depth_map_full
-        if self.depth_map_fn is not None and self.full_source_u8 is not None:
-            self.depth_map_full = self.depth_map_fn(self.full_source_u8)
+        if self.depth_map_fn is not None and self.scene_source is not None:
+            self.depth_map_full = self.depth_map_fn(self.scene_source)
         return self.depth_map_full
 
     def _ensure_parsed_faces(self) -> dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]]:
@@ -572,11 +375,11 @@ class SemanticMaskContext:
         if parsed_neck is not None:
             out = np.maximum(out, self._warp_face_channel(parsed_neck))
         face_skin = self.get_full("face_skin")
-        if float(out.max()) <= 0.02 and self.full_source_u8 is not None and self.subject_matte_full is not None:
+        if float(out.max()) <= 0.02 and self.subject_matte_full is not None and self.scene_source is not None:
             # Skin-color similarity fallback inside subject matte outside face skin
             subj = self.subject_matte_full
             if subj.shape == (fh, fw) and np.any(face_skin > 0.45):
-                lab = rgb_to_lab(self.full_source_u8)
+                lab = rgb_to_lab(self.scene_source)
                 ref = lab[face_skin > 0.45]
                 med_a = float(np.median(ref[:, 1]))
                 med_b = float(np.median(ref[:, 2]))
@@ -613,23 +416,49 @@ class SemanticMaskContext:
                 out = subj * torso * np.clip(1.0 - np.maximum(body_skin, hair), 0.0, 1.0)
         return np.clip(out, 0.0, 1.0).astype(np.float32)
 
+    def _predict_scene(self, *, include_sky: bool) -> SceneBackground | SceneParsingMaps | None:
+        if self.vision_suite is None or self.scene_source is None:
+            return None
+        predict = getattr(self.vision_suite, "predict_scene_background", None)
+        if callable(predict):
+            return predict(
+                self.scene_source,
+                include_sky=include_sky,
+                source_sha256=self.source_sha256 if self.scene_source is self.full_source_u8 else None,
+            )
+        return self.vision_suite.predict_scene_parsing(
+            self.scene_source,
+            source_sha256=self.source_sha256 if self.scene_source is self.full_source_u8 else None,
+        )
+
+    def predict_signboard(self, *, keep_sky: bool) -> FloatMask | None:
+        """Share one scene pass between background cooling and a local sky edit."""
+        scene = self._predict_scene(include_sky=keep_sky)
+        if keep_sky:
+            self._scene_checked = True
+            self._scene_sky = scene.sky if scene is not None else None
+        return scene.signboard if scene is not None else None
+
     def _build_sky_full(self) -> FloatMask:
         fw, fh = self.full_size
-        if self.full_source_u8 is None:
+        if self.scene_source is None:
             return np.zeros((fh, fw), dtype=np.float32)
-        if self.vision_suite is not None:
-            scene = self.vision_suite.predict_scene_parsing(
-                self.full_source_u8,
-                source_sha256=self.source_sha256,
-            )
-            if scene is not None and scene.sky.shape == (fh, fw):
-                if self.subject_matte_full is not None and self.subject_matte_full.shape == (fh, fw):
-                    bg_weight = np.clip(1.0 - self.subject_matte_full, 0.0, 1.0).astype(np.float32)
-                else:
-                    bg_weight = np.ones((fh, fw), dtype=np.float32)
-                return np.ascontiguousarray(np.clip(scene.sky * bg_weight, 0.0, 1.0), dtype=np.float32)
+        if self._scene_checked:
+            sky = self._scene_sky
+            self._scene_sky = None
+        else:
+            scene = self._predict_scene(include_sky=True)
+            sky = scene.sky if scene is not None else None
+            del scene
+        if sky is not None and sky.shape == (fh, fw):
+            if self.subject_matte_full is not None and self.subject_matte_full.shape == (fh, fw):
+                bg = np.subtract(1.0, self.subject_matte_full, dtype=np.float32)
+                np.clip(bg, 0.0, 1.0, out=bg)
+                np.multiply(sky, bg, out=bg)
+                return np.clip(bg, 0.0, 1.0, out=bg)
+            return np.ascontiguousarray(np.clip(sky, 0.0, 1.0), dtype=np.float32)
         return _estimate_sky_mask_full(
-            self.full_source_u8,
+            self.scene_source,
             self.subject_matte_full,
             self._ensure_depth_full(),
         )
@@ -687,20 +516,20 @@ class SemanticMaskContext:
     ) -> tuple[FloatMask, str, float]:
         """Predict full-frame [0, 1] interactive mask via SAM 2.1 (`interactive_seg`) or edge-guided fallback."""
         fw, fh = self.full_size
-        if self.full_source_u8 is None or (not points_norm and box_norm is None):
+        if (not points_norm and box_norm is None) or self.scene_source is None:
             return np.zeros((fh, fw), dtype=np.float32), "empty", 0.0
 
+        # Two nearby clicks can be on opposite sides of a fine edge.
+        # Never merge them by rounding to a normalized decimal grid.
         cache_key = (
-            "interactive:"
-            + repr(tuple((round(px, 4), round(py, 4)) for px, py in points_norm))
-            + ":"
-            + repr(tuple(int(lb) for lb in labels))
-            + ":"
-            + (repr(tuple(round(v, 4) for v in box_norm)) if box_norm is not None else "none")
+            tuple((float(x), float(y)) for x, y in points_norm),
+            tuple(int(label) for label in labels),
+            tuple(box_norm) if box_norm is not None else None,
         )
-        cached = self._full_cache.get(cache_key)
+        cached = self._interactive_cache.get(cache_key)
         if cached is not None:
-            return cached, "cached", 0.90
+            self._interactive_cache.move_to_end(cache_key)
+            return cached
 
         sx = float(max(1, fw - 1))
         sy = float(max(1, fh - 1))
@@ -717,23 +546,32 @@ class SemanticMaskContext:
             else None
         )
 
+        sam_res = None
         if self.vision_suite is not None:
             sam_res = self.vision_suite.predict_interactive_mask(
-                self.full_source_u8,
+                self.scene_source,
                 points=pts_px,
                 labels=lbl_list,
                 box=box_px,
-                source_sha256=self.source_sha256,
+                source_sha256=self.source_sha256 if self.scene_source is self.full_source_u8 else None,
             )
-            if sam_res is not None and sam_res.mask.shape == (fh, fw):
-                self._full_cache[cache_key] = sam_res.mask
-                return sam_res.mask, sam_res.model_id, sam_res.iou_score
+        if sam_res is not None and sam_res.mask.shape == (fh, fw):
+            result = (sam_res.mask, sam_res.model_id, sam_res.iou_score)
+        else:
+            mask, confidence = _fallback_edge_guided_interactive_mask(
+                self.scene_source, pts_px, lbl_list, box_px,
+            )
+            result = (mask, "v3-edge-guided-interactive", confidence)
 
-        fb_mask, fb_iou = _fallback_edge_guided_interactive_mask(
-            self.full_source_u8, pts_px, lbl_list, box_px,
-        )
-        self._full_cache[cache_key] = fb_mask
-        return fb_mask, "v3-edge-guided-interactive", fb_iou
+        # A stack can contain dozens of different point/box prompts. Keep
+        # recent masks only while their full-resolution buffers fit.
+        budget = _INTERACTIVE_CACHE_BYTES - result[0].nbytes
+        if budget >= 0:
+            cache = self._interactive_cache
+            while len(cache) >= 8 or sum(entry[0].nbytes for entry in cache.values()) > budget:
+                cache.popitem(last=False)
+            cache[cache_key] = result
+        return result
 
     def get_crop(self, kind: str) -> FloatMask:
         if kind == "subject" and self.subject_matte_crop is not None:

@@ -1244,6 +1244,7 @@ export function App({
     setPreviewError(null);
     void previewEdits(previewSource, recipe, {
       portraitMask: maskTarget,
+      localMaskLayerId: localMaskTargetId,
       cropRect,
       fullResolutionRoi: true,
       freqSepView: activeFreqSepView,
@@ -1272,7 +1273,7 @@ export function App({
           }
         }
       });
-  }, [activeFreqSepView, cropMode, health, healthError, maskTarget, mode, previewSource, recipe, stagedPreview]);
+  }, [activeFreqSepView, cropMode, health, healthError, localMaskTargetId, maskTarget, mode, previewSource, recipe, stagedPreview]);
 
   useEffect(() => {
     const agentBusy = agentPreviewInFlightRef.current || agentPreviewInFlight;

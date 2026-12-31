@@ -104,5 +104,17 @@ describe("viewport zoom and ROI math", () => {
     expect(isPreviewMaskPending("skin", merged, null)).toBe(false);
     expect(isPreviewMaskPending("hairline", merged, baseFit)).toBe(true);
     expect(isPreviewMaskPending(null, rawRoi, null)).toBe(false);
+
+    const detail = { ...rawRoi, local_mask: "native", local_mask_layer_id: "layer-1" };
+    const zoomed = mergeRoiPreviewMetadata(baseFit, detail);
+    expect(zoomed.local_mask).toBe(baseFit.local_mask);
+    expect(zoomed.roi_local_mask).toEqual({ layerId: "layer-1", src: "native" });
+    const panned = mergeRoiPreviewMetadata(zoomed, { ...rawRoi, roi_box: [1400, 400, 800, 600] });
+    expect(panned.local_mask).toBe(baseFit.local_mask);
+    expect(panned.roi_local_mask).toBeNull();
+    const other = mergeRoiPreviewMetadata(zoomed, { ...detail, local_mask_layer_id: "other" });
+    expect(other.local_mask_layer_id).toBe("layer-1");
+    expect(other.roi_local_mask?.layerId).toBe("other");
+    expect(mergeRoiPreviewMetadata(null, detail).local_mask).toBeNull();
   });
 });

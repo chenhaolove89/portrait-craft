@@ -203,6 +203,7 @@ export interface WebglDarkroomRenderer {
     delta: DarkroomGpuDelta,
     uvRect?: [number, number, number, number],
     refSize?: [number, number],
+    localMaskInRoi?: boolean,
   ): boolean | void;
   dispose(): void;
 }
@@ -1676,6 +1677,7 @@ uniform sampler2D u_baseTex;
 uniform highp sampler2D u_lutTex;
 uniform sampler2D u_maskTex;
 uniform sampler2D u_localMaskTex;
+uniform bool u_localMaskInRoi;
 uniform sampler2D u_beforeTex;
 uniform float u_originalResidual;
 uniform float u_replayMotion;
@@ -2113,7 +2115,7 @@ float sampleBlurDark9(vec2 uv, float sigmaRefPx, vec3 air) {
 
 vec3 applyLocalLayerDelta(vec3 rgb, vec2 uv, vec2 fullUv) {
   // Backend _local_preview_mask encodes alpha = mask * 0.56
-  float m = clamp(texture(u_localMaskTex, fullUv).a / 0.56, 0.0, 1.0);
+  float m = clamp(texture(u_localMaskTex, u_localMaskInRoi ? uv : fullUv).a / 0.56, 0.0, 1.0);
   if (m <= 1e-4) return rgb;
   vec3 adj = rgb;
   // 1) Local tone & WB
@@ -2963,6 +2965,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
     lutTex: loc("u_lutTex"),
     maskTex: loc("u_maskTex"),
     localMaskTex: loc("u_localMaskTex"),
+    localMaskInRoi: loc("u_localMaskInRoi"),
     beforeTex: loc("u_beforeTex"),
     originalResidual: loc("u_originalResidual"),
     replayMotion: loc("u_replayMotion"),
@@ -3114,6 +3117,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       delta: DarkroomGpuDelta,
       uvRect: [number, number, number, number] = [0, 0, 1, 1],
       refSize?: [number, number],
+      localMaskInRoi = false,
     ): boolean {
       if (disposed || !gl || !hasBase || gl.isContextLost()) return false;
       drainGlErrors();
@@ -3147,6 +3151,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, localMaskTex);
       gl.uniform1i(uniforms.localMaskTex, 3);
+      gl.uniform1i(uniforms.localMaskInRoi, localMaskInRoi ? 1 : 0);
 
       gl.activeTexture(gl.TEXTURE4);
       gl.bindTexture(gl.TEXTURE_2D, beforeTex);

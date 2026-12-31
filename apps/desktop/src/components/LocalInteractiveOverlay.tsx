@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { predictInteractiveMask } from "../services/client";
 import { toFramedPointUnclamped, toSourcePoint } from "../services/framing";
+import { normalizeInteractiveBox } from "../services/local";
 import type {
   EditPreview,
   Framing,
   InteractiveMaskPrompt,
+  InteractiveMaskRequest,
   LocalAdjustment,
   SourcePoint,
 } from "../types/api";
@@ -13,6 +15,7 @@ import type {
 interface LocalInteractiveOverlayProps {
   sourcePath: string;
   preview: EditPreview;
+  cleanupId?: string | null;
   framing: Framing;
   layer: LocalAdjustment;
   pointLabelMode: 0 | 1;
@@ -22,11 +25,20 @@ interface LocalInteractiveOverlayProps {
 }
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-const round4 = (v: number) => Math.round(v * 10000) / 10000;
+const BOX_DRAG_PX = 5;
+
+interface PromptDrag {
+  pointerId: number;
+  start: SourcePoint;
+  clientX: number;
+  clientY: number;
+  isNegative: boolean;
+}
 
 export function LocalInteractiveOverlay({
   sourcePath,
   preview,
+  cleanupId,
   framing,
   layer,
   pointLabelMode,
@@ -39,8 +51,6 @@ export function LocalInteractiveOverlay({
   const [fastOverlay, setFastOverlay] = useState<{
     key: string;
     maskPng: string;
-    iou: number;
-    modelId: string;
   } | null>(null);
 
   const prompt: InteractiveMaskPrompt = useMemo(
@@ -48,70 +58,68 @@ export function LocalInteractiveOverlay({
     [layer.interactive_prompt],
   );
 
-  const promptKey = useMemo(
-    () =>
-      JSON.stringify({
-        sourcePath,
-        points: prompt.points,
-        labels: prompt.labels,
-        box: prompt.box ?? null,
+  // Only the single unrefined mask can be served by the quick endpoint.
+  const simpleMask = !layer.strokes.length && !layer.modifiers?.length &&
+    (!layer.range_mask || layer.range_mask.mode === "none");
+  const target = {
+    input_path: sourcePath,
+    semantic_mask_key: preview.semantic_mask_key,
+    cleanup_id: cleanupId,
+    points: prompt.points,
+    labels: prompt.labels,
+    box: prompt.box ?? null,
+    framing,
+  };
+  const dragKey = JSON.stringify([layer.id, preview.source_size, target]);
+  // A tone edit may recreate the recipe objects with identical prompt data.
+  // Key the request by its actual payload so this does not restart inference.
+  // Without the displayed geometry key, wait for the composited preview.
+  const promptKey = showMask && simpleMask && sourcePath && preview.semantic_mask_key &&
+    (prompt.points.length || prompt.box)
+    ? JSON.stringify({
+        ...target,
         invert: layer.invert === true,
         feather: layer.feather ?? 0,
-        framing,
-      }),
-    [framing, layer.feather, layer.invert, prompt.box, prompt.labels, prompt.points, sourcePath],
-  );
+        opacity: layer.opacity,
+      } satisfies InteractiveMaskRequest)
+    : null;
 
   useEffect(() => {
-    const hasPrompt = prompt.points.length > 0 || Boolean(prompt.box);
-    if (!sourcePath || !hasPrompt || !showMask) {
+    if (!promptKey) {
       setFastOverlay(null);
       return;
     }
     const ctrl = new AbortController();
-    void predictInteractiveMask(
-      {
-        input_path: sourcePath,
-        points: prompt.points,
-        labels: prompt.labels,
-        box: prompt.box ?? null,
-        framing,
-        invert: layer.invert === true,
-        feather: layer.feather ?? 0,
-      },
-      ctrl.signal,
-    )
+    void predictInteractiveMask(JSON.parse(promptKey), ctrl.signal)
       .then((res) => {
         if (!ctrl.signal.aborted && res.mask_png) {
-          setFastOverlay({
-            key: promptKey,
-            maskPng: res.mask_png,
-            iou: res.iou_score,
-            modelId: res.model_id,
-          });
+          setFastOverlay({ key: promptKey, maskPng: res.mask_png });
         }
       })
       .catch(() => {});
     return () => ctrl.abort();
-  }, [framing, layer.feather, layer.invert, prompt.box, prompt.labels, prompt.points, promptKey, showMask, sourcePath]);
+  }, [promptKey]);
 
-  const activePointerIdRef = useRef<number | null>(null);
-  const dragBoxRef = useRef<{ start: SourcePoint; current: SourcePoint; canBoxDrag: boolean; isNegative: boolean } | null>(null);
+  const dragRef = useRef<PromptDrag | null>(null);
+  const cancelDrag = useCallback(() => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    setDragBox(null);
+    const stage = stageRef.current;
+    if (stage?.hasPointerCapture?.(drag.pointerId)) {
+      stage.releasePointerCapture(drag.pointerId);
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    cancelDrag();
+  }, [cancelDrag, dragKey, suspended]);
 
   useEffect(() => {
-    const onWindowBlur = () => {
-      if (activePointerIdRef.current === null && dragBoxRef.current === null) return;
-      activePointerIdRef.current = null;
-      dragBoxRef.current = null;
-      setDragBox(null);
-    };
-    window.addEventListener("blur", onWindowBlur);
-    return () => {
-      window.removeEventListener("blur", onWindowBlur);
-      activePointerIdRef.current = null;
-      dragBoxRef.current = null;
-    };
-  }, []);
+    window.addEventListener("blur", cancelDrag);
+    return () => window.removeEventListener("blur", cancelDrag);
+  }, [cancelDrag]);
 
   const framedPoints = useMemo(
     () =>
@@ -153,56 +161,44 @@ export function LocalInteractiveOverlay({
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (suspended || !event.isPrimary || (event.button !== 0 && event.button !== 2) || activePointerIdRef.current !== null) return;
+    if (suspended || !event.isPrimary || (event.button !== 0 && event.button !== 2) || dragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     const norm = clientToNorm(event.clientX, event.clientY);
     const isNegative = event.button === 2 || event.altKey || pointLabelMode === 0;
-    const canBoxDrag = event.button === 0 && !event.altKey && pointLabelMode === 1;
-    activePointerIdRef.current = event.pointerId;
-    dragBoxRef.current = { start: norm, current: norm, canBoxDrag, isNegative };
+    dragRef.current = {
+      pointerId: event.pointerId,
+      start: norm,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      isNegative,
+    };
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
       // Ignore synthetic events where pointer capture is unavailable.
     }
-    if (canBoxDrag) {
+    if (!isNegative) {
       setDragBox({ start: norm, current: norm });
     }
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    const currentDrag = dragBoxRef.current;
-    if (!currentDrag || suspended) return;
-    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
-    const norm = clientToNorm(event.clientX, event.clientY);
-    const nextBox = { ...currentDrag, current: norm };
-    dragBoxRef.current = nextBox;
-    if (currentDrag.canBoxDrag) {
-      setDragBox({ start: nextBox.start, current: norm });
-    }
+    const drag = dragRef.current;
+    if (!drag || drag.isNegative || suspended || event.pointerId !== drag.pointerId) return;
+    setDragBox({ start: drag.start, current: clientToNorm(event.clientX, event.clientY) });
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    const currentDrag = dragBoxRef.current;
-    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
-    activePointerIdRef.current = null;
-    dragBoxRef.current = null;
-    setDragBox(null);
-    try {
-      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-    } catch {
-      // Ignore already-released capture.
-    }
-    if (!currentDrag || suspended) return;
+    const currentDrag = dragRef.current;
+    if (!currentDrag || event.pointerId !== currentDrag.pointerId) return;
+    cancelDrag();
+    if (suspended) return;
 
     const endNorm = clientToNorm(event.clientX, event.clientY);
-    const dx = Math.abs(endNorm[0] - currentDrag.start[0]);
-    const dy = Math.abs(endNorm[1] - currentDrag.start[1]);
-
-    if (currentDrag.canBoxDrag && dx >= 0.02 && dy >= 0.02) {
+    const dx = Math.abs(event.clientX - currentDrag.clientX);
+    const dy = Math.abs(event.clientY - currentDrag.clientY);
+    if (!currentDrag.isNegative && dx >= BOX_DRAG_PX && dy >= BOX_DRAG_PX) {
       const fx0 = Math.min(currentDrag.start[0], endNorm[0]);
       const fy0 = Math.min(currentDrag.start[1], endNorm[1]);
       const fx1 = Math.max(currentDrag.start[0], endNorm[0]);
@@ -215,13 +211,10 @@ export function LocalInteractiveOverlay({
       ] as SourcePoint[]).map((pt) => toSourcePoint(pt, preview.source_size, framing));
       const xs = sourceCorners.map((p) => p[0]);
       const ys = sourceCorners.map((p) => p[1]);
-      const box: [number, number, number, number] = [
-        round4(clamp01(Math.min(...xs))),
-        round4(clamp01(Math.min(...ys))),
-        round4(clamp01(Math.max(...xs))),
-        round4(clamp01(Math.max(...ys))),
-      ];
-      if (box[2] - box[0] >= 0.008 && box[3] - box[1] >= 0.008) {
+      const box = normalizeInteractiveBox([
+        Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys),
+      ]);
+      if (box) {
         onUpdateLayer(
           {
             ...layer,
@@ -241,14 +234,13 @@ export function LocalInteractiveOverlay({
 
     if (prompt.points.length >= 64) return;
     const srcPt = toSourcePoint(endNorm, preview.source_size, framing);
-    const quantized: SourcePoint = [round4(clamp01(srcPt[0])), round4(clamp01(srcPt[1]))];
     const nextLabel: 0 | 1 = currentDrag.isNegative ? 0 : 1;
     onUpdateLayer(
       {
         ...layer,
         mask_type: "interactive_ai",
         interactive_prompt: {
-          points: [...prompt.points, quantized],
+          points: [...prompt.points, srcPt],
           labels: [...prompt.labels, nextLabel],
           box: prompt.box ?? null,
         },
@@ -259,10 +251,7 @@ export function LocalInteractiveOverlay({
   }
 
   function handleCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
-    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
-    activePointerIdRef.current = null;
-    dragBoxRef.current = null;
-    setDragBox(null);
+    if (dragRef.current?.pointerId === event.pointerId) cancelDrag();
   }
 
   const draftRect = dragBox
@@ -274,8 +263,7 @@ export function LocalInteractiveOverlay({
       ] as const)
     : null;
 
-  const activeFastMask =
-    showMask && fastOverlay && fastOverlay.key === promptKey ? fastOverlay : null;
+  const activeFastMask = fastOverlay?.key === promptKey ? fastOverlay : null;
 
   return (
     <div

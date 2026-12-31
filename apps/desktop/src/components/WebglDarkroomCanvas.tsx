@@ -8,6 +8,7 @@ export interface WebglDarkroomCanvasProps {
   beforeSrc?: string | null;
   semanticMaskSrc?: string | null;
   localMaskSrc?: string | null;
+  localMaskInRoi?: boolean;
   creativeLut3dB64?: string | null;
   colorMatchLut3dB64?: string | null;
   delta: DarkroomGpuDelta | null;
@@ -23,6 +24,7 @@ export function WebglDarkroomCanvas({
   beforeSrc = null,
   semanticMaskSrc = null,
   localMaskSrc = null,
+  localMaskInRoi = false,
   creativeLut3dB64 = null,
   colorMatchLut3dB64 = null,
   delta,
@@ -266,6 +268,7 @@ export function WebglDarkroomCanvas({
         delta,
         [uv0, uv1, uv2, uv3],
         refW && refH ? [refW, refH] : undefined,
+        localMaskInRoi,
       );
       if (ok === false) {
         wasActiveRef.current = false;
@@ -292,6 +295,7 @@ export function WebglDarkroomCanvas({
     contextGeneration,
     creativeLut3dB64,
     delta,
+    localMaskInRoi,
     readyBeforeSrc,
     readyLocalMaskSrc,
     readyMaskSrc,

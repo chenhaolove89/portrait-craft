@@ -1486,7 +1486,10 @@ def test_only_protected_background_matching_supplements_hair_details(
 def test_background_hair_guard_respects_frame_origin_and_missing_optional_class() -> None:
     from types import SimpleNamespace
 
-    from portrait_craft.core.pipeline_color_match import _blend_head_accessories, _hair_accessory_alpha
+    from portrait_craft.core.pipeline_color_match import (
+        _blend_head_accessories,
+        _hair_accessory_alpha,
+    )
 
     assert _hair_accessory_alpha(SimpleNamespace(hair=None)) is None
     layers = np.zeros((32, 400, 2), dtype=np.uint8)
@@ -1989,3 +1992,454 @@ async def test_match_area_follows_liquify_and_never_reuses_an_exposure_dependent
         a, b, w, h = native.roi_box
         np.testing.assert_array_equal(np.asarray(native.after), result[b:b + h, a:a + w])
     assert len({int(frame.sum()) for frame in calls}) == 3
+
+
+async def test_flyaway_restore_and_liquify_use_the_same_matte_for_preview_roi_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.core import pipeline, pipeline_roi
+    from portrait_craft.core.edit_settings import (
+        LocalAdjustment,
+        LocalToneAdjustments,
+        ManualLiquifyStroke,
+    )
+    from portrait_craft.core.models import PreviewCropRect
+    from portrait_craft.retouch.liquify import (
+        apply_displacement_single_remap,
+        build_manual_liquify_displacement,
+    )
+
+    h, w = 169, 257
+    y, x = np.ogrid[:h, :w]
+    pixels = np.zeros((h, w, 3), np.uint8)
+    pixels[..., 0] = 92 + x * 0.22 + 73 * ((x > 116) & (x < 139))
+    pixels[..., 1] = 108 + y * 0.43
+    pixels[..., 2] = 132
+    path = tmp_path / "portrait.png"
+    Image.fromarray(pixels).save(path)
+    calls = []
+
+    def subject(rgb, **_kwargs):
+        calls.append(rgb.copy())
+        return np.clip((rgb[..., 0].astype(np.float32) - 70) / 100, 0, 1)
+
+    def restore(rgb, settings, **_kwargs):
+        return rgb * (1.0 - 0.004 * settings.strength), "test"
+
+    provider = _provider()
+    monkeypatch.setattr(provider.subject_masker, "matte", subject)
+    monkeypatch.setattr(pipeline, "apply_ai_restore", restore)
+    monkeypatch.setattr(pipeline_roi, "apply_ai_restore", restore)
+    pipe = create_container(
+        data_dir=tmp_path / "work", read_roots=[tmp_path], write_roots=[tmp_path],
+        local_compute=provider,
+    ).pipeline
+    preset = get_preset("child_safe").model_copy(deep=True)
+    preset.strengths.shadow_lift = preset.strengths.highlight_recovery = preset.strengths.warmth_shift = 0
+    stroke = ManualLiquifyStroke(points=[(0.47, 0.34), (0.66, 0.36)], radius=0.27, strength=0.96)
+    patch = build_manual_liquify_displacement((w, h), [stroke], [])
+    layer = LocalAdjustment(
+        id="subject", mask_type="subject", feather=0.0,
+        adjustments=LocalToneAdjustments(exposure=0.74),
+    )
+    settings = EditSettings(liquify_strokes=[stroke], local_adjustments=[layer])
+    preset.adjustments = settings
+    settings.restore.mode = "denoise"
+    settings.facial_details.outer_flyaway_removal.enabled = True
+    settings.facial_details.outer_flyaway_removal.strength = 0.3
+    settings.background.exposure = 0.83
+    rect = PreviewCropRect(x=0.29, y=0.21, width=0.46, height=0.51)
+    keys = []
+    for strength, exposure in ((0, 0.0), (30, 0.21), (70, -0.26), (70, 0.23), (0, 0.0)):
+        settings.restore.strength = strength
+        settings.color.exposure = exposure
+        clean = analysis_rgb8(restore(pixels.astype(np.float32) / 255, settings.restore)[0])
+        aligned = apply_displacement_single_remap(
+            clean, patch.dx, patch.dy, patch.affected, bounds=patch.bounds,
+        )
+        calls.clear()
+        _, master = await pipe.render_full_precision_pair(path, preset)
+        assert any(np.array_equal(call, aligned) for call in calls)
+        expected = analysis_rgb8(master.rgb)
+        fit = await pipe.render_preview_details(str(path), preset, include_semantic_mask=False)
+        keys.append(fit.semantic_mask_key)
+        np.testing.assert_array_equal(np.asarray(fit.after), expected)
+        detail = await pipe.render_preview_details(
+            str(path), preset, include_semantic_mask=False, full_resolution_roi=True, crop_rect=rect,
+        )
+        assert detail.full_resolution_roi
+        left, top, width, height = detail.roi_box
+        np.testing.assert_array_equal(np.asarray(detail.after), expected[top:top + height, left:left + width])
+    assert len(set(keys[:3])) == 3
+    assert keys[0] == keys[-1] and keys[2] == keys[3]
+    pipe.clear_preview_cache()
+
+
+async def test_deferred_subject_mask_requires_the_displayed_geometry_after_prefetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.core.edit_settings import ManualLiquifyStroke
+
+    source, neighbor = tmp_path / "first.png", tmp_path / "second.png"
+    rgb = np.full((139, 205, 3), (48, 93, 168), np.uint8)
+    rgb[36:87, 83:112] = (210, 57, 86)
+    Image.fromarray(rgb).save(source)
+    Image.fromarray(rgb[:, ::-1]).save(neighbor)
+    provider = _provider()
+    monkeypatch.setattr(provider.subject_masker, "matte", lambda pixels, **kw: (pixels[..., 0] > 160).astype(np.float32))
+    pipe = create_container(
+        data_dir=tmp_path / "data", read_roots=[tmp_path], write_roots=[tmp_path],
+        local_compute=provider,
+    ).pipeline
+    pipe._preview_cache_size = 1
+    preset = get_preset("child_safe").model_copy(deep=True)
+    preset.adjustments.liquify_strokes = [
+        ManualLiquifyStroke(points=[(0.44, 0.41), (0.64, 0.45)], radius=0.29, strength=0.98),
+    ]
+    first = await pipe.render_preview_details(str(source), preset, include_semantic_mask=False)
+    key = first.semantic_mask_key
+    assert key
+    expected = await pipe.render_preview_semantic_mask(str(source), preset, key)
+    assert expected
+    for path in (neighbor, source):
+        warm = await pipe.prefetch_preview(str(path))
+        assert warm["warmed"] and not warm["cached"]
+    # An identical source hash alone cannot locate the displaced silhouette.
+    delayed = await pipe.render_preview_semantic_mask(str(source), preset, key)
+    refresh = await pipe.render_preview_details(str(source), preset)
+    assert refresh.semantic_mask_key == key
+    assert delayed is None
+    assert refresh.semantic_mask == expected
+    assert await pipe.render_preview_semantic_mask(str(source), preset, key) == expected
+    await pipe.render_preview_details(str(source), get_preset("child_safe"), include_semantic_mask=False)
+    assert await pipe.render_preview_semantic_mask(str(source), preset, key) is None
+
+
+@pytest.mark.parametrize("invalidate", ["source", "eviction", "geometry", "refresh"])
+async def test_deferred_mask_rechecks_fit_preview_after_computation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalidate: str,
+) -> None:
+    from dataclasses import replace
+
+    from portrait_craft.core import pipeline
+
+    source = tmp_path / "portrait.png"
+    Image.new("RGB", (153, 119), (63, 122, 176)).save(source)
+    pipe = create_container(
+        data_dir=tmp_path / "data", read_roots=[tmp_path], write_roots=[tmp_path],
+        local_compute=_provider(),
+    ).pipeline
+    preset = get_preset("child_safe")
+    preview = await pipe.render_preview_details(str(source), preset, include_semantic_mask=False)
+    key = preview.semantic_mask_key
+    assert key
+    build = pipeline.build_packed_semantic_mask_b64
+    results = []
+
+    def invalidate_during_build(entry, *args, **kwargs):
+        packed = build(entry, *args, **kwargs)
+        results.append(packed)
+        if invalidate == "source":
+            Image.new("RGB", (181, 103), (112, 122, 176)).save(source)
+        elif invalidate == "eviction":
+            with pipe._preview_cache_lock:
+                pipe._preview_cache.popitem()
+        else:
+            with entry.lock:
+                current = entry.semantic_geometry
+                assert current is not None
+                updated = current.key if invalidate == "refresh" else ("new-pose",)
+                entry.semantic_geometry = replace(current, key=updated)
+        return packed
+
+    monkeypatch.setattr(pipeline, "build_packed_semantic_mask_b64", invalidate_during_build)
+    response = await pipe.render_preview_semantic_mask(str(source), preset, key)
+    assert len(results) == 1 and results[0]
+    assert response == (results[0] if invalidate == "refresh" else None)
+    assert not pipe._semantic_mask_builds
+
+
+async def test_prefetch_drops_a_source_replaced_while_analyzing_faces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "editing.png"
+    Image.new("RGB", (153, 119), (40, 100, 170)).save(source)
+    pipe = create_container(
+        data_dir=tmp_path / "data", read_roots=[tmp_path], write_roots=[tmp_path],
+        local_compute=_provider(),
+    ).pipeline
+    build = pipe._build_fit_entry
+    runs = []
+
+    def save_during_analysis(decoded):
+        entry = build(decoded)
+        runs.append(entry.native_size)
+        if len(runs) == 1:
+            Image.new("RGB", (167, 127), (207, 112, 18)).save(source)
+        return entry
+
+    monkeypatch.setattr(pipe, "_build_fit_entry", save_during_analysis)
+    old = await pipe.prefetch_preview(str(source))
+    assert old["cancelled"] and not old["warmed"] and not pipe._preview_cache
+    new = await pipe.prefetch_preview(str(source))
+    assert new["warmed"] and not new["cancelled"]
+    entry = await pipe._get_or_build_preview_entry(source)
+    assert runs == [(153, 119), (167, 127)] and entry.native_size == runs[-1]
+
+
+async def test_color_pick_in_the_loupe_keeps_single_pixel_detail_without_caching_click_tiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.core.edit_settings import (
+        Framing,
+        LocalAdjustment,
+        LocalToneAdjustments,
+        RangeMaskSettings,
+    )
+    from portrait_craft.core.models import PreviewCropRect
+    from portrait_craft.retouch import local_masks
+
+    h, w = 597, 2127
+    pixels = np.full((h, w, 3), [27, 59, 128], dtype=np.uint8)
+    x, y = 1084, 300
+    pixels[:, x] = [239, 48, 51]
+    path = tmp_path / "stripe.png"
+    Image.fromarray(pixels).save(path)
+    pipe = create_container(
+        data_dir=tmp_path / "work", read_roots=[tmp_path], write_roots=[tmp_path], local_compute=_provider(),
+    ).pipeline
+    preset = get_preset("child_safe").model_copy(deep=True)
+    target = LocalAdjustment(
+        id="chosen", invert=True, range_mask=RangeMaskSettings(mode="color", tolerance=6),
+        adjustments=LocalToneAdjustments(exposure=-1.3),
+    )
+    preset.adjustments = EditSettings(
+        framing=Framing(rotation=90, flip_horizontal=True),
+        local_adjustments=[
+            LocalAdjustment(id="prior", invert=True, adjustments=LocalToneAdjustments(hue_shift=17)),
+            target,
+            LocalAdjustment(id="later", invert=True, adjustments=LocalToneAdjustments(saturation=-0.8)),
+        ],
+    )
+    # Clockwise rotation followed by a horizontal flip transposes the grid.
+    point = (y / (h - 1), x / (w - 1))
+    rect = PreviewCropRect(x=0.4, y=0.48, width=0.2, height=0.06)
+    records = []
+    rasterize = local_masks.rasterize_local_mask
+
+    def record(layer, *args, **kwargs):
+        mask = rasterize(layer, *args, **kwargs)
+        if layer.id == target.id:
+            ox, oy = kwargs["origin"]
+            records.append((kwargs["source_rgb"][y - oy, x - ox].copy(), mask[y - oy, x - ox]))
+        return mask
+
+    monkeypatch.setattr(local_masks, "rasterize_local_mask", record)
+    await pipe.render_preview_details(str(path), preset, crop_rect=rect, full_resolution_roi=True)
+    entry = await pipe._get_or_build_fullres_entry(path)
+    initial_tiles = list(entry.retouch_roi_cache)
+    assert initial_tiles
+    fit = await pipe.sample_local_color(path, preset, target.id, point)
+    native = await pipe.sample_local_color(path, preset, target.id, point, full_resolution_roi=True)
+    assert len(records) == 1
+    np.testing.assert_allclose(native, records[0][0], atol=2e-6)
+    assert np.max(np.abs(np.array(fit) - native)) > 0.1
+    for corner in ((0.0, 0.0), (1.0, 1.0)):
+        sampled = await pipe.sample_local_color(path, preset, target.id, corner, full_resolution_roi=True)
+        assert all(0 <= channel <= 1 for channel in sampled)
+    assert list(entry.retouch_roi_cache) == initial_tiles
+    target.range_mask.target_rgb = native
+    tile = await pipe.render_preview_details(
+        str(path), preset, crop_rect=rect, full_resolution_roi=True, local_mask_layer_id=target.id,
+    )
+    assert len(records) == 2 and records[1][1] == 1.0
+    assert tile.roi_box and tile.local_mask and tile.local_mask.size == tile.after.size
+    left, top, _, _ = tile.roi_box
+    alpha = np.asarray(tile.local_mask.getchannel("A"))
+    assert alpha[x - top, y - left] == 143
+    assert alpha[x - top - 1, y - left] == alpha[x - top + 1, y - left] == 0
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_color_pick_prepares_only_layers_before_the_selected_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool,
+) -> None:
+    from portrait_craft.core import pipeline, pipeline_roi
+    from portrait_craft.core.edit_settings import (
+        LocalAdjustment,
+        LocalToneAdjustments,
+        RangeMaskSettings,
+    )
+
+    path = tmp_path / "layers.png"
+    Image.new("RGB", (257, 199), (153, 84, 37)).save(path)
+    calls = []
+
+    def subject(pixels, **kwargs):
+        calls.append("subject")
+        return np.ones(pixels.shape[:2], dtype=np.float32)
+
+    def meter(pixels):
+        calls.append("airlight")
+        return (0.8, 0.85, 0.9)
+
+    provider = _provider()
+    monkeypatch.setattr(provider.subject_masker, "matte", subject)
+    monkeypatch.setattr(pipeline, "estimate_atmospheric_light", meter)
+    monkeypatch.setattr(pipeline_roi, "estimate_atmospheric_light", meter)
+    pipe = create_container(
+        data_dir=tmp_path / "state", read_roots=[tmp_path], write_roots=[tmp_path], local_compute=provider,
+    ).pipeline
+    preset = get_preset("child_safe").model_copy(deep=True)
+    preset.strengths.shadow_lift = preset.strengths.highlight_recovery = preset.strengths.warmth_shift = 0
+    target = LocalAdjustment(
+        id="target", mask_type="subject", range_mask=RangeMaskSettings(mode="color"),
+        adjustments=LocalToneAdjustments(dehaze=0.7, exposure=0.8),
+    )
+    extra = LocalAdjustment(
+        id="extra", mask_type="subject", adjustments=LocalToneAdjustments(dehaze=0.5, hue_shift=-71),
+    )
+    preset.adjustments = EditSettings(local_adjustments=[target, extra])
+    original = preset.model_dump_json()
+    first = await pipe.sample_local_color(path, preset, target.id, (0.5, 0.5), full_resolution_roi=native)
+    assert not calls
+    assert original == preset.model_dump_json()
+    preset.adjustments.local_adjustments.reverse()
+    second = await pipe.sample_local_color(path, preset, target.id, (0.5, 0.5), full_resolution_roi=native)
+    assert sorted(calls) == ["airlight", "subject"]
+    assert np.max(np.abs(np.array(first) - second)) > 0.1
+
+
+@pytest.mark.parametrize("warped", [False, True])
+async def test_native_local_mask_stays_on_the_visible_tile_during_clone_sampling(
+    tmp_path: Path, warped: bool,
+) -> None:
+    from portrait_craft.core.edit_settings import (
+        Framing,
+        LocalAdjustment,
+        LocalToneAdjustments,
+        RadialGradientMask,
+        RepairStroke,
+    )
+    from portrait_craft.core.framing import Frame
+    from portrait_craft.core.models import PreviewCropRect
+
+    w, h = 673, 407
+    path = tmp_path / "clone.png"
+    image = np.full((h, w, 3), [67, 95, 127], dtype=np.uint8)
+    image[:, :150] = [221, 177, 105]
+    Image.fromarray(image).save(path)
+    pipe = create_container(
+        data_dir=tmp_path / "work", read_roots=[tmp_path], write_roots=[tmp_path], local_compute=_provider(),
+    ).pipeline
+    preset = get_preset("child_safe").model_copy(deep=True)
+    framing = Framing(
+        rotation=270, flip_vertical=True, aspect_ratio="free", crop_box=[0.04, 0.08, 0.95, 0.97],
+        lens_distortion=12 if warped else 0, perspective_horizontal=-8 if warped else 0,
+    )
+    target = LocalAdjustment(
+        id="chosen", mask_type="radial_gradient", feather=0.81,
+        radial_gradient=RadialGradientMask(center=(0.73, 0.49), radii=(0.12, 0.16), feather=0.19),
+        adjustments=LocalToneAdjustments(exposure=0.3),
+    )
+    preset.adjustments = EditSettings(
+        framing=framing, local_adjustments=[target],
+        repairs=[RepairStroke(kind="clone", source=(0.08, 0.42), points=[(0.74, 0.49)], size=0.075)],
+    )
+    frame = Frame.create((w, h), framing)
+    fx, fy = frame.source_to_framed(w * 0.74, h * 0.49)
+    fw, fh = frame.framed_size
+    rect = PreviewCropRect(x=fx / fw - 0.07, y=fy / fh - 0.07, width=0.14, height=0.14)
+    whole = await pipe.render_preview_details(str(path), preset, local_mask_layer_id=target.id)
+    no_mask = await pipe.render_preview_details(str(path), preset, full_resolution_roi=True, crop_rect=rect)
+    tile = await pipe.render_preview_details(
+        str(path), preset, full_resolution_roi=True, crop_rect=rect, local_mask_layer_id=target.id,
+    )
+    assert no_mask.local_mask is None and tile.local_mask and tile.roi_box and whole.local_mask
+    np.testing.assert_array_equal(np.asarray(tile.after), np.asarray(no_mask.after))
+    x, y, tw, th = tile.roi_box
+    assert tile.local_mask.size == tile.after.size == (tw, th)
+    desired = np.asarray(whole.local_mask.getchannel("A"))[y:y + th, x:x + tw]
+    actual = np.asarray(tile.local_mask.getchannel("A"))
+    assert desired.max() == 143 and desired.min() == 0
+    np.testing.assert_allclose(actual, desired, atol=1)
+
+
+async def test_native_mask_shows_feathered_edges_before_any_local_adjustment(tmp_path: Path) -> None:
+    from portrait_craft.core.edit_settings import (
+        LocalAdjustment,
+        LocalMaskModifier,
+        RadialGradientMask,
+    )
+    from portrait_craft.core.models import PreviewCropRect
+
+    w, h = 700, 500
+    path = tmp_path / "neutral.png"
+    Image.new("RGB", (w, h), (92, 130, 167)).save(path)
+    pipe = create_container(
+        data_dir=tmp_path / "work", read_roots=[tmp_path], write_roots=[tmp_path], local_compute=_provider(),
+    ).pipeline
+    preset = get_preset("child_safe").model_copy(deep=True)
+    layer = LocalAdjustment(
+        id="mask", invert=True, modifiers=[
+            LocalMaskModifier(
+                op="add", kind="radial_gradient", feather=1.0,
+                radial_gradient=RadialGradientMask(center=(0.5, 0.5), radii=(0.18, 0.17), feather=0),
+            ),
+        ],
+    )
+    preset.adjustments = EditSettings(local_adjustments=[layer])
+    whole = await pipe.render_preview_details(str(path), preset, local_mask_layer_id=layer.id)
+    tile = await pipe.render_preview_details(
+        str(path), preset, local_mask_layer_id=layer.id, full_resolution_roi=True,
+        crop_rect=PreviewCropRect(x=0.39, y=0.40, width=0.22, height=0.2),
+    )
+    assert tile.roi_box and tile.local_mask and whole.local_mask
+    x, y, tw, th = tile.roi_box
+    desired = np.asarray(whole.local_mask)[y:y + th, x:x + tw]
+    assert np.ptp(desired[:, 0, 3]) > 20
+    np.testing.assert_array_equal(np.asarray(tile.local_mask), desired)
+
+
+async def test_native_neutral_clothing_mask_reuses_scene_coordinates_while_panning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.core.edit_settings import LocalAdjustment
+    from portrait_craft.core.models import PreviewCropRect
+    from portrait_craft.retouch.clothing import MediaPipeClothingSegmenter, SemanticMatte
+
+    w, h = 630, 361
+    path = tmp_path / "jacket.png"
+    Image.new("RGB", (w, h), (91, 75, 63)).save(path)
+    provider = _provider()
+    segmenter = MediaPipeClothingSegmenter(model_path=Path(__file__))
+    recorded = []
+    cloth = np.zeros((h, w), dtype=np.float32)
+    cloth[73:263, 341:492] = 1
+    cloth[117:138, 374:406] = 0
+    cloth.setflags(write=False)
+
+    def matte(pixels, **kwargs):
+        recorded.append(pixels.shape)
+        return SemanticMatte(cloth, np.ones_like(cloth), 0.1, body_skin=np.zeros_like(cloth))
+
+    monkeypatch.setattr(segmenter, "matte", matte)
+    monkeypatch.setattr(provider, "clothing_segmenter", segmenter)
+    monkeypatch.setattr(provider.subject_masker, "matte", lambda pixels, **kw: np.ones(pixels.shape[:2], np.float32))
+    pipe = create_container(
+        data_dir=tmp_path / "work", read_roots=[tmp_path], write_roots=[tmp_path], local_compute=provider,
+    ).pipeline
+    preset = get_preset("child_safe").model_copy(deep=True)
+    preset.strengths.body_skin_tone = 0
+    layer = LocalAdjustment(id="jacket", mask_type="clothing")
+    preset.adjustments = EditSettings(local_adjustments=[layer])
+    for left in (0.46, 0.56):
+        crop = PreviewCropRect(x=left, y=0.21, width=0.24, height=0.39)
+        tile = await pipe.render_preview_details(
+            str(path), preset, full_resolution_roi=True, crop_rect=crop, local_mask_layer_id=layer.id,
+        )
+        assert tile.roi_box and tile.local_mask
+        x, y, tw, th = tile.roi_box
+        desired = cloth[y:y + th, x:x + tw] * 143
+        np.testing.assert_array_equal(np.asarray(tile.local_mask.getchannel("A")), desired)
+    assert recorded == [(h, w, 3)]

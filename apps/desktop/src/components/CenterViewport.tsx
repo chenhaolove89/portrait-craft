@@ -141,7 +141,7 @@ interface CenterViewportProps {
   onToggleGamutWarning?: () => void;
   referencePath?: string | null;
   onChangeReferencePath?: (path: string | null) => void;
-  onPickRangeColor?: (rgb: [number, number, number]) => void;
+  onPickRangeColor?: (point: SourcePoint, fullResolutionRoi: boolean) => void;
   relightGizmoVisible?: boolean;
   onToggleRelightGizmo?: (visible: boolean) => void;
   onUpdateRelight?: (next: RelightSettings, commit: boolean, label: string) => void;
@@ -154,6 +154,44 @@ const VIEWS = [
   ["compare", "双屏"],
   ["reference", "参考"],
 ] as const;
+
+function LocalMaskOverlay({ src, detail, rect }: {
+  src: string;
+  detail: string | null;
+  rect?: [number, number, number, number];
+}) {
+  const [loaded, setLoaded] = useState<string | null>(null);
+  useEffect(() => {
+    if (!detail) setLoaded(null);
+  }, [detail]);
+  const available = Boolean(detail && rect && loaded === detail);
+  const [x, y, width, height] = rect ?? [0, 0, 0, 0];
+  const left = `${100 * x}%`;
+  const top = `${100 * y}%`;
+  const right = `${100 * (x + width)}%`;
+  const bottom = `${100 * (y + height)}%`;
+  // Leave the fit mask intact until the new tile loads. Inside the tile
+  // replace it completely, including pixels whose new alpha is zero.
+  const clipPath = available
+    ? `polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${left} ${top}, ${right} ${top}, ${right} ${bottom}, ${left} ${bottom}, ${left} ${top})`
+    : undefined;
+  return (
+    <>
+      <img src={src} alt="复合局部蒙版预览" className="clothing-mask-overlay" style={{ clipPath }} />
+      {detail && rect && (
+        <img
+          key={detail}
+          src={detail}
+          alt=""
+          className="clothing-mask-overlay"
+          style={{ left, top, width: `${width * 100}%`, height: `${height * 100}%`, visibility: available ? "visible" : "hidden" }}
+          onLoad={() => setLoaded(detail)}
+          onError={() => setLoaded(null)}
+        />
+      )}
+    </>
+  );
+}
 
 export function CenterViewport({
   sourcePath,
@@ -383,9 +421,17 @@ export function CenterViewport({
   );
 
   const highResActive = zoomMode === "100" || zoomMode === "200" || (zoomMode === "custom" && effectiveScale >= Math.max(0.62, fitScale * 1.45));
+  const roiMaskLayerId = localActive && localLayer && basePreview?.local_mask_layer_id === localLayer.id
+    ? localLayer.id
+    : null;
+  const roiMaskSrc = highResActive && editPreview?.full_resolution_roi && editPreview.roi_box &&
+    roiMaskLayerId && editPreview.roi_local_mask?.layerId === roiMaskLayerId
+    ? editPreview.roi_local_mask.src
+    : null;
   const roiReady = Boolean(
     editPreview?.full_resolution_roi &&
       editPreview.roi_box &&
+      (!roiMaskLayerId || roiMaskSrc) &&
       isCropContainedInRoi(visibleCropRect, framedSize, editPreview.roi_box),
   );
 
@@ -415,6 +461,7 @@ export function CenterViewport({
     const reqKey = JSON.stringify([
       sourcePath,
       basePreview.after.slice(-48),
+      roiMaskLayerId,
       Math.round(visibleCropRect.x * 200),
       Math.round(visibleCropRect.y * 200),
       Math.round(visibleCropRect.width * 200),
@@ -427,7 +474,7 @@ export function CenterViewport({
       onRequestRoiRef.current(visibleCropRect);
     }, 110);
     return () => window.clearTimeout(timer);
-  }, [basePreview, cropActive, hasStagedPreview, highResActive, previewCurrent, previewError, roiReady, roiRetryTick, sourcePath, visibleCropRect, zoomMode]);
+  }, [basePreview, cropActive, hasStagedPreview, highResActive, previewCurrent, previewError, roiMaskLayerId, roiReady, roiRetryTick, sourcePath, visibleCropRect, zoomMode]);
 
   const effectiveView = holdingBefore && basePreview ? "before" : view;
   const showingBefore = !basePreview || effectiveView === "before";
@@ -894,6 +941,7 @@ export function CenterViewport({
     Boolean(desiredGpuDelta?.needsSemanticMask || desiredGpuDelta?.retouchDelta?.useSemanticMask);
   const gpuDelta = waitingForSemanticMask ? null : desiredGpuDelta;
   const gpuMaskSrc = gpuDelta?.usesColorMatchMask ? cmMaskSrc : activeLocalMaskSrc ?? cmMaskSrc;
+  const gpuRoiMaskSrc = gpuDelta?.usesColorMatchMask ? null : roiMaskSrc;
   useEffect(() => {
     if (waitingForSemanticMask) onRequestSemanticMask?.();
   }, [onRequestSemanticMask, waitingForSemanticMask]);
@@ -1344,7 +1392,8 @@ export function CenterViewport({
                 baseSrc={roiSrc}
                 beforeSrc={editPreview?.before ?? null}
                 semanticMaskSrc={semanticMaskSrc}
-                localMaskSrc={gpuMaskSrc}
+                localMaskSrc={gpuRoiMaskSrc ?? gpuMaskSrc}
+                localMaskInRoi={Boolean(gpuRoiMaskSrc)}
                 creativeLut3dB64={creativeLutB64}
                 colorMatchLut3dB64={cmLutB64}
                 delta={gpuDelta}
@@ -1734,14 +1783,16 @@ export function CenterViewport({
                       if (rect.width <= 0 || rect.height <= 0) return;
                       const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
                       const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
-                      const sampled = samplePixelAtNormalized(nx, ny);
-                      if (sampled) {
-                        onPickRangeColor([
-                          Math.round((sampled.r / 255) * 10000) / 10000,
-                          Math.round((sampled.g / 255) * 10000) / 10000,
-                          Math.round((sampled.b / 255) * 10000) / 10000,
-                        ]);
-                      }
+                      if (!basePreview || hasStagedPreview || !previewCurrent) return;
+                      // Use the same pixel cells as the sampler, including at the ROI boundary.
+                      const px = Math.min(framedSize[0] - 1, Math.floor(nx * framedSize[0] + 1e-7));
+                      const py = Math.min(framedSize[1] - 1, Math.floor(ny * framedSize[1] + 1e-7));
+                      const native = Boolean(
+                        highResActive && activeRoiBox &&
+                        px >= activeRoiBox[0] && px < activeRoiBox[0] + activeRoiBox[2] &&
+                        py >= activeRoiBox[1] && py < activeRoiBox[1] + activeRoiBox[3],
+                      );
+                      onPickRangeColor([nx, ny], native);
                     }}
                   />
                 )}
@@ -1776,7 +1827,7 @@ export function CenterViewport({
                       )}
                     {!repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && localActive && localLayer && localEditorState.showMask &&
                       showBackendLocalMask && basePreview.local_mask && (
-                        <img src={basePreview.local_mask} alt="复合局部蒙版预览" className="clothing-mask-overlay" />
+                        <LocalMaskOverlay src={basePreview.local_mask} detail={roiMaskSrc} rect={roiUvRect} />
                       )}
                     {liquifyActive && liquifyState && onLiquifyStroke && onFreezeStroke ? (
                       <LiquifyCanvas
@@ -1819,6 +1870,7 @@ export function CenterViewport({
                         key={`${sourcePath}:${localLayer.id}`}
                         sourcePath={sourcePath}
                         preview={basePreview}
+                        cleanupId={renderedRecipe?.adjustments.cleanup_id}
                         framing={renderedFraming}
                         layer={localLayer}
                         pointLabelMode={localEditorState.interactivePointLabel ?? 1}

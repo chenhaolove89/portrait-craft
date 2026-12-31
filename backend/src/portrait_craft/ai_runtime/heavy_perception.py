@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.cache import AssetMapCache, compute_array_sha256
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import ModelSpec
 from portrait_craft.ai_runtime.pool import LoadedSession, NonFiniteOutputError
@@ -61,7 +61,8 @@ _FAIRFACE_AGE_MIDPOINTS = np.array(
 
 # ADE20K 150-class official id2label indices (UperNet-ConvNeXt / SegFormer-B5)
 _ADE_SKY_ID = 2
-_ADE_SIGNBOARD_IDS: tuple[int, ...] = (43, 100, 130, 141)  # signboard, poster, screen, crt screen
+# A lit sign may be labelled as a TV, screen, CRT or monitor.
+_ADE_SIGNBOARD_IDS: tuple[int, ...] = (43, 89, 100, 130, 141, 143)
 _ADE_BUILDING_IDS: tuple[int, ...] = (0, 1, 8, 48)  # wall, building, windowpane, skyscraper
 _ADE_VEGETATION_IDS: tuple[int, ...] = (4, 9, 17)  # tree, grass, plant
 _ADE_WATER_IDS: tuple[int, ...] = (21, 26, 113)  # water, sea, waterfall
@@ -144,9 +145,13 @@ def _resolve_input_hw(
 
 
 def _softmax_logits(logits: NDArray[np.float32]) -> NDArray[np.float32]:
-    shifted = logits - np.max(logits, axis=0, keepdims=True)
-    exp = np.exp(np.clip(shifted, -30.0, 30.0))
-    return (exp / np.maximum(np.sum(exp, axis=0, keepdims=True), 1e-6)).astype(np.float32)
+    # One working grid is enough for all classes. Leave the model output
+    # untouched, including when it is a read-only view of a cached tensor.
+    scores = logits - np.max(logits, axis=0, keepdims=True)
+    np.clip(scores, -30.0, 30.0, out=scores)
+    np.exp(scores, out=scores)
+    scores /= np.maximum(np.sum(scores, axis=0, keepdims=True), 1e-6)
+    return scores
 
 
 def _letterbox_rgb(
@@ -169,6 +174,19 @@ def _letterbox_rgb(
     return canvas, float(scale), nh, nw
 
 
+def _crop_mask_padding(
+    mask_small: FloatMap,
+    target_hw: tuple[int, int],
+    nh: int,
+    nw: int,
+) -> FloatMap:
+    th, tw = target_hw
+    mh, mw = mask_small.shape[:2]
+    crop_h = max(1, min(mh, int(round(mh * (nh / max(1, th))))))
+    crop_w = max(1, min(mw, int(round(mw * (nw / max(1, tw))))))
+    return np.clip(mask_small[:crop_h, :crop_w], 0.0, 1.0).astype(np.float32)
+
+
 def _unletterbox_mask(
     mask_small: FloatMap,
     orig_hw: tuple[int, int],
@@ -178,11 +196,7 @@ def _unletterbox_mask(
 ) -> FloatMap:
     """Crop padded region on low-res mask and bilinearly resize back to original `(H, W)`."""
     orig_h, orig_w = orig_hw
-    th, tw = target_hw
-    mh, mw = mask_small.shape[:2]
-    crop_h = max(1, min(mh, int(round(mh * (nh / max(1, th))))))
-    crop_w = max(1, min(mw, int(round(mw * (nw / max(1, tw))))))
-    valid = np.clip(mask_small[:crop_h, :crop_w], 0.0, 1.0).astype(np.float32)
+    valid = _crop_mask_padding(mask_small, target_hw, nh, nw)
     if valid.shape == (orig_h, orig_w):
         return np.ascontiguousarray(valid, dtype=np.float32)
     resized = cv2.resize(valid, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
@@ -912,14 +926,30 @@ def predict_face_demographics(
 # ---------------------------------------------------------------------------
 
 
-def predict_scene_parsing(
+@dataclass(slots=True)
+class SceneBackground:
+    """Only the display mask and, when requested, the sky at editing resolution."""
+
+    signboard: FloatMap
+    sky: FloatMap | None
+
+
+@dataclass(slots=True)
+class _SceneGrid:
+    channels: dict[str, FloatMap]
+    model_id: str
+    source: str
+
+
+def _scene_scores(
     manager: ModelManager,
     providers: tuple[str, ...],
     image: RGBImage,
-    *,
-    source_sha256: str | None = None,
-) -> SceneParsingMaps | None:
-    """Run ADE20K 150-class scene parsing (`640x640`) to separate true sky from signboards & buildings."""
+    source_sha256: str | None,
+) -> _SceneGrid | None:
+    """Cache the unpadded model grid. Never quantize full resolution mattes
+    between previews or allocate unused channels at camera resolution.
+    """
     candidates = manager.resolve_slot_candidates("scene_parsing")
     if not candidates or image.size == 0:
         return None
@@ -927,22 +957,20 @@ def predict_scene_parsing(
     h, w = image.shape[:2]
     sha = source_sha256 or compute_array_sha256(image)
     primary_id = candidates[0][0].id
-    variant = f"{h}x{w}"
+    variant = f"ade-grid-v3-{h}x{w}"
     cached = manager.map_cache.get(sha, "scene_parsing", primary_id, variant)
-    if cached is not None and {"sky", "signboard", "building_structure"}.issubset(cached):
-        return SceneParsingMaps(
-            sky=_dequantize_u8(cached["sky"]),
-            signboard=_dequantize_u8(cached["signboard"]),
-            building_structure=_dequantize_u8(cached["building_structure"]),
-            vegetation=_dequantize_u8(cached["vegetation"]),
-            water=_dequantize_u8(cached["water"]),
-            person=_dequantize_u8(cached["person"]),
-            model_id=primary_id,
-        )
+    required = ("sky", "signboard", "building_structure", "vegetation", "water", "person")
+    if cached is not None and "sky" in cached:
+        shape = cached["sky"].shape
+        if len(shape) == 2 and min(shape) > 0 and all(
+            k in cached and cached[k].dtype == np.float32 and cached[k].shape == shape
+            and np.isfinite(cached[k]).all() for k in required
+        ):
+            return _SceneGrid(cached, primary_id, sha)
 
     snap = manager.snapshot
 
-    def _run_ade20k(loaded: LoadedSession, _tile: int) -> SceneParsingMaps:
+    def _run_ade20k(loaded: LoadedSession, _tile: int) -> dict[str, FloatMap]:
         spec = manager.catalog.get(loaded.model_id)
         assert spec is not None
         input_meta = loaded.session.get_inputs()[0]
@@ -963,7 +991,7 @@ def predict_scene_parsing(
         if logits.ndim != 3 or logits.shape[0] < 50:
             raise ValueError(f"Expected 150-class ADE20K logits, got shape {logits.shape}")
 
-        # Aggregate 150 classes on low-res 160x160 grid to avoid huge memory allocation.
+        # Aggregate the 150 classes before resizing, on the model output grid.
         probs = _softmax_logits(logits)
         sky_raw_s = np.clip(probs[_ADE_SKY_ID], 0.0, 1.0).astype(np.float32)
         sign_s = _sum_channels(probs, _ADE_SIGNBOARD_IDS)
@@ -979,31 +1007,11 @@ def predict_scene_parsing(
             * np.clip(1.0 - person_s * 1.3, 0.0, 1.0)
         ).astype(np.float32)
 
-        orig_hw = (h, w)
-        target_hw = (th, tw)
-        sky = _unletterbox_mask(clean_sky_s, orig_hw, target_hw, nh, nw)
-        signboard = _unletterbox_mask(sign_s, orig_hw, target_hw, nh, nw)
-        building = _unletterbox_mask(bldg_s, orig_hw, target_hw, nh, nw)
-        vegetation = _unletterbox_mask(veg_s, orig_hw, target_hw, nh, nw)
-        water = _unletterbox_mask(water_s, orig_hw, target_hw, nh, nw)
-        person = _unletterbox_mask(person_s, orig_hw, target_hw, nh, nw)
-
-        guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-        radius = max(2, min(12, round(min(h, w) / 200)))
-        sky = _guided_snap(guide, sky, radius=radius, eps=1e-3)
-        signboard = _guided_snap(guide, signboard, radius=max(2, radius - 1), eps=8e-4)
-        # Re-enforce hard suppression after edge snapping so bright white signs never leak back in.
-        sky = np.clip(sky * np.clip(1.0 - signboard * 1.5, 0.0, 1.0), 0.0, 1.0).astype(np.float32)
-
-        return SceneParsingMaps(
-            sky=sky,
-            signboard=signboard,
-            building_structure=building,
-            vegetation=vegetation,
-            water=water,
-            person=person,
-            model_id=loaded.model_id,
-        )
+        scores = (clean_sky_s, sign_s, bldg_s, veg_s, water_s, person_s)
+        return {
+            key: _crop_mask_padding(channel, (th, tw), nh, nw)
+            for key, channel in zip(required, scores, strict=True)
+        }
 
     res = manager.pool.run_with_oom_guard(
         candidates,
@@ -1013,19 +1021,97 @@ def predict_scene_parsing(
     )
     if res is None:
         return None
-    maps = res.value
-    manager.map_cache.put(
-        sha,
-        "scene_parsing",
-        res.model_id,
-        {
-            "sky": _quantize_u8(maps.sky),
-            "signboard": _quantize_u8(maps.signboard),
-            "building_structure": _quantize_u8(maps.building_structure),
-            "vegetation": _quantize_u8(maps.vegetation),
-            "water": _quantize_u8(maps.water),
-            "person": _quantize_u8(maps.person),
-        },
-        variant,
+    manager.map_cache.put(sha, "scene_parsing", res.model_id, res.value, variant)
+    return _SceneGrid(res.value, res.model_id, sha)
+
+
+def _expand_scene_channel(grid: FloatMap, hw: tuple[int, int]) -> FloatMap:
+    h, w = hw
+    if grid.shape == hw:
+        return grid.copy()
+    channel = cv2.resize(grid, (w, h), interpolation=cv2.INTER_LINEAR)
+    return np.clip(channel, 0.0, 1.0, out=channel)
+
+
+def _scene_background(
+    grid: _SceneGrid, image: RGBImage, cache: AssetMapCache, *, include_sky: bool,
+) -> SceneBackground:
+    hw = image.shape[:2]
+    radius = max(2, min(12, round(min(hw) / 200)))
+    # Keep recent editing-size results in the shared LRU. Only compact
+    # model scores go to disk. A native export must not evict the LRU.
+    # Two refined masks must never displace the scores used to derive them.
+    channel_bytes = hw[0] * hw[1] * np.dtype(np.float32).itemsize
+    reuse = (
+        cache.max_memory_items >= 3
+        and channel_bytes <= min(32 * 1024 * 1024, cache.max_memory_bytes // 8)
+        and sum(value.nbytes for value in grid.channels.values()) + 2 * channel_bytes <= cache.max_memory_bytes
     )
-    return maps
+    guide = None
+
+    def refine(name: str, r: int, eps: float, sign: FloatMap | None = None) -> FloatMap:
+        nonlocal guide
+        variant = f"ade-{name}-v3-{hw[0]}x{hw[1]}"
+        if reuse:
+            hit = cache.get(grid.source, "scene_parsing", grid.model_id, variant, memory_only=True)
+            if hit is not None and name in hit and hit[name].shape == hw and hit[name].dtype == np.float32:
+                return hit[name]
+        if guide is None:
+            guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            guide /= 255.0
+        mask = _guided_snap(guide, _expand_scene_channel(grid.channels[name], hw), radius=r, eps=eps)
+        if sign is not None:
+            # Edge refinement can move sky back over a white sign.
+            for top in range(0, hw[0], 192):
+                band = slice(top, top + 192)
+                mask[band] *= np.clip(1.0 - sign[band] * 1.5, 0.0, 1.0)
+        if reuse:
+            cache.put(
+                grid.source, "scene_parsing", grid.model_id,
+                {name: mask.copy()}, variant, memory_only=True,
+            )
+        return mask
+
+    sign = refine("signboard", max(2, radius - 1), 8e-4)
+    sky = refine("sky", radius, 1e-3, sign) if include_sky else None
+    return SceneBackground(signboard=sign, sky=sky)
+
+
+def predict_scene_background(
+    manager: ModelManager,
+    providers: tuple[str, ...],
+    image: RGBImage,
+    *,
+    include_sky: bool,
+    source_sha256: str | None = None,
+) -> SceneBackground | None:
+    result = _scene_scores(manager, providers, image, source_sha256)
+    if result is None:
+        return None
+    return _scene_background(result, image, manager.map_cache, include_sky=include_sky)
+
+
+def predict_scene_parsing(
+    manager: ModelManager,
+    providers: tuple[str, ...],
+    image: RGBImage,
+    *,
+    source_sha256: str | None = None,
+) -> SceneParsingMaps | None:
+    """Return all six ADE20K channels to callers that need the complete scene."""
+    result = _scene_scores(manager, providers, image, source_sha256)
+    if result is None:
+        return None
+    scores, model_id = result.channels, result.model_id
+    hw = image.shape[:2]
+    background = _scene_background(result, image, manager.map_cache, include_sky=True)
+    assert background.sky is not None
+    return SceneParsingMaps(
+        sky=background.sky,
+        signboard=background.signboard,
+        building_structure=_expand_scene_channel(scores["building_structure"], hw),
+        vegetation=_expand_scene_channel(scores["vegetation"], hw),
+        water=_expand_scene_channel(scores["water"], hw),
+        person=_expand_scene_channel(scores["person"], hw),
+        model_id=model_id,
+    )

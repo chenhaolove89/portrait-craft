@@ -6,6 +6,9 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+# Preview and full-size interactive analysis must agree on the reference grid.
+PREVIEW_MAX_EDGE = 1440
+
 Signed = Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False)]
 Unit = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 PercentSigned = Annotated[float, Field(ge=-100, le=100, allow_inf_nan=False)]
@@ -217,7 +220,9 @@ class InteractiveMaskPrompt(BaseModel):
             raise ValueError("interactive_prompt points and labels must have the same length.")
         if self.box is not None:
             x0, y0, x1, y1 = self.box
-            if x1 - x0 < 0.005 or y1 - y0 < 0.005:
+            # Subtracting normalized coordinates can move an exact 0.5% box
+            # just below the threshold (e.g. 0.105 - 0.1).
+            if min(x1 - x0, y1 - y0) < 0.005 - 1e-12:
                 raise ValueError("interactive_prompt box must have width and height >= 0.005.")
         return self
 

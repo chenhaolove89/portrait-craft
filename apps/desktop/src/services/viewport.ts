@@ -134,14 +134,22 @@ export function mergeRoiPreviewMetadata(
   basePreview: EditPreview | null,
   roiPreview: EditPreview,
 ): EditPreview {
-  if (!basePreview) return roiPreview;
+  const detail = roiPreview.full_resolution_roi && roiPreview.roi_box &&
+    roiPreview.local_mask && roiPreview.local_mask_layer_id
+    ? { src: roiPreview.local_mask, layerId: roiPreview.local_mask_layer_id }
+    : null;
+  if (!basePreview) {
+    return detail ? { ...roiPreview, local_mask: null, local_mask_layer_id: null, roi_local_mask: detail } : roiPreview;
+  }
   return {
     ...roiPreview,
     clothing_mask: roiPreview.clothing_mask ?? basePreview.clothing_mask,
     portrait_mask: roiPreview.portrait_mask ?? basePreview.portrait_mask,
     portrait_mask_target: roiPreview.portrait_mask_target ?? basePreview.portrait_mask_target,
-    local_mask: roiPreview.local_mask ?? basePreview.local_mask,
-    local_mask_layer_id: roiPreview.local_mask_layer_id ?? basePreview.local_mask_layer_id,
+    // A panned tile can reuse the fit layer, never the previous tile's mask.
+    local_mask: basePreview.local_mask,
+    local_mask_layer_id: basePreview.local_mask_layer_id,
+    roi_local_mask: detail,
     semantic_mask: roiPreview.semantic_mask ?? basePreview.semantic_mask,
     semantic_mask_key: roiPreview.semantic_mask_key ?? basePreview.semantic_mask_key,
     active_lut_3d_b64: roiPreview.active_lut_3d_b64 ?? basePreview.active_lut_3d_b64,
