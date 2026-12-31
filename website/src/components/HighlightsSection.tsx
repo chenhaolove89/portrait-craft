@@ -1,4 +1,4 @@
-import { useLayoutEffect } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Download, FlaskConical, QrCode } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import { FAQ_ITEMS, HIGHLIGHTS, RELEASES_STATIC } from "../data/showcase";
@@ -28,8 +28,9 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
     },
     macBeta && {
       platform: "Mac",
-      label: t.dlBetaMac,
-      tag: `v${macBeta.version}`,
+      id: "download-mac-beta",
+      label: macBeta.metal ? t.dlBetaMacMetal : t.dlBetaMac,
+      tag: `v${macBeta.version}${macBeta.metal ? " · Metal" : ""}`,
       url: macBeta.dmgUrl,
       size: macBeta.dmgSize,
       sha: macBeta.shaUrl,
@@ -47,13 +48,20 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
   ].filter((item) => typeof item === "object" && item !== null);
   const isEn = lang === "en";
 
-  // Shared download links can arrive before React has mounted the fragment target.
-  useLayoutEffect(() => {
-    const id = window.location.hash.slice(1);
-    if (id === "download" || id === "download-mac" || id === "download-beta") {
-      document.getElementById(id)?.scrollIntoView({ behavior: "instant" });
-    }
+  // The browser can resolve the fragment before React mounts the download buttons.
+  const [fragment, setFragment] = useState(() => window.location.hash.slice(1));
+  useEffect(() => {
+    const onChange = () => setFragment(window.location.hash.slice(1));
+    window.addEventListener("hashchange", onChange);
+    return () => window.removeEventListener("hashchange", onChange);
   }, []);
+
+  const targetReady = fragment === "download-mac-beta" ? !!macBeta
+    : fragment === "download-beta" ? packages.length > 0
+    : fragment === "download" || fragment === "download-mac";
+  useLayoutEffect(() => {
+    if (targetReady) document.getElementById(fragment)?.scrollIntoView({ behavior: "instant" });
+  }, [fragment, targetReady]);
 
   const dlCount =
     gh.totalDownloads !== null
@@ -206,7 +214,12 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
                 </h3>
                 <div className="beta-packages">
                   {packages.map((item) => (
-                    <div key={item.platform} className="beta-package">
+                    <div
+                      key={item.platform}
+                      className="beta-package"
+                      id={item.id}
+                      data-linked={item.id === fragment || undefined}
+                    >
                       <a
                         href={item.url}
                         target="_blank"
