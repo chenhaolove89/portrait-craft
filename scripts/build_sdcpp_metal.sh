@@ -7,8 +7,8 @@ lab="$PWD/backend/build/apple-lab"
 src="$lab/sd-src"
 build="$lab/sd-build"
 dest="$lab/gguf/runtime/metal"
-test "$(git -C "$src" rev-parse HEAD)" = '1f843098c1f25f432846aa7e4fc11011b53ff51c'
-test "$(git -C "$src/ggml" rev-parse HEAD)" = '5db9ef67837ac4595b7d1470ef8070bf6c69b0f3'
+test "$(git -C "$src" rev-parse HEAD)" = '400a53052b71177602590abfb33f8a39829d7d0a'
+test "$(git -C "$src/ggml" rev-parse HEAD)" = '1b15aef807daf06dd5b1818970f53a1f1855fc73'
 cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DSD_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF \
@@ -52,9 +52,9 @@ tool = folder / "sd-cli"
 assert compatible_apple_cli(tool)
 graph = folder / "seedvr2-3b-image-upscale.dgl"
 graph_sha = hashlib.sha256(graph.read_bytes()).hexdigest()
-assert graph_sha == "c176cfce7c3bbd954f16d33df1a160459c21e9efc2a6b243d2898f656781ae8d"
+assert graph_sha == "e5c185bbd16d3d53ece732ac0f39144bc89d8237c70564df47ac2ae8aaf911cd"
 payload = {"platform": "macos-arm64", "min_macos": "14.0",
-           "revision": "1f843098c1f25f432846aa7e4fc11011b53ff51c",
+           "revision": "400a53052b71177602590abfb33f8a39829d7d0a",
            "files": {"sd-cli": hashlib.sha256(tool.read_bytes()).hexdigest(), graph.name: graph_sha}}
 print(payload)
 (folder / "runtime_manifest.json").write_text(json.dumps(payload, indent=2) + "\n")
