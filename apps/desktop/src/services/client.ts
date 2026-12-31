@@ -118,7 +118,9 @@ import {
 } from "./remoteMediaBridge";
 import { isNativeLocalMediaAvailable } from "./localMedia";
 
-const DEFAULT_API_BASE = "http://127.0.0.1:8765";
+export function defaultLocalPort(): number {
+  return import.meta.env.MODE === "microsoft-store" ? 8766 : 8765;
+}
 const REMOTE_BACKEND_STORAGE_KEY = "portrait-craft.backend-connection.v1";
 
 export type BackendConnectionMode = BuildBackendMode;
@@ -261,10 +263,10 @@ export interface NativeBackendStatus {
 
 export function getNativeSessionInfo(): { baseUrl: string; port: number; tokenProtected: boolean } {
   const baseUrl = getApiBaseUrl();
-  let port = 8765;
+  let port = defaultLocalPort();
   try {
     const parsed = new URL(baseUrl);
-    if (parsed.port) port = Number(parsed.port) || 8765;
+    if (parsed.port) port = Number(parsed.port) || defaultLocalPort();
   } catch {
     // fallback
   }
@@ -393,8 +395,8 @@ export function getApiBaseUrl(): string {
       return activeRemote.baseUrl.replace(/\/$/, "");
     }
   }
-  const configured = import.meta.env.VITE_API_BASE_URL as string | undefined;
-  return (nativeApiBase || configured || DEFAULT_API_BASE).replace(/\/$/, "");
+  const configured = import.meta.env.MODE === "microsoft-store" ? undefined : import.meta.env.VITE_API_BASE_URL;
+  return (nativeApiBase || configured || `http://127.0.0.1:${defaultLocalPort()}`).replace(/\/$/, "");
 }
 
 export async function fetchEditionInfo(): Promise<EditionInfoResponse | null> {
@@ -593,7 +595,7 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
         );
         const summary = formatted.slice(0, 3).join("；") + (formatted.length > 3 ? ` 等共 ${formatted.length} 项` : "");
         detail = extraCount >= 3
-          ? `前后端版本不匹配（本地 8765 端口可能残留旧版后台引擎，请完全退出后重启桌面端）：${summary}`
+          ? `前后端版本不匹配，请完全退出后重启桌面端：${summary}`
           : summary || detail;
       }
     } catch {

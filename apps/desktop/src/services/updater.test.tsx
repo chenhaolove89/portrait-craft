@@ -49,10 +49,29 @@ function installMockLocalStorage() {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
 describe("Auto Update Checker service & UI", () => {
+  it("leaves background checks and manual updates to the Store", () => {
+    vi.stubEnv("MODE", "microsoft-store");
+    installMockLocalStorage();
+    setAutoUpdateEnabled(true);
+    expect(shouldRunStartupUpdateCheck()).toBe(false);
+    expect(renderToStaticMarkup(
+      <UpdateCheckSection
+        updateResult={null}
+        checking={false}
+        autoCheckEnabled
+        dismissedVersion={null}
+        onToggleAutoCheck={vi.fn()}
+        onCheckNow={vi.fn()}
+        onDismissVersion={vi.fn()}
+      />,
+    )).toBe("");
+  });
+
   it("persists auto-check toggle, dismissed version, and 4-hour startup throttle", () => {
     installMockLocalStorage();
     expect(loadUpdatePreferences()).toEqual({ autoCheckEnabled: true, dismissedVersion: null });

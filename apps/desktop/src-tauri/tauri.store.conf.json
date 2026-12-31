@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "dev.portraitcraft.studio.store",
+  "build": {
+    "features": ["microsoft-store"],
+    "beforeBuildCommand": "node node_modules/vite/bin/vite.js build --mode microsoft-store"
+  },
+  "bundle": {
+    "active": false
+  }
+}

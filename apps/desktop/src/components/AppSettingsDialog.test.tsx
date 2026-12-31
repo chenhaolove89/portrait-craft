@@ -9,7 +9,18 @@ import { AppSettingsDialog } from "./AppSettingsDialog";
 describe("AppSettingsDialog — Unified Settings Center & Opt-in Oracle Telemetry", () => {
   afterEach(() => {
     __setNativeSessionBindingForTests(undefined, undefined);
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
+  });
+
+  it("does not offer a standalone installer in the Microsoft Store distribution", () => {
+    vi.stubEnv("MODE", "microsoft-store");
+    const html = renderToStaticMarkup(
+      <AppSettingsDialog open initialTab="updates" onClose={vi.fn()} />,
+    );
+    expect(html).not.toContain("软件更新");
+    expect(html).not.toContain("检查更新");
+    expect(html).toContain('id="pc-settings-panel-engine"');
   });
 
   it("renders all 5 PixCake-style sidebar sections (including standalone Project Hub glass switcher) and opt-in experience/engine/update controls", () => {

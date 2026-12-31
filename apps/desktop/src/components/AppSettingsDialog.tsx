@@ -53,6 +53,7 @@ import {
   markStartupUpdateChecked,
   openExternalReleaseUrl,
   setAutoUpdateEnabled,
+  updatesManagedByStore,
 } from "../services/updater";
 import type {
   AccelerationStatus,
@@ -109,7 +110,7 @@ function normalizeSection(tab: AppSettingsTab | undefined): CanonicalSettingsSec
     case "security":
       return "engine";
     case "updates":
-      return "updates";
+      return updatesManagedByStore() ? "engine" : "updates";
     case "general":
     default:
       return "general";
@@ -642,6 +643,7 @@ export function AppSettingsDialog({
               <div key={group.groupLabel} className="pc-settings-nav-group">
                 <div className="pc-settings-nav-label">{group.groupLabel}</div>
                 {group.items.map((item) => {
+                  if (item.id === "updates" && updatesManagedByStore()) return null;
                   const Icon = item.icon;
                   const active = section === item.id;
                   return (

@@ -287,6 +287,11 @@ pub fn discover_tsnet_sidecar_binary(
     resource_dir: Option<&Path>,
     triple: &str,
 ) -> Option<PathBuf> {
+    if cfg!(feature = "microsoft-store") {
+        let exe = std::env::current_exe().ok()?;
+        let sidecar = exe.parent()?.join("portrait-craft-tsnet.exe");
+        return sidecar.is_file().then_some(sidecar);
+    }
     if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_TSNET_BIN") {
         let candidate = PathBuf::from(explicit.trim());
         if candidate.is_file() {

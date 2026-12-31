@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
-static ACTIVE_BACKEND_PORT: AtomicU16 = AtomicU16::new(8765);
+static ACTIVE_BACKEND_PORT: AtomicU16 = AtomicU16::new(super::LOCAL_BACKEND_PORT);
 static LOCAL_SESSION_TOKEN: OnceLock<StdMutex<Option<String>>> = OnceLock::new();
 
 pub fn set_managed_backend_binding(port: u16, session_token: Option<String>) {
@@ -287,7 +287,7 @@ fn check_backend_reachable(addr: SocketAddr) -> bool {
 }
 
 pub fn resolve_local_backend_addr() -> SocketAddr {
-    if let Ok(raw) = env::var("PORTRAIT_CRAFT_API_URL") {
+    if let Some(raw) = super::developer_override("PORTRAIT_CRAFT_API_URL") {
         let trimmed = raw
             .trim()
             .trim_start_matches("http://")
@@ -350,7 +350,7 @@ pub fn should_autostart_from_disk(path: &Path) -> bool {
 }
 
 pub(crate) fn effective_token_for(cfg: &PersistedDesktopP2pConfig) -> (String, bool) {
-    if let Ok(env_tok) = env::var("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN") {
+    if let Some(env_tok) = super::developer_override("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN") {
         let trimmed = env_tok.trim();
         if (MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&trimmed.len()) {
             return (trimmed.to_string(), true);
