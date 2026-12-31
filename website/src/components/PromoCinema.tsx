@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
-import { Monitor, QrCode, Smartphone } from "lucide-react";
+import { Laptop, Monitor, QrCode, Smartphone } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import { PROMO_FILMS } from "../data/showcase";
 import type { GitHubSyncState } from "../hooks/useGitHubSync";
@@ -220,6 +220,20 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
               >
                 <Monitor size={16} strokeWidth={2.1} aria-hidden="true" />
                 <span>{t.btnWindows}</span>
+              </a>
+
+              <a
+                href={gh.macStable.dmgUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn--primary btn--hero"
+                onPointerMove={handleButtonSpotlight}
+                aria-label={isEn ? "Download Mac for Apple Silicon" : "下载 Mac 正式版（仅限 M 系列）"}
+                aria-describedby="mac-signing"
+                title={`${t.dlMacName} · ${t.dlMacMeta}`}
+              >
+                <Laptop size={16} strokeWidth={2.1} aria-hidden="true" />
+                <span>{t.btnMac}</span>
               </a>
 
               <a

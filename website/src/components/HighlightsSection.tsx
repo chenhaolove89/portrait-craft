@@ -1,3 +1,4 @@
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Download, FlaskConical, QrCode } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import { FAQ_ITEMS, HIGHLIGHTS, RELEASES_STATIC } from "../data/showcase";
@@ -12,7 +13,55 @@ interface HighlightsSectionProps {
 
 export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSectionProps) {
   const t = COPY[lang];
+  const mac = gh.macStable;
+  const beta = gh.beta;
+  const macBeta = gh.macPreview;
+  const packages = [
+    beta?.winUrl && {
+      platform: "Windows",
+      label: beta.winExt === ".msi" ? t.dlBetaWinMsi : t.dlBetaWinExe,
+      tag: beta.tag,
+      url: beta.winUrl,
+      size: beta.winSize,
+      sha: beta.shaUrl,
+      notes: beta.releaseUrl,
+    },
+    macBeta && {
+      platform: "Mac",
+      id: "download-mac-beta",
+      label: macBeta.metal ? t.dlBetaMacMetal : t.dlBetaMac,
+      tag: `v${macBeta.version}${macBeta.metal ? " · Metal" : ""}`,
+      url: macBeta.dmgUrl,
+      size: macBeta.dmgSize,
+      sha: macBeta.shaUrl,
+      notes: macBeta.releaseUrl,
+    },
+    beta?.apkUrl && {
+      platform: "Android",
+      label: t.dlBetaApk,
+      tag: beta.tag,
+      url: beta.apkUrl,
+      size: beta.apkSize,
+      sha: beta.shaUrl,
+      notes: beta.releaseUrl,
+    },
+  ].filter((item) => typeof item === "object" && item !== null);
   const isEn = lang === "en";
+
+  // The browser can resolve the fragment before React mounts the download buttons.
+  const [fragment, setFragment] = useState(() => window.location.hash.slice(1));
+  useEffect(() => {
+    const onChange = () => setFragment(window.location.hash.slice(1));
+    window.addEventListener("hashchange", onChange);
+    return () => window.removeEventListener("hashchange", onChange);
+  }, []);
+
+  const targetReady = fragment === "download-mac-beta" ? !!macBeta
+    : fragment === "download-beta" ? packages.length > 0
+    : fragment === "download" || fragment === "download-mac";
+  useLayoutEffect(() => {
+    if (targetReady) document.getElementById(fragment)?.scrollIntoView({ behavior: "instant" });
+  }, [fragment, targetReady]);
 
   const dlCount =
     gh.totalDownloads !== null
@@ -80,6 +129,43 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
               </div>
             </div>
 
+            <div className="download-row" id="download-mac">
+              <div className="download-info">
+                <div className="download-platform">
+                  <span translate="no">{t.dlMacName}</span>
+                  <span className="version-tag" translate="no">v{mac.version}</span>
+                </div>
+                <p className="download-sub" id="mac-signing">{t.dlMacMeta}</p>
+              </div>
+
+              <div className="download-controls">
+                <a
+                  href={mac.dmgUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn--primary btn--sm"
+                  aria-describedby="mac-signing"
+                >
+                  <Download size={14} aria-hidden="true" />
+                  <span>
+                    <span className="visually-hidden">Mac </span>
+                    {mac.dmgSize ? `${t.dlMacDmg} (${mac.dmgSize})` : t.dlMacDmg}
+                  </span>
+                </a>
+                <span className="download-aux-links">
+                  <a href={mac.releaseUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
+                    {t.dlMacGuide}
+                  </a>
+                  {mac.shaUrl && (
+                    <a href={mac.shaUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
+                      {t.dlSha}
+                      <span className="visually-hidden"> (Mac v{mac.version})</span>
+                    </a>
+                  )}
+                </span>
+              </div>
+            </div>
+
             <div className="download-row">
               <div className="download-info">
                 <div className="download-platform">
@@ -120,61 +206,45 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
               </div>
             </div>
 
-            {gh.beta && (
+            {packages.length > 0 && (
               <div className="download-row download-row--beta" id="download-beta">
-                <div className="download-info">
-                  <div className="download-platform">
-                    <FlaskConical size={15} className="beta-icon" aria-hidden="true" />
-                    <span>{t.dlBetaName}</span>
-                    <span className="beta-badge" translate="no">
-                      {t.dlBetaBadge}
-                    </span>
-                    <span className="version-tag" translate="no">
-                      {gh.beta.tag}
-                    </span>
-                  </div>
-                  <p className="download-sub">{t.dlBetaMeta}</p>
-                </div>
-
-                <div className="download-controls">
-                  {gh.beta.winUrl && (
-                    <a
-                      href={gh.beta.winUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn btn--surface btn--sm"
+                <h3 className="download-platform">
+                  <FlaskConical size={15} className="beta-icon" aria-hidden="true" />
+                  {t.dlBetaName}
+                </h3>
+                <div className="beta-packages">
+                  {packages.map((item) => (
+                    <div
+                      key={item.platform}
+                      className="beta-package"
+                      id={item.id}
+                      data-linked={item.id === fragment || undefined}
                     >
-                      <Download size={14} aria-hidden="true" />
-                      <span>
-                        {gh.beta.winSize
-                          ? `${gh.beta.winExt === ".msi" ? t.dlBetaWinMsi : t.dlBetaWinExe} (${gh.beta.winSize})`
-                          : gh.beta.winExt === ".msi"
-                            ? t.dlBetaWinMsi
-                            : t.dlBetaWinExe}
-                      </span>
-                    </a>
-                  )}
-                  {gh.beta.apkUrl && (
-                    <a
-                      href={gh.beta.apkUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn btn--ghost btn--sm"
-                    >
-                      <Download size={14} aria-hidden="true" />
-                      <span>{gh.beta.apkSize ? `${t.dlBetaApk} (${gh.beta.apkSize})` : t.dlBetaApk}</span>
-                    </a>
-                  )}
-                  <span className="download-aux-links">
-                    <a href={gh.beta.shaUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
-                      {t.dlSha}
-                      <span className="visually-hidden"> ({gh.beta.tag})</span>
-                    </a>
-                    <a href={gh.beta.releaseUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
-                      {t.dlBetaNotes}
-                      <span className="visually-hidden"> ({gh.beta.tag})</span>
-                    </a>
-                  </span>
+                      <a
+                        href={item.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn--surface btn--sm"
+                        aria-describedby={item.platform === "Mac" ? "mac-signing" : undefined}
+                      >
+                        <Download size={14} aria-hidden="true" />
+                        <span>{item.size ? `${item.label} (${item.size})` : item.label}</span>
+                      </a>
+                      <div className="beta-package-meta">
+                        <span className="version-tag" translate="no">{item.tag}</span>
+                        {item.sha && (
+                          <a href={item.sha} target="_blank" rel="noopener noreferrer" className="inline-link">
+                            SHA256
+                            <span className="visually-hidden"> ({item.platform} {item.tag})</span>
+                          </a>
+                        )}
+                        <a href={item.notes} target="_blank" rel="noopener noreferrer" className="inline-link">
+                          {item.platform === "Mac" ? t.dlMacGuide : t.dlBetaNotes}
+                          <span className="visually-hidden"> ({item.platform} {item.tag})</span>
+                        </a>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
