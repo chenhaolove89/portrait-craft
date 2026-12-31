@@ -492,6 +492,26 @@ def test_dimple_curvature_preserves_cheek_dimples_while_clearing_linear_smile_br
     assert float(direct[dimple_cy, dimple_cx]) >= 0.65
 
 
+@pytest.mark.parametrize("scale", [1, 3])
+def test_nostril_falloff_preserves_dark_core_without_a_hard_polygon_on_shaded_skin(scale: int) -> None:
+    from portrait_craft.retouch.skin_guards import _nostril_protection
+
+    light = np.full((128 * scale, 192 * scale), 40.0, np.float32)
+    zone = np.zeros_like(light, dtype=np.uint8)
+    zone[24 * scale:104 * scale, 24 * scale:168 * scale] = 255
+    cv2.circle(light, (66 * scale, 64 * scale), 15 * scale, 11.0, -1)
+    light[:, 130 * scale:134 * scale] = 45.0
+    keep = _nostril_protection(light, zone, skin_l_med=67.0, face_width=400 * scale)
+    assert keep.dtype == np.float32 and 0 <= keep.min() <= keep.max() <= 1
+    assert keep[64 * scale, 66 * scale] > 0.99
+    assert keep[64 * scale, 110 * scale] < 0.2
+    assert keep[64 * scale, 0] == 0
+    # A shadow crossing the hull must not inherit a sharp edge at either scale.
+    assert np.abs(np.diff(keep[:, 110 * scale])).max() * scale < 0.04
+    assert not _nostril_protection(light, zone, skin_l_med=14.0, face_width=400 * scale).any()
+    assert not _nostril_protection(light, np.zeros_like(zone), skin_l_med=66.0, face_width=400 * scale).any()
+
+
 def test_eyeshadow_blush_and_nose_highlight_survive_commercial_retouch() -> None:
     image, landmarks = _textured_face_image(480, seed=219)
     # Paint warm coral lower-eyelid eyeshadow near outer left eye corner, rose cheek blush, and 3D nose bridge glow.

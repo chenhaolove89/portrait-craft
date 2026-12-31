@@ -566,7 +566,7 @@ export function EditWorkbench({
   );
 
   return (
-    <section className="edit-workbench accordion-workbench has-icon-rail" aria-label="人像精修控制台">
+    <section className="edit-workbench accordion-workbench has-icon-rail" data-preview-on-release aria-label="人像精修控制台">
       <div className="atelier-main-column">
         <div className="adjustments-head">
           <div className="section-header-row">

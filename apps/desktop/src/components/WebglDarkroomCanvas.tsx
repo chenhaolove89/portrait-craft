@@ -19,6 +19,37 @@ export interface WebglDarkroomCanvasProps {
   onActiveChange?: (active: boolean) => void;
 }
 
+// A WebKit image decode can fail while the WebView is restoring its GPU
+// process. Retry the same frame once, without requesting a new engine render.
+function loadPreviewTexture(src: string, accept: (image: HTMLImageElement) => void, fail: () => void) {
+  let pending: HTMLImageElement;
+  let retry: number | undefined;
+  function load() {
+    const image = new Image();
+    pending = image;
+    image.crossOrigin = "anonymous";
+    image.onload = () => {
+      if ((image.naturalWidth || image.width) > 0 && (image.naturalHeight || image.height) > 0) {
+        accept(image);
+      } else {
+        failed();
+      }
+    };
+    image.onerror = failed;
+    image.src = src;
+  }
+  function failed() {
+    if (retry === undefined) retry = window.setTimeout(load, 250);
+    else fail();
+  }
+  load();
+  return () => {
+    window.clearTimeout(retry);
+    pending.onload = null;
+    pending.onerror = null;
+  };
+}
+
 export function WebglDarkroomCanvas({
   baseSrc,
   beforeSrc = null,
@@ -36,6 +67,7 @@ export function WebglDarkroomCanvas({
 }: WebglDarkroomCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<WebglDarkroomRenderer | null>(null);
+  const [rendererAttempt, setRendererAttempt] = useState(0);
   const [supported, setSupported] = useState<boolean>(true);
   const [contextLost, setContextLost] = useState<boolean>(false);
   const [contextGeneration, setContextGeneration] = useState<number>(0);
@@ -96,7 +128,15 @@ export function WebglDarkroomCanvas({
       rendererRef.current?.dispose();
       rendererRef.current = null;
     };
-  }, []);
+  }, [rendererAttempt]);
+
+  // Keep the precise image visible while recovering. Limit retries even
+  // when WebGL is permanently unavailable or the shader cannot compile.
+  useEffect(() => {
+    if (supported || contextLost || !baseSrc || rendererAttempt >= 2) return;
+    const timer = window.setTimeout(() => setRendererAttempt(n => n + 1), rendererAttempt ? 1200 : 300);
+    return () => window.clearTimeout(timer);
+  }, [supported, contextLost, baseSrc, rendererAttempt]);
 
   const glReady = supported && !contextLost;
 
@@ -106,34 +146,21 @@ export function WebglDarkroomCanvas({
       setDrawnKey(null);
       return;
     }
-    let cancelled = false;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      if (cancelled || !rendererRef.current) return;
-      const w = img.naturalWidth || img.width;
-      const h = img.naturalHeight || img.height;
-      if (w > 0 && h > 0) {
-        const uploaded = rendererRef.current.uploadBaseImage(img, w, h);
-        if (uploaded === false) {
-          setReadySrc(null);
-          setDrawnKey(null);
-          setSupported(false);
-          return;
-        }
-        setReadySrc(baseSrc);
-      }
-    };
-    img.onerror = () => {
-      if (!cancelled) {
+    return loadPreviewTexture(baseSrc, img => {
+      const renderer = rendererRef.current;
+      if (!renderer) return;
+      const uploaded = renderer.uploadBaseImage(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+      if (uploaded === false) {
         setReadySrc(null);
         setDrawnKey(null);
+        setSupported(false);
+        return;
       }
-    };
-    img.src = baseSrc;
-    return () => {
-      cancelled = true;
-    };
+      setReadySrc(baseSrc);
+    }, () => {
+      setReadySrc(null);
+      setDrawnKey(null);
+    });
   }, [baseSrc, contextGeneration, glReady]);
 
   useEffect(() => {
@@ -142,26 +169,14 @@ export function WebglDarkroomCanvas({
       setReadyBeforeSrc(null);
       return;
     }
-    let cancelled = false;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      if (cancelled || !rendererRef.current) return;
-      if ((img.naturalWidth || img.width) > 0) {
-        rendererRef.current.uploadBeforeImage(img);
-        setReadyBeforeSrc(beforeSrc);
-      }
-    };
-    img.onerror = () => {
-      if (!cancelled) {
-        rendererRef.current?.uploadBeforeImage(null);
-        setReadyBeforeSrc(null);
-      }
-    };
-    img.src = beforeSrc;
-    return () => {
-      cancelled = true;
-    };
+    return loadPreviewTexture(beforeSrc, img => {
+      if (!rendererRef.current) return;
+      rendererRef.current.uploadBeforeImage(img);
+      setReadyBeforeSrc(beforeSrc);
+    }, () => {
+      rendererRef.current?.uploadBeforeImage(null);
+      setReadyBeforeSrc(null);
+    });
   }, [beforeSrc, contextGeneration, glReady]);
 
   useEffect(() => {
@@ -170,26 +185,14 @@ export function WebglDarkroomCanvas({
       setReadyMaskSrc(null);
       return;
     }
-    let cancelled = false;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      if (cancelled || !rendererRef.current) return;
-      if ((img.naturalWidth || img.width) > 0) {
-        rendererRef.current.uploadSemanticMask(img);
-        setReadyMaskSrc(semanticMaskSrc);
-      }
-    };
-    img.onerror = () => {
-      if (!cancelled) {
-        rendererRef.current?.uploadSemanticMask(null);
-        setReadyMaskSrc(null);
-      }
-    };
-    img.src = semanticMaskSrc;
-    return () => {
-      cancelled = true;
-    };
+    return loadPreviewTexture(semanticMaskSrc, img => {
+      if (!rendererRef.current) return;
+      rendererRef.current.uploadSemanticMask(img);
+      setReadyMaskSrc(semanticMaskSrc);
+    }, () => {
+      rendererRef.current?.uploadSemanticMask(null);
+      setReadyMaskSrc(null);
+    });
   }, [contextGeneration, glReady, semanticMaskSrc]);
 
   useEffect(() => {
@@ -198,26 +201,14 @@ export function WebglDarkroomCanvas({
       setReadyLocalMaskSrc(null);
       return;
     }
-    let cancelled = false;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      if (cancelled || !rendererRef.current) return;
-      if ((img.naturalWidth || img.width) > 0) {
-        rendererRef.current.uploadLocalMask(img);
-        setReadyLocalMaskSrc(localMaskSrc);
-      }
-    };
-    img.onerror = () => {
-      if (!cancelled) {
-        rendererRef.current?.uploadLocalMask(null);
-        setReadyLocalMaskSrc(null);
-      }
-    };
-    img.src = localMaskSrc;
-    return () => {
-      cancelled = true;
-    };
+    return loadPreviewTexture(localMaskSrc, img => {
+      if (!rendererRef.current) return;
+      rendererRef.current.uploadLocalMask(img);
+      setReadyLocalMaskSrc(localMaskSrc);
+    }, () => {
+      rendererRef.current?.uploadLocalMask(null);
+      setReadyLocalMaskSrc(null);
+    });
   }, [contextGeneration, glReady, localMaskSrc]);
 
   useEffect(() => {
@@ -307,8 +298,6 @@ export function WebglDarkroomCanvas({
     uv2,
     uv3,
   ]);
-
-  if (!supported) return null;
 
   return (
     <canvas

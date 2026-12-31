@@ -1,0 +1,56 @@
+name: Apple Silicon denoiser precision comparison
+
+on:
+  push:
+    branches: [codex/mac-denoise-precision]
+    paths:
+      - '.github/workflows/mac-denoise-precision.yml'
+      - 'scripts/apple_denoise_precision.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      UV_PYTHON: "3.12"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Prepare verified weights and Apple diagnostics
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          mkdir -p backend/build/apple-lab/reports/precision
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier" --slot restore
+          done
+      - name: Compare Pro precision against CPU
+        id: pro
+        run: backend/.venv/bin/python scripts/apple_denoise_precision.py --tier pro
+      - name: Compare Ultra precision against CPU
+        if: ${{ !cancelled() && steps.pro.outcome != 'skipped' }}
+        run: backend/.venv/bin/python scripts/apple_denoise_precision.py --tier ultra
+      - name: Save timings, kernel counts and differences only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: precision-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/precision/*.json
+          retention-days: 14
+          if-no-files-found: error

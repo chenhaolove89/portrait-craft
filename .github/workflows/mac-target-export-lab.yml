@@ -1,0 +1,95 @@
+name: Mac 24 MP editor target tile comparison
+
+on:
+  push:
+    branches: [codex/mac-mlx-verify]
+    paths:
+      - '.github/mac-preview-revision'
+      - '.github/workflows/mac-target-export-lab.yml'
+      - 'scripts/apple_target_export_lab.py'
+      - 'scripts/apple_sidd_pairs.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 220
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_APPLE_BACKEND: auto
+      PORTRAIT_CRAFT_METAL_LUT: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Verify that the product sources match the tested DMG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          python3 .github/prepare_mac_preview.py
+      - name: Prepare matching dependencies, foundation and personal model packs
+        id: prepare
+        run: |
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_target_export_lab.py
+          backend/.venv/bin/python - <<'PY'
+          import asyncio
+          from pathlib import Path
+          from portrait_craft.retouch.foundation_models import install_foundation_models
+          asyncio.run(install_foundation_models(target_dir=Path("backend/src/portrait_craft/models")))
+          PY
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+          done
+      - name: Compare Pro automatic and requested 384 px tiles
+        timeout-minutes: 85
+        run: backend/.venv/bin/python scripts/apple_target_export_lab.py --tier pro
+      - name: Save Pro measurements and project sample crops
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-export-pro-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/target-export/pro-*
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Compare Ultra automatic and requested 512 px tiles
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 85
+        run: backend/.venv/bin/python scripts/apple_target_export_lab.py --tier ultra
+      - name: Save Ultra measurements and project sample crops
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-export-ultra-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/target-export/ultra-*
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Compare both SIDD corrections on the same MLX predictions
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 20
+        run: backend/.venv/bin/python scripts/apple_sidd_pairs.py
+      - name: Save paired noise measurements without weights
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-sidd-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/target-export/paired-sidd.json
+          if-no-files-found: warn
+          retention-days: 14

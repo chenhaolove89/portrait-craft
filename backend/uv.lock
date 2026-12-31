@@ -698,6 +698,19 @@ wheels = [
 ]
 
 [[package]]
+name = "onnx"
+version = "1.17.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "protobuf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9a/54/0e385c26bf230d223810a9c7d06628d954008a5e5e4b73ee26ef02327282/onnx-1.17.0.tar.gz", hash = "sha256:48ca1a91ff73c1d5e3ea2eef20ae5d0e709bb8a2355ed798ffc2169753013fd3", size = 12165120, upload-time = "2024-10-01T21:48:40.63Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/dd/c416a11a28847fafb0db1bf43381979a0f522eb9107b831058fde012dd56/onnx-1.17.0-cp312-cp312-macosx_12_0_universal2.whl", hash = "sha256:0e906e6a83437de05f8139ea7eaf366bf287f44ae5cc44b2850a30e296421f2f", size = 16651271, upload-time = "2024-10-01T21:46:16.084Z" },
+]
+
+[[package]]
 name = "onnxruntime"
 version = "1.32.0"
 source = { registry = "https://pypi.org/simple" }
@@ -726,6 +739,18 @@ dependencies = [
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl", hash = "sha256:f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614", size = 25111930, upload-time = "2026-03-17T21:47:18.419Z" },
+]
+
+[[package]]
+name = "onnxruntime-ep-mlx"
+version = "0.31.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "onnxruntime" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/3d/70/279a2ab11f861d10567e0a965cd15ffe452125b204dd2e0ec198c7d00aae/onnxruntime_ep_mlx-0.31.2.tar.gz", hash = "sha256:49e6953ea7f40d4666ba52acdf213c215953566f47e03a7ece24ecf0674b5539", size = 595229, upload-time = "2026-11-17T04:28:49.502Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9c/70/ae1521f8aa9ac29ab22b248e524bdc4e0113bb347866e167c7ab8c11760b/onnxruntime_ep_mlx-0.31.2-py3-none-macosx_14_0_arm64.whl", hash = "sha256:88b95d4ed81b2710e72c2acf89daeb0aabff5cccca5d36e7ec3d30a58dfbf53f", size = 46248601, upload-time = "2026-11-17T04:28:46.54Z" },
 ]
 
 [[package]]
@@ -864,7 +889,9 @@ dependencies = [
     { name = "nvidia-cudnn-cu12", marker = "sys_platform == 'win32'" },
     { name = "nvidia-cufft-cu12", marker = "sys_platform == 'win32'" },
     { name = "nvidia-curand-cu12", marker = "sys_platform == 'win32'" },
+    { name = "onnx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "onnxruntime", marker = "sys_platform != 'win32'" },
+    { name = "onnxruntime-ep-mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "onnxruntime-gpu", marker = "sys_platform == 'win32'" },
     { name = "opencv-contrib-python" },
     { name = "pillow" },
@@ -920,8 +947,10 @@ requires-dist = [
     { name = "nvidia-cufft-cu12", marker = "(platform_machine == 'AMD64' and extra == 'cuda') or (platform_machine == 'x86_64' and extra == 'cuda')", specifier = ">=11.2,<12" },
     { name = "nvidia-curand-cu12", marker = "sys_platform == 'win32'", specifier = ">=10.3,<11" },
     { name = "nvidia-curand-cu12", marker = "(platform_machine == 'AMD64' and extra == 'cuda') or (platform_machine == 'x86_64' and extra == 'cuda')", specifier = ">=10.3,<11" },
+    { name = "onnx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==1.17.0" },
     { name = "onnxruntime", marker = "sys_platform != 'win32'", specifier = ">=1.19,<2" },
     { name = "onnxruntime-directml", marker = "sys_platform == 'win32' and extra == 'directml'", specifier = ">=1.19,<2" },
+    { name = "onnxruntime-ep-mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.31.2" },
     { name = "onnxruntime-gpu", marker = "(sys_platform == 'linux' and extra == 'cuda') or (sys_platform == 'win32' and extra == 'cuda')", specifier = ">=1.22,<1.25" },
     { name = "onnxruntime-gpu", marker = "sys_platform == 'win32'", specifier = ">=1.22,<1.25" },
     { name = "opencv-contrib-python", specifier = ">=4.10,<4.11" },

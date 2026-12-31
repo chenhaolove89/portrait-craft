@@ -1,0 +1,110 @@
+name: Apple Silicon inference experiments
+
+on:
+  push:
+    branches: [codex/mac-model-lab]
+    paths:
+      - '.github/workflows/mac-inference-lab.yml'
+      - 'scripts/apple_inference_lab.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: macos-15
+    timeout-minutes: 275
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      UV_PYTHON: "3.12"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Prepare isolated lab
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_inference_lab.py backend/tests/test_apple_check.py
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier" --slot restore --slot matte
+          done
+      - name: Compare compiled, eager and larger free-buffer caches at both target tile sizes
+        timeout-minutes: 30
+        run: |
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_inference_lab.py --tier "$tier" --task throughput
+          done
+      - name: Save both denoiser comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-denoise-throughput-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/performance/throughput/*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure pro tiles
+        if: ${{ !cancelled() }}
+        timeout-minutes: 55
+        run: backend/.venv/bin/python scripts/apple_inference_lab.py --tier pro --task tiles
+      - name: Save pro tiles timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-pro-tiles-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/performance/pro-tiles.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure ultra tiles
+        if: ${{ !cancelled() }}
+        timeout-minutes: 55
+        run: backend/.venv/bin/python scripts/apple_inference_lab.py --tier ultra --task tiles
+      - name: Save ultra tiles timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-ultra-tiles-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/performance/ultra-tiles.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure pro matte
+        if: ${{ !cancelled() }}
+        timeout-minutes: 65
+        run: backend/.venv/bin/python scripts/apple_inference_lab.py --tier pro --task matte
+      - name: Save pro matte timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-pro-matte-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/performance/pro-cpu.json
+            backend/build/apple-lab/reports/performance/pro-default-*.json
+            backend/build/apple-lab/reports/performance/pro-eager-*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure ultra matte
+        if: ${{ !cancelled() }}
+        timeout-minutes: 65
+        run: backend/.venv/bin/python scripts/apple_inference_lab.py --tier ultra --task matte
+      - name: Save ultra matte timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-ultra-matte-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/performance/ultra-cpu.json
+            backend/build/apple-lab/reports/performance/ultra-default-*.json
+            backend/build/apple-lab/reports/performance/ultra-eager-*.json
+          if-no-files-found: warn
+          retention-days: 14

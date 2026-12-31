@@ -27,6 +27,8 @@ import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field
 
+from portrait_craft.ai_runtime.apple_cli import APPLE_RUNTIME_DIRS, compatible_apple_cli
+from portrait_craft.ai_runtime.coreml import is_apple_silicon
 from portrait_craft.ai_runtime.hardware import (
     GPUDeviceInfo,
     HardwareTier,
@@ -150,7 +152,7 @@ def build_hardware_plan(
       - Uses disk/RAM streaming offload + VAE tiling on 8 GB cards to prevent OOM.
     """
     if gpu is None:
-        backend: Literal["cuda0", "vulkan", "metal", "cpu"] = "cuda0"
+        backend: Literal["cuda0", "vulkan", "metal", "cpu"] = "metal" if is_apple_silicon() else "cuda0"
         turing = False
         vram_mb = 8192
     else:
@@ -178,6 +180,17 @@ def build_hardware_plan(
             vae_tiling=True,
             attention_arg="auto",
             turing_guard_active=turing,
+        )
+
+    if backend == "metal":
+        # CPU and GPU use one allocation pool. Keep space for decoded photos, the
+        # editor and macOS, including when a higher tier was selected manually.
+        budget = min(vram_mb or 8192, {"pro": 8192, "pro_max": 12288}.get(tier, 16384))
+        return SdCppHardwarePlan(
+            backend="metal", params_backend="disk",
+            max_vram=f"{max(1, budget * 0.75 / 1024):.2f}",
+            max_ram=f"{max(1, budget * 0.25 / 1024):.2f}",
+            use_mmap=True, vae_tiling=True, attention_arg="auto",
         )
 
     if tier == "pro" or (0 < vram_mb < 10752):
@@ -240,14 +253,17 @@ def resolve_sdcpp_binary(runtime_root: Path) -> Path | None:
     if not root.is_dir():
         return None
 
-    preferred_names = ("sd-cli.exe", "sd-cli") if os.name == "nt" else ("sd-cli", "sd-cli.exe")
-    for subdir in _RUNTIME_SUBDIRS:
+    apple = is_apple_silicon()
+    preferred_names = ("sd-cli",) if apple else (_BINARY_NAMES if os.name == "nt" else ("sd-cli", "sd-cli.exe"))
+    for subdir in (APPLE_RUNTIME_DIRS if apple else _RUNTIME_SUBDIRS):
         base = (root / subdir).resolve()
         if not base.is_relative_to(root) or not base.is_dir():
             continue
         for binary_name in preferred_names:
             candidate = (base / binary_name).resolve()
             if candidate.is_relative_to(root) and candidate.is_file():
+                if apple and not compatible_apple_cli(candidate):
+                    continue
                 return candidate
     return None
 
@@ -294,6 +310,32 @@ def verify_runtime_directory(runtime_root: Path, cli_path: Path) -> None:
             raise ValueError(f"sd-cli 运行库哈希校验失败：{filename}")
 
 
+_SEEDVR_METAL_GRAPH = "seedvr2-3b-image-upscale.dgl"
+_SEEDVR_METAL_SHA256 = "e5c185bbd16d3d53ece732ac0f39144bc89d8237c70564df47ac2ae8aaf911cd"
+
+
+def _metal_seedvr_graph(cli: Path, recipe: SdCppRecipeSpec) -> Path | None:
+    """The catalog GGUFs lack the conditioning tensor required by this Metal program."""
+    if (
+        recipe.input_mode != "vid_upscale" or len(recipe.weights) != 2
+        or {w.role for w in recipe.weights} != {"diffusion_model", "vae"}
+        or any(w.optional or not w.sha256 or not w.relative_path.endswith(".safetensors") for w in recipe.weights)
+    ):
+        return None
+    path = cli.parent / _SEEDVR_METAL_GRAPH
+    if not path.is_file() or path.is_symlink() or _sha256_file(path) != _SEEDVR_METAL_SHA256:
+        return None
+    return path
+
+
+def supports_recipe(cli: Path | None, recipe: SdCppRecipeSpec) -> bool:
+    if cli is None:
+        return False
+    if is_apple_silicon() and recipe.architecture == "seedvr2":
+        return _metal_seedvr_graph(cli, recipe) is not None
+    return True
+
+
 def inspect_recipe_readiness(
     runtime_root: Path | None,
     weights_root: Path | None,
@@ -304,7 +346,7 @@ def inspect_recipe_readiness(
         raise ValueError(f"Model {spec.id!r} is not an sdcpp_gguf recipe.")
     recipe = spec.sdcpp_recipe
     cli_path = resolve_sdcpp_binary(runtime_root) if runtime_root is not None else None
-    runtime_ready = cli_path is not None
+    runtime_ready = supports_recipe(cli_path, recipe)
 
     missing: list[str] = []
     resolved_weights: Path | None = None
@@ -508,7 +550,23 @@ class SdCppRunner:
         )
 
         cmd: list[str] = [str(self.cli)]
-        if recipe.input_mode == "vid_upscale":
+        metal_seedvr = is_apple_silicon() and recipe.architecture == "seedvr2" and recipe.input_mode == "vid_upscale"
+        if metal_seedvr:
+            # sd.cpp removed -M vid_upscale. Override typed variables in the pinned
+            # program without interpolating paths into source code or invoking a shell.
+            graph = _metal_seedvr_graph(self.cli, recipe)
+            if graph is None:
+                raise ValueError("SeedVR2 权重或运行库与当前 Metal 超分脚本不兼容。")
+            if len(ref_images) != 1:
+                raise ValueError("SeedVR2 需要一张输入照片。")
+            paths = {w.role: self._resolve_weight(w) for w in recipe.weights}
+            cmd.extend(["-M", "dgl", "--script", str(graph)])
+            for key, value in (
+                ("dit_path", paths["diffusion_model"]), ("vae_path", paths["vae"]),
+                ("input_path", ref_images[0]), ("output_path", output_path), ("seed", int(seed)), ("factor", 2),
+            ):
+                cmd.extend(["--dgl-arg", f"{key}={value}"])
+        elif recipe.input_mode == "vid_upscale":
             cmd.extend(["-M", "vid_upscale"])
 
         role_flags: dict[str, str] = {
@@ -521,7 +579,7 @@ class SdCppRunner:
             "upscaler": "--upscale-model",
         }
 
-        for weight in recipe.weights:
+        for weight in (() if metal_seedvr else recipe.weights):
             resolved = self._resolve_weight(weight)
             if resolved is None:
                 continue
@@ -544,6 +602,8 @@ class SdCppRunner:
         if plan.vae_tiling:
             cmd.append("--vae-tiling")
         cmd.extend(["--attn-type", plan.attention_arg])
+        if metal_seedvr:
+            return cmd, plan
 
         # LoRA directory if specified
         if recipe.lora_dir:
@@ -801,6 +861,11 @@ class SdCppRunner:
                     return None
 
             with Image.open(output_path) as raw_out:
+                if "-M" in command and command[command.index("-M") + 1] == "dgl" and (
+                    raw_out.size != (target_w * 2, target_h * 2)
+                ):
+                    self.last_error = "SeedVR2 未输出预期的两倍分辨率图像。"
+                    return None
                 if recipe.input_mode != "vid_upscale" and raw_out.size != (target_w, target_h):
                     self.last_error = (
                         f"sd-cli 输出尺寸异常（实际 {raw_out.size}，预期 {(target_w, target_h)}）。"

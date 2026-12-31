@@ -11,6 +11,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_RIGHT_EYE,
 )
 
+from portrait_craft.retouch import mask_ops
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.skin_guards import weighted_blur
 from portrait_craft.retouch.tonal_math import smoothstep
@@ -60,17 +61,20 @@ def _polyline_field(shape: tuple[int, int], pts: np.ndarray, sigma: float) -> np
     rounded = np.rint(pts).astype(np.int32).reshape((-1, 1, 2))
     thickness = max(1, int(round(sigma * 0.6)))
     cv2.polylines(canvas, [rounded], False, 1.0, thickness, lineType=cv2.LINE_AA)
-    # Limit the large facial contour blur to rows the stroke can reach.
-    # Float32 OpenCV kernels extend four sigmas on either side. Keep whole
-    # scanlines for identical SIMD rounding, including at the image edges.
-    radius = max(0.8, sigma)
-    pad = math.ceil(4 * radius) + thickness + 2
-    top = max(0, int(rounded[:, 0, 1].min()) - pad)
-    bottom = min(shape[0], int(rounded[:, 0, 1].max()) + pad + 1)
-    if top >= bottom:
-        return canvas
-    blurred = canvas[top:bottom]
-    cv2.GaussianBlur(blurred, (0, 0), radius, dst=blurred)
+    if mask_ops._use_local(canvas.size):
+        canvas = blurred = mask_ops.blur(canvas, max(0.8, sigma))
+    else:
+        # Limit the large facial contour blur to rows the stroke can reach.
+        # Float32 OpenCV kernels extend four sigmas on either side. Keep whole
+        # scanlines for identical SIMD rounding, including at the image edges.
+        radius = max(0.8, sigma)
+        pad = math.ceil(4 * radius) + thickness + 2
+        top = max(0, int(rounded[:, 0, 1].min()) - pad)
+        bottom = min(shape[0], int(rounded[:, 0, 1].max()) + pad + 1)
+        if top >= bottom:
+            return canvas
+        blurred = canvas[top:bottom]
+        cv2.GaussianBlur(blurred, (0, 0), radius, dst=blurred)
     peak = float(blurred.max())
     if peak > 1e-5:
         blurred /= peak

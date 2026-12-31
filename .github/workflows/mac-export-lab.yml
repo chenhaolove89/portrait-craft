@@ -1,0 +1,203 @@
+name: Mac full-resolution editor check
+
+on:
+  push:
+    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive, codex/mac-mlx-verify]
+    paths:
+      - '.github/mac-preview-revision'
+      - '.github/prepare_mac_preview.py'
+      - '.github/compare_mac_starter.py'
+      - '.github/workflows/mac-export-lab.yml'
+      - 'scripts/apple_export_lab.py'
+      - 'scripts/compare_mac_exports.py'
+      - 'scripts/apple_webview_preview.swift'
+      - 'scripts/apple_webview_delay.py'
+      - 'apps/desktop/src/services/macPreviewTransport.ts'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            suffix: ''
+          - runner: macos-latest
+            suffix: '-current'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      UV_PYTHON: "3.12"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/setup
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Compile the WebKit preview probe and desktop transport
+        run: |
+          swiftc -swift-version 5 scripts/apple_webview_preview.swift -o "$RUNNER_TEMP/webkit-preview"
+          cd apps/desktop
+          npm ci --ignore-scripts
+          node_modules/.bin/tsc src/services/macPreviewTransport.ts --target ES2022 --module commonjs --skipLibCheck --outDir "$RUNNER_TEMP"
+          node_modules/.bin/esbuild --bundle --platform=node --loader=ts --outfile="$RUNNER_TEMP/starter.cjs" <<'TS'
+          import { FALLBACK_PRESETS } from "./src/services/fallbackPresets";
+          import { fromPreset } from "./src/services/recipes";
+          const family = FALLBACK_PRESETS.find(p => p.name === "natural_family");
+          if (!family) throw Error("Missing new workspace preset");
+          const {preset, strength_overrides, adjustments, face_edits} = fromPreset(family);
+          console.log(JSON.stringify({preset, strength_overrides, adjustments, face_edits}));
+          TS
+          node "$RUNNER_TEMP/starter.cjs" > "$RUNNER_TEMP/starter.json"
+      - name: Compare WebKit transport on a 75 second loopback response
+        run: python3 scripts/apple_webview_delay.py "$RUNNER_TEMP/webkit-preview" "$RUNNER_TEMP/webkit-delay.json"
+      - name: Save WebKit transport results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webkit-delay${{ matrix.suffix }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/webkit-delay.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Select and verify the exact preview package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/prepare_mac_preview.py
+      - name: Prepare the editor checks
+        run: |
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          backend/.venv/bin/python .github/test_prepare_mac_preview.py
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_export_lab.py -k 'matte_evidence or compare_actual_pixels'
+      - name: Install Pro into an empty model directory and upgrade to Ultra from the packaged engine
+        id: install
+        timeout-minutes: 45
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --install --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save installation checks without model weights
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-install${{ matrix.suffix }}-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/export/install.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Inspect the default pro workflow at 1 to 1, switch photos and export
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 60
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA" --webkit "$RUNNER_TEMP/webkit-preview" \
+            --starter "$RUNNER_TEMP/starter.json"
+      - name: Save default pro timings, zooms and matching export regions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starter-pro${{ matrix.suffix }}-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/starter/pro.json
+            backend/build/apple-lab/reports/starter/pro-*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Inspect the default ultra workflow at 1 to 1, switch photos and export
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 60
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA" --webkit "$RUNNER_TEMP/webkit-preview" \
+            --starter "$RUNNER_TEMP/starter.json"
+      - name: Save default ultra timings, zooms and matching export regions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starter-ultra${{ matrix.suffix }}-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/starter/ultra.json
+            backend/build/apple-lab/reports/starter/ultra-*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Preview, adjust exposure and export a 24 MP pro portrait
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        id: pro
+        timeout-minutes: 90
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA" --webkit "$RUNNER_TEMP/webkit-preview"
+      - name: Save pro timings and project sample comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-pro${{ matrix.suffix }}-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/export/pro.json
+            backend/build/apple-lab/reports/export/pro-*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Preview, adjust exposure and export a 24 MP ultra portrait
+        id: ultra
+        if: ${{ !cancelled() && steps.pro.outcome != 'skipped' }}
+        timeout-minutes: 90
+        run: |
+          backend/.venv/bin/python scripts/apple_export_lab.py --tier ultra --desktop --app "$RUNNER_TEMP/preview.app" \
+            --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA" --webkit "$RUNNER_TEMP/webkit-preview"
+      - name: Save ultra timings and project sample comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-ultra${{ matrix.suffix }}-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/export/ultra.json
+            backend/build/apple-lab/reports/export/ultra-*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+  compare:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: editor-*
+          path: ${{ runner.temp }}/measurements
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: starter-*
+          path: ${{ runner.temp }}/measurements
+      - name: Compare decoded 24 MP pixels and two subsequent exports per tier
+        run: python3 scripts/compare_mac_exports.py "$RUNNER_TEMP/measurements" | tee "$RUNNER_TEMP/pixel-check.json"
+        shell: bash
+      - name: Check the seven default edit frames for both tiers on both systems
+        shell: bash
+        run: |
+          PYTHONPATH=scripts python3 .github/compare_mac_starter.py "$RUNNER_TEMP/measurements" \
+            "$RUNNER_TEMP/pixel-check.json" | tee "$RUNNER_TEMP/starter-check.json"
+      - name: Retain cross-version results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-pixels-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pixel-check.json
+            ${{ runner.temp }}/starter-check.json
+          if-no-files-found: warn
+          retention-days: 14

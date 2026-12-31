@@ -29,6 +29,7 @@ import {
   Zap,
 } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
+import { isMacDesktop } from "../services/macPreviewTransport";
 import { analyzeClippingPixels, formatSignedLab, srgbToLab } from "../services/colorMath";
 import type { ClippingStats, PixelReadout } from "../services/colorMath";
 import { renderSoftProofPixels, SOFT_PROOF_LABELS } from "../services/softProof";
@@ -319,12 +320,20 @@ export function CenterViewport({
   } | null>(null);
 
   const basePreview = fitPreview ?? editPreview;
+  // WebKit can wait for the first large MLX model for quite a while. Keep
+  // the unedited thumbnail independent of rendered frames, masks and ROIs.
+  const pendingSource = !basePreview && sourcePath && isMacDesktop() ? getPreviewUrl(sourcePath, 1200) : null;
+  const [sourceFrame, setSourceFrame] = useState<{ url: string; size: [number, number] } | null>(null);
+  const sourceSize = pendingSource && sourceFrame?.url === pendingSource ? sourceFrame.size : null;
+  useEffect(() => {
+    if (!pendingSource) setSourceFrame(null);
+  }, [pendingSource]);
   const framedSize: [number, number] = useMemo(() => {
     if (editPreview?.framed_size && editPreview.framed_size[0] > 0) return editPreview.framed_size;
     if (fitPreview?.framed_size && fitPreview.framed_size[0] > 0) return fitPreview.framed_size;
     if (basePreview?.source_size && basePreview.source_size[0] > 0) return basePreview.source_size;
-    return [1440, 960];
-  }, [basePreview, editPreview, fitPreview]);
+    return sourceSize ?? [1440, 960];
+  }, [basePreview, editPreview, fitPreview, sourceSize]);
 
   useEffect(() => {
     setWipePercent(50);
@@ -471,7 +480,7 @@ export function CenterViewport({
   const referencing = effectiveView === "reference";
   const splitting = !!basePreview && effectiveView === "split";
 
-  const fallbackSource = sourcePath ? getPreviewUrl(sourcePath) : null;
+  const fallbackSource = pendingSource ?? (sourcePath ? getPreviewUrl(sourcePath) : null);
   const baseBeforeSrc = basePreview?.before ?? fallbackSource;
   const baseAfterSrc = basePreview?.after ?? fallbackSource;
   const inspectedSrc = showingBefore ? baseBeforeSrc : baseAfterSrc;
@@ -899,6 +908,7 @@ export function CenterViewport({
         hasSemanticMask: Boolean(semanticMaskSrc) || canRequestSemanticMask,
         hasLocalMask: Boolean(activeLocalMaskSrc),
         hasBeforeImage: Boolean(baseBeforeSrc),
+        faceDiagnostics: basePreview?.face_diagnostics ?? fitPreview?.face_diagnostics,
         localMaskLayerId: activeLocalMaskLayerId,
         hasCreativeLut3D: Boolean(creativeLutB64),
         creativeLutAssetId,
@@ -910,6 +920,8 @@ export function CenterViewport({
       activeLocalMaskLayerId,
       activeLocalMaskSrc,
       baseBeforeSrc,
+      basePreview?.face_diagnostics,
+      fitPreview?.face_diagnostics,
       canRequestSemanticMask,
       cmLutB64,
       cmLutKey,
@@ -1345,7 +1357,14 @@ export function CenterViewport({
       <>
         {baseSrc && (
           <img
+            key={pendingSource ?? undefined}
             src={baseSrc}
+            onLoad={pendingSource ? (event) => {
+              const { naturalWidth, naturalHeight } = event.currentTarget;
+              if (naturalWidth && naturalHeight) {
+                setSourceFrame({ url: pendingSource, size: [naturalWidth, naturalHeight] });
+              }
+            } : undefined}
             alt={kind === "before" ? "原图预览" : "精修效果预览"}
             className="viewer-photo viewer-base-photo"
             crossOrigin="anonymous"
@@ -1420,7 +1439,9 @@ export function CenterViewport({
   const showEngineConnectingMask = !basePreview && backendState === "connecting";
   const showEngineOfflineMask = !basePreview && backendState === "offline";
   const showPreviewErrorMask = !basePreview && backendState === "ready" && Boolean(previewError) && !previewBusy;
+  const showingPendingSource = !!sourceSize && backendState === "ready" && !previewError && (livePreview || previewBusy);
   const showPreviewLoadingMask =
+    !showingPendingSource &&
     !showEngineConnectingMask &&
     !showEngineOfflineMask &&
     !showPreviewErrorMask &&
@@ -2110,12 +2131,12 @@ export function CenterViewport({
             </div>
           )}
 
-          {(previewBusy || (basePreview && !previewCurrent) || (gpuLiveActive && gpuDelta !== null)) && (
+          {(showingPendingSource || previewBusy || (basePreview && !previewCurrent) || (gpuLiveActive && gpuDelta !== null)) && (
             <div className="viewer-render-state" role="status">
-              <span className={`render-pulse ${previewBusy ? "busy" : ""}`} aria-hidden="true" />
+              <span className={`render-pulse ${previewBusy || showingPendingSource ? "busy" : ""}`} aria-hidden="true" />
               <span>
-                {gpuLiveActive && gpuDelta !== null
-                  ? "GPU 60fps 实时预览 · 正在同步 16-bit 精修…"
+                {showingPendingSource ? "原图 · 正在精修…" : gpuLiveActive && gpuDelta !== null
+                  ? (previewBusy ? "实时预览 · 正在精修…" : "实时预览")
                   : previewBusy
                     ? (highResActive ? "正在渲染 1:1 高清区域…" : "正在精修渲染…")
                     : "参数已更新，待刷新"}

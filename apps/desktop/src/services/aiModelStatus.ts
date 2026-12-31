@@ -179,9 +179,8 @@ export function getDownloadableRecommendedModels(
 }
 
 /**
- * First-run recommended local models matching the detected GPU tier.
- * Excludes remote `cloud_slot` entries and multi-GB `sdcpp_gguf` generative models
- * (e.g. Qwen-Image-Edit 12.2 GB on T4), which users can opt into later in AI Model Center.
+ * Match ModelManager.install_recommended_pack. The Hub receives the full
+ * catalog, including optional models such as CodeFormer outside the editor.
  */
 export function getFirstRunRecommendedModels(
   models: readonly AIModelSpec[],
@@ -190,7 +189,8 @@ export function getFirstRunRecommendedModels(
   return models.filter(
     (m) =>
       m.recommended_for_current_tier &&
-      m.runtime !== "sdcpp_gguf" &&
+      m.runtime === "onnx" &&
+      isModelAvailableInEditor(m) &&
       isModelDownloadableForTier(m, tier),
   );
 }

@@ -1,0 +1,160 @@
+name: Mac desktop model center, culling and preview
+
+on:
+  push:
+    branches: [codex/mac-model-lab, codex/mac-mlx-rc, codex/mac-mlx-zoom, codex/mac-mlx-interactive, codex/mac-mlx-verify]
+    paths:
+      - '.github/mac-preview-revision'
+      - '.github/prepare_mac_preview.py'
+      - '.github/workflows/mac-client-lab.yml'
+      - 'scripts/apple_client_lab.py'
+      - 'scripts/apple_client_lab.ts'
+      - 'scripts/apple_client_lab.swift'
+      - 'scripts/apple_workbench_lab.*'
+      - 'scripts/apple_slider_lab.*'
+      - 'scripts/apple_portrait_ui.*'
+      - 'scripts/apple_slider_drag.ts'
+      - 'scripts/apple_portrait_canvas.js'
+      - 'backend/tests/test_apple_workbench_lab.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        # A focused retry of the live canvas check does not need three more full model downloads.
+        photo: >-
+          ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' &&
+              (startsWith(github.event.head_commit.message, '[人像快览]') &&
+              '["live"]' || '["live","standard","24mp","sliders"]') || '["standard"]') }}
+    # Each size starts from its own empty model and photo cache.
+    runs-on: ${{ matrix.photo == '24mp' && 'macos-15' || 'macos-latest' }}
+    timeout-minutes: 150
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Build the desktop client for a disposable WKWebView
+        run: |
+          npm ci --ignore-scripts --prefix apps/desktop
+          npm run build --prefix apps/desktop
+          node --check scripts/apple_workbench_lab.js
+          node --check scripts/apple_slider_lab.js
+          node --check scripts/apple_portrait_ui.js
+          node --check scripts/apple_portrait_canvas.js
+          swiftc -swift-version 5 scripts/apple_workbench_lab.swift -o "$RUNNER_TEMP/webkit-workbench"
+          apps/desktop/node_modules/.bin/tsc --noEmit --target es2022 --lib es2022,dom,dom.iterable \
+            --module esnext --moduleResolution bundler --strict --skipLibCheck --jsx react-jsx \
+            apps/desktop/node_modules/vite/client.d.ts scripts/apple_client_lab.ts scripts/apple_slider_drag.ts
+          apps/desktop/node_modules/.bin/esbuild scripts/apple_client_lab.ts --bundle --format=iife \
+            --global-name=EditorLab --platform=browser '--define:import.meta.env={}' --target=safari17 \
+            --outfile="$RUNNER_TEMP/client.js"
+          swiftc -swift-version 5 scripts/apple_client_lab.swift -o "$RUNNER_TEMP/webkit-client"
+      - name: Check native WKWebView slider tracking before loading models
+        if: matrix.photo == 'live'
+        timeout-minutes: 3
+        run: |
+          probe="$RUNNER_TEMP/range"
+          mkdir -p "$probe"
+          apps/desktop/node_modules/.bin/esbuild scripts/apple_slider_drag.ts --bundle --format=iife \
+            --global-name=RangeLab --platform=browser --target=safari17 --outfile="$probe/slider.js"
+          echo '<!doctype html><section data-preview-on-release="true"><input type="range" min="0" max="100" value="100" style="width:420px;margin:100px"></section><script src="slider.js"></script>' > "$probe/index.html"
+          echo '() => { window.runWorkbenchLab = () => window.RangeLab.run(); }' > "$RUNNER_TEMP/probe.js"
+          echo '{}' | "$RUNNER_TEMP/webkit-workbench" "$probe" "$RUNNER_TEMP/probe.js" "$RUNNER_TEMP" > "$RUNNER_TEMP/gesture.json"
+          python3 - "$RUNNER_TEMP/gesture.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              result = json.load(f)
+          print(json.dumps(result), flush=True)
+          assert len(set(result["values"])) >= 2 and result["values"][-1] == 0
+          assert result["held"] == [True] and result["released"] == [True, False]
+          PY
+      - name: Prepare the isolated model directory and Apple Silicon runtime
+        id: prepare
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_client_lab.py backend/tests/test_apple_workbench_lab.py
+      - name: Select and verify the exact preview package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/prepare_mac_preview.py
+      - name: Download both packs in the production UI, open a project and check the rendered frame
+        timeout-minutes: ${{ matrix.photo == 'sliders' && 138 || 100 }}
+        run: |
+          extra=()
+          if [[ "${{ matrix.photo }}" == 24mp ]]; then extra+=(--large-photo); fi
+          if [[ "${{ matrix.photo }}" == sliders || "${{ matrix.photo }}" == live ]]; then
+            extra+=("--${{ matrix.photo }}")
+          fi
+          if [[ "$GITHUB_REF_NAME" == codex/mac-mlx-verify ]]; then
+            # Pin all four workbench scenarios to the same tested build.
+            test "$PREVIEW_REV" = b7b9d2e4545e5bce961288fd231db7db1618cc2e
+            test "$ENGINE_SHA" = c1ea70b49e5fe3edc52ad3906cf932a019a66781b7e388c2b68280bb5e628561
+            printf '%s  %s\n' 7b0d13618a34d35455e13a62fe145a98a59ac6404367478d4ed8fe5c99ce2316 \
+              "$RUNNER_TEMP"/package/*.dmg | shasum -a 256 -c -
+          fi
+          backend/.venv/bin/python scripts/apple_workbench_lab.py "${extra[@]}" --app "$RUNNER_TEMP/preview.app" \
+            --client "$RUNNER_TEMP/webkit-workbench" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save only UI observations and WebView snapshots of the project fixtures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-workbench${{ matrix.photo == '24mp' && '-24mp' || matrix.photo == 'sliders' && '-sliders' || matrix.photo == 'live' && '-live' || '' }}-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/workbench/*/*.json
+            backend/build/apple-lab/reports/workbench/*/*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Run the pro client scenario in WebKit
+        if: ${{ matrix.photo == 'standard' }}
+        timeout-minutes: 60
+        run: |
+          backend/.venv/bin/python scripts/apple_client_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
+            --client "$RUNNER_TEMP/webkit-client" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save pro counts, scores and pixel digests
+        if: ${{ always() && matrix.photo == 'standard' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-client-pro-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/client/pro.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Run the ultra client scenario in WebKit
+        if: ${{ matrix.photo == 'standard' }}
+        timeout-minutes: 60
+        run: |
+          backend/.venv/bin/python scripts/apple_client_lab.py --tier ultra --app "$RUNNER_TEMP/preview.app" \
+            --client "$RUNNER_TEMP/webkit-client" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save ultra counts, scores and pixel digests
+        if: ${{ always() && matrix.photo == 'standard' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-client-ultra-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/client/ultra.json
+          if-no-files-found: warn
+          retention-days: 14

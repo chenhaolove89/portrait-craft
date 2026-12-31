@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from numpy.typing import NDArray
 
-from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.cache import compute_array_sha256, use_preview_maps
 from portrait_craft.compute.local_provider import (
     _body_skin_requested,
     _clothing_matte_needed_for_retouch,
@@ -48,6 +48,7 @@ from portrait_craft.core.preview_cache import (
     _invoke_subject_matte,
     _resolve_framed_roi,
     _roi_halo_pixels,
+    build_stage1_retouch_signature,
 )
 from portrait_craft.core.preview_cancel import check_preview_cancelled
 from portrait_craft.core.proofs import _clothing_coverage, _local_preview_mask
@@ -182,7 +183,7 @@ async def render_fullres_roi_preview(
         whole_view = await pipeline._whole_color_sample(source, preset, pre_cm_key)
 
     def _compute_roi_sync() -> PreviewRender | tuple[float, float, float]:
-        with original.lock, entry.lock:
+        with original.lock, entry.lock, use_preview_maps(entry.preview_maps):
             check_preview_cancelled()
             native_size = entry.before.size
             frame = Frame.create(native_size, preset.adjustments.framing)
@@ -491,41 +492,7 @@ async def render_fullres_roi_preview(
                     while len(entry.body_cache) > 2:
                         entry.body_cache.popitem(last=False)
 
-            retouch_sig = (
-                preset.look,
-                preset.child_safe,
-                preset.strengths.model_dump_json(),
-                tuple((e.face_index, e.overrides.model_dump_json()) for e in preset.face_edits),
-                preset.adjustments.facial_details.model_dump_json(),
-                preset.adjustments.mask_corrections.model_dump_json(),
-                tuple(
-                    (
-                        st.mode,
-                        st.radius,
-                        st.feather,
-                        st.flow,
-                        st.range,
-                        tuple(st.points),
-                        tuple(st.pressures) if st.pressures is not None else None,
-                    )
-                    for st in preset.adjustments.dodge_burn_strokes
-                ),
-                tuple(
-                    (st.mode, st.radius, st.strength, tuple(st.points))
-                    for st in preset.adjustments.liquify_strokes
-                ),
-                tuple(
-                    (
-                        st.mode,
-                        st.size,
-                        st.feather,
-                        st.flow,
-                        tuple(st.points),
-                        tuple(st.pressures) if st.pressures is not None else None,
-                    )
-                    for st in preset.adjustments.liquify_freeze_strokes
-                ),
-            )
+            retouch_sig = build_stage1_retouch_signature(preset)
             lut = pipeline._selected_lut(preset)
             transfer: ColorMatchLuts | ReinhardSourceStats | None = None
             if need_whole_view_cm and whole_view is not None and color_match is not None:
@@ -534,6 +501,9 @@ async def render_fullres_roi_preview(
                     whole_view,
                     subject_mask=cached_subject_matte_full() if color_match.settings.uses_regions else None,
                 )
+
+            whitening_curves: dict[int, Any] = {}
+            neutral_gray_maps: dict[int, str] = {}
 
             def _render_adjusted_box(
                 box: tuple[int, int, int, int],
@@ -592,6 +562,8 @@ async def render_fullres_roi_preview(
                             entry.retouch_roi_geom_cache.popitem(last=False)
 
                 check_preview_cancelled()
+                whitening_curves.update(geom_meta.get("whitening_curves") or {})
+                neutral_gray_maps.update(geom_meta.get("neutral_gray_maps") or {})
                 roi_faces = geom_meta.get("warped_faces") or entry.analyzed_faces
                 roi_parsed = geom_meta.get("parsed_by_face")
 
@@ -605,19 +577,10 @@ async def render_fullres_roi_preview(
                         ),
                     )
                 else:
-                    needs_portrait_grade = (
-                        preset.strengths.shadow_lift > 0
-                        or preset.strengths.highlight_recovery > 0
-                        or preset.strengths.warmth_shift != 0
-                    )
-                    roi_matte = (
-                        cached_subject_matte_full()[by0:by1, bx0:bx1]
-                        if needs_portrait_grade
-                        else None
-                    )
                     graded_box = grade_portrait_precision(
                         pipeline.local_compute, box_retouched, preset, source=original.before,
-                        faces=roi_faces, subject_matte=roi_matte, origin=(bx0, by0),
+                        faces=roi_faces, origin=(bx0, by0),
+                        subject_matte=lambda: cached_subject_matte_full()[by0:by1, bx0:bx1],
                         source_faces=geom_meta.get("source_faces", entry.analyzed_faces),
                         displacement=geom_meta.get("displacement_patch"),
                     )
@@ -893,7 +856,9 @@ async def render_fullres_roi_preview(
             ).to_image()
 
             regions = build_framed_face_regions(entry.face_summary.subject_regions, frame, framed_size)
-            diagnostics = _build_face_diagnostics(regions, entry.base_face_metrics, preset)
+            diagnostics = _build_face_diagnostics(
+                regions, entry.base_face_metrics, preset, whitening_curves, neutral_gray_maps,
+            )
             return PreviewRender(
                 before=framed_before_img,
                 after=framed_after_img,

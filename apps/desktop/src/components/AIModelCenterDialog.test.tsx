@@ -235,6 +235,31 @@ function buildAcceleration(): AccelerationStatus {
 }
 
 describe("Heavy AI v4.1 UI, recipes and API client", () => {
+  it("uses Apple unified memory for the tier display and locks constrained Macs to serial", () => {
+    const accel = buildAcceleration();
+    accel.hardware.ram_total_mb = 16384;
+    Object.assign(accel.hardware.gpu, {
+      name: "Apple M2", vendor: "apple", backend: "coreml", vram_total_mb: 10649,
+    });
+    Object.assign(accel.hardware.active_profile, {
+      tier: "pro", tier_code: "T2", label: "T2 · 专业档", summary: "建议 16 GB 统一内存",
+    });
+    accel.runtime_config.execution_mode = "resident";
+    accel.pool.loaded_models[0]!.provider = "MLXExecutionProvider";
+    const html = renderToStaticMarkup(
+      <AIModelCenterDialog open onClose={() => undefined} acceleration={accel} />,
+    );
+    expect(html).toContain("统一内存 16.0 GB");
+    expect(html).toContain("释放内存");
+    expect(html).toContain("硬件加速与统一内存状态");
+    expect(html).toContain("MLX · Metal");
+    expect(html).toContain("内存调度模式");
+    expect(html).not.toContain("显存驻留");
+    expect(html).toContain("建议 16 GB 统一内存");
+    expect(html).toMatch(/aria-pressed="false" disabled=""[^>]*><span[^>]*>RESIDENT/);
+    expect(html).not.toContain("RTX 2080/4060");
+  });
+
   it("renders Dark Liquid Glass AIModelCenterDialog with GPU hardware profile, T0-T6 tier selector and slots", () => {
     const accel = buildAcceleration();
     const html = renderToStaticMarkup(
@@ -657,6 +682,20 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
         initialModels={models}
       />,
     );
+
+    // Older-tier models can keep every slot usable while the new pack is still downloading.
+    const upgraded = buildAcceleration();
+    upgraded.hardware.gpu.vendor = "apple";
+    for (const slot of Object.values(upgraded.slots)) {
+      if (slot.target_model_id) slot.installed = true;
+    }
+    const upgradeHtml = renderToStaticMarkup(
+      <AIModelCenterDialog open onClose={() => undefined} acceleration={upgraded} initialModels={models} />,
+    );
+    expect(upgradeHtml).toContain("推荐模型已安装 1 / 4");
+    expect(upgradeHtml).not.toContain("项核心 AI 能力已生效");
+    expect(upgradeHtml).not.toContain("推荐包已就绪");
+    expect(html).not.toContain("推荐模型已安装");
 
     // Default tab is capabilities; settings & generative panels are hidden by default.
     expect(html).toMatch(/id="ai-tab-capabilities"[^>]*aria-selected="true"/);

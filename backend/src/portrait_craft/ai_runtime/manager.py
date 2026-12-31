@@ -31,6 +31,7 @@ from portrait_craft.ai_runtime.hardware import (
     HardwareSnapshot,
     HardwareTier,
     TierMode,
+    live_apple_memory,
 )
 from portrait_craft.ai_runtime.manifest import (
     ALLOWED_DOWNLOAD_HOSTS,
@@ -42,7 +43,7 @@ from portrait_craft.ai_runtime.manifest import (
     load_extended_onnx_manifest,
     validate_commercial_compliance,
 )
-from portrait_craft.ai_runtime.pool import ModelPool, tier_downgrade_order
+from portrait_craft.ai_runtime.pool import ModelPool, PoolStats, tier_downgrade_order
 
 DownloadMirrorMode = Literal["auto", "official", "hf_mirror"]
 ModelPreference = Literal["quality", "efficiency"]
@@ -393,6 +394,7 @@ class ModelManager:
             max_loaded_models=max_loaded,
             keep_resident=keep_resident,
             serial_mode=serial_mode,
+            unified_memory=self._snapshot.gpu.vendor == "apple",
             idle_unload_seconds=self._config.idle_unload_seconds,
         )
         self.map_cache = map_cache or AssetMapCache(cache_dir=resolved_cache)
@@ -454,6 +456,13 @@ class ModelManager:
         """Derive (vram_budget_mb, max_loaded_models, keep_resident, serial_mode) from execution_mode."""
         active = snapshot.active_profile
         mode = self._config.execution_mode
+        if snapshot.gpu.vendor == "apple":
+            # Even a CPU retry allocates from the same physical pool as Metal and photo buffers.
+            # Keep a single active model on 8/16 GB Macs, including after importing a resident preset.
+            if snapshot.ram_total_mb < 24576:
+                return active.vram_budget_mb, 1, False, True
+            if mode == "serial":
+                return active.vram_budget_mb, min(active.max_loaded_models, 2), False, True
         if mode == "serial":
             vram = snapshot.gpu.vram_total_mb
             # Strict serial mode only runs one heavy GPU model at a time, so 8 GB cards
@@ -615,6 +624,9 @@ class ModelManager:
         stat = path.stat()
         return path.name, expected_sha, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
 
+    # Diagnostics must not add or invalidate receipts in an existing model library.
+    _write_receipts = True
+
     def _bundle_ready(
         self, spec: ModelSpec, *, verified: list[tuple[str, str, int, int, int, int]] | None = None,
     ) -> bool:
@@ -650,7 +662,7 @@ class ModelManager:
                 self._bundle_status[spec.id] = (fingerprint, valid)
             except OSError:
                 return False
-            if valid:
+            if valid and self._write_receipts:
                 tmp = receipt.with_suffix(f".{uuid4().hex}.tmp")
                 try:
                     tmp.write_bytes(fingerprint.encode())
@@ -830,6 +842,13 @@ class ModelManager:
         2. Active tier recommended model (honoring commercial_only policy)
         3. Lower tiers descending (`T6 -> ... -> T0`) any installed model in the slot
         """
+        return [
+            (spec, path) for spec in self._slot_specs(slot, runtime)
+            if (path := self.installed_path(spec.id)) is not None
+        ]
+
+    def _slot_specs(self, slot: CapabilitySlot, runtime: ModelRuntime | None) -> list[ModelSpec]:
+        """Share preference and licensing order between inference and model status."""
         snap = self.snapshot
         enforce_commercial = self._config.commercial_only
         ordered_ids: list[str] = []
@@ -851,7 +870,7 @@ class ModelManager:
             if spec.id not in ordered_ids:
                 ordered_ids.append(spec.id)
 
-        candidates: list[tuple[ModelSpec, Path]] = []
+        candidates: list[ModelSpec] = []
         for mid in ordered_ids:
             spec = self.catalog.get(mid)
             if spec is None or spec.slot != slot:
@@ -860,15 +879,20 @@ class ModelManager:
                 continue
             if enforce_commercial and not spec.is_commercial_safe:
                 continue
-            path = self.installed_path(mid)
-            if path is not None:
-                candidates.append((spec, path))
+            # These GGUFs cannot run the pinned Metal program, even when carried
+            # over from a Windows installation. Keep them visible for file management.
+            if snap.gpu.vendor == "apple" and spec.preprocess.get("pipeline_style") == "seedvr2_gguf":
+                continue
+            candidates.append(spec)
         return candidates
 
-    def active_slot_states(self) -> dict[CapabilitySlot, dict[str, Any]]:
+    def active_slot_states(
+        self, *, pool_stats: PoolStats | None = None, installed_ids: set[str] | None = None,
+    ) -> dict[CapabilitySlot, dict[str, Any]]:
         snap = self.snapshot
         recommended_map = self.recommended_models_for_tier(snap.effective_tier)
-        pool_stats = self.pool.status()
+        if pool_stats is None:
+            pool_stats = self.pool.status()
         loaded_ids = {m["model_id"] for m in pool_stats.loaded_models}
         fallback_labels: dict[CapabilitySlot, str] = {
             "matte": "v3-mediapipe-opencv",
@@ -901,11 +925,11 @@ class ModelManager:
             "generative_retouch": "pc_skin_unet_v2",
         }
         states: dict[CapabilitySlot, dict[str, Any]] = {}
+        available = self.is_installed if installed_ids is None else installed_ids.__contains__
         for slot in ALL_CAPABILITY_SLOTS:
             override_id = self._config.slot_overrides.get(slot)
             target_id = override_id or recommended_map.get(slot)
-            candidates = self.resolve_slot_candidates(slot, runtime=None)
-            active_spec = candidates[0][0] if candidates else None
+            active_spec = next((spec for spec in self._slot_specs(slot, None) if available(spec.id)), None)
             states[slot] = {
                 "slot": slot,
                 "target_model_id": target_id,
@@ -993,7 +1017,7 @@ class ModelManager:
         }
         if aux_results:
             result["auxiliary_files"] = aux_results
-            if not result["verified"]:
+            if not result["verified"] and self._write_receipts:
                 with self._bundle_lock:
                     self._bundle_status.pop(spec.id, None)
                     with contextlib.suppress(OSError):
@@ -1882,13 +1906,19 @@ class ModelManager:
         recommended_map = self.recommended_models_for_tier(snap.effective_tier)
         pool_stats = self.pool.status()
         loaded_ids = {item["model_id"] for item in pool_stats.loaded_models}
-        active_slots = self.active_slot_states()
-        out: list[dict[str, Any]] = []
+        # The async downloader publishes "completed" after the files are ready.
+        # Read progress first, then resolve activation and installation from the
+        # same file snapshot. Never hold the download lock across disk access.
         with self._download_lock:
             dl_copy = {k: v.model_dump(mode="json") for k, v in self._downloads.items()}
-        for spec in self.catalog.models:
-            path = self.resolve_model_path(spec)
-            installed = self.is_installed(spec.id)
+        models = self.catalog.models
+        paths = {spec.id: self.installed_path(spec.id) for spec in models}
+        installed_ids = {key for key, path in paths.items() if path is not None}
+        active_slots = self.active_slot_states(pool_stats=pool_stats, installed_ids=installed_ids)
+        out: list[dict[str, Any]] = []
+        for spec in models:
+            path = paths[spec.id]
+            installed = path is not None
             disk_bytes = 0
             for weight, _ in self._weights(spec):
                 try:
@@ -1916,15 +1946,18 @@ class ModelManager:
 
     def acceleration_status(self) -> dict[str, Any]:
         snap = self.snapshot
+        if snap.gpu.vendor == "apple":
+            snap = live_apple_memory(snap)
         disk = self.disk_space_info()
+        pool_stats = self.pool.status()
         return {
             "hardware": snap.model_dump(mode="json"),
             "runtime_config": self._config.model_dump(mode="json"),
             "models_dir": str(self.models_dir),
             "disk_free_bytes": disk["disk_free_bytes"],
             "disk_total_bytes": disk["disk_total_bytes"],
-            "slots": self.active_slot_states(),
-            "pool": self.pool.status().model_dump(mode="json"),
+            "slots": self.active_slot_states(pool_stats=pool_stats),
+            "pool": pool_stats.model_dump(mode="json"),
             "map_cache": self.map_cache.stats(),
             "compliance": self.compliance_audit(),
         }

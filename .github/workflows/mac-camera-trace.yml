@@ -1,0 +1,105 @@
+name: Mac Pro concurrent camera source trace
+
+on:
+  push:
+    branches: [codex/mac-mlx-verify]
+    paths:
+      - '.github/mac-preview-revision'
+      - '.github/workflows/mac-camera-trace.yml'
+      - 'scripts/apple_camera_trace.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 185
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Compile the same starter recipe as the packaged editor check
+        working-directory: apps/desktop
+        run: |
+          npm ci --ignore-scripts
+          node_modules/.bin/esbuild --bundle --platform=node --loader=ts --outfile="$RUNNER_TEMP/starter.cjs" <<'TS'
+          import { FALLBACK_PRESETS } from "./src/services/fallbackPresets";
+          import { fromPreset } from "./src/services/recipes";
+          const family = FALLBACK_PRESETS.find(p => p.name === "natural_family");
+          if (!family) throw Error("Missing new workspace preset");
+          const {preset, strength_overrides, adjustments, face_edits} = fromPreset(family);
+          console.log(JSON.stringify({preset, strength_overrides, adjustments, face_edits}));
+          TS
+          node "$RUNNER_TEMP/starter.cjs" > "$RUNNER_TEMP/starter.json"
+      - name: Prepare the isolated model directory and Apple Silicon runtime
+        id: prepare
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          backend/.venv/bin/python .github/test_prepare_mac_preview.py
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_export_lab.py -k 'matte_evidence or compare_actual_pixels'
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_camera_lab.py
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_camera_trace.py
+          backend/.venv/bin/python - <<'PY'
+          import asyncio
+          from pathlib import Path
+          from portrait_craft.retouch.foundation_models import install_foundation_models
+          asyncio.run(install_foundation_models(target_dir=Path("backend/src/portrait_craft/models")))
+          PY
+          for tier in pro; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+          done
+      - name: Select and verify the exact preview package
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/prepare_mac_preview.py
+      - name: Observe the source runtime with and without concurrent status checks
+        timeout-minutes: 70
+        run: backend/.venv/bin/python scripts/apple_camera_trace.py --tier pro --recipe "$RUNNER_TEMP/starter.json"
+      - name: Save numeric results and redacted stack sites
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera-trace-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/camera-source/pro.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Repeat the Pro camera batch in the packaged engine on a second host
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 95
+        run: |
+          backend/.venv/bin/python scripts/apple_camera_lab.py --tier pro --app "$RUNNER_TEMP/preview.app" \
+            --recipe "$RUNNER_TEMP/starter.json" --revision "$PREVIEW_REV" --engine-sha256 "$ENGINE_SHA"
+      - name: Save independent Pro results and reduced project fixtures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera-repeat-pro-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/reports/camera/pro.json
+            backend/build/apple-lab/reports/camera/pro-*.png
+          if-no-files-found: warn
+          retention-days: 14

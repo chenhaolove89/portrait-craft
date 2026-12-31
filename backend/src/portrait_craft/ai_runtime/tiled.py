@@ -11,6 +11,139 @@ from numpy.typing import NDArray
 FloatRGB = NDArray[np.float32]
 
 
+def preserve_scunet_texture(source: FloatRGB, denoised: FloatRGB) -> FloatRGB:
+    """Limit SCUNet when it mistakes coherent texture for stronger sensor noise."""
+    if source.shape != denoised.shape or denoised.min() < -0.5 or denoised.max() > 1.5:
+        raise ValueError("Invalid SCUNet unit RGB output")
+    return _limit_texture_change(source, denoised)
+
+
+def preserve_sidd_texture(source: FloatRGB, denoised: FloatRGB, mix: float) -> FloatRGB:
+    """Keep local tone stable when NAFNet sees different context in 256 and 512 px tiles."""
+    if mix >= 1.0:
+        # The high-noise path already restores tone from its median-filtered input.
+        return denoised
+    # Correct smooth channel shifts, keeping the model's genuine high-frequency
+    # denoising. Limit coherent texture loss before compositing at tile borders.
+    stable = denoised + cv2.GaussianBlur(source - denoised, (0, 0), 3.5, borderType=cv2.BORDER_REFLECT101)
+    limited = _limit_texture_change(source, stable)
+    return limited if mix <= 0.0 else cv2.addWeighted(denoised, mix, limited, 1.0 - mix, 0)
+
+
+def _limit_texture_change(source: FloatRGB, denoised: FloatRGB) -> FloatRGB:
+    """Estimate local noise power from diagonal Haar detail, sharing the gain across RGB.
+
+    The 2x2 kernel has unit noise gain and cancels horizontal and vertical gradients.
+    A small floor allows mild corrections on smooth or enlarged photos.
+    """
+    def local_power(values: FloatRGB) -> FloatRGB:
+        power = np.mean(values * values, axis=2)
+        return cv2.boxFilter(power, -1, (15, 15), borderType=cv2.BORDER_REFLECT_101)
+
+    kernel = np.array([[0.5, -0.5], [-0.5, 0.5]], dtype=np.float32)
+    detail = cv2.filter2D(source, -1, kernel, borderType=cv2.BORDER_REFLECT_101)
+    limit = (2.0 / 255.0) ** 2 + (1.28 ** 2) * local_power(detail)
+    delta = source - denoised
+    power = local_power(delta)
+    if np.all(power <= limit):
+        return denoised
+    amount = np.sqrt(np.minimum(1.0, limit / np.maximum(power, 1e-10)))
+    return denoised + delta * (1.0 - amount[..., None])
+
+
+def nafnet_noise_mix(image: FloatRGB) -> float:
+    """Robust noise estimate from diagonal Haar coefficients, shared by all tiles.
+
+    SIDD targets sensor noise. Independent, high-amplitude RGB noise can produce
+    finite but wildly out-of-range responses. Sample adjacent 2x2 blocks without
+    downsampling the photo or allocating another full-size buffer.
+    """
+    h, w = image.shape[:2]
+    if min(h, w) < 2:
+        return 0.0
+    sy, sx = max(2, (h + 191) // 192), max(2, (w + 191) // 192)
+    detail = (
+        image[:-1:sy, :-1:sx] + image[1::sy, 1::sx]
+        - image[1::sy, :-1:sx] - image[:-1:sy, 1::sx]
+    )
+    # The unnormalized HH filter has noise gain 2. MAD = 0.67449 sigma.
+    detail -= np.median(detail, axis=(0, 1))
+    sigma = float(np.max(np.median(np.abs(detail), axis=(0, 1)))) * (255.0 / 1.34898)
+    # Full-strength protection before the observed instability at sigma 16.
+    return min(1.0, max(0.0, (sigma - 8.0) / 6.0))
+
+
+def check_nafnet_tile(prediction: FloatRGB, model_input: FloatRGB, mix: float) -> FloatRGB:
+    """Reject corrupted unit-range predictions before clipping, blending or caching."""
+    if (
+        prediction.shape != model_input.shape or not np.isfinite(prediction).all()
+        or prediction.min() < -0.5 or prediction.max() > 1.5
+    ):
+        raise ValueError("Invalid NAFNet SIDD unit RGB output")
+    delta = model_input - prediction
+    absolute = np.abs(delta)
+    if float(np.mean(absolute)) > 0.18 or float(np.max(np.abs(delta.mean(axis=(0, 1))))) > 0.08:
+        raise ValueError("Excessive NAFNet SIDD color or intensity shift")
+    # In dark textured regions, opposing color spikes can cancel in the global
+    # mean and still create orange patches. Check each channel locally. Allow
+    # larger corrections as measured sensor noise increases. The caller retries
+    # an unstable block on the same device with an invertible intensity shift.
+    limit = 0.06 + 0.12 * mix
+    if float(absolute.max()) > limit and float(cv2.blur(absolute, (15, 15)).max()) > limit:
+        raise ValueError("Excessive local NAFNet SIDD color change")
+    if mix > 0.0:
+        # Preserve the low-frequency color of the conditioned input. The model
+        # still supplies fine detail, including on dark, heavily clipped photos.
+        return prediction + mix * cv2.GaussianBlur(delta, (0, 0), 3.5, borderType=cv2.BORDER_REFLECT101)
+    return prediction
+
+
+def _reduce_sidd_chroma(rgb: FloatRGB, mix: float) -> FloatRGB:
+    """Use the denoised luminance as a guide only for high-noise photographs."""
+    if mix <= 0.0:
+        return rgb
+
+    def mean(values: FloatRGB) -> FloatRGB:
+        return cv2.boxFilter(values, -1, (11, 11), borderType=cv2.BORDER_REFLECT101)
+
+    y = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    avg = mean(y)
+    avg_rgb = mean(rgb)
+    variance = np.maximum(mean(y * y) - avg * avg, 0)
+    covariance = mean(rgb * y[..., None]) - avg[..., None] * avg_rgb
+    slope = covariance / (variance[..., None] + 0.001)
+    guided = mean(slope) * y[..., None] + mean(avg_rgb - slope * avg[..., None])
+    # Restore the original luminance exactly and limit color bleeding at
+    # saturated boundaries that have little or no luminance contrast.
+    delta = guided - rgb
+    delta -= cv2.cvtColor(delta, cv2.COLOR_RGB2GRAY)[..., None]
+    weight = mix / (1.0 + np.sum(delta * delta, axis=2, keepdims=True) / (0.03 ** 2))
+    return rgb + weight * delta
+
+
+def run_nafnet_tile(work: FloatRGB, predict: Callable[[FloatRGB], FloatRGB], mix: float) -> FloatRGB:
+    """Keep SIDD in a stable intensity range, including uniform dark backgrounds."""
+    if mix > 0.0:
+        work = cv2.addWeighted(work, 1.0 - mix, cv2.medianBlur(work, 3), mix, 0)
+    if work.max() >= 0.30:
+        prediction = predict(work)
+        try:
+            result = check_nafnet_tile(prediction, work, mix)
+        except ValueError:
+            # Some dark blocks also contain one bright feature. Retry only that
+            # block on the same provider. Runtime and allocation errors propagate.
+            pass
+        else:
+            return _reduce_sidd_chroma(result, mix)
+
+    # Near-flat values around 0.05–0.12 caused large finite responses in this
+    # specific model. Remap [0, 1] into [0.32, 1] without clipping, then invert.
+    # Preserve the low-frequency tone across adjacent tiles with differing ranges.
+    shifted = predict(0.32 + 0.68 * work)
+    result = check_nafnet_tile((shifted - 0.32) / 0.68, work, 1.0)
+    return _reduce_sidd_chroma(result, mix)
+
+
 def select_adaptive_tile_size(
     available_vram_mb: int,
     requested_tile_size: int = 768,
@@ -154,5 +287,8 @@ def run_tiled_rgb_inference(
             accum[y0:y1, x0:x1] += pred_valid * window
             weight_sum[y0:y1, x0:x1] += window
 
-    out = accum / np.maximum(weight_sum, 1e-6)
-    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+    # Both buffers are local and contiguous. Reuse them instead of allocating two
+    # more full-size float RGB photos at the point of maximum memory pressure.
+    np.maximum(weight_sum, 1e-6, out=weight_sum)
+    np.divide(accum, weight_sum, out=accum)
+    return np.clip(accum, 0.0, 1.0, out=accum)

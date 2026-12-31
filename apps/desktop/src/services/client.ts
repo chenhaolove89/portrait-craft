@@ -117,6 +117,7 @@ import {
   resolveRemoteAssetForPath,
 } from "./remoteMediaBridge";
 import { isNativeLocalMediaAvailable } from "./localMedia";
+import { fetchEngineResponse } from "./macPreviewTransport";
 
 export function defaultLocalPort(): number {
   return import.meta.env.MODE === "microsoft-store" ? 8766 : 8765;
@@ -553,7 +554,7 @@ function buildRequestHeaders(init?: RequestInit): Record<string, string> {
 }
 
 async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
-  let response = await fetch(`${getApiBaseUrl()}${path}`, {
+  let response = await fetchEngineResponse(`${getApiBaseUrl()}${path}`, {
     ...init,
     headers: buildRequestHeaders(init),
   });
@@ -564,7 +565,7 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
     const prevBase = nativeApiBase;
     await getNativeBackendStatus();
     if (nativeSessionToken !== prevToken || nativeApiBase !== prevBase) {
-      response = await fetch(`${getApiBaseUrl()}${path}`, {
+      response = await fetchEngineResponse(`${getApiBaseUrl()}${path}`, {
         ...init,
         headers: buildRequestHeaders(init),
       });

@@ -12,6 +12,7 @@ from mediapipe.python.solution_base import SolutionBase
 from mediapipe.python.solutions import selfie_segmentation
 from numpy.typing import NDArray
 
+from portrait_craft.ai_runtime.matte_source import MatteSource
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.matting import OptionalOnnxMattingSegmenter
 from portrait_craft.retouch.mediapipe_runtime import load_solution
@@ -48,9 +49,15 @@ class MediaPipeSubjectMasker:
         image: RGBImage,
         *,
         source_sha256: str | None = None,
+        matte_source: MatteSource | None = None,
     ) -> NDArray[np.float32]:
         if self._vision_suite is not None:
-            predicted = self._vision_suite.predict_matte(image, source_sha256=source_sha256)
+            if matte_source is None:
+                predicted = self._vision_suite.predict_matte(image, source_sha256=source_sha256)
+            else:
+                predicted = self._vision_suite.predict_matte(
+                    image, source_sha256=source_sha256, matte_source=matte_source,
+                )
             if predicted is not None:
                 alpha, model_id = predicted
                 if alpha.shape == image.shape[:2] and np.all(np.isfinite(alpha)):

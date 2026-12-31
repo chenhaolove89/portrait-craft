@@ -41,6 +41,7 @@ import type { AIDownloadSummary } from "./services/aiModelStatus";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
 import { needsBackendRetouchPreview } from "./services/retouchPreview";
+import { usePreviewSliderDrag } from "./services/usePreviewSliderDrag";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
 import { batchFlagPhotos, withPhotoCleanup, recipeForNewPhoto, resolveWorkflowCounts, selectEditPoolImages } from "./services/workflowPipeline";
 import type { AgentEditProposal } from "./services/agentEdits";
@@ -1140,6 +1141,7 @@ export function App({
   const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending || localMaskPending || clothingPending);
   const stagedPreview = agentPreview?.baseRecipe === recipe ? agentPreview : null;
   const previewReady = previewCurrent && !previewBusy && !stagedPreview;
+  const sliderDragging = usePreviewSliderDrag(mode === "edit" ? previewSource : null);
   const backendRetouchPending = useMemo(() => needsBackendRetouchPreview(
     recipe, renderedRecipeState?.path === previewSource ? renderedRecipeState.recipe : null,
   ), [recipe, renderedRecipeState, previewSource]);
@@ -1282,22 +1284,23 @@ export function App({
 
   useEffect(() => {
     const agentBusy = agentPreviewInFlightRef.current || agentPreviewInFlight;
-    if (!agentBusy && previewCurrent && previewAbortRef.current && requestedPreview.current !== requestKey) {
+    if (!agentBusy && (previewCurrent || (sliderDragging && activePreview)) && previewAbortRef.current && requestedPreview.current !== requestKey) {
       previewAbortRef.current.abort();
       previewAbortRef.current = null;
       previewVersion.current += 1;
-      requestedPreview.current = requestKey;
+      requestedPreview.current = previewCurrent ? requestKey : null;
       if (!roiAbortRef.current) setPreviewBusy(false);
       return;
     }
     const forceFramingRefresh = cropMode || !!rendered?.key?.includes('"untrimmed"');
     if (mode !== "edit" || editPoolEmptyGate || !health || healthError || !previewSource || stagedPreview ||
-      agentBusy || previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
+      agentBusy || previewCurrent || (sliderDragging && activePreview && !forceFramingRefresh) ||
+      (!livePreview && !brushPending && !forceFramingRefresh)) return;
     const timer = window.setTimeout(() => {
       if (!agentPreviewInFlightRef.current && requestedPreview.current !== requestKey) void handlePreview();
     }, cropMode ? 110 : brushPending ? 70 : backendRetouchPending ? 90 : 160);
     return () => window.clearTimeout(timer);
-  }, [agentPreviewInFlight, backendRetouchPending, brushPending, cropMode, editPoolEmptyGate, handlePreview, health, healthError, livePreview, mode,
+  }, [activePreview, agentPreviewInFlight, backendRetouchPending, brushPending, cropMode, editPoolEmptyGate, handlePreview, health, healthError, livePreview, mode, sliderDragging,
     previewCurrent, previewSource, rendered, requestKey, stagedPreview]);
 
   prefetchSchedulerRef.current = useNeighborPrefetch({

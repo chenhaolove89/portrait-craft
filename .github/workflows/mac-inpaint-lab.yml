@@ -1,0 +1,77 @@
+name: Mac local repair and optional face restoration
+
+on:
+  push:
+    branches: [codex/mac-model-lab, codex/mac-mlx-rc]
+    paths:
+      - '.github/workflows/mac-inpaint-lab.yml'
+      - 'scripts/apple_inpaint_lab.py'
+      - 'backend/src/portrait_craft/ai_runtime/mlx_provider.py'
+      - 'backend/tests/test_apple_inpaint_lab.py'
+      - 'scripts/apple_codeformer_lab.py'
+      - 'backend/tests/test_apple_codeformer_lab.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Verify the LaMa weights shared by Pro and Ultra
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_inpaint_lab.py backend/tests/test_apple_codeformer_lab.py
+          backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only \
+            --tier pro --slot inpaint
+      - name: Compare the selected pixels against CPU and shipped MLX
+        run: backend/.venv/bin/python scripts/apple_inpaint_lab.py
+      - name: Save timings, kernel counts and numerical checks only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-repair-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/inpaint/*.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Verify the two optional CodeFormer weights
+        id: weights
+        run: |
+          for tier in pro ultra; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only \
+              --tier "$tier" --slot face_restore
+          done
+      - name: Compare four face crops with the FP16 model and the CPU reference
+        timeout-minutes: 30
+        run: backend/.venv/bin/python scripts/apple_codeformer_lab.py --tier pro
+      - name: Compare four face crops with the FP32 model and the CPU reference
+        if: ${{ !cancelled() && steps.weights.outcome == 'success' }}
+        timeout-minutes: 30
+        run: backend/.venv/bin/python scripts/apple_codeformer_lab.py --tier ultra
+      - name: Retain face restoration timings, operator counts and comparisons only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeformer-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/codeformer/*.json
+          if-no-files-found: warn
+          retention-days: 14

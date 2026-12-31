@@ -1219,8 +1219,13 @@ def create_app(
     @api.get("/system/acceleration")
     @api.get("/api/system/acceleration")
     async def get_system_acceleration() -> dict[str, Any]:
-        deps.local_compute.model_manager.refresh_hardware()
-        return deps.local_compute.model_manager.acceleration_status()
+        mgr = deps.local_compute.model_manager
+        if mgr.snapshot.gpu.vendor == "apple":
+            # The chip, tier and budget are fixed until settings change. A poll
+            # must not reconfigure the pool or block the preview event loop.
+            return await asyncio.to_thread(mgr.acceleration_status)
+        mgr.refresh_hardware()
+        return mgr.acceleration_status()
 
     @api.post("/system/acceleration")
     @api.post("/api/system/acceleration")
@@ -1411,7 +1416,7 @@ def create_app(
 
     @api.get("/models")
     @api.get("/api/models")
-    async def list_ai_models(request: Request) -> dict[str, Any]:
+    def list_ai_models(request: Request) -> dict[str, Any]:
         mgr = deps.local_compute.model_manager
         response = {
             "models": mgr.list_models_status(),

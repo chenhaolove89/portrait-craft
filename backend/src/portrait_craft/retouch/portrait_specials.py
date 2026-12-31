@@ -16,6 +16,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
 )
 from numpy.typing import NDArray
 
+from portrait_craft.retouch import mask_ops
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.skin_sculpt import (
     effective_face_width,
@@ -73,7 +74,7 @@ def limit_skin_shadow_artifacts(source: RGBImage, edited: RGBImage, face_width: 
     # mouth corner or fold isn't outlined by newly brightened skin.
     radius = int(np.ceil(sigma * 1.6))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
-    suppression = cv2.GaussianBlur(cv2.dilate(risk, kernel), (0, 0), max(0.65, sigma * 0.45))
+    suppression = mask_ops.blur(mask_ops.dilate(risk, kernel), max(0.65, sigma * 0.45))
     result = source + delta * (1.0 - 0.91 * suppression[..., None])
     return np.rint(np.clip(result, 0.0, 255.0)).astype(np.uint8)
 
@@ -242,7 +243,7 @@ def _eye_trough_wrinkle_and_cheek_masks(
         trough_band,
         cv2.LINE_AA,
     )
-    trough_soft = cv2.GaussianBlur(trough, (0, 0), max(1.8, eye_span * 0.17)).astype(np.float32) / 255.0
+    trough_soft = mask_ops.blur(trough, max(1.8, eye_span * 0.17)).astype(np.float32) / 255.0
 
     # 2) Fine-wrinkle / crow's-feet zone extending closer to lashes and past outer canthus.
     wrinkle_pts = (
@@ -268,7 +269,7 @@ def _eye_trough_wrinkle_and_cheek_masks(
         max(2, int(round(eye_span * 0.22))),
         cv2.LINE_AA,
     )
-    wrinkle_soft = cv2.GaussianBlur(wrinkle_raw, (0, 0), max(1.0, eye_span * 0.11)).astype(np.float32) / 255.0
+    wrinkle_soft = mask_ops.blur(wrinkle_raw, max(1.0, eye_span * 0.11)).astype(np.float32) / 255.0
 
     # Shield eye hull, inner lacrimal pocket, and outer canthus slit so eye shapes & corners never shrink.
     eye_hull_mask = np.zeros(shape, dtype=np.uint8)
@@ -296,7 +297,7 @@ def _eye_trough_wrinkle_and_cheek_masks(
     )
     lash_shield_r = max(1, int(round(eye_span * 0.065)))
     lash_shield_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lash_shield_r * 2 + 1, lash_shield_r * 2 + 1))
-    lash_shield = cv2.GaussianBlur(cv2.dilate(eye_hull_mask, lash_shield_k), (0, 0), max(1.0, eye_span * 0.070)).astype(np.float32) / 255.0
+    lash_shield = mask_ops.blur(mask_ops.dilate(eye_hull_mask, lash_shield_k), max(1.0, eye_span * 0.070)).astype(np.float32) / 255.0
     wrinkle_soft *= 1.0 - 0.94 * lash_shield
     trough_soft *= 1.0 - 0.95 * lash_shield
 
@@ -324,7 +325,7 @@ def _eye_trough_wrinkle_and_cheek_masks(
         max(2, int(round(eye_span * 0.18))),
         cv2.LINE_AA,
     )
-    aegyo_soft = cv2.GaussianBlur(aegyo_raw, (0, 0), max(0.8, eye_span * 0.08)).astype(np.float32) / 255.0
+    aegyo_soft = mask_ops.blur(aegyo_raw, max(0.8, eye_span * 0.08)).astype(np.float32) / 255.0
 
     has_bipolar_aegyo = False
     if source_l is not None:
@@ -368,7 +369,7 @@ def _eye_trough_wrinkle_and_cheek_masks(
             if has_bipolar_aegyo:
                 aegyo_dual = np.maximum(cush_m, shad_m)
                 aegyo_soft = (
-                    cv2.GaussianBlur(aegyo_dual, (0, 0), max(0.7, eye_span * 0.045)).astype(np.float32) / 255.0
+                    mask_ops.blur(aegyo_dual, max(0.7, eye_span * 0.045)).astype(np.float32) / 255.0
                 )
 
     if has_bipolar_aegyo:
@@ -684,13 +685,13 @@ def soften_nasolabial_folds(
         cv2.polylines(bracket_ribbon, [np.rint(pts).astype(np.int32)], False, 255, bracket_thick, cv2.LINE_AA)
 
     feather = max(1.4, face_width * 0.022)
-    primary_soft = cv2.GaussianBlur(primary_ribbon, (0, 0), feather).astype(np.float32) / 255.0
-    bracket_soft = cv2.GaussianBlur(bracket_ribbon, (0, 0), feather * 1.1).astype(np.float32) / 255.0
+    primary_soft = mask_ops.blur(primary_ribbon, feather).astype(np.float32) / 255.0
+    bracket_soft = mask_ops.blur(bracket_ribbon, feather * 1.1).astype(np.float32) / 255.0
 
     midface_raw = np.zeros(shape, dtype=np.uint8)
     for poly in midface_polys:
         cv2.fillConvexPoly(midface_raw, cv2.convexHull(np.rint(poly).astype(np.int32)), 255)
-    midface_soft = cv2.GaussianBlur(midface_raw, (0, 0), max(2.0, face_width * 0.038)).astype(np.float32) / 255.0
+    midface_soft = mask_ops.blur(midface_raw, max(2.0, face_width * 0.038)).astype(np.float32) / 255.0
 
     # Smooth-feathered lip guard + mouth-corner shadow taper protects natural smile corner transition.
     lip_pts = landmarks[list(_LIP_INDICES)]
@@ -699,7 +700,7 @@ def soften_nasolabial_folds(
     cv2.fillConvexPoly(lip_mask, lip_hull, 255)
     lip_pad = max(1, int(round(face_width * 0.010)))
     lip_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lip_pad * 2 + 1, lip_pad * 2 + 1))
-    lip_feather = cv2.GaussianBlur(cv2.dilate(lip_mask, lip_kernel), (0, 0), max(1.5, face_width * 0.018)).astype(
+    lip_feather = mask_ops.blur(mask_ops.dilate(lip_mask, lip_kernel), max(1.5, face_width * 0.018)).astype(
         np.float32
     ) / 255.0
 

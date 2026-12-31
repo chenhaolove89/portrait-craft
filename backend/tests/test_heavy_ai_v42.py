@@ -445,6 +445,259 @@ def test_scunet_8gb_directml_uses_overlapping_native_scale_tiles(tmp_path: Path)
     np.testing.assert_allclose(restored[0], full, atol=1 / 255, rtol=0)
 
 
+@pytest.mark.parametrize(
+    ("ram", "model", "cap", "limit", "actual"),
+    [
+        (16384, "scunet-psnr-denoise", 384, None, 384),
+        (32768, "nafnet-sidd-width64", 512, None, 512),
+        (16384, "scunet-psnr-denoise", 384, 256, 256),
+        (32768, "nafnet-sidd-width64", 512, 256, 256),
+    ],
+)
+def test_apple_restore_retries_at_distinct_sizes_and_caches_actual_tile(
+    tmp_path: Path, ram: int, model: str, cap: int, limit: int | None, actual: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.ai_runtime.coreml import COREML, CPU
+    from portrait_craft.ai_runtime.mlx_provider import MLX
+
+    monkeypatch.delenv("PORTRAIT_CRAFT_APPLE_BACKEND", raising=False)
+    _, catalog = _install_fake_models(tmp_path, [model])
+    profiler = HardwareProfiler(
+        ram_probe=lambda: (ram, ram * 3 // 4),
+        ort_probe=lambda: (True, "1.32.0", [COREML, CPU]),
+        gpu_probe=lambda *_: GPUDeviceInfo(
+            name="Apple M3", vendor="apple", backend="coreml", vram_total_mb=ram * 3 // 5,
+            vram_free_mb=ram // 2, fp16_supported=True,
+        ),
+    )
+    manager = ModelManager(
+        models_dir=tmp_path / "models", cache_dir=tmp_path / "cache", profiler=profiler, catalog=catalog,
+    )
+    sessions = []
+
+    def fake(path, providers):
+        assert providers[0] == MLX
+        session = _FakeV42Session(path, providers, oom_above_tile=limit)
+        sessions.append(session)
+        return session
+
+    manager.pool._session_factory = fake
+    # Smooth low-noise detail isolates the geometry test from SIDD high-noise protection.
+    pixels = cv2.GaussianBlur(np.random.default_rng(13).random((575, 619, 3), dtype=np.float32), (0, 0), 1.6)
+    original = pixels.copy()
+    suite = HeavyAIVisionSuite(manager)
+    if model == "nafnet-sidd-width64":
+        from portrait_craft.ai_runtime.cache import compute_array_sha256
+
+        digest = compute_array_sha256(pixels)
+        old = f"float32_v2_denoise_{digest}_sidd_v6_mlx_block_{cap}_v1"
+        manager.map_cache.put(digest, "restore", model, {"restored_rgb": np.zeros_like(pixels)}, old)
+    result = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert result is not None and result[1:] == (model, actual)
+    shapes = [shape for session in sessions for shape in session.tile_shapes]
+    retries = [(n, n) for n in (512, 384) if actual < n <= cap]
+    assert shapes[:len(retries)] == retries and manager.pool.status().oom_events == len(retries)
+    assert len(shapes) - len(retries) > 1 and set(shapes[len(retries):]) == {(actual, actual)}
+    np.testing.assert_array_equal(pixels, original)
+    reference = cv2.GaussianBlur(pixels, (0, 0), 1.0, borderType=cv2.BORDER_REFLECT101)
+    if model == "scunet-psnr-denoise":
+        from portrait_craft.ai_runtime.tiled import preserve_scunet_texture
+
+        reference = preserve_scunet_texture(pixels, reference)
+    else:
+        from portrait_craft.ai_runtime.tiled import preserve_sidd_texture
+
+        reference = preserve_sidd_texture(pixels, reference, 0.0)
+    np.testing.assert_allclose(result[0], reference, atol=1 / 255, rtol=0)
+    cached = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert cached is not None and cached[1:] == result[1:]
+    np.testing.assert_array_equal(result[0], cached[0])
+    assert shapes == [shape for session in sessions for shape in session.tile_shapes]
+
+
+def test_scunet_retains_dark_woven_detail_and_denoises_adjacent_flat_areas() -> None:
+    from portrait_craft.ai_runtime.tiled import preserve_scunet_texture
+
+    rng = np.random.default_rng(121)
+    yy, xx = np.mgrid[:149, :256]
+    # A smooth series of dark ridges and a noisy flat patch in the same tile.
+    pattern = 0.16 + 0.07 * np.cos(xx / 2 + np.sin(yy / 4))
+    pixels = np.repeat(pattern.astype(np.float32)[..., None], 3, axis=2)
+    target = np.full_like(pixels, 0.16)
+    pixels[:, 128:] = np.clip(0.16 + rng.normal(0, 28 / 255, pixels[:, 128:].shape), 0, 1)
+    original = pixels.copy()
+    output = preserve_scunet_texture(pixels, target)
+    np.testing.assert_array_equal(pixels, original)
+    assert np.mean(np.abs(pixels[:, :110] - target[:, :110])) > 0.04
+    assert np.mean(np.abs(pixels[:, :110] - output[:, :110])) < 0.012
+    assert np.mean(np.abs(output[:, 150:] - target[:, 150:])) < 0.002
+    assert output.dtype == np.float32
+    assert preserve_scunet_texture(pixels, pixels) is pixels
+    with pytest.raises(ValueError, match="SCUNet"):
+        preserve_scunet_texture(pixels, target * 255)
+
+
+def test_sidd_uses_one_noise_level_per_photo_without_changing_normal_images() -> None:
+    from portrait_craft.ai_runtime.tiled import check_nafnet_tile, nafnet_noise_mix
+
+    ramp = np.linspace(0.05, 0.95, 521, dtype=np.float32)
+    image = np.broadcast_to(ramp[None, :, None], (373, 521, 3)).copy()
+    rng = np.random.default_rng(23)
+    assert nafnet_noise_mix(image) == 0.0 and nafnet_noise_mix(image[:1]) == 0.0
+    assert nafnet_noise_mix(image + rng.standard_normal(image.shape, dtype=np.float32) * (4 / 255)) == 0.0
+    noisy = np.clip(image + rng.standard_normal(image.shape, dtype=np.float32) * (28 / 255), 0, 1)
+    assert nafnet_noise_mix(noisy) == 1.0
+    assert check_nafnet_tile(image, image, 0) is image
+    corrected = check_nafnet_tile(image + 0.03, image, 1)
+    np.testing.assert_allclose(corrected, image, atol=1e-6)
+    for value in (image + 0.2, image * 255, image * 0, -2 * image, image * np.nan):
+        with pytest.raises(ValueError, match="NAFNet"):
+            check_nafnet_tile(value, image, 1)
+
+
+def test_sidd_chroma_preserves_luminance_and_does_not_blur_color_boundaries() -> None:
+    import cv2
+
+    from portrait_craft.ai_runtime.tiled import _reduce_sidd_chroma
+
+    rng = np.random.default_rng(99)
+    rgb = np.full((120, 128, 3), 0.5, np.float32)
+    rgb[:, 64:, 0] += 0.3
+    rgb[:, 64:, 1] -= 0.3 * 0.299 / 0.587
+    noisy = rgb + rng.standard_normal(rgb.shape, dtype=np.float32) * 0.008
+    noisy[30:34] += 0.15
+    before = noisy.copy()
+    assert _reduce_sidd_chroma(noisy, 0) is noisy
+    filtered = _reduce_sidd_chroma(noisy, 1.0)
+    np.testing.assert_array_equal(noisy, before)
+    np.testing.assert_allclose(
+        cv2.cvtColor(filtered, cv2.COLOR_RGB2GRAY), cv2.cvtColor(noisy, cv2.COLOR_RGB2GRAY), atol=2e-6,
+    )
+    for region in (slice(5, 50), slice(78, 118)):
+        crop = filtered[:, region]
+        assert (crop[..., 0] - crop[..., 1]).std() < 0.006
+    assert np.abs(filtered[:, 63:65] - noisy[:, 63:65]).max() < 0.01
+
+
+def test_sidd_retries_finite_local_color_spikes_but_preserves_small_corrections() -> None:
+    from portrait_craft.ai_runtime.tiled import check_nafnet_tile, run_nafnet_tile
+
+    # A few bright threads can let an otherwise dark tile take the direct route.
+    image = np.full((256, 256, 3), 0.12, dtype=np.float32)
+    image[15, 20] = 0.31
+    damaged = image.copy()
+    damaged[110:134:2, 120:144, 0] += 0.10
+    damaged[111:135:2, 120:144, 0] -= 0.10
+    assert np.abs(damaged - image).mean() < 0.001
+    with pytest.raises(ValueError, match="local NAFNet"):
+        check_nafnet_tile(damaged, image, 0)
+    calls = []
+
+    def predict(work):
+        calls.append(float(work.min()))
+        return damaged if work.min() < 0.2 else work.copy()
+
+    np.testing.assert_allclose(run_nafnet_tile(image, predict, 0), image, atol=1e-6)
+    assert len(calls) == 2 and calls[0] < 0.2 < calls[1]
+    clean = image.copy()
+    clean[27, 99, 0] += 0.09  # an isolated correction on the dark background
+    assert check_nafnet_tile(clean, image, 0) is clean
+    assert np.isfinite(check_nafnet_tile(damaged, image, 1.0)).all()
+
+
+def test_sidd_dark_tiles_use_an_invertible_input_transform_and_recheck_output() -> None:
+    from portrait_craft.ai_runtime.tiled import run_nafnet_tile
+
+    dark = np.full((128, 128, 3), 0.12, np.float32)
+    history = []
+
+    def sensitive(image):
+        history.append(float(image.min()))
+        if image.min() < 0.2:
+            return image * 150
+        return image.copy()
+
+    result = run_nafnet_tile(dark, sensitive, 0)
+    assert len(history) == 1 and history[0] > 0.3
+    np.testing.assert_allclose(result, dark, atol=2e-6)
+    dark[48:55, :2] = 1.0
+    history.clear()
+    result = run_nafnet_tile(dark, sensitive, 0)
+    assert len(history) == 2 and history[0] < 0.2 < history[1]
+    np.testing.assert_allclose(result, dark, atol=2e-6)
+    with pytest.raises(ValueError, match="NAFNet"):
+        run_nafnet_tile(dark, lambda image: image * 255, 0)
+
+    def oom(_image):
+        raise MemoryError("not enough memory")
+
+    with pytest.raises(MemoryError):
+        run_nafnet_tile(dark, oom, 0)
+
+
+def test_sidd_rejects_corrupt_output_before_clipping_or_caching(tmp_path: Path) -> None:
+    model = "nafnet-sidd-width64"
+    manager, _ = _install_fake_models(tmp_path, [model])
+    manager.set_runtime_config(tier_override="ultra")
+    image = np.random.default_rng(42).random((256, 256, 3), dtype=np.float32)
+    original = image.copy()
+    calls = []
+
+    class Broken(_FakeV42Session):
+        def run(self, outputs, feeds):
+            calls.append(feeds["input"].copy())
+            return [feeds["input"] * 255.0]
+
+    manager.pool._session_factory = Broken
+    suite = HeavyAIVisionSuite(manager)
+    assert suite.restore_image_tiled(image, local_onnx_only=True) is None
+    assert calls
+    assert "NAFNet" in manager.pool.status().last_fallback_reason
+    np.testing.assert_array_equal(image, original)
+    np.testing.assert_allclose(calls[0][0].transpose(1, 2, 0), cv2.medianBlur(image, 3))
+    manager.pool.unload_all()
+    manager.pool._session_factory = _FakeV42Session
+    valid = suite.restore_image_tiled(image, local_onnx_only=True)
+    assert valid is not None and valid[1] == model
+    assert 0 < float(valid[0].std()) < float(image.std())
+
+
+def test_tiled_restore_reuses_fallback_but_retries_primary_first(tmp_path: Path) -> None:
+    primary, alternate = "nafnet-sidd-width64", "scunet-psnr-denoise"
+    manager, _ = _install_fake_models(tmp_path, [primary, alternate])
+    manager.set_runtime_config(tier_override="ultra")
+    pixels = np.full((320, 400, 3), 0.5, np.float32)
+    calls = []
+    broken = True
+
+    class Intermittent(_FakeV42Session):
+        def run(self, outputs, feeds):
+            model = self.model_path.parent.name
+            calls.append(model)
+            if model == primary and broken:
+                raise ValueError("primary unavailable")
+            return super().run(outputs, feeds)
+
+    manager.pool._session_factory = Intermittent
+    suite = HeavyAIVisionSuite(manager)
+    first = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert first is not None and first[1] == alternate and alternate in calls
+    calls.clear()
+    second = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert second is not None and second[1:] == first[1:]
+    np.testing.assert_array_equal(second[0], first[0])
+    assert calls and set(calls) == {primary}
+    assert "primary unavailable" in manager.pool.status().last_fallback_reason
+    broken = False
+    calls.clear()
+    recovered = suite.restore_image_tiled(pixels, local_onnx_only=True)
+    assert recovered is not None and recovered[1] == primary and calls == [primary]
+    calls.clear()
+    assert suite.restore_image_tiled(pixels, local_onnx_only=True)[1] == primary
+    assert not calls
+
+
 def test_tiled_restore_oom_circuit_breaker_shrinks_tile_and_recovers(tmp_path: Path) -> None:
     mgr, _ = _install_fake_models(tmp_path, ["scunet-psnr-denoise"])
     created_sessions: list[_FakeV42Session] = []

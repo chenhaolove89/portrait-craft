@@ -75,7 +75,7 @@ const TIER_SHORT_LABELS: Record<HardwareTier, string> = {
 const BACKEND_LABELS: Record<string, string> = {
   cuda: "NVIDIA CUDA",
   directml: "DirectML GPU",
-  coreml: "Apple CoreML",
+  coreml: "Apple Silicon",
   cpu: "CPU 推理",
 };
 
@@ -126,7 +126,9 @@ function formatGpuSummary(acceleration: AccelerationStatus | null): string {
     return `${gpu.name || "CPU 模式"}（未检测到独立显卡）`;
   }
   const vramGb = (gpu.vram_total_mb / 1024).toFixed(gpu.vram_total_mb >= 10240 ? 0 : 1);
-  const memLabel = gpu.vendor === "apple" ? `统一内存约 ${vramGb} GB` : `${vramGb} GB 显存`;
+  const memLabel = gpu.vendor === "apple"
+    ? `统一内存 ${Math.round(acceleration.hardware.ram_total_mb / 1024)} GB`
+    : `${vramGb} GB 显存`;
   return `${gpu.name} · ${memLabel}`;
 }
 
@@ -209,7 +211,9 @@ export function FirstRunModelSetupDialog({
   const overallPct = Math.round(pack.overallProgress * 100);
   const speedText = formatSpeed(pack.totalSpeedBytesPerSec);
   const etaText = formatEta(pack.etaSeconds);
-  const tierLabel = effectiveTier ? TIER_SHORT_LABELS[effectiveTier] : "自动匹配档位";
+  const tierLabel = acceleration?.hardware.gpu.vendor === "apple"
+    ? acceleration.hardware.active_profile.label
+    : effectiveTier ? TIER_SHORT_LABELS[effectiveTier] : "自动匹配档位";
   const backendLabel = acceleration
     ? BACKEND_LABELS[acceleration.hardware.gpu.backend] ?? acceleration.hardware.gpu.backend
     : "检测中";
@@ -266,15 +270,15 @@ export function FirstRunModelSetupDialog({
                 {isCompleted
                   ? "AI 修图引擎已就绪"
                   : isDownloading
-                    ? "正在按显卡配置下载 AI 模型"
+                    ? "正在下载推荐的 AI 模型"
                     : "首次使用 · 准备本地 AI 引擎"}
               </h2>
               <p className="first-run-subtitle">
                 {isCompleted
-                  ? "整套推荐模型已全部下载并校验通过，所有 AI 功能可离线使用。"
+                  ? "推荐模型已校验通过，可离线修图。"
                   : isDownloading
                     ? "小模型会优先完成并立即生效，你可以转到后台继续创建项目或浏览。"
-                    : "已根据你的显卡自动匹配整套本地推荐模型，只需下载一次即可离线运行。"}
+                    : "已按本机配置匹配模型，下载后可离线修图。"}
               </p>
             </div>
           </div>

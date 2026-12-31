@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Portrait Craft Preview",
+  "identifier": "dev.portraitcraft.studio.macpreview",
+  "bundle": {
+    "macOS": {
+      "minimumSystemVersion": "14.5"
+    }
+  }
+}

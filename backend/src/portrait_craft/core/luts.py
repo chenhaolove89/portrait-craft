@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 import threading
 import uuid
 from collections import OrderedDict
@@ -282,6 +283,29 @@ def apply_lut_float(
         raise ValueError("LUT input must be a finite height × width × RGB float array.")
     if not 0 <= strength <= 1 or not np.isfinite(strength):
         raise ValueError("LUT strength must be between zero and one.")
+    if sys.platform == "darwin" and strength > 0 and rgb.shape[0] * rgb.shape[1] >= 256 * 256:
+        from portrait_craft.core.metal_lut import try_metal_lut
+
+        # The kernel blends against the input itself. Validate in strips and
+        # reuse normalized RGB without allocating another full-size image.
+        rows = lut_strip_rows(rgb.shape[1])
+        clip = rgb.dtype != np.float32 or not rgb.flags.c_contiguous
+        for top in range(0, rgb.shape[0], rows):
+            band = rgb[top : top + rows]
+            if not np.isfinite(band).all():
+                raise ValueError("LUT input must be a finite height × width × RGB float array.")
+            clip = clip or band.min() < 0 or band.max() > 1
+        source = np.clip(rgb, 0, 1, out=np.empty(rgb.shape, dtype=np.float32)) if clip else rgb
+        accelerated = try_metal_lut(source, lut, strength)
+        if accelerated is not None:
+            return accelerated
+        del source
+    return _apply_lut_cpu(rgb, lut, strength)
+
+
+def _apply_lut_cpu(
+    rgb: NDArray[np.float32], lut: CubeLUT, strength: float,
+) -> NDArray[np.float32]:
     output = np.empty_like(rgb, dtype=np.float32)
     low = np.asarray(lut.domain_min, dtype=np.float32)
     scale = (lut.size - 1) / (np.asarray(lut.domain_max, dtype=np.float32) - low)

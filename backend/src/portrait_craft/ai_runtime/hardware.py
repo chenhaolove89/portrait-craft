@@ -195,6 +195,39 @@ class HardwareSnapshot(BaseModel):
     profiles: dict[HardwareTier, TierProfile]
 
 
+def _mac_sysctl(name: bytes) -> bytes:
+    """Read small, fixed hardware properties without forking the multi-threaded editor."""
+    try:
+        query = ctypes.CDLL(None).sysctlbyname
+        query.argtypes = [
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        query.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(256)
+        size = ctypes.c_size_t(len(buf))
+        if query(name, buf, ctypes.byref(size), None, 0) == 0 and 0 < size.value <= len(buf):
+            return buf.raw[:size.value]
+    except (OSError, AttributeError):
+        pass
+    return b""
+
+
+def live_apple_memory(snapshot: HardwareSnapshot) -> HardwareSnapshot:
+    """Sample changing counters without mutating the configured hardware or model budget."""
+    from portrait_craft.core.metal_lut import device_info, memory_info
+
+    ram, metal = memory_info(), device_info()
+    available = snapshot.ram_available_mb
+    gpu = snapshot.gpu
+    if ram is not None:
+        available = min(snapshot.ram_total_mb, ram[0])
+    if metal is not None and metal[0] > 0:
+        free = max(0, min(gpu.vram_total_mb, metal[0]) - metal[1])
+        gpu = gpu.model_copy(update={"vram_free_mb": free})
+    return snapshot.model_copy(update={"ram_available_mb": available, "gpu": gpu})
+
+
 def _default_ram_probe() -> tuple[int, int]:
     """Return (total_mb, available_mb) across Windows, Linux, and macOS."""
     system = platform.system().lower()
@@ -241,19 +274,14 @@ def _default_ram_probe() -> tuple[int, int]:
         except OSError:
             pass
     elif system == "darwin":
-        try:
-            res = subprocess.run(
-                ["sysctl", "-n", "hw.memsize"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip().isdigit():
-                total = int(res.stdout.strip()) // (1024 * 1024)
-                return total, max(1024, int(total * 0.65))
-        except Exception:
-            pass
+        raw = _mac_sysctl(b"hw.memsize")
+        # hw.memsize is a uint64_t on Apple Silicon. Never assume 16 GiB on probe failure.
+        if len(raw) != 8 or (total := int.from_bytes(raw, "little") >> 20) == 0:
+            return 0, 0
+        from portrait_craft.core.metal_lut import memory_info
+
+        memory = memory_info()
+        return total, min(total, memory[0]) if memory is not None else int(total * 0.65)
     return 16384, 8192
 
 
@@ -396,20 +424,8 @@ def _probe_apple_silicon_chip() -> str | None:
     """Read real Apple Silicon chip name (e.g. 'Apple M3 Pro') via sysctl on macOS."""
     if platform.system().lower() != "darwin":
         return None
-    try:
-        res = subprocess.run(
-            ["sysctl", "-n", "machdep.cpu.brand_string"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        brand = res.stdout.strip()
-        if res.returncode == 0 and brand:
-            return brand
-    except Exception:
-        pass
-    return None
+    brand = _mac_sysctl(b"machdep.cpu.brand_string").partition(b"\0")[0]
+    return brand.decode("utf-8", errors="replace").strip() or None
 
 
 def _default_ort_probe() -> tuple[bool, str | None, list[str]]:
@@ -429,16 +445,15 @@ def _default_ort_probe() -> tuple[bool, str | None, list[str]]:
 def _default_gpu_probe(
     ram_total_mb: int, available_providers: list[str],
 ) -> GPUDeviceInfo:
-    nv = _probe_nvidia_smi()
-    if nv is not None:
-        if "CUDAExecutionProvider" in available_providers:
-            nv.backend = "cuda"
-        elif "DmlExecutionProvider" in available_providers:
-            nv.backend = "directml"
-        return nv
-
     if platform.system().lower() == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
+        from portrait_craft.core.metal_lut import device_info
+
+        recommended, allocated, bf16 = device_info() or (0, 0, False)
+        # The GPU and decoded photo buffers share RAM. Keep the existing 65% cap even
+        # if Metal reports a larger working set. This is a budget, not dedicated VRAM.
         unified_vram = max(2048, int(ram_total_mb * 0.65))
+        if recommended > 0:
+            unified_vram = min(unified_vram, recommended)
         has_coreml = "CoreMLExecutionProvider" in available_providers
         chip_brand = _probe_apple_silicon_chip()
         gpu_name = f"{chip_brand} Unified GPU" if chip_brand else "Apple Silicon Unified GPU"
@@ -446,12 +461,20 @@ def _default_gpu_probe(
             name=gpu_name,
             vendor="apple",
             vram_total_mb=unified_vram,
-            vram_free_mb=int(unified_vram * 0.75),
-            discrete=ram_total_mb >= 16384,
+            vram_free_mb=max(0, unified_vram - allocated) if recommended else int(unified_vram * 0.75),
+            discrete=False,
             fp16_supported=True,
-            bf16_supported=True,
+            bf16_supported=bf16,
             backend="coreml" if has_coreml else "cpu",
         )
+
+    nv = _probe_nvidia_smi()
+    if nv is not None:
+        if "CUDAExecutionProvider" in available_providers:
+            nv.backend = "cuda"
+        elif "DmlExecutionProvider" in available_providers:
+            nv.backend = "directml"
+        return nv
 
     win_gpu = _probe_windows_adapter()
     if win_gpu is not None:
@@ -808,6 +831,23 @@ class HardwareProfiler:
             cloud_ultra_class = None
         effective: HardwareTier = recommended if tier_override == "auto" else tier_override
         profiles = build_tier_profiles(gpu)
+        if gpu.vendor == "apple" and gpu.vram_total_mb:
+            apple_tiers = {
+                "lite": ("轻量兼容", 8),
+                "standard": ("均衡标准", 12),
+                "pro": ("专业", 16),
+                "pro_max": ("专业进阶", 24),
+                "ultra": ("旗舰", 32),
+            }
+            for tier in LOCAL_TIER_ORDER:
+                profile = profiles[tier]
+                title, ram_gb = apple_tiers[tier]
+                profile.label = f"{profile.tier_code} · {title}档"
+                profile.summary = f"建议 {ram_gb} GB 统一内存"
+                profile.vram_budget_mb = min(profile.vram_budget_mb, gpu.vram_total_mb)
+                if ram_total_mb < 24576:
+                    profile.max_loaded_models = 1
+                    profile.keep_resident = False
         ultra_class = (
             cloud_ultra_class
             if cloud_ultra_class is not None

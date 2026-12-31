@@ -1,0 +1,191 @@
+name: Mac preview reuse, portrait adjustment and 24 MP export
+
+on:
+  push:
+    branches: [codex/mac-matte-reuse, codex/mac-mlx-verify]
+    paths:
+      - '.github/workflows/mac-preview-profile.yml'
+      - 'scripts/apple_matte_reuse_lab.py'
+      - 'scripts/apple_retouch_profile.py'
+      - 'backend/tests/test_apple_retouch_profile.py'
+      - 'backend/src/portrait_craft/**'
+      - 'scripts/apple_preview_profile.py'
+      - 'backend/tests/test_apple_matte_reuse.py'
+      - 'backend/tests/test_apple_face_planes.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: ${{ fromJSON(github.ref_name == 'codex/mac-mlx-verify' && '["pro","ultra"]' || '["matte"]') }}
+    runs-on: macos-latest
+    timeout-minutes: 345
+    env:
+      UV_PYTHON: "3.12"
+      MACOSX_DEPLOYMENT_TARGET: "14.5"
+      PYTHONUNBUFFERED: "1"
+      PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Compile the same starter recipe as the packaged editor check
+        working-directory: apps/desktop
+        run: |
+          npm ci --ignore-scripts
+          node_modules/.bin/esbuild --bundle --platform=node --loader=ts --outfile="$RUNNER_TEMP/starter.cjs" <<'TS'
+          import { FALLBACK_PRESETS } from "./src/services/fallbackPresets";
+          import { fromPreset } from "./src/services/recipes";
+          const family = FALLBACK_PRESETS.find(p => p.name === "natural_family");
+          if (!family) throw Error("Missing new workspace preset");
+          const {preset, strength_overrides, adjustments, face_edits} = fromPreset(family);
+          console.log(JSON.stringify({preset, strength_overrides, adjustments, face_edits}));
+          TS
+          node "$RUNNER_TEMP/starter.cjs" > "$RUNNER_TEMP/starter.json"
+      - name: Prepare the isolated model directory and Apple Silicon runtime
+        id: prepare
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          uv python install 3.12
+          uv sync --directory backend --frozen --dev
+          bash native/apple-metal/build.sh
+          # Match build_offline_installer_macos.sh in this clean checkout. The
+          # source package omits the five Apache-2.0 MediaPipe weights from Git.
+          backend/.venv/bin/python - <<'PY'
+          import asyncio
+          from pathlib import Path
+          from portrait_craft.retouch.foundation_models import install_foundation_models
+          asyncio.run(install_foundation_models(target_dir=Path("backend/src/portrait_craft/models")))
+          PY
+          backend/.venv/bin/python -m pytest -q backend/tests/test_apple_preview_profile.py backend/tests/test_apple_matte_reuse.py backend/tests/test_apple_face_planes.py
+          tiers="pro ultra"
+          if [[ "${{ matrix.sample }}" != matte ]]; then
+            tiers="${{ matrix.sample }}"
+            backend/.venv/bin/python -m pytest -q backend/tests/test_apple_retouch_profile.py
+          fi
+          for tier in $tiers; do
+            backend/.venv/bin/python scripts/apple_vision_smoke.py --download --prepare-only --tier "$tier"
+          done
+      - name: Verify source and packaged engine match the Mac candidate
+        if: matrix.sample != 'matte'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/prepare_mac_preview.py
+      - name: Check the exact candidate before comparing model calls
+        if: matrix.sample != 'matte'
+        id: product
+        run: |
+          test "$PREVIEW_REV" = b7b9d2e4545e5bce961288fd231db7db1618cc2e
+          test "$ENGINE_SHA" = c1ea70b49e5fe3edc52ad3906cf932a019a66781b7e388c2b68280bb5e628561
+          printf '%s  %s\n' 7b0d13618a34d35455e13a62fe145a98a59ac6404367478d4ed8fe5c99ce2316 \
+            "$RUNNER_TEMP"/package/*.dmg | shasum -a 256 -c -
+      - name: Count model loads, inference and analysis on the same portrait
+        if: matrix.sample != 'matte'
+        run: |
+          rc=0
+          for size in fit large; do
+            flags=()
+            if [[ "$size" == large ]]; then flags+=(--large); fi
+            backend/.venv/bin/python scripts/apple_retouch_profile.py --recipe "$RUNNER_TEMP/starter.json" \
+              --tier "${{ matrix.sample }}" "${flags[@]}" || rc=1
+          done
+          exit "$rc"
+      - name: Replay each setting in the verified preview package
+        if: ${{ !cancelled() && steps.product.outcome == 'success' }}
+        run: |
+          rc=0
+          for size in fit large; do
+            flags=(--packaged)
+            if [[ "$size" == large ]]; then flags+=(--large); fi
+            backend/.venv/bin/python scripts/apple_retouch_profile.py --recipe "$RUNNER_TEMP/starter.json" \
+              --tier "${{ matrix.sample }}" "${flags[@]}" || rc=1
+          done
+          exit "$rc"
+      - name: Verify the previous Mac release before timing either package
+        if: matrix.sample != 'matte' && success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="Portrait-Craft-Preview-0.4.2-beta.2-metal-071e6ea1-arm64.dmg"
+          gh release download mac-metal-0.4.2-beta.2-071e6ea1 --pattern "$image" --dir "$RUNNER_TEMP/previous"
+          dmg="$RUNNER_TEMP/previous/$image"
+          printf '%s  %s\n' 217464bac145f43d214d7e0b7ecb77f6c4b580eaf96e38121111e5e398578cef "$dmg" | shasum -a 256 -c -
+          mount="$RUNNER_TEMP/old-mount"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          ditto "$mount/Portrait Craft Preview.app" "$RUNNER_TEMP/previous.app"
+          codesign --verify --strict --deep "$RUNNER_TEMP/previous.app"
+      - name: Compare both installed engines in reverse order on the same runner
+        if: matrix.sample != 'matte' && success()
+        env:
+          PREVIOUS_REV: 071e6ea160be01f3ad7014295818823fa5a54722
+          PREVIOUS_SHA: f63939363c06d4257e421905b3f0de82f4ac7452fbfcce11b948d6f5c50a817a
+        run: |
+          set -euo pipefail
+          old="$RUNNER_TEMP/previous.app/Contents"
+          test "$(cat "$old/Resources/portrait-craft-revision.txt")" = "$PREVIOUS_REV"
+          export CANDIDATE_REV="$PREVIEW_REV" CANDIDATE_SHA="$ENGINE_SHA"
+          candidate="$PREVIEW_ENGINE"
+          for leg in 1 2 3 4; do
+            if [[ $leg == 1 || $leg == 4 ]]; then
+              export PREVIEW_ENGINE="$old/MacOS/portrait-craft-backend" PREVIEW_REV="$PREVIOUS_REV" ENGINE_SHA="$PREVIOUS_SHA"
+            else
+              export PREVIEW_ENGINE="$candidate" PREVIEW_REV="$CANDIDATE_REV" ENGINE_SHA="$CANDIDATE_SHA"
+            fi
+            echo "Leg $leg / $PREVIEW_REV"
+            backend/.venv/bin/python scripts/apple_retouch_profile.py --recipe "$RUNNER_TEMP/starter.json" \
+              --tier "${{ matrix.sample }}" --packaged --pair-leg "$leg"
+          done
+      - name: Keep portrait timings and the three whitening frames
+        if: ${{ always() && matrix.sample != 'matte' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: retouch-reuse-${{ matrix.sample }}-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/retouch/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Check pro fit, zoom, switch and 24 MP export
+        if: matrix.sample == 'matte'
+        timeout-minutes: 153
+        run: |
+          backend/.venv/bin/python scripts/apple_matte_reuse_lab.py --recipe "$RUNNER_TEMP/starter.json" --tier pro
+      - name: Save pro timings and digests
+        if: ${{ always() && matrix.sample == 'matte' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: matte-reuse-pro-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/matte-reuse/pro-*
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Check ultra fit, zoom, switch and 24 MP export
+        if: ${{ !cancelled() && matrix.sample == 'matte' && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 153
+        run: |
+          backend/.venv/bin/python scripts/apple_matte_reuse_lab.py --recipe "$RUNNER_TEMP/starter.json" --tier ultra
+      - name: Save ultra timings and digests
+        if: ${{ always() && matrix.sample == 'matte' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: matte-reuse-ultra-${{ github.run_attempt }}
+          path: backend/build/apple-lab/reports/matte-reuse/ultra-*
+          if-no-files-found: warn
+          retention-days: 14

@@ -680,6 +680,14 @@ export interface FaceDiagnostic {
   skin_tone_tier: SkinToneTier;
   whitening_hint: string;
   effective_whitening_gain: number;
+  /** Signed RGB levels at 25, 50, 75 and 100 percent relative to zero. */
+  whitening_curve?: [number, number, number][] | null;
+  /** Extra RGB per unit of cooperative lift on an eligible darker face. */
+  whitening_group_lift?: [number, number, number] | null;
+  child_safe?: boolean;
+  /** One base64 R8 tile of unit-strength soft-light offsets, in face-box coordinates. */
+  neutral_gray_map?: string | null;
+  vivid_face_light?: boolean;
   person_id?: string | null;
   person_label?: string | null;
 }

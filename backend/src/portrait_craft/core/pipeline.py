@@ -25,7 +25,8 @@ from PIL import Image
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.adapters.rawpy_decoder import RawpyAdapter
-from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.cache import compute_array_sha256, use_preview_maps
+from portrait_craft.ai_runtime.matte_source import make_source
 from portrait_craft.compute.base import (
     ComputeProvider,
     ComputeRegistry,
@@ -400,6 +401,10 @@ class RetouchPipeline:
             before=before,
             view=view,
             native_size=native_size,
+            matte_source=(
+                make_source(getattr(self.local_compute, "model_manager", None), decoded.rgb)
+                if native_size != before.size else None
+            ),
             face_summary=face_summary,
             analyzed_faces=analyzed_faces,
             base_face_metrics=base_face_metrics,
@@ -844,6 +849,7 @@ class RetouchPipeline:
                 build_packed_semantic_mask_b64,
                 entry, preset.adjustments.framing, self.local_compute.subject_masker,
                 self.local_compute.clothing_segmenter, _geometry_signature(preset),
+                reuse_source_matte=not _geometry_is_active(preset),
             )
 
         with self._preview_cache_lock:
@@ -903,6 +909,7 @@ class RetouchPipeline:
                             self.local_compute.subject_masker,
                             image if geometry_active else view_arr,
                             source_sha256=source_sha,
+                            matte_source=None if geometry_active else entry.matte_source,
                         )
                         if not geometry_active:
                             entry.pre_subject_matte = entry.subject_matte
@@ -1004,6 +1011,7 @@ class RetouchPipeline:
                         self.local_compute.subject_masker,
                         view_arr,
                         source_sha256=entry.source_sha256,
+                        matte_source=entry.matte_source,
                     )
                 pre_subject = entry.pre_subject_matte
         else:
@@ -1235,7 +1243,10 @@ class RetouchPipeline:
                 framed_before = frame.apply(entry.original_view or view)
                 entry.framed_before_cache = (framing_sig, framed_before)
         regions = build_framed_face_regions(faces.subject_regions, frame, framed_before.size)
-        diagnostics = _build_face_diagnostics(regions, entry.base_face_metrics, preset)
+        diagnostics = _build_face_diagnostics(
+            regions, entry.base_face_metrics, preset, preview_geom_outputs.get("whitening_curves"),
+            preview_geom_outputs.get("neutral_gray_maps"),
+        )
         framed_after = edited.framed(frame)
         if freq_sep_view == "composite" and abs(preset.adjustments.vignette_amount) > 1e-4:
             framed_after = WorkingImage(
@@ -1451,7 +1462,9 @@ class RetouchPipeline:
                 entry_guard = stage1_cache_entry.lock if stage1_cache_entry is not None else contextlib.nullcontext()
                 working_base = base
                 restored_u8 = None
-                with entry_guard:
+                with entry_guard, use_preview_maps(
+                    stage1_cache_entry.preview_maps if stage1_cache_entry is not None else None
+                ):
                     cached_retouched = (
                         stage1_cache_entry.stage1_retouched
                         if can_cache_stage1
@@ -1512,9 +1525,6 @@ class RetouchPipeline:
                                 stage1_cache_entry.perception_cache if use_entry_caches and stage1_cache_entry is not None else None
                             ),
                         )
-                        if use_entry_caches and stage1_cache_entry is not None:
-                            while len(stage1_cache_entry.face_crop_cache) > 24:
-                                stage1_cache_entry.face_crop_cache.popitem(last=False)
                         if can_cache_stage1 and stage1_cache_entry is not None:
                             stage1_cache_entry.stage1_retouched = WorkingImage(retouched.rgb.copy())
                             stage1_cache_entry.stage1_layers = list(layers_local)
@@ -1556,13 +1566,7 @@ class RetouchPipeline:
                         )
                     return subject_matte(pixels)
 
-                needs_portrait_grade = (
-                    preset.look == "vivid"
-                    or preset.strengths.shadow_lift > 0
-                    or preset.strengths.highlight_recovery > 0
-                    or preset.strengths.warmth_shift != 0
-                )
-                if geometry_active and (capture_match_subject or needs_portrait_grade):
+                if geometry_active and capture_match_subject:
                     warped_subject()
                 if capture_retouch_stage is not None:
                     capture_retouch_stage.append(retouched)
@@ -1570,13 +1574,13 @@ class RetouchPipeline:
                 if preset.look == "vivid" and subject_matte_fn is not None:
                     from portrait_craft.retouch.look import apply_vivid_grade_float
 
-                    matte = matte_for(retouched)
+                    matte = warped_subject() if geometry_active else matte_for(retouched)
                     graded = WorkingImage(apply_vivid_grade_float(retouched.rgb, matte))
                 else:
-                    grade_matte = matte_for(retouched) if needs_portrait_grade else None
                     graded = grade_portrait_precision(
                         effective_provider, retouched, preset, source=base,
-                        faces=resolved_faces, subject_matte=grade_matte,
+                        faces=resolved_faces,
+                        subject_matte=warped_subject if geometry_active else lambda: matte_for(retouched),
                         source_faces=geom_outputs.get("source_faces", analyzed_faces),
                         displacement=geom_outputs.get("displacement_patch"),
                     )
@@ -1625,6 +1629,8 @@ class RetouchPipeline:
                     capture_geom_outputs["displacement_patch"] = geom_outputs.get("displacement_patch")
                     if geometry_active and restored_u8 is not None:
                         capture_geom_outputs["restored_source"] = restored_u8
+                    capture_geom_outputs["whitening_curves"] = geom_outputs.get("whitening_curves")
+                    capture_geom_outputs["neutral_gray_maps"] = geom_outputs.get("neutral_gray_maps")
                     if resolved_faces is not None:
                         capture_geom_outputs["warped_faces"] = resolved_faces
                     if cached_matte_holder:
@@ -1700,6 +1706,7 @@ class RetouchPipeline:
                         self.local_compute.subject_masker,
                         view_arr,
                         source_sha256=entry.source_sha256,
+                        matte_source=entry.matte_source,
                     )
                     entry.pre_subject_matte = matte
             return compute_autopilot(
@@ -1730,6 +1737,7 @@ class RetouchPipeline:
                         self.local_compute.subject_masker,
                         view_arr,
                         source_sha256=entry.source_sha256,
+                        matte_source=entry.matte_source,
                     )
                     entry.pre_subject_matte = matte
             return estimate_auto_upright(entry.before.rgb, subject_matte=matte)
@@ -1772,19 +1780,12 @@ class RetouchPipeline:
             )
         else:
             patch_img = WorkingImage(entry.before.rgb[y0:y1, x0:x1].copy())
-            needs_grade = (
-                preset.strengths.shadow_lift > 0
-                or preset.strengths.highlight_recovery > 0
-                or preset.strengths.warmth_shift != 0
-            )
-            patch_matte = (
-                self.local_compute.subject_masker.matte(np.asarray(entry.view, dtype=np.uint8))[y0:y1, x0:x1]
-                if needs_grade
-                else None
-            )
             graded_patch = grade_portrait_precision(
                 self.local_compute, patch_img, preset, source=entry.before,
-                faces=entry.analyzed_faces, subject_matte=patch_matte, origin=(x0, y0),
+                faces=entry.analyzed_faces, origin=(x0, y0),
+                subject_matte=lambda: self.local_compute.subject_masker.matte(
+                    np.asarray(entry.view, dtype=np.uint8),
+                )[y0:y1, x0:x1],
             ).rgb
 
         temp, tint = solve_white_balance_for_patch(graded_patch, preset.adjustments.color)

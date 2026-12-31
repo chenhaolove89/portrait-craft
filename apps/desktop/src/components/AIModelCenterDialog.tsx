@@ -117,9 +117,9 @@ const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
   label: string;
   hint: string;
 }> = [
-  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅 1 个重模型，8GB 显卡零 OOM" },
-  { value: "auto", code: "AUTO", label: "智能均衡", hint: "按档位显存预算 LRU 缓存多个模型" },
-  { value: "resident", code: "RESIDENT", label: "多模型常驻", hint: "16GB+ 大显存 / 云端大卡零切换开销" },
+  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅运行一个重模型" },
+  { value: "auto", code: "AUTO", label: "智能均衡", hint: "按档位预算自动释放模型" },
+  { value: "resident", code: "RESIDENT", label: "多模型常驻", hint: "保留模型以减少重复加载" },
 ];
 
 const MODEL_PREFERENCES: ReadonlyArray<{ value: ModelPreference; label: string }> = [
@@ -254,10 +254,16 @@ const TIER_BADGE_LABELS: Record<HardwareTier, string> = {
   cloud_flagship: "T6 云端 80-96G+",
 };
 
+const APPLE_SESSION_LABELS: Record<string, string> = {
+  MLXExecutionProvider: "MLX · Metal",
+  CoreMLExecutionProvider: "Core ML",
+  CPUExecutionProvider: "CPU",
+};
+
 const BACKEND_LABELS: Record<string, string> = {
   cuda: "NVIDIA CUDA",
   directml: "DirectML GPU",
-  coreml: "Apple CoreML",
+  coreml: "Apple Silicon",
   cpu: "CPU 推理",
 };
 
@@ -642,6 +648,10 @@ export function AIModelCenterDialog({
 
   const activeAccel = acceleration ?? externalAcceleration;
   const hw = activeAccel?.hardware;
+  const apple = hw?.gpu.vendor === "apple";
+  const appleSerial = apple && hw.ram_total_mb < 24576;
+  const tierBadge = (tier: HardwareTier) =>
+    (apple && hw.profiles[tier]?.label) || TIER_BADGE_LABELS[tier];
   const pool = activeAccel?.pool;
   const slots = activeAccel?.slots;
   const effectiveTier = hw?.effective_tier;
@@ -703,7 +713,7 @@ export function AIModelCenterDialog({
   }, [readiness.coreSlots, slots, models, capFilter]);
 
   const modelPreference = activeAccel?.runtime_config.model_preference ?? "quality";
-  const executionMode = activeAccel?.runtime_config.execution_mode ?? "serial";
+  const executionMode = appleSerial ? "serial" : activeAccel?.runtime_config.execution_mode ?? "serial";
   const commercialOnlyLocked =
     isCommercialEditionActive() || Boolean(activeAccel?.compliance?.commercial_only_locked);
   const commercialOnly = commercialOnlyLocked || (activeAccel?.runtime_config.commercial_only ?? false);
@@ -746,8 +756,8 @@ export function AIModelCenterDialog({
         emitNotice(
           "success",
           tierOverride === "auto"
-            ? `已切换为自动档位（${TIER_BADGE_LABELS[next.hardware.effective_tier]}）`
-            : `已切换为 ${TIER_BADGE_LABELS[next.hardware.effective_tier]} 运行档位`,
+            ? `已切换为自动档位（${tierBadge(next.hardware.effective_tier)}）`
+            : `已切换为 ${tierBadge(next.hardware.effective_tier)} 运行档位`,
         );
       },
       "切换硬件档位失败",
@@ -785,9 +795,9 @@ export function AIModelCenterDialog({
         await refresh(true);
         if (!isCurrent()) return;
         const picked = EXECUTION_MODE_OPTIONS.find((item) => item.value === mode);
-        emitNotice("success", `显存调度已切换为：${picked?.label ?? mode}`);
+        emitNotice("success", `已切换为${picked?.label ?? mode}`);
       },
-      "切换显存调度模式失败",
+      apple ? "切换内存调度模式失败" : "切换显存调度模式失败",
     );
   };
 
@@ -865,10 +875,10 @@ export function AIModelCenterDialog({
         if (!isCurrent()) return;
         emitNotice(
           "info",
-          res.unloaded > 0 ? `已释放 ${res.unloaded} 个驻留显存会话` : "当前无驻留显存会话",
+          res.unloaded > 0 ? `已卸载 ${res.unloaded} 个模型` : "当前没有已加载的模型",
         );
       },
-      "释放显存失败",
+      apple ? "释放内存失败" : "释放显存失败",
     );
   };
 
@@ -1131,11 +1141,15 @@ export function AIModelCenterDialog({
         )}
 
         {hw && pool && (
-          <section className="ai-hardware-card" aria-label="硬件加速与显存池状态">
+          <section className="ai-hardware-card" aria-label={apple ? "硬件加速与统一内存状态" : "硬件加速与显存池状态"}>
             <div className="ai-hardware-top">
               <div className="ai-gpu-name-row">
                 <span className="ai-readiness-headline">
-                  {readiness.totalCoreCount > 0 ? (
+                  {apple && missingRecommendedModels.length > 0 ? (
+                    <strong>
+                      推荐模型已安装 {downloadableRecommended.length - missingRecommendedModels.length} / {downloadableRecommended.length}
+                    </strong>
+                  ) : readiness.totalCoreCount > 0 ? (
                     readiness.appliedCount >= readiness.totalCoreCount ? (
                       <>
                         <CheckCircle2 size={15} className="ai-ok-icon" aria-hidden="true" />
@@ -1193,9 +1207,9 @@ export function AIModelCenterDialog({
                   className="btn btn-glass btn-xs"
                   disabled={busyAction !== null || pool.loaded_count === 0}
                   onClick={() => void handleUnloadAll()}
-                  title="卸载当前驻留在显存中的推理会话以释放显存"
+                  title="卸载已加载的模型"
                 >
-                  释放显存 ({pool.loaded_count})
+                  {apple ? "释放内存" : "释放显存"} ({pool.loaded_count})
                 </button>
               </div>
             </div>
@@ -1204,10 +1218,12 @@ export function AIModelCenterDialog({
               <span>{hw.gpu.name}</span>
               <span>{BACKEND_LABELS[hw.gpu.backend] ?? hw.selected_provider}</span>
               <span>
-                显存：{hw.gpu.vram_total_mb > 0 ? formatMb(hw.gpu.vram_total_mb) : "共享内存"}
+                {apple
+                  ? `统一内存 ${formatMb(hw.ram_total_mb)}`
+                  : `显存：${hw.gpu.vram_total_mb > 0 ? formatMb(hw.gpu.vram_total_mb) : "共享内存"}`}
               </span>
               <span>
-                已占 {pool.used_vram_mb} MB /{" "}
+                {apple ? "模型预估" : "已占"} {pool.used_vram_mb} MB /{" "}
                 {pool.vram_budget_mb > 0 ? `${pool.vram_budget_mb} MB 预算上限` : "CPU 模式"}
               </span>
             </div>
@@ -1220,7 +1236,7 @@ export function AIModelCenterDialog({
             </div>
             {pool.last_fallback_reason && (
               <p className="ai-fallback-note">
-                OOM 自愈熔断记录 ({pool.oom_events} 次)：{pool.last_fallback_reason}
+                {apple ? "上次回退" : `OOM 自愈熔断记录 (${pool.oom_events} 次)`}：{pool.last_fallback_reason}
               </p>
             )}
           </section>
@@ -1500,7 +1516,7 @@ export function AIModelCenterDialog({
                 </div>
 
                 <p className="ai-section-caption">
-                  标为「已生效」或「显存驻留」的模型会在修图、抠图、景深、去噪和导出时按需自动调用；未下载的能力会自动使用内置算法兜底。
+                  已安装的模型按需加载，缺少模型时使用内置算法。
                 </p>
 
                 <div className="ai-capability-list">
@@ -1526,6 +1542,9 @@ export function AIModelCenterDialog({
                         ? targetSpec
                         : downloadableSlotModels.find((m) => m.recommended_for_current_tier && !m.installed) ??
                           downloadableSlotModels.find((m) => !m.installed)) ?? null;
+                    const provider = apple
+                      ? pool?.loaded_models.find((item) => item.model_id === state.active_model_id)?.provider
+                      : undefined;
                     const activeModelSpec = state.active_model_id
                       ? modelsById.get(state.active_model_id)
                       : undefined;
@@ -1559,7 +1578,9 @@ export function AIModelCenterDialog({
                             <div className="ai-capability-title-row">
                               <strong>{meta.title}</strong>
                               {state.loaded_in_vram ? (
-                                <span className="ai-slot-dot ready">显存驻留 · 已生效</span>
+                                <span className="ai-slot-dot ready">
+                                  {apple ? (APPLE_SESSION_LABELS[provider ?? ""] ?? "已加载") : "显存驻留 · 已生效"}
+                                </span>
                               ) : state.installed ? (
                                 <span className="ai-slot-dot ready">已生效</span>
                               ) : activeDlModel ? (
@@ -1845,7 +1866,7 @@ export function AIModelCenterDialog({
                         <div className="ai-model-info">
                           <div className="ai-model-title-row">
                             <strong>{model.name}</strong>
-                            <span className="ai-model-tag">{TIER_BADGE_LABELS[model.tier]}</span>
+                            <span className="ai-model-tag">{tierBadge(model.tier)}</span>
                             <span className="ai-model-tag">{model.precision.toUpperCase()}</span>
                             <span className="ai-model-tag">{formatBytes(modelTotalBytes(model))}</span>
                             {model.active_for_slot && (
@@ -2026,7 +2047,7 @@ export function AIModelCenterDialog({
                 </div>
               </div>
               <p className="ai-section-caption">
-                质量优先按当前显存档位推荐最高精度权重；效率优先会选择更轻快的标准档模型以缩短处理时间。
+                质量优先使用当前档位的高精度模型，效率优先使用轻量模型。
               </p>
             </section>
 
@@ -2062,12 +2083,14 @@ export function AIModelCenterDialog({
               <div className="ai-section-head">
                 <span className="ai-section-title">硬件档位</span>
                 <span className="ai-section-caption">
-                  建议保持「自动推荐」；权重未安装或显存不足时自动回退
+                  缺少权重或{apple ? "统一内存" : "显存"}不足时自动回退
                 </span>
               </div>
               <div className="ai-tier-pills ai-pills-4" role="group" aria-label="AI 引擎性能档位">
                 {TIER_OPTIONS.map((opt) => {
                   const selected = (activeAccel?.runtime_config.tier_override ?? "auto") === opt.value;
+                  const profile = apple && opt.value !== "auto" && !opt.value.startsWith("cloud_")
+                    ? hw.profiles[opt.value] : undefined;
                   return (
                     <button
                       key={opt.value}
@@ -2078,22 +2101,22 @@ export function AIModelCenterDialog({
                       onClick={() => void handleTierChange(opt.value)}
                     >
                       <span className="ai-tier-pill-code">{opt.code}</span>
-                      <span className="ai-tier-pill-name">{opt.label}</span>
-                      <span className="ai-tier-pill-hint">{opt.hint}</span>
+                      <span className="ai-tier-pill-name">{profile?.label.replace(/^T\d+ · /, "") ?? opt.label}</span>
+                      <span className="ai-tier-pill-hint">{profile?.summary ?? opt.hint}</span>
                     </button>
                   );
                 })}
               </div>
             </section>
 
-            <section className="ai-tier-section ai-exec-section" aria-label="显存调度模式">
+            <section className="ai-tier-section ai-exec-section" aria-label={apple ? "内存调度模式" : "显存调度模式"}>
               <div className="ai-section-head">
-                <span className="ai-section-title">显存调度模式</span>
+                <span className="ai-section-title">{apple ? "内存调度模式" : "显存调度模式"}</span>
                 <span className="ai-section-caption">
-                  严格串行按阶段逐个加载并卸载重模型，8GB 显卡稳定不爆显存
+                  {appleSerial ? "当前统一内存仅启用严格串行" : "严格串行按阶段逐个加载并卸载重模型"}
                 </span>
               </div>
-              <div className="ai-tier-pills ai-pills-3" role="group" aria-label="显存串行或常驻调度切换">
+              <div className="ai-tier-pills ai-pills-3" role="group" aria-label="串行或常驻调度切换">
                 {EXECUTION_MODE_OPTIONS.map((opt) => {
                   const selected = executionMode === opt.value;
                   return (
@@ -2102,7 +2125,7 @@ export function AIModelCenterDialog({
                       type="button"
                       className={`ai-tier-pill ${selected ? "selected" : ""}`}
                       aria-pressed={selected}
-                      disabled={busyAction !== null}
+                      disabled={busyAction !== null || (appleSerial && opt.value !== "serial")}
                       onClick={() => void handleExecutionModeChange(opt.value)}
                     >
                       <span className="ai-tier-pill-code">{opt.code}</span>

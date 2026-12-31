@@ -1,0 +1,56 @@
+name: SeedVR2 Metal runtime comparison
+
+on:
+  push:
+    branches: [codex/mac-seedvr-runtime]
+    paths: ['.github/workflows/mac-gguf.yml', 'scripts/build_sdcpp_metal.sh', 'scripts/apple_gguf_smoke.py']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-latest
+    timeout-minutes: 135
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: leejet/stable-diffusion.cpp
+          ref: 400a53052b71177602590abfb33f8a39829d7d0a
+          path: backend/build/apple-lab/sd-src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: leejet/ggml
+          ref: 1b15aef807daf06dd5b1818970f53a1f1855fc73
+          path: backend/build/apple-lab/sd-src/ggml
+          persist-credentials: false
+      - name: Build the pinned CLI and verify its Metal device
+        run: bash scripts/build_sdcpp_metal.sh
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Verify the SeedVR2 Metal recipe against a bundled portrait
+        env:
+          PORTRAIT_CRAFT_DATA_DIR: ${{ github.workspace }}/backend/build/apple-lab/data
+        run: |
+          uv python install 3.12
+          uv sync --directory backend --python 3.12 --frozen --dev
+          bash native/apple-metal/build.sh
+          backend/.venv/bin/python scripts/apple_gguf_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apple-seedvr-smoke-${{ github.run_attempt }}
+          path: |
+            backend/build/apple-lab/seedvr-smoke.json
+            backend/build/apple-lab/seedvr-compare.png
+          retention-days: 14
+          if-no-files-found: warn
