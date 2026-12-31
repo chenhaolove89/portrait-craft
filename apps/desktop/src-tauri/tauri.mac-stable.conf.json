@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Portrait Craft Personal",
+  "bundle": {
+    "macOS": {
+      "minimumSystemVersion": "14.5"
+    }
+  }
+}
