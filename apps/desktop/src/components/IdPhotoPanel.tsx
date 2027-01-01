@@ -1,3 +1,4 @@
+import { tr, locale } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -27,7 +28,7 @@ const DEFAULT_BACKDROP: BackdropSettings = {
 export const DEFAULT_ID_PHOTO_SPECS: IdPhotoSpec[] = [
   {
     id: "one_inch",
-    name: "标准一寸",
+    get name() { return tr("idPhotoPanel.standard1Inch"); },
     category: "id_card",
     width_mm: 25,
     height_mm: 35,
@@ -38,11 +39,11 @@ export const DEFAULT_ID_PHOTO_SPECS: IdPhotoSpec[] = [
     eye_line_ratio: 0.43,
     head_height_ratio: 0.6,
     recommended_backdrops: ["white", "blue", "red"],
-    notes: "通用简历、毕业证、体检表与常规证件",
+    get notes() { return tr("idPhotoPanel.rSumSDiplomasMedicalForms"); },
   },
   {
     id: "small_one_inch",
-    name: "小一寸 / 驾驶证",
+    get name() { return tr("idPhotoPanel.small1InchDrivingLicense"); },
     category: "id_card",
     width_mm: 22,
     height_mm: 32,
@@ -53,11 +54,11 @@ export const DEFAULT_ID_PHOTO_SPECS: IdPhotoSpec[] = [
     eye_line_ratio: 0.43,
     head_height_ratio: 0.6,
     recommended_backdrops: ["white", "blue"],
-    notes: "中国机动车驾驶证、行驶证及各类资格证",
+    get notes() { return tr("idPhotoPanel.chineseDrivingVehicleAndQualificationDocuments"); },
   },
   {
     id: "large_one_inch",
-    name: "大一寸 / 中国护照签证",
+    get name() { return tr("idPhotoPanel.large1InchChinaPassport"); },
     category: "visa_passport",
     width_mm: 33,
     height_mm: 48,
@@ -68,11 +69,11 @@ export const DEFAULT_ID_PHOTO_SPECS: IdPhotoSpec[] = [
     eye_line_ratio: 0.44,
     head_height_ratio: 0.62,
     recommended_backdrops: ["white", "blue"],
-    notes: "中国护照、港澳通行证、入台证标准尺寸",
+    get notes() { return tr("idPhotoPanel.chinesePassportHongKongMacaoAnd"); },
   },
   {
     id: "two_inch",
-    name: "标准二寸",
+    get name() { return tr("idPhotoPanel.standard2Inch"); },
     category: "id_card",
     width_mm: 35,
     height_mm: 49,
@@ -83,11 +84,11 @@ export const DEFAULT_ID_PHOTO_SPECS: IdPhotoSpec[] = [
     eye_line_ratio: 0.43,
     head_height_ratio: 0.6,
     recommended_backdrops: ["white", "blue", "red"],
-    notes: "职称评定、毕业存档与国内常用大尺寸证件",
+    get notes() { return tr("idPhotoPanel.professionalQualificationsAndGraduationRecordsIn"); },
   },
   {
     id: "small_two_inch",
-    name: "小二寸 / 通用签证",
+    get name() { return tr("idPhotoPanel.small2InchVisa"); },
     category: "visa_passport",
     width_mm: 35,
     height_mm: 45,
@@ -98,11 +99,11 @@ export const DEFAULT_ID_PHOTO_SPECS: IdPhotoSpec[] = [
     eye_line_ratio: 0.44,
     head_height_ratio: 0.62,
     recommended_backdrops: ["white"],
-    notes: "申根、日韩、英国及东南亚等主流国际签证",
+    get notes() { return tr("idPhotoPanel.schengenJapanKoreaUkAndSoutheast"); },
   },
   {
     id: "cn_resident_id",
-    name: "居民身份证 / 社保卡",
+    get name() { return tr("idPhotoPanel.chinaIdSocialSecurity"); },
     category: "id_card",
     width_mm: 26,
     height_mm: 32,
@@ -113,11 +114,11 @@ export const DEFAULT_ID_PHOTO_SPECS: IdPhotoSpec[] = [
     eye_line_ratio: 0.45,
     head_height_ratio: 0.64,
     recommended_backdrops: ["white"],
-    notes: "二代身份证与全国社保卡标准 358×441 像素",
+    get notes() { return tr("idPhotoPanel.358441PxForChineseId"); },
   },
   {
     id: "us_visa",
-    name: "美国签证 / 方形证件",
+    get name() { return tr("idPhotoPanel.usVisaSquare"); },
     category: "visa_passport",
     width_mm: 51,
     height_mm: 51,
@@ -128,11 +129,11 @@ export const DEFAULT_ID_PHOTO_SPECS: IdPhotoSpec[] = [
     eye_line_ratio: 0.44,
     head_height_ratio: 0.58,
     recommended_backdrops: ["white"],
-    notes: "美国 DS-160 签证、印度签证等 2×2 英寸白底方图",
+    get notes() { return tr("idPhotoPanel.22InchWhiteBackgroundFor"); },
   },
   {
     id: "corporate_profile",
-    name: "职场形象照 / 领英简历",
+    get name() { return tr("idPhotoPanel.professionalLinkedin"); },
     category: "portrait_profile",
     width_mm: 102,
     height_mm: 127,
@@ -143,14 +144,14 @@ export const DEFAULT_ID_PHOTO_SPECS: IdPhotoSpec[] = [
     eye_line_ratio: 0.38,
     head_height_ratio: 0.4,
     recommended_backdrops: ["gray", "white", "deep_blue"],
-    notes: "4:5 商业半身职业照，保留更舒展的肩部与构图呼吸感",
+    get notes() { return tr("idPhotoPanel.45HeadshotWithSpaceAround"); },
   },
 ];
 
 export const DEFAULT_PRINT_SHEETS: PrintSheetSpec[] = [
   {
     id: "6_inch",
-    name: "六寸冲印相纸 (4R)",
+    get name() { return tr("idPhotoPanel.6InchPaper4r"); },
     width_mm: 152.4,
     height_mm: 101.6,
     width_px: 1800,
@@ -161,7 +162,7 @@ export const DEFAULT_PRINT_SHEETS: PrintSheetSpec[] = [
   },
   {
     id: "5_inch",
-    name: "五寸冲印相纸 (3R)",
+    get name() { return tr("idPhotoPanel.5InchPaper3r"); },
     width_mm: 127,
     height_mm: 88.9,
     width_px: 1500,
@@ -173,15 +174,15 @@ export const DEFAULT_PRINT_SHEETS: PrintSheetSpec[] = [
 ];
 
 export const DEFAULT_ID_BACKDROPS: IdBackdropPreset[] = [
-  { id: "white", name: "证件纯白", hex: "#FFFFFF" },
-  { id: "blue", name: "政务浅蓝", hex: "#438EDB" },
-  { id: "deep_blue", name: "毕业深蓝", hex: "#2B6CB0" },
-  { id: "red", name: "证件正红", hex: "#D93A32" },
-  { id: "gray", name: "形象高级灰", hex: "#E6E9EE" },
+  { id: "white", get name() { return tr("idPhotoPanel.white"); }, hex: "#FFFFFF" },
+  { id: "blue", get name() { return tr("idPhotoPanel.lightBlue"); }, hex: "#438EDB" },
+  { id: "deep_blue", get name() { return tr("idPhotoPanel.deepBlue"); }, hex: "#2B6CB0" },
+  { id: "red", get name() { return tr("idPhotoPanel.red"); }, hex: "#D93A32" },
+  { id: "gray", get name() { return tr("idPhotoPanel.studioGray"); }, hex: "#E6E9EE" },
 ];
 
 export function estimateSheetLayout(spec: IdPhotoSpec, sheet: PrintSheetSpec): {
-  orientation: "横版" | "竖版";
+  orientation: string;
   columns: number;
   rows: number;
   count: number;
@@ -198,13 +199,13 @@ export function estimateSheetLayout(spec: IdPhotoSpec, sheet: PrintSheetSpec): {
   const land = cap(sheet.width_px, sheet.height_px);
   const port = cap(sheet.height_px, sheet.width_px);
   if (port.cols * port.rows > land.cols * land.rows) {
-    return { orientation: "竖版", columns: port.cols, rows: port.rows, count: port.cols * port.rows };
+    return { orientation: tr("idPhotoPanel.portrait"), columns: port.cols, rows: port.rows, count: port.cols * port.rows };
   }
   const landCount = land.cols * land.rows;
   if (landCount === 0) {
-    return { orientation: spec.width_px >= spec.height_px ? "横版" : "竖版", columns: 1, rows: 1, count: 1 };
+    return { orientation: spec.width_px >= spec.height_px ? tr("idPhotoPanel.landscape") : tr("idPhotoPanel.portrait"), columns: 1, rows: 1, count: 1 };
   }
-  return { orientation: "横版", columns: land.cols, rows: land.rows, count: landCount };
+  return { orientation: tr("idPhotoPanel.landscape"), columns: land.cols, rows: land.rows, count: landCount };
 }
 
 export interface IdPhotoPanelProps {
@@ -272,9 +273,18 @@ export function IdPhotoPanel({
     void fetchIdPhotoSpecs()
       .then((catalog) => {
         if (!active) return;
-        if (catalog.specs.length) setSpecs(catalog.specs);
-        if (catalog.sheets.length) setSheets(catalog.sheets);
-        if (catalog.backdrops.length) setBackdrops(catalog.backdrops);
+        if (catalog.specs.length) setSpecs(catalog.specs.map((item) => {
+          const local = DEFAULT_ID_PHOTO_SPECS.find((entry) => entry.id === item.id);
+          return local ? { ...item, get name() { return local.name; }, get notes() { return local.notes; } } : item;
+        }));
+        if (catalog.sheets.length) setSheets(catalog.sheets.map((item) => {
+          const local = DEFAULT_PRINT_SHEETS.find((entry) => entry.id === item.id);
+          return local ? { ...item, get name() { return local.name; } } : item;
+        }));
+        if (catalog.backdrops.length) setBackdrops(catalog.backdrops.map((item) => {
+          const local = DEFAULT_ID_BACKDROPS.find((entry) => entry.id === item.id);
+          return local ? { ...item, get name() { return local.name; } } : item;
+        }));
       })
       .catch(() => {
         // Keep built-in offline catalog when backend is unavailable.
@@ -294,7 +304,7 @@ export function IdPhotoPanel({
   );
   const estimatedLayout = useMemo(
     () => estimateSheetLayout(activeSpec, activeSheet),
-    [activeSheet, activeSpec],
+    [locale(), activeSheet, activeSpec],
   );
 
   const cleanLocalOutputDir = localOutputDir.trim().replace(/^"(.*)"$/, "$1").trim();
@@ -336,7 +346,7 @@ export function IdPhotoPanel({
           backdrop: nextBackdrop,
         },
       },
-      hex ? `证件换背：${label}` : "证件换背：保持原背景",
+      hex ? tr("idPhotoPanel.idBackdrop", { label }) : tr("idPhotoPanel.idBackdropOriginal"),
     );
   }
 
@@ -373,7 +383,7 @@ export function IdPhotoPanel({
 
   async function handleSmartAutoFrame() {
     if (!inputPath) {
-      const msg = "请先在工作台载入一张人像照片后再执行智能瞳孔构图。";
+      const msg = tr("idPhotoPanel.loadAPortraitBeforeAligningThe");
       setPanelError(msg);
       onNotice?.(msg);
       return;
@@ -415,7 +425,7 @@ export function IdPhotoPanel({
                 backdrop: res.backdrop,
               },
             },
-            `证件照背景：${res.spec.name}`,
+            tr("idPhotoPanel.idBackground", { name: res.spec.name }),
           );
         }
       } else {
@@ -428,13 +438,13 @@ export function IdPhotoPanel({
               ...(res.backdrop ? { backdrop: res.backdrop } : {}),
             },
           },
-          `证件照构图：${res.spec.name}`,
+          tr("idPhotoPanel.idFraming", { name: res.spec.name }),
         );
       }
       current.onNotice?.(res.notes);
     } catch (err) {
       if (controller.signal.aborted) return;
-      const msg = err instanceof Error ? err.message : "智能瞳孔构图失败";
+      const msg = err instanceof Error ? err.message : tr("idPhotoPanel.eyeAlignmentFailed");
       setPanelError(msg);
       latestIdPhotoRef.current.onNotice?.(msg);
     } finally {
@@ -448,7 +458,7 @@ export function IdPhotoPanel({
   async function handlePickOutputDir() {
     if (!isTauri()) return;
     try {
-      const picked = await openDialog({ directory: true, multiple: false, title: "选择证件照与冲印排版输出目录" });
+      const picked = await openDialog({ directory: true, multiple: false, title: tr("idPhotoPanel.chooseIdAndPrintOutputFolder") });
       if (typeof picked === "string" && picked.trim()) {
         setLocalOutputDir(picked);
       }
@@ -460,13 +470,13 @@ export function IdPhotoPanel({
   async function handleExportSheet() {
     if (exportBusy) return;
     if (!inputPath) {
-      const msg = "请先打开待导出的人像照片。";
+      const msg = tr("idPhotoPanel.openAPortraitFirst");
       setPanelError(msg);
       onNotice?.(msg);
       return;
     }
     if (!effectiveOutputDir) {
-      const msg = "请先指定独立的输出目录（不可与原图所在目录相同），再导出 300DPI 证件照与冲印排版。";
+      const msg = tr("idPhotoPanel.chooseASeparateFolderOutsideThe");
       setPanelError(msg);
       onNotice?.(msg);
       return;
@@ -502,10 +512,10 @@ export function IdPhotoPanel({
         setExportResult(res);
       }
       latestIdPhotoRef.current.onNotice?.(
-        `已导出 300DPI「${res.spec.name}」单张与${res.layout.sheet_name}（${res.layout.columns}×${res.layout.rows} 共 ${res.layout.photo_count} 张）`,
+        tr("idPhotoPanel.exported300DpiAndCopies", { name: res.spec.name, sheet_name: res.layout.sheet_name, columns: res.layout.columns, rows: res.layout.rows, photo_count: res.layout.photo_count }),
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "证件照冲印排版导出失败";
+      const msg = err instanceof Error ? err.message : tr("idPhotoPanel.idPrintExportFailed");
       if (
         latestIdPhotoRef.current.inputPath === reqPath &&
         latestIdPhotoRef.current.activeVirtualCopyId === reqCopyId
@@ -519,12 +529,12 @@ export function IdPhotoPanel({
   }
 
   return (
-    <div className="id-photo-panel" aria-label="专业证件照与冲印排版套件">
+    <div className="id-photo-panel" aria-label={tr("idPhotoPanel.idPhotosAndPrintLayouts")}>
       <div className="edit-fields">
         <label className="field">
-          <span>证件 / 形象规格</span>
+          <span>{tr("idPhotoPanel.idPortraitSize")}</span>
           <select
-            aria-label="证件照规格"
+            aria-label={tr("idPhotoPanel.idPhotoSize")}
             value={specId}
             onChange={(event) => setSpecId(event.target.value)}
           >
@@ -536,9 +546,9 @@ export function IdPhotoPanel({
           </select>
         </label>
         <label className="field">
-          <span>冲印相纸</span>
+          <span>{tr("idPhotoPanel.printPaper")}</span>
           <select
-            aria-label="冲印相纸规格"
+            aria-label={tr("idPhotoPanel.paperSize")}
             value={sheetId}
             onChange={(event) => setSheetId(event.target.value)}
           >
@@ -552,21 +562,21 @@ export function IdPhotoPanel({
       </div>
 
       <p className="id-photo-meta-hint">
-        {activeSpec.notes} · {activeSheet.name}{estimatedLayout.orientation}预估排{" "}
+        {activeSpec.notes} · {activeSheet.name} · {estimatedLayout.orientation} · {tr("idPhotoPanel.estimated")}{" "}
         <strong>
-          {estimatedLayout.columns}×{estimatedLayout.rows} = {estimatedLayout.count} 张
+          {estimatedLayout.columns}×{estimatedLayout.rows} = {estimatedLayout.count} {tr("app.photos")}
         </strong>
         （300 DPI sRGB）
       </p>
 
-      <div className="id-photo-backdrop-row" role="group" aria-label="一键证件换背底色">
+      <div className="id-photo-backdrop-row" role="group" aria-label={tr("idPhotoPanel.changeIdBackdrop")}>
         <button
           type="button"
           className={`btn btn-xs ${backdropHex === "" ? "btn-accent" : "btn-glass"}`}
           aria-pressed={backdropHex === ""}
-          onClick={() => handleSelectBackdrop("", "保持原背")}
+          onClick={() => handleSelectBackdrop("", tr("idPhotoPanel.keepOriginal"))}
         >
-          原背景
+          {tr("idPhotoPanel.originalBackground")}
         </button>
         {backdrops.map((item) => (
           <button
@@ -582,14 +592,14 @@ export function IdPhotoPanel({
               style={{ backgroundColor: item.hex }}
               aria-hidden="true"
             />
-            {item.name.replace(/^证件|^政务|^毕业|^形象/, "")}
+            {item.name}
           </button>
         ))}
       </div>
 
       <div className="edit-checks framing-flips-row">
         <label className="atelier-switch-row">
-          <span>自动瞳孔水平摆正</span>
+          <span>{tr("idPhotoPanel.levelEyesAutomatically")}</span>
           <input
             type="checkbox"
             checked={autoStraighten}
@@ -597,7 +607,7 @@ export function IdPhotoPanel({
           />
         </label>
         <label className="atelier-switch-row">
-          <span>冲印裁切引导线</span>
+          <span>{tr("idPhotoPanel.cutGuides")}</span>
           <input
             type="checkbox"
             checked={cutGuides}
@@ -614,24 +624,24 @@ export function IdPhotoPanel({
           onClick={() => void handleSmartAutoFrame()}
         >
           <ScanFace size={12} aria-hidden="true" />{" "}
-          {framingBusy ? "正在智能对齐双瞳…" : "智能瞳孔构图"}
+          {framingBusy ? tr("idPhotoPanel.aligningEyes") : tr("idPhotoPanel.alignByEyes")}
         </button>
         <select
-          aria-label="证件照导出格式"
+          aria-label={tr("idPhotoPanel.idPhotoFormat")}
           className="id-format-select"
           value={exportFormat}
           onChange={(event) => setExportFormat(event.target.value as IdPhotoExportFormat)}
         >
-          <option value="jpg">JPG 冲印直出</option>
-          <option value="png">PNG 无损</option>
+          <option value="jpg">{tr("idPhotoPanel.jpgForPrint")}</option>
+          <option value="png">{tr("idPhotoPanel.losslessPng")}</option>
         </select>
       </div>
 
       <div className="id-photo-export-row">
         <input
           type="text"
-          aria-label="证件照导出目录"
-          placeholder="独立输出目录（如 D:\exports\id_photos）"
+          aria-label={tr("idPhotoPanel.idOutputFolder")}
+          placeholder={tr("idPhotoPanel.separateFolderEGDExports")}
           value={localOutputDir}
           onChange={(event) => setLocalOutputDir(event.target.value)}
         />
@@ -639,7 +649,7 @@ export function IdPhotoPanel({
           <button
             type="button"
             className="btn btn-glass btn-xs"
-            aria-label="浏览输出目录"
+            aria-label={tr("idPhotoPanel.browseOutputFolders")}
             onClick={() => void handlePickOutputDir()}
           >
             <FolderOpen size={12} aria-hidden="true" />
@@ -654,7 +664,7 @@ export function IdPhotoPanel({
         onClick={() => void handleExportSheet()}
       >
         <Printer size={12} aria-hidden="true" />{" "}
-        {exportBusy ? "正在渲染 300DPI 精裁与排版…" : "导出 300DPI 证件照 + 冲印排版"}
+        {exportBusy ? tr("idPhotoPanel.rendering300DpiCropAndLayout") : tr("idPhotoPanel.export300DpiIdAndSheet")}
       </button>
 
       {panelError && (
@@ -664,26 +674,26 @@ export function IdPhotoPanel({
       )}
 
       {exportResult && (
-        <div className="id-photo-result-card" role="status" aria-label="冲印排版导出结果">
+        <div className="id-photo-result-card" role="status" aria-label={tr("idPhotoPanel.printLayoutResults")}>
           <div className="id-photo-result-head">
             <Sparkles size={12} aria-hidden="true" />
             <span>
-              {exportResult.spec.name} · {exportResult.layout.sheet_name}（
-              {exportResult.layout.columns}×{exportResult.layout.rows} = {exportResult.layout.photo_count} 张 ·{" "}
-              {exportResult.layout.dpi} DPI）
+              {specs.find(item => item.id === exportResult.spec.id)?.name ?? exportResult.spec.name} · {sheets.find(item => item.id === exportResult.layout.sheet_id)?.name ?? exportResult.layout.sheet_name} (
+              {exportResult.layout.columns}×{exportResult.layout.rows} = {exportResult.layout.photo_count} {tr("collaborationPanel.photos")} {" "}
+              {exportResult.layout.dpi} DPI)
             </span>
           </div>
           <img
             src={exportResult.sheet_preview}
-            alt="300DPI 冲印排版预览图"
+            alt={tr("idPhotoPanel.300DpiPrintPreview")}
             className="id-photo-sheet-preview"
           />
           <div className="id-photo-result-paths">
             <small title={exportResult.single_output_path}>
-              单张：{exportResult.single_output_path.split(/[\\/]/).pop()}
+              {tr("idPhotoPanel.photo")} {exportResult.single_output_path.split(/[\\/]/).pop()}
             </small>
             <small title={exportResult.sheet_output_path}>
-              排版：{exportResult.sheet_output_path.split(/[\\/]/).pop()}
+              {tr("idPhotoPanel.sheet")} {exportResult.sheet_output_path.split(/[\\/]/).pop()}
             </small>
           </div>
         </div>

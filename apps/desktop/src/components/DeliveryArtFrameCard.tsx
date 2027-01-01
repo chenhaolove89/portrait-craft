@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { Download, Eye, Frame, Columns2, SplitSquareHorizontal } from "lucide-react";
 import { exportSocialCard } from "../services/client";
@@ -26,20 +27,20 @@ const FRAME_STYLES: ReadonlyArray<{
 }> = [
   {
     id: "gallery_white",
-    label: "纯白艺廊留白",
-    desc: "美术馆画框 · 微投影",
+    get label() { return tr("deliveryArtFrameCard.whiteGallery"); },
+    get desc() { return tr("deliveryArtFrameCard.museumFrameSoftShadow"); },
     swatchClass: "is-gallery-white",
   },
   {
     id: "dark_minimal",
-    label: "暗黑极简影廊",
-    desc: "深邃炭黑 · 银灰细框",
+    get label() { return tr("deliveryArtFrameCard.darkGallery"); },
+    get desc() { return tr("deliveryArtFrameCard.charcoalSilverHairline"); },
     swatchClass: "is-dark-minimal",
   },
   {
     id: "film_strip",
-    label: "底部胶片参数条",
-    desc: "经典红点 · EXIF 铭牌",
+    get label() { return tr("deliveryArtFrameCard.filmDataStrip"); },
+    get desc() { return tr("deliveryArtFrameCard.redDotExifPlaque"); },
     swatchClass: "is-film-strip",
   },
 ];
@@ -73,7 +74,7 @@ export function DeliveryArtFrameCard({
     };
   }, []);
 
-  const updateFrame = (patch: Partial<ArtFrameSettings>, label = "大师 EXIF 艺术画框") => {
+  const updateFrame = (patch: Partial<ArtFrameSettings>, label = tr("deliveryArtFrameCard.fineArtExifFrame")) => {
     onRecipe({
       ...recipe,
       art_frame: { ...frame, ...patch },
@@ -84,11 +85,11 @@ export function DeliveryArtFrameCard({
 
   async function runSocialCard(mode: "art_frame" | "before_after", exportToDisk: boolean) {
     if (!currentPhotoPath) {
-      onNotice?.("请先在图库或精修台选中一张照片。");
+      onNotice?.(tr("deliveryArtFrameCard.selectAPhotoInTheLibrary"));
       return;
     }
     if (exportToDisk && !cleanOutputDir) {
-      onNotice?.("请先设置导出文件夹路径后再一键直出宣传图。");
+      onNotice?.(tr("deliveryArtFrameCard.chooseAnOutputFolderBeforeExporting"));
       return;
     }
     const seq = ++reqSeqRef.current;
@@ -135,14 +136,14 @@ export function DeliveryArtFrameCard({
       });
       if (reqSeqRef.current !== seq) return;
       setPreviewUrl(res.preview_data_url);
-      const modeName = mode === "before_after" ? "前后对比宣传图" : "大师 EXIF 艺术画框";
+      const modeName = mode === "before_after" ? tr("deliveryArtFrameCard.beforeAfterPromo") : tr("deliveryArtFrameCard.fineArtExifFrame");
       setPreviewCaption(`${modeName} · ${res.width}×${res.height} · ${res.format.toUpperCase()} (${res.color_space})`);
       if (exportToDisk && res.output_path) {
-        onNotice?.(`已直出${modeName}（ICC 已嵌入）：${res.output_path}`);
+        onNotice?.(tr("deliveryArtFrameCard.exportedWithEmbeddedIcc", { modeName, output_path: res.output_path }));
       }
     } catch (error) {
       if (reqSeqRef.current !== seq) return;
-      onNotice?.(error instanceof Error ? error.message : "生成社交画框卡片失败，请重试。");
+      onNotice?.(error instanceof Error ? error.message : tr("deliveryArtFrameCard.couldNotCreateSocialCardRetry"));
     } finally {
       if (reqSeqRef.current === seq) {
         setPreviewBusy(false);
@@ -153,14 +154,14 @@ export function DeliveryArtFrameCard({
   return (
     <details className="panel-section inspector-details art-frame-card" open>
       <summary>
-        <span><Frame size={13} aria-hidden="true" /> 大师 EXIF 艺术画框与对比宣传图</span>
+        <span><Frame size={13} aria-hidden="true" /> {tr("deliveryArtFrameCard.exifFramesAndComparisonImages")}</span>
         {(frame.enabled || exportBeforeAfter) && (
           <span className="summary-badge is-active">
             {frame.enabled && exportBeforeAfter
-              ? "画框 + 对比图"
+              ? tr("deliveryArtFrameCard.framesAndComparisons")
               : frame.enabled
-                ? "EXIF 画框"
-                : "前后对比图"}
+                ? tr("deliveryArtFrameCard.exifFrame")
+                : tr("deliveryArtFrameCard.beforeAfter")}
           </span>
         )}
       </summary>
@@ -173,12 +174,12 @@ export function DeliveryArtFrameCard({
             onChange={(event) => updateFrame({
               enabled: event.target.checked,
               style: event.target.checked && frame.style === "none" ? "gallery_white" : frame.style,
-            }, event.target.checked ? "启用大师 EXIF 画框" : "关闭大师 EXIF 画框")}
+            }, event.target.checked ? tr("deliveryArtFrameCard.enableExifFrame") : tr("deliveryArtFrameCard.disableExifFrame"))}
           />
-          导出成片自动套用大师 EXIF 艺术留白画框
+          {tr("deliveryArtFrameCard.applyAnExifArtFrameOn")}
         </label>
 
-        <div className="art-frame-style-grid" role="radiogroup" aria-label="大师 EXIF 画框版式">
+        <div className="art-frame-style-grid" role="radiogroup" aria-label={tr("deliveryArtFrameCard.exifFrameLayout")}>
           {FRAME_STYLES.map((item) => {
             const active = frame.style === item.id;
             return (
@@ -188,7 +189,7 @@ export function DeliveryArtFrameCard({
                 role="radio"
                 aria-checked={active}
                 className={`art-frame-style-card ${active ? "is-active" : ""}`}
-                onClick={() => updateFrame({ enabled: true, style: item.id }, `画框版式：${item.label}`)}
+                onClick={() => updateFrame({ enabled: true, style: item.id }, tr("deliveryArtFrameCard.frame", { label: item.label }))}
               >
                 <span className={`art-frame-mini-preview ${item.swatchClass}`} aria-hidden="true">
                   <span className="mini-photo" />
@@ -208,68 +209,68 @@ export function DeliveryArtFrameCard({
                 <input
                   type="checkbox"
                   checked={frame.show_camera}
-                  onChange={(event) => updateFrame({ show_camera: event.target.checked }, "画框相机机型")}
+                  onChange={(event) => updateFrame({ show_camera: event.target.checked }, tr("deliveryArtFrameCard.frameCameraModel"))}
                 />
-                相机机型
+                {tr("deliveryArtFrameCard.cameraModel")}
               </label>
               <label>
                 <input
                   type="checkbox"
                   checked={frame.show_lens}
-                  onChange={(event) => updateFrame({ show_lens: event.target.checked }, "画框镜头型号")}
+                  onChange={(event) => updateFrame({ show_lens: event.target.checked }, tr("deliveryArtFrameCard.frameLensModel"))}
                 />
-                镜头型号
+                {tr("deliveryArtFrameCard.lensModel")}
               </label>
               <label>
                 <input
                   type="checkbox"
                   checked={frame.show_exif_params}
-                  onChange={(event) => updateFrame({ show_exif_params: event.target.checked }, "画框曝光参数")}
+                  onChange={(event) => updateFrame({ show_exif_params: event.target.checked }, tr("deliveryArtFrameCard.frameExposureData"))}
                 />
-                焦距/光圈/快门/ISO
+                {tr("deliveryArtFrameCard.focalLengthApertureShutterIso")}
               </label>
               <label>
                 <input
                   type="checkbox"
                   checked={frame.show_date}
-                  onChange={(event) => updateFrame({ show_date: event.target.checked }, "画框拍摄日期")}
+                  onChange={(event) => updateFrame({ show_date: event.target.checked }, tr("deliveryArtFrameCard.frameCaptureDate"))}
                 />
-                拍摄日期
+                {tr("deliveryArtFrameCard.captureDate")}
               </label>
             </div>
 
             <div className="art-frame-custom-fields">
               <label className="field">
-                <span>自定义标题（无 EXIF 时自动降级显示）</span>
+                <span>{tr("deliveryArtFrameCard.customTitleWhenExifIsMissing")}</span>
                 <input
                   type="text"
                   maxLength={80}
                   value={frame.custom_title}
-                  placeholder="留空自动读取 EXIF 机型，如 Sony A7R V"
-                  onChange={(event) => updateFrame({ custom_title: event.target.value }, "画框自定义标题")}
+                  placeholder={tr("deliveryArtFrameCard.leaveBlankForExifCameraE")}
+                  onChange={(event) => updateFrame({ custom_title: event.target.value }, tr("deliveryArtFrameCard.frameTitle"))}
                 />
               </label>
               <label className="field">
-                <span>摄影师 / 工作室署名</span>
+                <span>{tr("deliveryArtFrameCard.photographerOrStudioCredit")}</span>
                 <input
                   type="text"
                   maxLength={60}
                   value={frame.signature}
-                  placeholder="例如：@光影人像工作室"
-                  onChange={(event) => updateFrame({ signature: event.target.value }, "画框摄影师署名")}
+                  placeholder={tr("deliveryArtFrameCard.eGLightStudio")}
+                  onChange={(event) => updateFrame({ signature: event.target.value }, tr("deliveryArtFrameCard.frameCredit"))}
                 />
               </label>
             </div>
 
             <OpticalSlider
-              label="画框留白比例"
+              label={tr("deliveryArtFrameCard.frameMargin")}
               value={frame.border_scale}
               min={0.6}
               max={1.6}
               step={0.05}
               scale={100}
               defaultValue={1.0}
-              onChange={(value) => updateFrame({ border_scale: value }, "画框留白比例")}
+              onChange={(value) => updateFrame({ border_scale: value }, tr("deliveryArtFrameCard.frameMargin"))}
             />
           </div>
         )}
@@ -284,27 +285,27 @@ export function DeliveryArtFrameCard({
               onChange={(event) => onRecipe({
                 ...recipe,
                 export_before_after: event.target.checked,
-              }, event.target.checked ? "同步导出前后对比宣传图" : "关闭前后对比宣传图")}
+              }, event.target.checked ? tr("deliveryArtFrameCard.alsoExportComparison") : tr("deliveryArtFrameCard.disableComparisonExport"))}
             />
-            同步直出 Before / After 前后对比宣传图（小红书/朋友圈获客）
+            {tr("deliveryArtFrameCard.exportABeforeAfterImageFor")}
           </label>
 
-          <div className="before-after-layout-row" role="group" aria-label="前后对比宣传图版式">
+          <div className="before-after-layout-row" role="group" aria-label={tr("deliveryArtFrameCard.comparisonLayout")}>
             <button
               type="button"
               className={`btn btn-xs ${beforeAfterLayout === "split_vertical" ? "btn-glass-accent" : "btn-glass"}`}
               aria-pressed={beforeAfterLayout === "split_vertical"}
-              onClick={() => onRecipe({ ...recipe, before_after_layout: "split_vertical" }, "对比图：中线分割")}
+              onClick={() => onRecipe({ ...recipe, before_after_layout: "split_vertical" }, tr("deliveryArtFrameCard.comparisonSplit"))}
             >
-              <SplitSquareHorizontal size={12} aria-hidden="true" /> 中线分割对比
+              <SplitSquareHorizontal size={12} aria-hidden="true" /> {tr("deliveryArtFrameCard.centerSplit")}
             </button>
             <button
               type="button"
               className={`btn btn-xs ${beforeAfterLayout === "side_by_side" ? "btn-glass-accent" : "btn-glass"}`}
               aria-pressed={beforeAfterLayout === "side_by_side"}
-              onClick={() => onRecipe({ ...recipe, before_after_layout: "side_by_side" }, "对比图：左右双拼")}
+              onClick={() => onRecipe({ ...recipe, before_after_layout: "side_by_side" }, tr("deliveryArtFrameCard.comparisonSideBySide"))}
             >
-              <Columns2 size={12} aria-hidden="true" /> 左右并排双拼
+              <Columns2 size={12} aria-hidden="true" /> {tr("deliveryArtFrameCard.sideBySide")}
             </button>
           </div>
         </div>
@@ -316,7 +317,7 @@ export function DeliveryArtFrameCard({
             disabled={!currentPhotoPath || previewBusy}
             onClick={() => void runSocialCard("art_frame", false)}
           >
-            <Eye size={12} aria-hidden="true" /> {previewBusy ? "生成中…" : "预览 EXIF 画框"}
+            <Eye size={12} aria-hidden="true" /> {previewBusy ? tr("colorMatchPanel.generating") : tr("deliveryArtFrameCard.previewExifFrame")}
           </button>
           <button
             type="button"
@@ -324,7 +325,7 @@ export function DeliveryArtFrameCard({
             disabled={!currentPhotoPath || previewBusy}
             onClick={() => void runSocialCard("before_after", false)}
           >
-            <SplitSquareHorizontal size={12} aria-hidden="true" /> 预览对比图
+            <SplitSquareHorizontal size={12} aria-hidden="true" /> {tr("deliveryArtFrameCard.previewComparison")}
           </button>
           <button
             type="button"
@@ -332,13 +333,13 @@ export function DeliveryArtFrameCard({
             disabled={!currentPhotoPath || !cleanOutputDir || previewBusy}
             onClick={() => void runSocialCard(exportBeforeAfter && !frame.enabled ? "before_after" : "art_frame", true)}
           >
-            <Download size={12} aria-hidden="true" /> 一键直出单张
+            <Download size={12} aria-hidden="true" /> {tr("deliveryArtFrameCard.exportOne")}
           </button>
         </div>
 
         {previewUrl && (
           <div className="art-frame-live-preview">
-            <img src={previewUrl} alt="大师 EXIF 画框与宣传图实时预览" />
+            <img src={previewUrl} alt={tr("deliveryArtFrameCard.liveFrameAndComparisonPreview")} />
             {previewCaption && <small>{previewCaption}</small>}
           </div>
         )}

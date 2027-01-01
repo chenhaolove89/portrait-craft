@@ -1,3 +1,5 @@
+import { tr } from "../i18n";
+import { formatDate, formatNumber } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Check, History, RefreshCw, RotateCcw, Save } from "lucide-react";
 import { createProjectSnapshot, listProjects, prepareProjectRestore } from "../services/projects";
@@ -25,14 +27,14 @@ interface ProjectVersionPanelProps {
 }
 
 function message(error: unknown): string {
-  return error instanceof Error ? error.message : "项目版本操作失败，请稍后重试。";
+  return error instanceof Error ? error.message : tr("projectVersionPanel.versionOperationFailedTryAgainLater");
 }
 
 export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   const { activeProjectId, activeProjectName, inputDir, outputDir, computeMode, images, culling, histories, fallbackRecipe, previewPath } = props;
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(activeProjectId ?? null);
-  const [name, setName] = useState(activeProjectName || "人像项目");
+  const [name, setName] = useState(activeProjectName || tr("projectVersionPanel.portraitProject"));
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -81,14 +83,14 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   const save = async () => {
     if (busy) return;
     if (!inputDir.trim()) {
-      setError("请先载入照片文件夹后再保存项目版本快照。");
+      setError(tr("projectVersionPanel.openAPhotoFolderBeforeSaving"));
       setNotice(null);
       setBlocked(null);
       setPendingRestore(null);
       return;
     }
     if (!outputDir.trim()) {
-      setError("请先在「交付」或「项目设置」中设置导出目录后再保存项目版本快照。");
+      setError(tr("projectVersionPanel.chooseAnOutputFolderInDelivery"));
       setNotice(null);
       setBlocked(null);
       setPendingRestore(null);
@@ -116,7 +118,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
       ]);
       setSelectedId(created.project.project_id);
       props.onProjectUpdated?.(created.project);
-      const message = `已保存第 ${created.snapshot.version} 版，包含 ${created.snapshot.image_count} 张照片的配方与选片。`;
+      const message = tr("projectVersionPanel.savedVersionWithRecipesAndPicks", { version: created.snapshot.version, image_count: created.snapshot.image_count });
       setNotice(message);
       props.onNotice(message);
     } catch (reason) {
@@ -129,7 +131,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   const restore = async (projectId: string, versionId: string) => {
     if (busy) return;
     if (activeProjectId && projectId !== activeProjectId) {
-      setError("仅可恢复当前项目的版本快照，请先返回项目中心切换至目标项目。");
+      setError(tr("app.onlyVersionsOfTheCurrentProject"));
       return;
     }
     setBusy(versionId);
@@ -159,7 +161,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
     try {
       await props.onRestore(result);
       setPendingRestore(null);
-      setNotice(`已恢复第 ${result.snapshot.version} 版，依赖检查通过。`);
+      setNotice(tr("projectVersionPanel.restoredVersionDependenciesChecked", { version: result.snapshot.version }));
       setSelectedId(result.project.project_id);
     } catch (reason) {
       setError(message(reason));
@@ -169,64 +171,64 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   };
 
   return <details className="project-versions">
-    <summary><History size={14} /> 项目版本 <span>{selected?.versions.length ?? 0} 个快照</span></summary>
+    <summary><History size={14} /> {tr("projectVersionPanel.projectVersions")} <span>{selected?.versions.length ?? 0} {tr("projectVersionPanel.snapshots")}</span></summary>
     <div className="project-version-toolbar">
-      {!activeProjectId && projects.length > 0 && <select aria-label="已保存项目" value={selected?.project_id ?? ""}
+      {!activeProjectId && projects.length > 0 && <select aria-label={tr("projectVersionPanel.savedProjects")} value={selected?.project_id ?? ""}
         onChange={(event) => {
           setSelectedId(event.target.value || null);
           setBlocked(null);
           setPendingRestore(null);
         }}>
-        <option value="">选择已保存项目</option>
+        <option value="">{tr("projectVersionPanel.chooseSavedProject")}</option>
         {projects.map((project) => <option value={project.project_id} key={project.project_id}>
-          {project.project_name} · {project.versions.length} 版
+          {project.project_name} · {tr("projectVersionPanel.count", { count: formatNumber(project.versions.length) })}
         </option>)}
       </select>}
       {activeProjectId && (
         <span className="project-version-active-label">
-          当前项目：{selected?.project_name || activeProjectName || "当前项目"}
+          {tr("appSettingsDialog.currentProject")} {selected?.project_name || activeProjectName || tr("projectVersionPanel.currentProject")}
         </span>
       )}
-      <button type="button" className="project-version-refresh" aria-label="刷新项目版本"
-        title="重新读取项目版本" disabled={!!busy} onClick={() => void refresh()}><RefreshCw size={13} /></button>
+      <button type="button" className="project-version-refresh" aria-label={tr("projectVersionPanel.refreshVersions")}
+        title={tr("projectVersionPanel.reloadVersions")} disabled={!!busy} onClick={() => void refresh()}><RefreshCw size={13} /></button>
     </div>
-    <label className="field">项目名称<input value={name} maxLength={120} onChange={(event) => setName(event.target.value)} /></label>
-    <label className="field">版本备注<textarea value={note} maxLength={500} rows={2}
-      placeholder="例如：客户第一轮意见后的自然肤色版本" onChange={(event) => setNote(event.target.value)} /></label>
+    <label className="field">{tr("projectVersionPanel.projectName")}<input value={name} maxLength={120} onChange={(event) => setName(event.target.value)} /></label>
+    <label className="field">{tr("projectVersionPanel.versionNotes")}<textarea value={note} maxLength={500} rows={2}
+      placeholder={tr("projectVersionPanel.eGNaturalSkinAfterClient")} onChange={(event) => setNote(event.target.value)} /></label>
     <button type="button" className="btn btn-secondary project-save" disabled={!!busy || (!images.length && !previewPath)}
-      onClick={() => void save()}><Save size={13} />{busy === "create" ? "正在保存…" : "保存当前版本"}</button>
-    <p className="project-version-help">保存已加载照片的当前配方、局部画笔、评分和意见。快照不复制原图，也不是云端备份。</p>
+      onClick={() => void save()}><Save size={13} />{busy === "create" ? tr("collaborationPanel.saving") : tr("projectVersionPanel.saveVersion")}</button>
+    <p className="project-version-help">{tr("projectVersionPanel.savesSettingsStrokesRatingsAndComments")}</p>
     {error && <p className="project-version-error" role="alert">{error}</p>}
     {notice && <p className="project-version-notice" role="status"><Check size={13} />{notice}</p>}
     {blocked && <div className="project-version-blocked" role="alert">
-      <strong>第 {blocked.snapshot.version} 版暂时不能恢复</strong>
-      <p>请先恢复缺失的原图／LUT，或处理已变化的原图。当前工作台没有被替换。</p>
+      <strong>{tr("projectVersionPanel.version")} {blocked.snapshot.version} {tr("projectVersionPanel.cannotBeRestoredYet")}</strong>
+      <p>{tr("projectVersionPanel.recoverMissingOriginalsOrLutsAnd")}</p>
       <ul>{blocked.issues.map((issue) => <li key={issue}>{issue}</li>)}</ul>
     </div>}
     {pendingRestore && <div className="project-version-blocked" role="status">
-      <strong>确认恢复“{pendingRestore.project.project_name}”第 {pendingRestore.snapshot.version} 版？</strong>
+      <strong>{tr("projectVersionPanel.restoreVersion", { project: pendingRestore.project.project_name, version: pendingRestore.snapshot.version })}</strong>
       <p>
-        依赖检查已通过。将替换这 {pendingRestore.snapshot.images.length} 张照片当前的配方与选片状态（原图不会被修改，其他项目历史保留）。
+        {tr("projectVersionPanel.dependenciesCheckedReplaceSettingsAndPicks")} {pendingRestore.snapshot.images.length} {tr("projectVersionPanel.photosOriginalsAndOtherProjectHistories")}
       </p>
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
         <button type="button" className="btn btn-accent" disabled={!!busy} onClick={() => void confirmRestore()}>
-          确认恢复
+          {tr("projectVersionPanel.confirmRestore")}
         </button>
         <button type="button" className="btn btn-secondary" disabled={!!busy} onClick={() => setPendingRestore(null)}>
-          取消
+          {tr("aiModelCenterDialog.cancel")}
         </button>
       </div>
     </div>}
     <div className="project-version-list">
       {selected?.versions.map((version) => <div className="project-version-row" key={version.version_id}>
-        <div><strong>第 {version.version} 版 · {version.image_count} 张</strong>
+        <div><strong>{tr("projectVersionPanel.versionPhotos", { version: version.version, count: formatNumber(version.image_count) })}</strong>
           {version.note && <span>{version.note}</span>}
-          <time dateTime={version.created_at}>{new Date(version.created_at).toLocaleString("zh-CN")}</time></div>
+          <time dateTime={version.created_at}>{formatDate(version.created_at)}</time></div>
         <button type="button" className="btn btn-secondary" disabled={!!busy}
           onClick={() => void restore(selected.project_id, version.version_id)}>
-          <RotateCcw size={12} />{busy === version.version_id ? "正在检查…" : "检查并恢复"}</button>
+          <RotateCcw size={12} />{busy === version.version_id ? tr("appSettingsDialog.checking") : tr("projectVersionPanel.checkAndRestore")}</button>
       </div>)}
     </div>
-    {!projects.length && !error && <p className="project-version-help">保存第一个版本后，即使后端重启也能找回。</p>}
+    {!projects.length && !error && <p className="project-version-help">{tr("projectVersionPanel.savedVersionsRemainAvailableAfterEngine")}</p>}
   </details>;
 }

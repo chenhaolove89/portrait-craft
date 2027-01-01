@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type {
   ComputeMode,
   DeliveryItem,
@@ -160,7 +161,7 @@ export function chunkDeliveryItems<T>(
   maxItems: number = MAX_DELIVERY_ITEMS,
 ): T[][] {
   if (maxItems <= 0) {
-    throw new Error("Chunk size must be positive.");
+    throw new Error(tr("delivery.chunkSizeMustBePositive"));
   }
   const chunks: T[][] = [];
   for (let i = 0; i < items.length; i += maxItems) {

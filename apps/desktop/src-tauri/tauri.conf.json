@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Portrait Craft Studio",
+        "title": "Portrait Craft",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,

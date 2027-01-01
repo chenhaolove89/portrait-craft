@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useMemo, useState } from "react";
 import { ArrowLeft, CheckCircle2, Layers, PackageCheck, ShieldCheck, SlidersHorizontal, Sparkles } from "lucide-react";
 import { buildDeliveryPlan } from "../services/delivery";
@@ -76,42 +77,42 @@ export function DeliveryPanel({
   return (
     <section className="inspector-card delivery-selection">
       {/* Three-Stage Funnel Progress Summary */}
-      <div className="delivery-funnel-bar" role="status" aria-label="工作流阶段统计">
+      <div className="delivery-funnel-bar" role="status" aria-label={tr("deliveryPanel.workflowTotals")}>
         <div className="delivery-funnel-step">
           <Layers size={13} aria-hidden="true" />
-          <span>图库原片</span>
+          <span>{tr("deliveryPanel.originals")}</span>
           <strong className="tnum">{counts.total}</strong>
         </div>
         <span className="delivery-funnel-sep" aria-hidden="true">→</span>
         <div className="delivery-funnel-step">
           <SlidersHorizontal size={13} aria-hidden="true" />
-          <span>精修池</span>
+          <span>{tr("deliveryPanel.retouchQueue")}</span>
           <strong className="tnum">{counts.kept}</strong>
           {counts.kept > 0 && (
-            <small className="tnum">已修 {counts.editedInPool}</small>
+            <small className="tnum">{tr("deliveryPanel.edited")} {counts.editedInPool}</small>
           )}
         </div>
         <span className="delivery-funnel-sep" aria-hidden="true">→</span>
         <div className="delivery-funnel-step is-highlight">
           <CheckCircle2 size={13} aria-hidden="true" />
-          <span>待导出</span>
+          <span>{tr("deliveryPanel.toExport")}</span>
           <strong className="tnum">{plan.items.length}</strong>
         </div>
       </div>
 
-      <h2 className="inspector-title">按选片导出</h2>
+      <h2 className="inspector-title">{tr("deliveryPanel.exportBySelection")}</h2>
       {isTrialActive && (
         <div className="delivery-trial-warn" role="alert">
-          <span>当前照片正处于「社区预设试看」状态（尚未安装应用），按选片导出将使用试看前的已保存参数。</span>
+          <span>{tr("deliveryPanel.thisPresetIsOnTrialExport")}</span>
           <div className="delivery-empty-actions">
             {onGoEdit && (
               <button type="button" className="btn btn-glass-accent btn-xs" onClick={onGoEdit}>
-                返回精修台确认安装
+                {tr("deliveryPanel.returnToEditorToInstall")}
               </button>
             )}
             {onDiscardTrial && (
               <button type="button" className="btn btn-glass btn-xs" onClick={onDiscardTrial}>
-                退出试看
+                {tr("communityPlazaView.endTrial")}
               </button>
             )}
           </div>
@@ -119,14 +120,14 @@ export function DeliveryPanel({
       )}
       <div className="delivery-controls">
         <label>
-          <span>导出范围</span>
-          <select aria-label="导出范围" value={rule} onChange={(event) => onRule(event.target.value as DeliveryRule)}>
-            <option value="keep">已保留 · 精修池 ({counts.kept} 张)</option>
-            <option value="edited">仅已精修成片 ({counts.editedTotal} 张)</option>
-            <option value="selected">当前选中 ({selectedInFolderCount} 张)</option>
-            <option value="fourPlus">四星及以上</option>
-            <option value="five">五星</option>
-            <option value="all">全部（排除淘汰 {counts.nonRejected} 张）</option>
+          <span>{tr("deliveryPanel.exportScope")}</span>
+          <select aria-label={tr("deliveryPanel.exportScope")} value={rule} onChange={(event) => onRule(event.target.value as DeliveryRule)}>
+            <option value="keep">{tr("deliveryPanel.picksRetouchQueue")}{counts.kept} {tr("deliveryPanel.photos")}</option>
+            <option value="edited">{tr("deliveryPanel.editedOnly")}{counts.editedTotal} {tr("deliveryPanel.photos")}</option>
+            <option value="selected">{tr("deliveryPanel.selected")}{selectedInFolderCount} {tr("deliveryPanel.photos")}</option>
+            <option value="fourPlus">{tr("deliveryPanel.4StarsOrMore")}</option>
+            <option value="five">{tr("deliveryPanel.5Stars")}</option>
+            <option value="all">{tr("deliveryPanel.allExceptRejects")} {counts.nonRejected} {tr("deliveryPanel.photos2")}</option>
           </select>
         </label>
         <button
@@ -135,23 +136,23 @@ export function DeliveryPanel({
           disabled={!canExport || isSubmitting || plan.items.length === 0}
           onClick={() => onExport(plan.items)}
         >
-          <PackageCheck size={14} /> 导出 {plan.items.length} 张
+          <PackageCheck size={14} /> {tr("deliveryPanel.export")} {plan.items.length} {tr("app.photos")}
         </button>
       </div>
 
       <p className="delivery-note">
         {plan.items.length > 0
-          ? `${plan.savedRecipes} 张沿用各自的修图记录，${plan.defaultRecipes} 张采用当前统一参数。`
-          : "当前导出范围内暂无照片，请先在图库标记留片或在上方切换导出范围。"}
+          ? tr("deliveryPanel.useIndividualEditsUseCurrentSettings", { savedRecipes: plan.savedRecipes, defaultRecipes: plan.defaultRecipes })
+          : tr("deliveryPanel.noPhotosInThisRangePick")}
       </p>
 
       {/* Visual Delivery Queue Confirmation Strip */}
       {plan.items.length > 0 ? (
-        <div className="delivery-queue-wrap" aria-label="待交付成片确认队列">
+        <div className="delivery-queue-wrap" aria-label={tr("deliveryPanel.reviewDeliveryQueue")}>
           <div className="delivery-queue-head">
-            <span>待交付清单（点击缩略图可直达精修微调）</span>
+            <span>{tr("deliveryPanel.deliveryListClickToRetouch")}</span>
             <span className="tnum">
-              已精修 {editedCount} / {plan.items.length}
+              {tr("deliveryPanel.retouched")} {editedCount} / {plan.items.length}
             </span>
           </div>
           <div className="delivery-queue-grid">
@@ -164,13 +165,13 @@ export function DeliveryPanel({
                   key={item.input_path}
                   type="button"
                   className={`delivery-queue-card ${edited ? "is-edited" : "is-pending"}`}
-                  title={`${name} · ${edited ? "已完成独立精修" : "尚未精修（导出将套用默认参数）"} · 点击前往精修`}
+                  title={tr("deliveryPanel.clickToRetouch", { name, value: edited ? tr("deliveryPanel.individuallyRetouched") : tr("deliveryPanel.uneditedWillUseDefaults") })}
                   onClick={() => onEditPhoto?.(item.input_path)}
                 >
                   <div className="delivery-queue-thumb">
                     <PhotoThumbnail path={item.input_path} edge={180} />
                     <span className={`delivery-queue-badge ${edited ? "is-edited" : "is-default"}`}>
-                      {edited ? <><Sparkles size={9} aria-hidden="true" /> 已修</> : "默认"}
+                      {edited ? <><Sparkles size={9} aria-hidden="true" /> {tr("deliveryPanel.edited")}</> : tr("appSettingsDialog.default")}
                     </span>
                   </div>
                   <span className="delivery-queue-name">{name}</span>
@@ -184,23 +185,23 @@ export function DeliveryPanel({
               className="btn btn-glass btn-xs delivery-queue-more"
               onClick={() => setShowAllQueue((open) => !open)}
             >
-              {showAllQueue ? "收起清单" : `展开全部 ${plan.items.length} 张待导出照片`}
+              {showAllQueue ? tr("deliveryPanel.collapseList") : tr("deliveryPanel.showAllPhotos", { count: plan.items.length })}
             </button>
           )}
         </div>
       ) : (
         (onGoLibrary || onGoEdit) && (
           <div className="delivery-empty-guide">
-            <p>先在图库精选留片并精修，成片会自动汇集到这里等待一键交付。</p>
+            <p>{tr("deliveryPanel.pickAndEditPhotosInThe")}</p>
             <div className="delivery-empty-actions">
               {onGoLibrary && (
                 <button type="button" className="btn btn-glass-accent btn-xs" onClick={onGoLibrary}>
-                  <ArrowLeft size={13} aria-hidden="true" /> 返回图库选片
+                  <ArrowLeft size={13} aria-hidden="true" /> {tr("deliveryPanel.backToLibrary")}
                 </button>
               )}
               {onGoEdit && counts.kept > 0 && (
                 <button type="button" className="btn btn-glass btn-xs" onClick={onGoEdit}>
-                  <SlidersHorizontal size={13} aria-hidden="true" /> 前往精修池 ({counts.kept})
+                  <SlidersHorizontal size={13} aria-hidden="true" /> {tr("deliveryPanel.openRetouchQueue")}{counts.kept})
                 </button>
               )}
             </div>
@@ -210,7 +211,7 @@ export function DeliveryPanel({
 
       {onSessionToneConsistency && (
         <label className="geometry-toggle atelier-switch-row delivery-consistency-toggle">
-          <span>同场次人物肤色统一（跨照片自动对齐同一人物肤色）</span>
+          <span>{tr("deliveryPanel.matchEachPersonSSkinTone")}</span>
           <input
             type="checkbox"
             checked={sessionToneConsistency}
@@ -220,7 +221,7 @@ export function DeliveryPanel({
       )}
       {onSessionExposureWbSync && (
         <label className="geometry-toggle atelier-switch-row delivery-consistency-toggle">
-          <span>同场次曝光与白平衡自动统一（跨图拉齐明暗与色温）</span>
+          <span>{tr("deliveryPanel.matchExposureAndWhiteBalanceAcross")}</span>
           <input
             type="checkbox"
             checked={sessionExposureWbSync}
@@ -231,14 +232,14 @@ export function DeliveryPanel({
       {deliveryJob && (
         <div className="delivery-status">
           <button type="button" className="btn btn-secondary" disabled={!deliveryJob.delivery_manifest_path}
-            onClick={onVerify}><ShieldCheck size={13} /> 校验交付文件</button>
+            onClick={onVerify}><ShieldCheck size={13} /> {tr("deliveryPanel.verifyDeliveryFiles")}</button>
           {deliveryJob.delivery_manifest_path && <span className="delivery-manifest mono" title={deliveryJob.delivery_manifest_path}>{deliveryJob.delivery_manifest_path}</span>}
         </div>
       )}
       {verification && deliveryJob?.job_id === verification.job_id && (
         <div className={`delivery-verification ${verification.valid ? "valid" : "invalid"}`} role="status">
-          {verification.valid ? `已通过 ${verification.checked_files} 个文件的 SHA-256 校验。` :
-            `校验失败。${verification.issues.join(" ")}`}
+          {verification.valid ? tr("deliveryPanel.filesPassedSha256Verification", { checked_files: verification.checked_files }) :
+            tr("deliveryPanel.verificationFailed", { value: verification.issues.join(" ") })}
         </div>
       )}
       <ReviewSharePanel items={plan.items} onApply={onApplyReview} onNotice={onNotice} />

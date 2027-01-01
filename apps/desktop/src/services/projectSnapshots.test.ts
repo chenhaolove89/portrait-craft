@@ -195,7 +195,7 @@ describe("project version snapshots", () => {
     await prepareProjectRestore("project id", "version/id");
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8765/projects/project%20id/versions/version%2Fid/restore",
-      { method: "POST", headers: { "Content-Type": "application/json" } },
+      { method: "POST", headers: { "Accept-Language": "zh-CN", "Content-Type": "application/json" } },
     );
   });
 

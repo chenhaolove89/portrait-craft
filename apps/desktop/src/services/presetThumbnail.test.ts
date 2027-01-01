@@ -36,7 +36,7 @@ describe("preset thumbnail generation", () => {
     }
     vi.stubGlobal("Image", UnavailableImage);
     const result = createPresetThumbnail("data:image/jpeg;base64,AAAA");
-    const assertion = expect(result).rejects.toThrow(/timed out/);
+    const assertion = expect(result).rejects.toThrow(/解码超时/);
     await vi.advanceTimersByTimeAsync(2501);
     await assertion;
   });

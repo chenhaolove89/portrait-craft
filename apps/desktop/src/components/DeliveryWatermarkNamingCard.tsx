@@ -1,3 +1,5 @@
+import { historyMessage, type HistoryLabel } from "../i18n/history";
+import { tr } from "../i18n";
 import { useMemo } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -15,42 +17,42 @@ import { OpticalSlider } from "./OpticalSlider";
 
 interface DeliveryWatermarkNamingCardProps {
   recipe: WorkbenchRecipe;
-  onRecipe: (recipe: WorkbenchRecipe, label?: string) => void;
+  onRecipe: (recipe: WorkbenchRecipe, label?: HistoryLabel) => void;
   previewItems: readonly FilenamePreviewInput[];
   onNotice?: (message: string) => void;
 }
 
 const GRID_POSITIONS: Array<{ id: Exclude<WatermarkPosition, "tile">; label: string }> = [
-  { id: "top_left", label: "左上" },
-  { id: "top_center", label: "中上" },
-  { id: "top_right", label: "右上" },
-  { id: "middle_left", label: "左中" },
-  { id: "center", label: "居中" },
-  { id: "middle_right", label: "右中" },
-  { id: "bottom_left", label: "左下" },
-  { id: "bottom_center", label: "中下" },
-  { id: "bottom_right", label: "右下" },
+  { id: "top_left", get label() { return tr("deliveryWatermarkNamingCard.topLeft"); } },
+  { id: "top_center", get label() { return tr("deliveryWatermarkNamingCard.topCenter"); } },
+  { id: "top_right", get label() { return tr("deliveryWatermarkNamingCard.topRight"); } },
+  { id: "middle_left", get label() { return tr("deliveryWatermarkNamingCard.middleLeft"); } },
+  { id: "center", get label() { return tr("deliveryWatermarkNamingCard.center"); } },
+  { id: "middle_right", get label() { return tr("deliveryWatermarkNamingCard.middleRight"); } },
+  { id: "bottom_left", get label() { return tr("deliveryWatermarkNamingCard.bottomLeft"); } },
+  { id: "bottom_center", get label() { return tr("deliveryWatermarkNamingCard.bottomCenter"); } },
+  { id: "bottom_right", get label() { return tr("deliveryWatermarkNamingCard.bottomRight"); } },
 ];
 
 const WATERMARK_SWATCHES = [
-  { hex: "#FFFFFF", label: "纯白" },
-  { hex: "#D6B88D", label: "香槟金" },
-  { hex: "#E4E7EC", label: "冷铂金" },
-  { hex: "#14161A", label: "炭黑" },
+  { hex: "#FFFFFF", get label() { return tr("deliveryWatermarkNamingCard.white"); } },
+  { hex: "#D6B88D", get label() { return tr("deliveryWatermarkNamingCard.champagne"); } },
+  { hex: "#E4E7EC", get label() { return tr("deliveryWatermarkNamingCard.platinum"); } },
+  { hex: "#14161A", get label() { return tr("deliveryWatermarkNamingCard.charcoal"); } },
 ] as const;
 
 const NAMING_TOKENS = [
-  { token: "{orig}", label: "原文件名" },
-  { token: "{seq:03}", label: "三位序号" },
-  { token: "{date}", label: "日期" },
-  { token: "{preset}", label: "预设名" },
-  { token: "{rating}", label: "星级" },
+  { token: "{orig}", get label() { return tr("deliveryWatermarkNamingCard.originalFilename"); } },
+  { token: "{seq:03}", get label() { return tr("deliveryWatermarkNamingCard.3DigitSequence"); } },
+  { token: "{date}", get label() { return tr("deliveryWatermarkNamingCard.date"); } },
+  { token: "{preset}", get label() { return tr("deliveryWatermarkNamingCard.presetName"); } },
+  { token: "{rating}", get label() { return tr("deliveryWatermarkNamingCard.rating"); } },
 ] as const;
 
 const NAMING_PRESETS = [
-  { label: "商业精修标准", pattern: "{date}_{preset}_{seq:03}_{orig}" },
-  { label: "客片星级交付", pattern: "{date}_{rating}_{seq:03}_{orig}" },
-  { label: "极简序号", pattern: "{orig}_{seq:03}" },
+  { get label() { return tr("deliveryWatermarkNamingCard.studioStandard"); }, pattern: "{date}_{preset}_{seq:03}_{orig}" },
+  { get label() { return tr("deliveryWatermarkNamingCard.clientByRating"); }, pattern: "{date}_{rating}_{seq:03}_{orig}" },
+  { get label() { return tr("deliveryWatermarkNamingCard.simpleSequence"); }, pattern: "{orig}_{seq:03}" },
 ] as const;
 
 function anchorPreviewStyle(position: WatermarkPosition, marginRatio: number): React.CSSProperties {
@@ -79,11 +81,11 @@ export function DeliveryWatermarkNamingCard({
   const watermark: WatermarkSettings = recipe.watermark ?? defaultWatermarkSettings();
   const template: FilenameTemplate = recipe.filename_template ?? defaultFilenameTemplate();
 
-  const updateWatermark = (patch: Partial<WatermarkSettings>, label = "水印设置") => {
+  const updateWatermark = (patch: Partial<WatermarkSettings>, label: HistoryLabel = historyMessage("deliveryWatermarkNamingCard.watermark")) => {
     onRecipe({ ...recipe, watermark: { ...watermark, ...patch } }, label);
   };
 
-  const updateTemplate = (patch: Partial<FilenameTemplate>, label = "批量命名模板") => {
+  const updateTemplate = (patch: Partial<FilenameTemplate>, label: HistoryLabel = historyMessage("deliveryWatermarkNamingCard.batchNaming")) => {
     onRecipe({ ...recipe, filename_template: { ...template, ...patch } }, label);
   };
 
@@ -91,16 +93,16 @@ export function DeliveryWatermarkNamingCard({
     if (!isTauri()) return;
     try {
       const selected = await open({
-        title: "选择透明 PNG 水印徽标",
+        title: tr("deliveryWatermarkNamingCard.chooseTransparentPngLogo"),
         directory: false,
         multiple: false,
-        filters: [{ name: "徽标图像", extensions: ["png", "webp", "tif", "tiff", "jpg", "jpeg"] }],
+        filters: [{ name: tr("deliveryWatermarkNamingCard.logoImage"), extensions: ["png", "webp", "tif", "tiff", "jpg", "jpeg"] }],
       });
       if (typeof selected === "string" && selected) {
-        updateWatermark({ kind: "logo", logo_path: selected }, "选择水印 Logo");
+        updateWatermark({ kind: "logo", logo_path: selected }, tr("deliveryWatermarkNamingCard.chooseWatermarkLogo"));
       }
     } catch (error) {
-      onNotice?.(error instanceof Error ? error.message : "无法选择水印徽标文件。");
+      onNotice?.(error instanceof Error ? error.message : tr("deliveryWatermarkNamingCard.couldNotSelectLogoFile"));
     }
   }
 
@@ -121,7 +123,7 @@ export function DeliveryWatermarkNamingCard({
   const appendToken = (token: string) => {
     const trimmed = template.pattern.trim();
     const next = trimmed ? `${trimmed}_${token}` : token;
-    updateTemplate({ enabled: true, pattern: next.slice(0, 160) }, `添加命名标签 ${token}`);
+    updateTemplate({ enabled: true, pattern: next.slice(0, 160) }, historyMessage("deliveryWatermarkNamingCard.addFilenameToken", { token }));
   };
 
   const cleanLogoPath = typeof watermark.logo_path === "string"
@@ -135,44 +137,44 @@ export function DeliveryWatermarkNamingCard({
     <>
       <details className="panel-section inspector-details delivery-watermark-card" open>
         <summary>
-          <span className="summary-title-text"><Stamp size={13} aria-hidden="true" /> 水印设置</span>
-          <small>{watermark.enabled ? (watermark.kind === "logo" ? "Logo 叠加" : "文字水印") : "未启用"}</small>
+          <span className="summary-title-text"><Stamp size={13} aria-hidden="true" /> {tr("deliveryWatermarkNamingCard.watermark")}</span>
+          <small>{watermark.enabled ? (watermark.kind === "logo" ? tr("deliveryWatermarkNamingCard.logoOverlay") : tr("deliveryWatermarkNamingCard.textWatermark")) : tr("deliveryWatermarkNamingCard.disabled")}</small>
         </summary>
 
         <div className="slider-stack">
           <label className="geometry-toggle">
             <input
               type="checkbox"
-              aria-label="导出成片添加自定义水印"
+              aria-label={tr("deliveryWatermarkNamingCard.watermarkExportedPhotos")}
               checked={watermark.enabled}
-              onChange={(event) => updateWatermark({ enabled: event.target.checked }, "开关自定义水印")}
+              onChange={(event) => updateWatermark({ enabled: event.target.checked }, tr("deliveryWatermarkNamingCard.toggleWatermark"))}
             />
-            导出成片自动叠加自定义水印（原片保持零改动）
+            {tr("deliveryWatermarkNamingCard.watermarkExportsOnlyOriginalsStayUntouched")}
           </label>
 
           {watermark.enabled && (
             <>
-              <div className="edit-tabs" role="group" aria-label="水印类型">
+              <div className="edit-tabs" role="group" aria-label={tr("deliveryWatermarkNamingCard.watermarkType")}>
                 <button
                   type="button"
                   aria-pressed={watermark.kind === "text"}
-                  onClick={() => updateWatermark({ kind: "text" }, "文字水印")}
+                  onClick={() => updateWatermark({ kind: "text" }, tr("deliveryWatermarkNamingCard.textWatermark"))}
                 >
-                  <FileText size={13} aria-hidden="true" /> 文字水印
+                  <FileText size={13} aria-hidden="true" /> {tr("deliveryWatermarkNamingCard.textWatermark")}
                 </button>
                 <button
                   type="button"
                   aria-pressed={watermark.kind === "logo"}
-                  onClick={() => updateWatermark({ kind: "logo" }, "Logo 水印")}
+                  onClick={() => updateWatermark({ kind: "logo" }, tr("deliveryWatermarkNamingCard.logoWatermark"))}
                 >
-                  <ImageIcon size={13} aria-hidden="true" /> Logo 徽标 (PNG)
+                  <ImageIcon size={13} aria-hidden="true" /> {tr("deliveryWatermarkNamingCard.logoPng")}
                 </button>
               </div>
 
               {watermark.kind === "text" ? (
                 <>
                   <label className="field">
-                    <span>水印文字内容（限 120 字）</span>
+                    <span>{tr("deliveryWatermarkNamingCard.watermarkText120CharactersMax")}</span>
                     <input
                       type="text"
                       maxLength={120}
@@ -182,8 +184,8 @@ export function DeliveryWatermarkNamingCard({
                     />
                   </label>
                   <div className="watermark-color-row">
-                    <span>文字颜色</span>
-                    <div className="watermark-swatches" role="group" aria-label="水印文字色板">
+                    <span>{tr("deliveryWatermarkNamingCard.textColor")}</span>
+                    <div className="watermark-swatches" role="group" aria-label={tr("deliveryWatermarkNamingCard.watermarkPalette")}>
                       {WATERMARK_SWATCHES.map((swatch) => (
                         <button
                           key={swatch.hex}
@@ -193,12 +195,12 @@ export function DeliveryWatermarkNamingCard({
                           aria-label={swatch.label}
                           aria-pressed={watermark.color.toUpperCase() === swatch.hex}
                           style={{ backgroundColor: swatch.hex }}
-                          onClick={() => updateWatermark({ color: swatch.hex }, `水印颜色 ${swatch.label}`)}
+                          onClick={() => updateWatermark({ color: swatch.hex }, historyMessage("deliveryWatermarkNamingCard.watermarkColor", { label: swatch.label }))}
                         />
                       ))}
                       <input
                         type="color"
-                        aria-label="自定义水印颜色"
+                        aria-label={tr("deliveryWatermarkNamingCard.customColor")}
                         className="wm-color-picker"
                         value={watermark.color}
                         onChange={(event) => updateWatermark({ color: event.target.value.toUpperCase() })}
@@ -209,7 +211,7 @@ export function DeliveryWatermarkNamingCard({
               ) : (
                 <div className="folder-field">
                   <label className="field">
-                    <span>本地透明 PNG 徽标路径</span>
+                    <span>{tr("deliveryWatermarkNamingCard.localTransparentPngPath")}</span>
                     <input
                       type="text"
                       value={watermark.logo_path ?? ""}
@@ -233,8 +235,8 @@ export function DeliveryWatermarkNamingCard({
                     <button
                       type="button"
                       className="btn btn-glass btn-icon"
-                      title="浏览选择本地透明 PNG 徽标"
-                      aria-label="选择水印徽标"
+                      title={tr("deliveryWatermarkNamingCard.browseTransparentPngFiles")}
+                      aria-label={tr("deliveryWatermarkNamingCard.selectLogo")}
                       onClick={() => void pickLogoFile()}
                     >
                       <FolderOpen size={15} aria-hidden="true" />
@@ -245,8 +247,8 @@ export function DeliveryWatermarkNamingCard({
 
               <div className="watermark-position-row">
                 <div className="watermark-anchor-wrap">
-                  <span className="watermark-sub-label">锚点位置 / 平铺</span>
-                  <div className="watermark-anchor-grid" role="group" aria-label="水印九宫格位置">
+                  <span className="watermark-sub-label">{tr("deliveryWatermarkNamingCard.anchorTile")}</span>
+                  <div className="watermark-anchor-grid" role="group" aria-label={tr("deliveryWatermarkNamingCard.watermarkGrid")}>
                     {GRID_POSITIONS.map((pos) => (
                       <button
                         key={pos.id}
@@ -254,8 +256,8 @@ export function DeliveryWatermarkNamingCard({
                         className={`wm-anchor-cell ${watermark.position === pos.id ? "active" : ""}`}
                         aria-pressed={watermark.position === pos.id}
                         title={pos.label}
-                        aria-label={`水印位置：${pos.label}`}
-                        onClick={() => updateWatermark({ position: pos.id }, `水印位置：${pos.label}`)}
+                        aria-label={tr("deliveryWatermarkNamingCard.position", { label: pos.label })}
+                        onClick={() => updateWatermark({ position: pos.id }, historyMessage("deliveryWatermarkNamingCard.position", { label: pos.label }))}
                       >
                         <span className="wm-anchor-dot" aria-hidden="true" />
                       </button>
@@ -268,13 +270,13 @@ export function DeliveryWatermarkNamingCard({
                     onClick={() => updateWatermark({
                       position: watermark.position === "tile" ? "bottom_right" : "tile",
                       rotation: watermark.position === "tile" ? 0 : (watermark.rotation || -24),
-                    }, "切换平铺水印")}
+                    }, tr("deliveryWatermarkNamingCard.toggleTiledWatermark"))}
                   >
-                    <Grid3X3 size={12} aria-hidden="true" /> {watermark.position === "tile" ? "已启用斜向平铺" : "全图平铺防盗"}
+                    <Grid3X3 size={12} aria-hidden="true" /> {watermark.position === "tile" ? tr("deliveryWatermarkNamingCard.diagonalTilingOn") : tr("deliveryWatermarkNamingCard.tileAcrossImage")}
                   </button>
                 </div>
 
-                <div className="watermark-preview-stage" aria-label="水印效果实时预览">
+                <div className="watermark-preview-stage" aria-label={tr("deliveryWatermarkNamingCard.liveWatermarkPreview")}>
                   <div className="watermark-preview-backdrop" />
                   {watermark.position === "tile" ? (
                     <div
@@ -308,18 +310,18 @@ export function DeliveryWatermarkNamingCard({
               </div>
 
               <OpticalSlider
-                label={watermark.kind === "logo" ? "徽标比例" : "字体缩放"}
+                label={watermark.kind === "logo" ? tr("deliveryWatermarkNamingCard.logoScale") : tr("deliveryWatermarkNamingCard.textScale")}
                 min={0.012}
                 max={0.14}
                 step={0.002}
                 suffix="%"
                 defaultValue={0.036}
                 value={watermark.font_scale}
-                hint="水印相对画面宽度的尺寸比例"
+                hint={tr("deliveryWatermarkNamingCard.watermarkSizeRelativeToImageWidth")}
                 onChange={(val) => updateWatermark({ font_scale: val })}
               />
               <OpticalSlider
-                label="水印不透明度"
+                label={tr("deliveryWatermarkNamingCard.opacity")}
                 min={0.05}
                 max={1}
                 step={0.02}
@@ -328,18 +330,18 @@ export function DeliveryWatermarkNamingCard({
                 onChange={(val) => updateWatermark({ opacity: val })}
               />
               <OpticalSlider
-                label="安全边距比例"
+                label={tr("deliveryWatermarkNamingCard.safeMargin")}
                 min={0}
                 max={0.2}
                 step={0.01}
                 suffix="%"
                 defaultValue={0.04}
                 value={watermark.margin_ratio}
-                hint="水印距画面四边的安全留白比例"
+                hint={tr("deliveryWatermarkNamingCard.watermarkInsetFromImageEdges")}
                 onChange={(val) => updateWatermark({ margin_ratio: val })}
               />
               <OpticalSlider
-                label="旋转角度 (°)"
+                label={tr("deliveryWatermarkNamingCard.rotation")}
                 min={-180}
                 max={180}
                 step={1}
@@ -355,48 +357,48 @@ export function DeliveryWatermarkNamingCard({
 
       <details className="panel-section inspector-details delivery-naming-card" open>
         <summary>
-          <span className="summary-title-text"><Tag size={13} aria-hidden="true" /> 批量文件命名模板</span>
-          <small>{template.enabled ? "已自定义" : "原文件名"}</small>
+          <span className="summary-title-text"><Tag size={13} aria-hidden="true" /> {tr("deliveryWatermarkNamingCard.batchFilenameTemplate")}</span>
+          <small>{template.enabled ? tr("deliveryWatermarkNamingCard.custom") : tr("deliveryWatermarkNamingCard.originalFilename")}</small>
         </summary>
 
         <div className="slider-stack">
           <label className="geometry-toggle">
             <input
               type="checkbox"
-              aria-label="启用批量文件命名模板"
+              aria-label={tr("deliveryWatermarkNamingCard.enableBatchNaming")}
               checked={template.enabled}
               onChange={(event) => updateTemplate({
                 enabled: event.target.checked,
                 pattern: event.target.checked && template.pattern === "{orig}"
                   ? "{date}_{preset}_{seq:03}_{orig}"
                   : template.pattern,
-              }, "开关批量命名模板")}
+              }, tr("deliveryWatermarkNamingCard.toggleBatchNaming"))}
             />
-            按规则自动重命名交付成片（防重名 + 路径安全清洗）
+            {tr("deliveryWatermarkNamingCard.renameExportsWithSafePathsAnd")}
           </label>
 
           <div className="naming-pattern-row">
             <label className="field">
-              <span>命名模板表达式</span>
+              <span>{tr("deliveryWatermarkNamingCard.filenamePattern")}</span>
               <input
                 type="text"
-                aria-label="命名模板表达式"
+                aria-label={tr("deliveryWatermarkNamingCard.filenamePattern")}
                 maxLength={160}
                 value={template.pattern}
                 placeholder="{date}_{preset}_{seq:03}_{orig}"
                 onChange={(event) => updateTemplate({ enabled: true, pattern: event.target.value })}
                 onBlur={(event) => {
                   if (!event.target.value.trim()) {
-                    updateTemplate({ pattern: "{orig}" }, "恢复默认命名模板");
+                    updateTemplate({ pattern: "{orig}" }, tr("deliveryWatermarkNamingCard.restoreDefaultPattern"));
                   }
                 }}
               />
             </label>
             <label className="field naming-seq-field">
-              <span>起始序号</span>
+              <span>{tr("deliveryWatermarkNamingCard.startNumber")}</span>
               <input
                 type="number"
-                aria-label="起始序号"
+                aria-label={tr("deliveryWatermarkNamingCard.startNumber")}
                 min={0}
                 max={999999}
                 step={1}
@@ -408,13 +410,13 @@ export function DeliveryWatermarkNamingCard({
             </label>
           </div>
 
-          <div className="naming-token-bar" role="group" aria-label="插入命名占位符标签">
+          <div className="naming-token-bar" role="group" aria-label={tr("deliveryWatermarkNamingCard.insertFilenameToken")}>
             {NAMING_TOKENS.map(({ token, label }) => (
               <button
                 key={token}
                 type="button"
                 className="btn btn-glass btn-xs naming-token-chip"
-                title={`点击插入 ${token}（${label}）`}
+                title={tr("deliveryWatermarkNamingCard.insert", { token, label })}
                 onClick={() => appendToken(token)}
               >
                 <span className="mono">{token}</span>
@@ -423,22 +425,22 @@ export function DeliveryWatermarkNamingCard({
             ))}
           </div>
 
-          <div className="naming-preset-bar" role="group" aria-label="快捷命名预设">
+          <div className="naming-preset-bar" role="group" aria-label={tr("deliveryWatermarkNamingCard.namingPresets")}>
             {NAMING_PRESETS.map((presetItem) => (
               <button
                 key={presetItem.label}
                 type="button"
                 className="link-btn"
-                onClick={() => updateTemplate({ enabled: true, pattern: presetItem.pattern }, `套用命名预设：${presetItem.label}`)}
+                onClick={() => updateTemplate({ enabled: true, pattern: presetItem.pattern }, historyMessage("deliveryWatermarkNamingCard.applyNamingPreset", { label: presetItem.label }))}
               >
                 {presetItem.label}
               </button>
             ))}
           </div>
 
-          <div className="naming-preview-box" aria-label="前 3 张导出文件名实时预览">
+          <div className="naming-preview-box" aria-label={tr("deliveryWatermarkNamingCard.previewFirst3Filenames")}>
             <div className="naming-preview-head">
-              <span>实时预览（前 {filenamePreviews.length} 张）</span>
+              <span>{tr("deliveryWatermarkNamingCard.previewFirst")} {filenamePreviews.length} {tr("deliveryPanel.photos2")}</span>
               <span className="mono">.{recipe.export_format}</span>
             </div>
             <ul className="naming-preview-list">
