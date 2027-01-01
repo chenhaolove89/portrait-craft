@@ -7,12 +7,12 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import mediapipe as mp
 import numpy as np
-from mediapipe.framework import calculator_pb2
-from mediapipe.python._framework_bindings import resource_util
-from mediapipe.python.solution_base import SolutionBase
+
+if TYPE_CHECKING:
+    from mediapipe.python.solution_base import SolutionBase
 
 _RESOURCE_LOCK = threading.Lock()
 
@@ -23,6 +23,9 @@ def task_resources() -> Iterator[None]:
     if os.name != "nt":
         yield
         return
+    import mediapipe as mp
+    from mediapipe.python._framework_bindings import resource_util
+
     site_packages = Path(mp.__file__).resolve().parent.parent
     restore_dir = str(site_packages) if str(site_packages).isascii() else ""
     with _RESOURCE_LOCK:
@@ -42,6 +45,11 @@ def load_solution(
     outputs: list[str],
     calculator_params: dict[str, float] | None = None,
 ) -> SolutionBase:
+    import mediapipe as mp
+    from mediapipe.framework import calculator_pb2
+    from mediapipe.python._framework_bindings import resource_util
+    from mediapipe.python.solution_base import SolutionBase
+
     site_packages = Path(mp.__file__).resolve().parent.parent
     with _RESOURCE_LOCK:
         if os.name != "nt":

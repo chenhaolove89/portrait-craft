@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
-    FACEMESH_LEFT_EYEBROW,
-    FACEMESH_RIGHT_EYEBROW,
-)
 from numpy.typing import NDArray
 
 from portrait_craft.retouch import mask_ops
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
+    FACEMESH_LEFT_EYEBROW,
+    FACEMESH_RIGHT_EYEBROW,
+)
 from portrait_craft.retouch.skin_guard_accessories import (
     _LEFT_EYE_INDICES,
     _LIP_INDICES,

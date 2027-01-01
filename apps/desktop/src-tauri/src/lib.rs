@@ -10,10 +10,12 @@ use local_media::{
 use p2p_host::{DesktopP2pHostManager, DesktopP2pHostStatus, DesktopP2pStartOptions};
 use tsnet_host::{DesktopTsnetHostManager, DesktopTsnetHostStatus, DesktopTsnetStartOptions};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+#[cfg(target_os = "windows")]
+use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -99,7 +101,7 @@ fn take_pending_deep_links(state: tauri::State<'_, PendingDeepLinks>) -> Vec<Str
 use std::os::windows::process::CommandExt;
 
 #[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -153,8 +155,34 @@ fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
     }
 }
 
+fn exit_signal(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+fn format_backend_exit(status: ExitStatus) -> String {
+    match (status.code(), exit_signal(status)) {
+        (Some(code), _) => format!("code={code}"),
+        (_, Some(signal)) => format!("signal={signal}"),
+        _ => "unknown".to_string(),
+    }
+}
+
+#[derive(Default)]
+struct ManagedChild {
+    process: Option<Child>,
+    exit: Option<ExitStatus>,
+}
+
 struct ManagedBackend {
-    child: Mutex<Option<Child>>,
+    child: Mutex<ManagedChild>,
     auto_started: Mutex<bool>,
     starting: AtomicBool,
     exiting: AtomicBool,
@@ -163,7 +191,6 @@ struct ManagedBackend {
     launch_mode: Mutex<&'static str>,
     port: AtomicU16,
     session_token: Mutex<Option<String>>,
-    last_exit_code: Mutex<Option<i32>>,
     log_path: Mutex<Option<PathBuf>>,
     last_error: Mutex<Option<String>>,
 }
@@ -171,7 +198,7 @@ struct ManagedBackend {
 impl ManagedBackend {
     fn new() -> Self {
         Self {
-            child: Mutex::new(None),
+            child: Mutex::new(ManagedChild::default()),
             auto_started: Mutex::new(false),
             starting: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
@@ -180,7 +207,6 @@ impl ManagedBackend {
             launch_mode: Mutex::new("none"),
             port: AtomicU16::new(LOCAL_BACKEND_PORT),
             session_token: Mutex::new(None),
-            last_exit_code: Mutex::new(None),
             log_path: Mutex::new(None),
             last_error: Mutex::new(None),
         }
@@ -194,14 +220,40 @@ impl ManagedBackend {
         self.sidecar_found.load(Ordering::SeqCst)
     }
 
-    fn set_last_exit_code(&self, code: Option<i32>) {
-        if let Ok(mut guard) = self.last_exit_code.lock() {
-            *guard = code;
+    fn poll_child(&self) -> (bool, bool, Option<ExitStatus>) {
+        let Ok(mut child) = self.child.lock() else {
+            return (self.is_starting(), false, None);
+        };
+        // A restart may still be replacing the previous child. Never reap a
+        // process and discard its exit while the spawn thread publishes it.
+        if self.is_starting() {
+            return (true, false, None);
         }
-    }
-
-    fn get_last_exit_code(&self) -> Option<i32> {
-        self.last_exit_code.lock().ok().and_then(|g| *g)
+        if let Some(process) = child.process.as_mut() {
+            match process.try_wait() {
+                Ok(None) => return (false, true, None),
+                Err(_) => return (false, false, None),
+                Ok(Some(status)) => {
+                    child.process = None;
+                    child.exit = Some(status);
+                    self.set_auto_started(false);
+                    self.set_launch_mode("none");
+                    if let Some(path) = self.get_log_path() {
+                        if let Ok(mut log) = OpenOptions::new().append(true).open(&path) {
+                            let _ = writeln!(
+                                log,
+                                "[tauri] backend exited {}",
+                                format_backend_exit(status)
+                            );
+                        }
+                        if self.get_last_error().is_none() {
+                            self.set_last_error(read_log_tail(&path, 480));
+                        }
+                    }
+                }
+            }
+        }
+        (false, false, child.exit)
     }
 
     fn set_log_path(&self, path: Option<PathBuf>) {
@@ -264,12 +316,19 @@ impl ManagedBackend {
     }
 
     fn try_begin_starting(&self) -> bool {
-        if self.is_exiting() {
+        let Ok(mut child) = self.child.lock() else {
+            return false;
+        };
+        if self.is_exiting()
+            || self
+                .starting
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
             return false;
         }
-        self.starting
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+        child.exit = None;
+        true
     }
 
     fn is_exiting(&self) -> bool {
@@ -300,7 +359,7 @@ impl ManagedBackend {
         self.exiting.store(true, Ordering::SeqCst);
         self.set_starting(false);
         if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
+            if let Some(mut child) = guard.process.take() {
                 terminate_process_tree(&mut child);
             }
         }
@@ -459,6 +518,7 @@ fn is_local_backend_reachable() -> bool {
     is_port_reachable(LOCAL_BACKEND_PORT)
 }
 
+#[cfg(any(test, target_os = "windows"))]
 fn looks_like_portrait_craft_health(response: &str) -> bool {
     let header_end = response.find("\r\n\r\n").or_else(|| response.find("\n\n"));
     let first_line = response.lines().next().unwrap_or("");
@@ -477,6 +537,7 @@ fn looks_like_portrait_craft_health(response: &str) -> bool {
     has_ok && has_signature
 }
 
+#[cfg(target_os = "windows")]
 fn is_portrait_craft_backend_on_local_port() -> bool {
     let addr: SocketAddr = "127.0.0.1:8765".parse().expect("valid loopback addr");
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
@@ -540,6 +601,7 @@ fn parse_windows_netstat_listening_pids(output: &str, port: u16) -> Vec<u32> {
     pids
 }
 
+#[cfg(target_os = "windows")]
 fn wait_for_local_port_release(timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -550,7 +612,7 @@ fn wait_for_local_port_release(timeout: Duration) {
     }
 }
 
-fn stop_existing_local_backend_processes() {
+fn stop_existing_local_backend_processes(_managed: &ManagedBackend) {
     #[cfg(target_os = "windows")]
     {
         // Step 1: Silently stop any running Portrait Craft sidecar processes (including PyInstaller
@@ -600,54 +662,17 @@ fn stop_existing_local_backend_processes() {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     {
-        for name in sidecar_candidate_filenames(current_target_triple(), false) {
-            let _ = Command::new("pkill")
-                .args(["-TERM", "-f", &name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-
-        let had_pc_on_port = is_local_backend_reachable() && is_portrait_craft_backend_on_local_port();
-        if had_pc_on_port {
-            let port_arg = format!("tcp:{LOCAL_BACKEND_PORT}");
-            if let Ok(out) = Command::new("lsof")
-                .args(["-ti", &port_arg, "-sTCP:LISTEN"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-            {
-                let self_pid = std::process::id();
-                let pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
-                    .split_whitespace()
-                    .filter_map(|s| s.parse::<u32>().ok())
-                    .filter(|&pid| pid > 0 && pid != self_pid)
-                    .collect();
-                for pid in &pids {
-                    let _ = Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-                wait_for_local_port_release(Duration::from_millis(1800));
-                if is_local_backend_reachable() {
-                    for pid in &pids {
-                        let _ = Command::new("kill")
-                            .args(["-KILL", &pid.to_string()])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                }
-            }
-            wait_for_local_port_release(Duration::from_secs(5));
+        // Only stop our own process group. A name match or a listener on
+        // the preferred port may belong to another installation.
+        let previous = _managed
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut c| c.process.take());
+        if let Some(mut previous) = previous {
+            terminate_process_tree(&mut previous);
         }
     }
 }
@@ -689,6 +714,12 @@ fn discover_backend_dir() -> Option<PathBuf> {
     None
 }
 
+fn rotate_sidecar_log(dir: &Path) {
+    // rename replaces the single previous log. If the file is locked or
+    // rotation fails, the launcher appends instead of destroying evidence.
+    let _ = fs::rename(dir.join("sidecar.log"), dir.join("sidecar.prev.log"));
+}
+
 fn open_sidecar_log_stdio(
     data_dir: Option<&Path>,
     mode: &str,
@@ -698,23 +729,18 @@ fn open_sidecar_log_stdio(
     if let Some(dir) = data_dir {
         let _ = fs::create_dir_all(dir);
         let log_path = dir.join("sidecar.log");
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&log_path)
-        {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let binary = Path::new(binary_display)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
             let _ = writeln!(
                 file,
-                "[tauri] launching mode={mode} bin={binary_display} port={port}"
+                "[tauri] launching mode={mode} bin={binary} port={port}"
             );
             let _ = file.flush();
             if let Ok(stderr_file) = file.try_clone() {
-                return (
-                    Stdio::from(file),
-                    Stdio::from(stderr_file),
-                    Some(log_path),
-                );
+                return (Stdio::from(file), Stdio::from(stderr_file), Some(log_path));
             }
         }
         return (Stdio::null(), Stdio::null(), Some(log_path));
@@ -730,6 +756,10 @@ fn spawn_backend_process(
     session_token: &str,
 ) -> Result<(Child, &'static str, Option<PathBuf>), (String, Option<PathBuf>)> {
     let port_str = port.to_string();
+    // Rotate once per attempt, even if a failed sidecar spawn falls back to uv.
+    if let Some(dir) = data_dir {
+        rotate_sidecar_log(dir);
+    }
     let mut last_spawn_err: Option<String> = None;
     let mut last_log_path: Option<PathBuf> = data_dir.map(|d| d.join("sidecar.log"));
 
@@ -899,7 +929,6 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     }
     state.set_auto_started(true);
     state.set_launch_mode(initial_mode);
-    state.set_last_exit_code(None);
     state.set_last_error(None);
     state.set_log_path(data_dir.as_ref().map(|d| d.join("sidecar.log")));
 
@@ -907,10 +936,8 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     std::thread::spawn(move || {
         let managed = app_handle.state::<ManagedBackend>();
 
-        // A packaged installation can coexist with the standalone client.
-        // It must never terminate a backend owned by another installation.
         if !cfg!(feature = "microsoft-store") {
-            stop_existing_local_backend_processes();
+            stop_existing_local_backend_processes(&managed);
         }
 
         if managed.is_exiting() {
@@ -941,8 +968,7 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
                         if managed.is_exiting() {
                             (None, Some(child))
                         } else {
-                            let prev = guard.take();
-                            *guard = Some(child);
+                            let prev = guard.process.replace(child);
                             (prev, None)
                         }
                     } else {
@@ -997,58 +1023,18 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
         static FIRST_IPC: std::sync::Once = std::sync::Once::new();
         FIRST_IPC.call_once(|| eprintln!("Portrait Craft: webview requested backend status"));
     }
-    let starting = state.is_starting();
+    let (starting, running_child, exit) = state.poll_child();
     let port = state.active_port();
     let token = state.get_session_token();
-    let mut child_exited = false;
-    let mut child_exit_code: Option<i32> = None;
-    let running_child = state
-        .child
-        .lock()
-        .ok()
-        .map(|mut g| match g.as_mut() {
-            Some(c) => match c.try_wait() {
-                Ok(None) => true,
-                Ok(Some(status)) => {
-                    child_exit_code = status.code();
-                    *g = None;
-                    child_exited = true;
-                    false
-                }
-                Err(_) => false,
-            },
-            None => false,
-        })
-        .unwrap_or(false);
-    if !starting && child_exited {
-        if let Ok(mut auto) = state.auto_started.lock() {
-            *auto = false;
-        }
-        state.set_last_exit_code(child_exit_code);
-        if state.get_last_error().is_none() {
-            if let Some(lp) = state.get_log_path() {
-                if let Some(tail) = read_log_tail(&lp, 480) {
-                    state.set_last_error(Some(tail));
-                }
-            }
-        }
-    }
     let auto_started = state.auto_started.lock().map(|v| *v).unwrap_or(false);
-    let mut launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
+    let launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
     let explicit_url = developer_override("PORTRAIT_CRAFT_API_URL")
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
-    let reachable = if explicit_url.is_some() && launch_mode == "external" {
-        !starting
-    } else {
-        !starting && (!cfg!(feature = "microsoft-store") || running_child) && is_port_reachable(port)
-    };
-    if !starting && child_exited && !reachable {
-        if let Ok(mut mode) = state.launch_mode.lock() {
-            *mode = "none";
-            launch_mode = "none";
-        }
-    }
+    let reachable = !starting
+        && exit.is_none()
+        && ((explicit_url.is_some() && launch_mode == "external")
+            || ((!cfg!(feature = "microsoft-store") || running_child) && is_port_reachable(port)));
     let url = if launch_mode == "external" || launch_mode == "none" {
         explicit_url
             .clone()
@@ -1070,7 +1056,8 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
         "session_token": token,
         "token_protected": token.is_some(),
         "sidecar_found": state.is_sidecar_found(),
-        "last_exit_code": state.get_last_exit_code(),
+        "last_exit_code": exit.and_then(|status| status.code()),
+        "last_exit_signal": exit.and_then(exit_signal),
         "log_path": log_path,
         "last_error": state.get_last_error(),
     })
@@ -1533,6 +1520,121 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    fn log_dir() -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("portrait-craft-log-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rotates_one_log_and_keeps_both_spawn_attempts() {
+        let dir = log_dir();
+        let path = dir.join("sidecar.log");
+        let prev = dir.join("sidecar.prev.log");
+        std::fs::write(&prev, "older").unwrap();
+        std::fs::write(&path, "previous failure").unwrap();
+        super::rotate_sidecar_log(&dir);
+        drop(super::open_sidecar_log_stdio(
+            Some(&dir),
+            "sidecar",
+            "engine",
+            1234,
+        ));
+        drop(super::open_sidecar_log_stdio(
+            Some(&dir),
+            "uv_dev",
+            "uv",
+            1234,
+        ));
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "previous failure");
+        let current = std::fs::read_to_string(&path).unwrap();
+        assert!(current.contains("mode=sidecar"));
+        assert!(current.contains("mode=uv_dev"));
+        assert!(!current.contains("previous failure"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_rotation_does_not_truncate_the_only_log() {
+        let dir = log_dir();
+        let path = dir.join("sidecar.log");
+        std::fs::write(&path, "original failure\n").unwrap();
+        std::fs::create_dir(dir.join("sidecar.prev.log")).unwrap();
+        super::rotate_sidecar_log(&dir);
+        drop(super::open_sidecar_log_stdio(
+            Some(&dir),
+            "sidecar",
+            "engine",
+            1234,
+        ));
+        let current = std::fs::read_to_string(path).unwrap();
+        assert!(current.starts_with("original failure"));
+        assert!(current.contains("mode=sidecar"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn early_exit_during_publication_survives_repeated_polling() {
+        let state = super::ManagedBackend::new();
+        let dir = log_dir();
+        let log = dir.join("sidecar.log");
+        std::fs::write(&log, "failed to initialize\n").unwrap();
+        state.set_log_path(Some(log.clone()));
+        assert!(state.try_begin_starting());
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 23"])
+            .spawn()
+            .unwrap();
+        #[cfg(target_os = "windows")]
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "exit 23"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        state.child.lock().unwrap().process = Some(child);
+        assert_eq!(state.poll_child(), (true, false, None));
+        state.set_starting(false);
+        let first = state.poll_child();
+        assert_eq!(first.2.unwrap().code(), Some(23));
+        assert_eq!(first, state.poll_child());
+        assert_eq!(
+            state.get_last_error().as_deref(),
+            Some("failed to initialize")
+        );
+        assert_eq!(
+            std::fs::read_to_string(log)
+                .unwrap()
+                .matches("code=23")
+                .count(),
+            1
+        );
+        assert!(state.try_begin_starting());
+        state.set_starting(false);
+        assert_eq!(state.poll_child(), (false, false, None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_signal_is_preserved_when_no_exit_code_exists() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(libc::SIGTERM);
+        assert_eq!(status.code(), None);
+        assert_eq!(super::exit_signal(status), Some(libc::SIGTERM));
+        assert_eq!(super::format_backend_exit(status), "signal=15");
+    }
+
+    #[test]
+    fn busy_preferred_port_is_left_alone() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(super::negotiate_available_loopback_port(port), port);
+        assert!(super::is_port_reachable(port));
+    }
+
     #[test]
     fn store_uses_its_own_default_endpoint_and_ignores_developer_overrides() {
         if cfg!(feature = "microsoft-store") {

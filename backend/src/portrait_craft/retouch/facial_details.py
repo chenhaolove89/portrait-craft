@@ -7,15 +7,15 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
+
+from portrait_craft.core.edit_settings import CatchlightStyle
+from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_IRIS,
     FACEMESH_RIGHT_EYE,
     FACEMESH_RIGHT_IRIS,
 )
-
-from portrait_craft.core.edit_settings import CatchlightStyle
-from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.inpaint import texture_preserving_inpaint
 from portrait_craft.retouch.oral_and_eyes import build_catchlight_style_boost
 from portrait_craft.retouch.skin_sculpt import effective_face_width

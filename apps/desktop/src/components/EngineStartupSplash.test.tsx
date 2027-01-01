@@ -30,7 +30,7 @@ describe("EngineStartupSplash & startup flow regressions", () => {
       />,
     );
     expect(bootingHtml).toContain("正在启动本地 AI 修图引擎");
-    expect(bootingHtml).toContain("首次启动或更新后解压 AI 组件可能需要 10–30 秒");
+    expect(bootingHtml).toContain("引擎仍在初始化");
     expect(bootingHtml).toContain('value="26"');
     expect(bootingHtml).toContain('max="100"');
     expect(bootingHtml).toContain("已用时 6s");
@@ -45,6 +45,7 @@ describe("EngineStartupSplash & startup flow regressions", () => {
       />,
     );
     expect(slowConnectingHtml).toContain("正在等待本地服务端口就绪");
+    expect(slowConnectingHtml).toContain("引擎仍在初始化");
     expect(slowConnectingHtml).toContain('value="54"');
     expect(slowConnectingHtml).toContain("等待时间较长？先进入离线界面");
 

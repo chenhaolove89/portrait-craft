@@ -8,8 +8,6 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
-from mediapipe.python.solution_base import SolutionBase
-from mediapipe.python.solutions import selfie_segmentation
 from numpy.typing import NDArray
 
 from portrait_craft.ai_runtime.matte_source import MatteSource
@@ -19,6 +17,8 @@ from portrait_craft.retouch.mediapipe_runtime import load_solution
 from portrait_craft.retouch.tonal_math import smoothstep
 
 if TYPE_CHECKING:
+    from mediapipe.python.solution_base import SolutionBase
+
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 
 
@@ -76,6 +76,8 @@ class MediaPipeSubjectMasker:
         thumbnail = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
         with self._lock:
             if self._graph is None:
+                from mediapipe.python.solutions import selfie_segmentation
+
                 self._graph = load_solution(
                     selfie_segmentation._BINARYPB_FILE_PATH,
                     side_inputs={"model_selection": 0},

@@ -9,15 +9,15 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
-    FACEMESH_LEFT_EYE,
-    FACEMESH_LIPS,
-    FACEMESH_RIGHT_EYE,
-)
 from numpy.typing import NDArray
 
 from portrait_craft.retouch import mask_ops
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
+    FACEMESH_LEFT_EYE,
+    FACEMESH_LIPS,
+    FACEMESH_RIGHT_EYE,
+)
 from portrait_craft.retouch.skin_sculpt import (
     effective_face_width,
     face_axes,

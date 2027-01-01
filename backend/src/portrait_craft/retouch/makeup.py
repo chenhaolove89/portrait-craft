@@ -6,12 +6,6 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
-    FACEMESH_LEFT_EYE,
-    FACEMESH_LEFT_EYEBROW,
-    FACEMESH_RIGHT_EYE,
-    FACEMESH_RIGHT_EYEBROW,
-)
 from numpy.typing import NDArray
 
 from portrait_craft.core.models import RetouchStrengths
@@ -21,6 +15,12 @@ from portrait_craft.retouch.couture_makeup import (
     apply_iris_clarity_and_lens,
 )
 from portrait_craft.retouch.face import Landmarks, Mask, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
+    FACEMESH_LEFT_EYE,
+    FACEMESH_LEFT_EYEBROW,
+    FACEMESH_RIGHT_EYE,
+    FACEMESH_RIGHT_EYEBROW,
+)
 from portrait_craft.retouch.skin_sculpt import face_axes
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 

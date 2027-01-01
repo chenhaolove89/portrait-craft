@@ -17,7 +17,9 @@ import {
   installRecommendedPack,
   restartNativeBackend,
   updateAccelerationConfig,
-  waitForNativeBackendReady,
+  NATIVE_PORT_TIMEOUT_MS,
+  waitForNativeBackendStartup,
+  type NativeStartupFailure,
   type NativeBackendStatus,
 } from "../services/client";
 import { resolveRecommendedPackStats } from "../services/aiModelStatus";
@@ -109,11 +111,38 @@ interface StartupFlowState {
   retrying: boolean;
 }
 
-function formatNativeExitReason(status: NativeBackendStatus | null): string {
-  if (status?.sidecar_found === false && status.launch_mode === "none") {
-    return tr("desktopProjectShell.portraitCraftBackendExeIsMissing");
+export function formatNativeStartupFailure(failure: NativeStartupFailure): {
+  failedAtStep: 0 | 1 | 2;
+  error: string;
+} {
+  switch (failure.kind) {
+    case "exited":
+      return { failedAtStep: 0, error: formatNativeExitReason(failure.status) };
+    case "status-unavailable":
+      return { failedAtStep: 0, error: tr("desktopProjectShell.engineStatusUnavailable") };
+    case "port-timeout":
+      return {
+        failedAtStep: 1,
+        error: tr("desktopProjectShell.enginePortTimeout", { seconds: NATIVE_PORT_TIMEOUT_MS / 1000 }),
+      };
+    case "health-failed":
+      return {
+        failedAtStep: 2,
+        error: failure.httpStatus
+          ? tr("desktopProjectShell.engineHealthHttp", { status: failure.httpStatus })
+          : tr("desktopProjectShell.engineHealthBlocked"),
+      };
   }
-  const code = status?.last_exit_code;
+}
+
+function formatNativeExitReason(status: NativeBackendStatus): string {
+  if (status.last_exit_signal != null) {
+    return tr("desktopProjectShell.engineExitedWithSignal", { signal: status.last_exit_signal });
+  }
+  if (status.sidecar_found === false && status.launch_mode === "none") {
+    return tr("desktopProjectShell.engineBinaryMissing");
+  }
+  const code = status.last_exit_code;
   if (code === -1073741515 || code === 3221225781) {
     return tr("desktopProjectShell.missingRuntime0xc0000135InstallMicrosoftVisual");
   }
@@ -562,81 +591,35 @@ export function DesktopProjectShell({
           }
 
           activeEndpoint = status?.url || getApiBaseUrl();
-          const needsWait = Boolean(
-            status &&
-              (status.starting || (status.managed_running && !status.reachable)),
-          );
-
-          if (needsWait) {
-            setEngineStarting(true);
-            let lastStatus: NativeBackendStatus | null = status;
-            setStartupFlow((prev) => ({
-              ...prev,
-              stage: status?.starting ? "booting" : "connecting",
-              endpoint: activeEndpoint,
-              logPath: status?.log_path ?? prev.logPath,
-              retrying: false,
-            }));
-
-            const ready = await waitForNativeBackendReady({
-              timeoutMs: 90000,
-              onStatus: (next) => {
-                lastStatus = next;
-                if (isStale()) return;
-                if (next.url) activeEndpoint = next.url;
-                setStartupFlow((prev) => ({
-                  ...prev,
-                  stage: next.starting
-                    ? "booting"
-                    : next.reachable
-                      ? "verifying"
-                      : "connecting",
-                  endpoint: activeEndpoint,
-                  logPath: next.log_path ?? prev.logPath,
-                  retrying: false,
-                }));
-              },
-            });
-            if (isStale()) return;
-            setEngineStarting(false);
-
-            if (!ready) {
-              const latest = (await getNativeBackendStatus()) ?? lastStatus;
+          setEngineStarting(true);
+          const result = await waitForNativeBackendStartup({
+            initialStatus: status,
+            onStatus: (next) => {
               if (isStale()) return;
-              setNativeBackendSettled(true);
-              setLoading(false);
-              const exitedEarly = Boolean(
-                latest &&
-                  !latest.starting &&
-                  !latest.managed_running &&
-                  !latest.reachable,
-              );
+              if (next.url) activeEndpoint = next.url;
               setStartupFlow((prev) => ({
                 ...prev,
-                stage: "failed",
-                failedAtStep: exitedEarly ? 0 : 1,
-                endpoint: latest?.url || activeEndpoint,
-                diagnosticDetail: latest?.last_error ?? null,
-                logPath: latest?.log_path ?? prev.logPath,
+                stage: next.starting ? "booting" : next.reachable ? "verifying" : "connecting",
+                endpoint: activeEndpoint,
+                logPath: next.log_path ?? prev.logPath,
+                diagnosticDetail: next.last_error ?? null,
                 retrying: false,
-                error: exitedEarly
-                  ? formatNativeExitReason(latest)
-                  : tr("desktopProjectShell.engineTimedOutAfter90Seconds"),
               }));
-              return;
-            }
-          }
-
-          setStartupFlow((prev) => ({
-            ...prev,
-            stage: "verifying",
-            endpoint: activeEndpoint,
-            logPath: status?.log_path ?? prev.logPath,
-            retrying: false,
-          }));
-          const healthReport = await fetchHealth({ fast: true });
+            },
+          });
           if (isStale()) return;
-          engineVersion = healthReport.version ?? null;
+          setEngineStarting(false);
+          if (result.kind !== "ready") {
+            setLoading(false);
+            setStartupFlow((prev) => ({
+              ...prev,
+              stage: "failed",
+              ...formatNativeStartupFailure(result),
+              retrying: false,
+            }));
+            return;
+          }
+          engineVersion = result.version;
           activeEndpoint = getApiBaseUrl();
           void fetchEditionInfo();
           loadPresetsV2();
@@ -658,7 +641,7 @@ export function DesktopProjectShell({
             diagnosticDetail: latest?.last_error ?? null,
             logPath: latest?.log_path ?? prev.logPath,
             retrying: false,
-            error: processMissing
+            error: processMissing && latest
               ? formatNativeExitReason(latest)
               : formatStartupError(err, false),
           }));
