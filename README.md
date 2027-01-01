@@ -1,24 +1,34 @@
+English | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
+
 # Portrait Craft
 
-Portrait Craft is a local-first, non-destructive portrait editor for desktop and Android. Import a shoot, compare frames, retouch individual people and export a batch to a separate folder. The desktop app combines a React 18 WebGL2 workbench, a Tauri 2 shell and a Python 3.12 engine. A phone can edit locally or connect to a desktop for heavier processing.
+[![Release](https://img.shields.io/github/v/release/chenhaolove89/portrait-craft)](https://github.com/chenhaolove89/portrait-craft/releases/latest)
+[![CI](https://github.com/chenhaolove89/portrait-craft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/chenhaolove89/portrait-craft/actions/workflows/ci.yml)
+[![License Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-This public repository builds **one full-featured Personal open-source edition**. [Edition policy](backend/src/portrait_craft/core/edition.py) always resolves to `("personal", False)`. Personal catalogs, FiveK-related operators and experimental generative routes are allowed. Each still needs compatible hardware, weights, runtime and permission to use the assets. The private `portrait-craft-commercial` repository has a separate distribution process.
+Portrait Craft is a **local-first, non-destructive portrait editor** for Windows, Apple silicon Macs and Android. Compare frames, retouch each person and export a batch to a separate folder. Automate repeat jobs with the [CLI or MCP server](#engine-and-automation). Android can edit on the device or connect to a desktop for heavier processing.
+
+[Download](https://chenhaolove89.github.io/portrait-craft/#download) · [GitHub Releases](https://github.com/chenhaolove89/portrait-craft/releases) · [Support](SUPPORT.md) · [Contribute](CONTRIBUTING.md)
+
+[![A portrait lit by a window, from the Portrait Craft skin texture film](website/public/assets/window-light.jpg)](website/public/videos/promo-trueskin.mp4)
+
+*Still from the [original film](website/public/videos/promo-trueskin.mp4) with Chinese captions.* If Portrait Craft helps you deliver a shoot, give the repository a star.
 
 ## Download
 
-[Official site](https://chenhaolove89.github.io/portrait-craft/) · [GitHub Releases](https://github.com/chenhaolove89/portrait-craft/releases) · [Change history](CHANGELOG.md)
+**Client languages** — The desktop and Android packages below are primarily in Simplified Chinese. The website and README are available in English, Simplified Chinese and Japanese. Client translations are in progress.
 
 | Channel on 2027-01-01 | Windows x64 | Apple Silicon | Android arm64 |
 | --- | --- | --- | --- |
-| [Stable v0.4.1](https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.4.1) | NSIS EXE or MSI | Personal DMG, added Dec 28 | APK |
+| [Stable v0.4.1](https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.4.1) | NSIS EXE or MSI | Personal DMG, macOS 14.0+ | APK |
 | [Beta v0.4.2-beta.2](https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.4.2-beta.2) | NSIS EXE | Separate release below | APK |
 | [Mac Metal preview b7b9d2e4](https://github.com/chenhaolove89/portrait-craft/releases/tag/mac-metal-0.4.2-beta.2-b7b9d2e4) | — | Preview DMG, macOS 14.5+ | — |
 
 - **Windows** — Download one installer. The packaged engine and Go bridge run without a developer toolchain. Check `Get-FileHash .\installer.exe -Algorithm SHA256` against the same release's `SHA256SUMS.txt`, substituting the actual filename.
-- **Mac** — Match the stable DMG against `SHA256SUMS_macOS.txt`. For the slider preview, download the DMG and `SHA256SUMS.txt` from the **same Mac Metal release**, run `shasum -a 256 -c SHA256SUMS.txt` in that directory, then drag the app into Applications. The preview is ad hoc signed and lacks Developer ID signing and Apple notarization. Read the [Mac installation and hardware checks](docs/apple-silicon-gpu.md) before testing.
+- **Mac** — Match the [stable DMG](https://github.com/chenhaolove89/portrait-craft/blob/mac-stable-0.4.1/docs/apple-silicon-gpu.md) against `SHA256SUMS_macOS.txt`. For the slider preview, download the DMG and `SHA256SUMS.txt` from the **same Mac Metal release**, run `shasum -a 256 -c SHA256SUMS.txt` in that directory, then drag the app into Applications. Both DMGs are ad hoc signed and lack Developer ID signing and Apple notarization. Stop if the checksum differs or the source cannot be verified. Read the [Mac installation and hardware checks](docs/apple-silicon-gpu.md) before testing.
 - **Android** — Choose the versioned `arm64-v8a.apk`, verify its SHA-256 and install on a compatible device. The second APK name in each release is a convenience download. Update both devices together for cross-device editing. Test on copies and back up projects before using a beta.
 
-**Source snapshot** — [main at 9dbab24](https://github.com/chenhaolove89/portrait-craft/commit/9dbab24a18b9a28c7741785857f8974b71936d1c) includes [PR #51](https://github.com/chenhaolove89/portrait-craft/pull/51) and is unreleased. Desktop, mobile, website and tsnet still identify as `0.4.2-beta.2`, Python as `0.4.2b2`. The release tag points to `26fdb4e`. The [Microsoft Store MSIX tools](docs/windows-store.md) are available in source. Store identity binding, WACK certification testing and listing are pending.
+The [changelog](CHANGELOG.md) tracks development. Source on `main` can include unreleased changes. [Microsoft Store packaging](docs/windows-store.md) is still in preparation.
 
 ## From shoot to delivery
 
@@ -30,9 +40,11 @@ This public repository builds **one full-featured Personal open-source edition**
 | Deliver | Synchronize settings across a selection, match a reference, export a 3D LUT, create ID photo sheets or queue JPEG, PNG, TIFF and WebP. Use PNG or TIFF for 16-bit output. Check delivery manifests and recover missing outputs. |
 | Connect | Use [Android](apps/mobile/README.md) for mobile projects, USB camera adapters and FTP ingest. Use review links, optional account-based collaboration or a paired desktop for shared work. Test the actual camera, firmware and connection first. |
 
-PhotoCraft is optional for layered PSD handoff. darktable is optional for external RAW development with XMP. Set `PHOTOCRAFT_CLI` or `DARKTABLE_CLI` for custom executable paths. The [architecture and usage guide](docs/architecture-and-usage.md) covers the API, presets, storage, CI and system boundaries.
+The desktop app uses a React 18 WebGL2 workbench, a Tauri 2 shell and a Python 3.12 engine. PhotoCraft is optional for layered PSD handoff. darktable is optional for external RAW development with XMP. Set `PHOTOCRAFT_CLI` or `DARKTABLE_CLI` for custom executable paths. The [architecture and usage guide](docs/architecture-and-usage.md) covers the API, presets, storage, CI and system boundaries.
 
 ## Models and permissions
+
+This repository builds one open-source [Personal edition](backend/src/portrait_craft/core/edition.py). Personal catalogs, FiveK-related operators and experimental generative routes require compatible hardware, weights, runtimes and appropriate usage rights.
 
 | Source | Contents at `9dbab24` |
 | --- | --- |
@@ -112,3 +124,9 @@ Local editing can run offline once required assets are available. Model download
 - [Cloud GPU slot worker](cloud_worker/README.md) and [Google Cloud deployment](deploy/gcp-gpu-worker/README.md) have different entry points and credentials.
 - [Telemetry receiver](deploy/oracle-telemetry/README.md) covers opt-in modes, credentials and data handling.
 - The [architecture guide](docs/architecture-and-usage.md) distinguishes local storage from S3-compatible storage, which has only been tested with a fake client here.
+
+## Community
+
+[Get help](SUPPORT.md) · [Report a translation issue](https://github.com/chenhaolove89/portrait-craft/issues/new?template=translation.yml) · [Contribute](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md)
+
+Use the website’s private feedback form for a private follow-up. GitHub issues and shared presets are public. Review names, descriptions, metadata and photo rights before sharing.

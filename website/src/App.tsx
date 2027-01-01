@@ -6,17 +6,11 @@ import { Navbar } from "./components/Navbar";
 import { PresetDeepLinkModal } from "./components/PresetDeepLinkModal";
 import { PromoCinema } from "./components/PromoCinema";
 import { QrDownloadDialog } from "./components/QrDownloadDialog";
-import { COPY, type Lang } from "./data/i18n";
+import { COPY, pageLanguage } from "./i18n";
 import { useGitHubSync } from "./hooks/useGitHubSync";
 
 export default function App() {
-  const [lang, setLang] = useState<Lang>(() => {
-    try {
-      return localStorage.getItem("pc-site-lang") === "en" ? "en" : "zh";
-    } catch {
-      return "zh";
-    }
-  });
+  const lang = pageLanguage(document.documentElement.lang);
 
   const [qrOpen, setQrOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
@@ -30,15 +24,6 @@ export default function App() {
     if (typeof window === "undefined") return "";
     return new URLSearchParams(window.location.search).get("preset")?.trim() || "";
   }, []);
-
-  useEffect(() => {
-    document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
-    try {
-      localStorage.setItem("pc-site-lang", lang);
-    } catch {
-      // ignore storage errors
-    }
-  }, [lang]);
 
   useEffect(() => {
     return () => {
@@ -72,21 +57,13 @@ export default function App() {
     [showToast]
   );
 
-  const handleToggleLang = useCallback(() => {
-    setLang((prev) => {
-      const next: Lang = prev === "zh" ? "en" : "zh";
-      showToast(COPY[next].toastLang);
-      return next;
-    });
-  }, [showToast]);
-
   return (
     <>
       <a href="#main-content" className="skip-link">
         {COPY[lang].skipMain}
       </a>
 
-      <Navbar lang={lang} onToggleLang={handleToggleLang} stars={gh.stars} />
+      <Navbar lang={lang} stars={gh.stars} />
 
       <main id="main-content" tabIndex={-1}>
         <PromoCinema lang={lang} gh={gh} onOpenQr={() => setQrOpen(true)} />

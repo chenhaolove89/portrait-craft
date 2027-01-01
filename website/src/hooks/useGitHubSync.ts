@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 
-export const GITHUB_REPO = "chenhaolove89/portrait-craft";
-export const REPO_URL = `https://github.com/${GITHUB_REPO}`;
-export const RELEASES_URL = `${REPO_URL}/releases`;
+import { GITHUB_REPO, METAL_BUILD, METAL_VERSION, METAL_TAG, RELEASES_URL, REPO_URL } from "../data/links.ts";
+export { GITHUB_REPO, RELEASES_URL, REPO_URL };
+
 export const LATEST_MSI_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait.Craft.Personal_0.4.1_x64_en-US.msi`;
 export const LATEST_EXE_FALLBACK_URL = `${RELEASES_URL}/download/v0.4.1/Portrait.Craft.Personal_0.4.1_x64-setup.exe`;
 export const LATEST_APK_FALLBACK_URL = `${RELEASES_URL}/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
@@ -10,6 +10,7 @@ export const LATEST_APK_FALLBACK_URL = `${RELEASES_URL}/latest/download/Portrait
 interface MacDownload {
   version: string;
   metal?: boolean;
+  build?: string;
   dmgUrl: string;
   dmgSize: string;
   releaseUrl: string;
@@ -105,14 +106,12 @@ const MAC_STABLE_GUIDE = `${REPO_URL}/blob/mac-stable-${MAC_STABLE_VERSION}/docs
 
 // Only this tested Metal build is public on the site. Other mac-metal tags
 // are independent experiments, even when they share the same version.
-const METAL_VERSION = "0.4.2-beta.2";
-const METAL_BUILD = "b7b9d2e4";
-const METAL_TAG = `mac-metal-${METAL_VERSION}-${METAL_BUILD}`;
 const METAL_BASE = `${RELEASES_URL}/download/${METAL_TAG}`;
 const METAL_BYTES = 450767310;
 const METAL_PREVIEW: MacDownload = {
   version: METAL_VERSION,
   metal: true,
+  build: METAL_BUILD,
   dmgUrl: `${METAL_BASE}/Portrait-Craft-Preview-${METAL_VERSION}-metal-${METAL_BUILD}-arm64.dmg`,
   dmgSize: formatFileSize(METAL_BYTES),
   releaseUrl: `${RELEASES_URL}/tag/${METAL_TAG}`,
@@ -159,7 +158,7 @@ function newestMacPreview(releases: GhRelease[]): MacDownload | null {
   return hasDmg && hasSum ? METAL_PREVIEW : preview;
 }
 
-const CACHE_KEY = "pc-site-gh-sync-v4";
+const CACHE_KEY = "pc-site-gh-sync-v5";
 
 const DEFAULT_STATE: GitHubSyncState = {
   latestTag: "v0.4.1",

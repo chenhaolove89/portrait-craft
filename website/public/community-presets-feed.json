@@ -194,5 +194,169 @@
       "sha256": null,
       "has_external_lut": false
     }
-  ]
+  ],
+  "display": {
+    "portrait-craft-official": {
+      "en": {
+        "name": "Portrait Craft official presets",
+        "description": "Editable presets for two independent slots. Install them in the desktop app."
+      },
+      "ja": {
+        "name": "Portrait Craft 公式プリセット",
+        "description": "デスクトップ版に追加して、2 つのスロットで組み合わせや調整ができます。"
+      }
+    },
+    "official-plaza:bridal_radiance": {
+      "en": {
+        "name": "Bridal glow",
+        "category": "Weddings",
+        "tags": [
+          "Bridal",
+          "Wedding",
+          "Full length",
+          "Dress",
+          "Featured"
+        ],
+        "description": "Even out skin tones, soften fabric creases and add a delicate sheen while retaining skin texture."
+      },
+      "ja": {
+        "name": "花嫁の透明感",
+        "category": "ブライダル",
+        "tags": [
+          "結婚式",
+          "花嫁",
+          "全身",
+          "ドレス",
+          "公式セレクト"
+        ],
+        "description": "肌の質感を残しながら全身の色むらとドレスのしわを整え、控えめなつやを加えます。"
+      }
+    },
+    "official-plaza:male_sculpt": {
+      "en": {
+        "name": "Sculpted studio portrait",
+        "category": "Men’s portraits",
+        "tags": [
+          "Men",
+          "Business",
+          "No makeup",
+          "Contrast",
+          "Featured"
+        ],
+        "description": "Reduce shine and define the light and shadows while keeping stubble and skin texture."
+      },
+      "ja": {
+        "name": "立体感のあるビジネスポートレート",
+        "category": "男性ポートレート",
+        "tags": [
+          "男性",
+          "ビジネス",
+          "メイクなし",
+          "コントラスト",
+          "公式セレクト"
+        ],
+        "description": "ひげや肌の質感を保ちながら、テカリを抑えて陰影を整えます。"
+      }
+    },
+    "official-plaza:child_safe": {
+      "en": {
+        "name": "Gentle family portraits",
+        "category": "Child-safe",
+        "tags": [
+          "Children",
+          "Child-safe",
+          "Natural",
+          "Featured"
+        ],
+        "description": "The child-safe lock disables liquify and face slimming. Gently reduce redness and flyaway hair."
+      },
+      "ja": {
+        "name": "家族写真のやさしい補正",
+        "category": "子ども向け",
+        "tags": [
+          "子ども",
+          "保護モード",
+          "自然",
+          "公式セレクト"
+        ],
+        "description": "保護モードでゆがみ補正と小顔補正を無効にし、赤みや浮き毛をやさしく整えます。"
+      }
+    },
+    "official-plaza:fuji_classic_chrome": {
+      "en": {
+        "name": "Fuji green street film",
+        "category": "Vintage film",
+        "tags": [
+          "Fuji",
+          "Film",
+          "Teal",
+          "Street",
+          "Featured"
+        ],
+        "description": "Muted green film tones with defined shadows and individually adjustable controls."
+      },
+      "ja": {
+        "name": "青緑のストリートスナップ",
+        "category": "レトロフィルム",
+        "tags": [
+          "富士",
+          "フィルム",
+          "青緑",
+          "街角",
+          "公式セレクト"
+        ],
+        "description": "彩度を抑えたフィルム調の緑と締まったシャドウ。適用後も各項目を調整できます。"
+      }
+    },
+    "official-plaza:forest_wedding": {
+      "en": {
+        "name": "Woodland wedding",
+        "category": "Outdoor light",
+        "tags": [
+          "Forest",
+          "Lawn",
+          "Wedding",
+          "Outdoors",
+          "Featured"
+        ],
+        "description": "Keep the dress highlights clean and soften foliage greens. Layer with a portrait preset."
+      },
+      "ja": {
+        "name": "森のウェディングドレス",
+        "category": "屋外の光",
+        "tags": [
+          "森",
+          "芝生",
+          "結婚式",
+          "屋外",
+          "公式セレクト"
+        ],
+        "description": "白いドレスのハイライトを整え、木々を柔らかな青緑に。人物プリセットと併用できます。"
+      }
+    },
+    "official-plaza:sunset_backlit_editorial": {
+      "en": {
+        "name": "Backlit sunset portraits",
+        "category": "Outdoor light",
+        "tags": [
+          "Combination",
+          "Backlight",
+          "Sunset",
+          "Featured"
+        ],
+        "description": "Combine a portrait preset with warm backlighting. Adjust the two strengths independently."
+      },
+      "ja": {
+        "name": "夕日の逆光ポートレート",
+        "category": "屋外の光",
+        "tags": [
+          "組み合わせ",
+          "逆光",
+          "夕日",
+          "公式セレクト"
+        ],
+        "description": "人物と暖かな逆光のシーンを同時に適用し、効果の強さを別々に調整できます。"
+      }
+    }
+  }
 }

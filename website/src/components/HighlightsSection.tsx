@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useState } from "react";
 import { Download, FlaskConical, QrCode } from "lucide-react";
-import { COPY, type Lang } from "../data/i18n";
-import { FAQ_ITEMS, HIGHLIGHTS, RELEASES_STATIC } from "../data/showcase";
+import { COPY, type Lang } from "../i18n";
+import { RELEASES_STATIC } from "../data/showcase";
 import { RELEASES_URL, REPO_URL, type GitHubSyncState } from "../hooks/useGitHubSync";
 
 interface HighlightsSectionProps {
@@ -30,7 +30,7 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
       platform: "Mac",
       id: "download-mac-beta",
       label: macBeta.metal ? t.dlBetaMacMetal : t.dlBetaMac,
-      tag: `v${macBeta.version}${macBeta.metal ? " · Metal" : ""}`,
+      tag: `v${macBeta.version}${macBeta.metal ? ` · ${macBeta.build}` : ""}`,
       url: macBeta.dmgUrl,
       size: macBeta.dmgSize,
       sha: macBeta.shaUrl,
@@ -46,7 +46,6 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
       notes: beta.releaseUrl,
     },
   ].filter((item) => typeof item === "object" && item !== null);
-  const isEn = lang === "en";
 
   // The browser can resolve the fragment before React mounts the download buttons.
   const [fragment, setFragment] = useState(() => window.location.hash.slice(1));
@@ -58,14 +57,14 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
 
   const targetReady = fragment === "download-mac-beta" ? !!macBeta
     : fragment === "download-beta" ? packages.length > 0
-    : fragment === "download" || fragment === "download-mac";
+    : ["download", "download-mac", "highlights", "feedback", "faq", "changelog"].includes(fragment);
   useLayoutEffect(() => {
     if (targetReady) document.getElementById(fragment)?.scrollIntoView({ behavior: "instant" });
   }, [fragment, targetReady]);
 
   const dlCount =
     gh.totalDownloads !== null
-      ? new Intl.NumberFormat(isEn ? "en-US" : "zh-CN").format(gh.totalDownloads)
+      ? new Intl.NumberFormat(lang).format(gh.totalDownloads)
       : null;
 
   return (
@@ -77,10 +76,10 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
           </h2>
 
           <div className="highlights-grid">
-            {HIGHLIGHTS.map((item) => (
-              <article key={item.id} className="highlight-cell">
-                <h3>{isEn ? item.titleEn : item.titleZh}</h3>
-                <p>{isEn ? item.descEn : item.descZh}</p>
+            {Object.entries(t.highlights).map(([id, item]) => (
+              <article key={id} className="highlight-cell">
+                <h3>{item.title}</h3>
+                <p>{item.description}</p>
               </article>
             ))}
           </div>
@@ -100,6 +99,7 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
             )}
           </div>
 
+          <p className="client-language">{t.clientLanguage}</p>
           <div className="download-rows">
             <div className="download-row">
               <div className="download-info">
@@ -234,7 +234,7 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
                         <span className="version-tag" translate="no">{item.tag}</span>
                         {item.sha && (
                           <a href={item.sha} target="_blank" rel="noopener noreferrer" className="inline-link">
-                            SHA256
+                            {t.dlSha}
                             <span className="visually-hidden"> ({item.platform} {item.tag})</span>
                           </a>
                         )}
@@ -250,15 +250,15 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
             )}
           </div>
 
-          <div className="disclosure-group" aria-label={isEn ? "FAQ and Release Notes" : "常见问题与更新日志"}>
+          <div className="disclosure-group" aria-label={t.moreInfo}>
             <details className="minimal-details" id="faq">
               <summary>{t.faqSummary}</summary>
               <div className="details-body">
                 <dl className="faq-list">
-                  {FAQ_ITEMS.map((item) => (
-                    <div key={item.qZh} className="faq-row">
-                      <dt>{isEn ? item.qEn : item.qZh}</dt>
-                      <dd>{isEn ? item.aEn : item.aZh}</dd>
+                  {Object.entries(t.faq).map(([id, item]) => (
+                    <div key={id} className="faq-row">
+                      <dt>{item.question}</dt>
+                      <dd>{item.answer}</dd>
                     </div>
                   ))}
                 </dl>
@@ -284,7 +284,7 @@ export function HighlightsSection({ lang, gh, onOpenQr, onCopy }: HighlightsSect
                           {rel.date}
                         </time>
                       </div>
-                      <p>{isEn ? rel.en : rel.zh}</p>
+                      <p>{t.releases[rel.version]}</p>
                     </li>
                   ))}
                 </ul>

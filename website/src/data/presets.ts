@@ -1,3 +1,4 @@
+import { PresetError, WIRE_DEFAULTS } from "./presetError";
 import {
   buildDeepLinkInstallUrl,
   decodePc2ShareCode,
@@ -51,8 +52,8 @@ export function toPc2PresetData(item: PresetItem): Pc2PresetData {
   return {
     ...item.pc2,
     kind: item.kind || "combo",
-    name: item.name,
-    category: item.category || "社区分享",
+    name: item.name || WIRE_DEFAULTS.name,
+    category: item.category || WIRE_DEFAULTS.category,
     description: item.description || item.metaTag || "",
     tags: item.tags || [],
     author: item.pc2?.author ?? {
@@ -96,8 +97,8 @@ export const encodeShareCode = (
 ): string => {
   const compact: Record<string, unknown> = {
     v: 1,
-    n: String(item.name || "未命名预设").slice(0, 48),
-    c: String(item.category || "商业精修").slice(0, 24),
+    n: String(item.name || WIRE_DEFAULTS.name).slice(0, 48),
+    c: String(item.category || WIRE_DEFAULTS.category).slice(0, 24),
     d: String(item.description || item.metaTag || "").slice(0, 140),
     p: String(item.preset || "commercial_portrait"),
     s: item.strengths && typeof item.strengths === "object" ? item.strengths : {},
@@ -127,7 +128,7 @@ const PRESET_JSON_START = /^(?:```(?:json)?\s*)?\{/i;
 /** Async parser supporting PC2- (zlib), PC1-, deep links, .pcpreset v2 JSON, and legacy v1 JSON. */
 export async function parsePresetInputAsync(rawInput: string): Promise<PresetItem> {
   const trimmed = String(rawInput || "").trim();
-  if (!trimmed) throw new Error("请输入分享码（PC2-/PC1-）、分享链接或 .pcpreset / .json 配方。");
+  if (!trimmed) throw new PresetError("empty");
 
   if (!PRESET_JSON_START.test(trimmed) && /PC2-[A-Za-z0-9_-]{12,}/.test(trimmed)) {
     return toPresetCard(await decodePc2ShareCode(trimmed), `decoded-v2-${Date.now()}`);
@@ -138,7 +139,7 @@ export async function parsePresetInputAsync(rawInput: string): Promise<PresetIte
 /** Synchronous parser for PC1-, .pcpreset v2 JSON, and legacy v1 JSON. */
 export const parsePresetInput = (rawInput: string): PresetItem => {
   const trimmed = String(rawInput || "").trim();
-  if (!trimmed) throw new Error("请输入分享码（PC2- / PC1-）、分享链接或 JSON 配方。");
+  if (!trimmed) throw new PresetError("empty");
 
   let token: string | null = null;
   if (/^(?:https?|portraitcraft):\/\//i.test(trimmed)) {
@@ -157,20 +158,21 @@ export const parsePresetInput = (rawInput: string): PresetItem => {
   if (token) {
     const data = JSON.parse(base64UrlToUtf8(token.slice(4))) as Record<string, unknown>;
     if (!data || data.v !== 1 || typeof data.p !== "string") {
-      throw new Error("分享码格式无效或版本不受支持。");
+      throw new PresetError("version");
     }
     const strengths = (data.s && typeof data.s === "object" ? data.s : {}) as Record<string, number | boolean | string>;
     const adjustments = data.a && typeof data.a === "object" ? (data.a as Record<string, unknown>) : undefined;
     const inferred = inferKindAndScopes(strengths, adjustments);
     return {
       id: `decoded-${Date.now()}`,
-      name: String(data.n || "分享预设").slice(0, 48),
+      name: String(data.n || "").slice(0, 48),
       kind: inferred.kind,
       scopes: inferred.scopes,
       childSafe: data.p === "child_safe",
-      category: String(data.c || "商业精修").slice(0, 24),
+      category: String(data.c || "").slice(0, 24),
+      description: String(data.d || "").slice(0, 140),
       source: "community",
-      author: "shared",
+      author: "",
       preset: data.p,
       strengths,
       adjustments,
@@ -178,7 +180,7 @@ export const parsePresetInput = (rawInput: string): PresetItem => {
   }
 
   const jsonMatch = trimmed.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) throw new Error("未识别到有效的 PC2-/PC1- 分享码或 JSON 配方。");
+  if (!jsonMatch) throw new PresetError("invalid");
   const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
 
   if (parsed.schema === "portrait-craft.preset" && parsed.version === 2) {
@@ -191,15 +193,15 @@ export const parsePresetInput = (rawInput: string): PresetItem => {
     const rawAuthor = presetRecord(parsed.author) ?? {};
     return toPresetCard(
       {
-        name: String(parsed.name || "开放预设").slice(0, 60),
+        name: String(parsed.name || "").slice(0, 60),
         kind,
         scopes: Array.isArray(parsed.scopes) ? parsed.scopes.map(String) : ["scene.tone_color"],
         child_safe: Boolean(parsed.child_safe),
         tags: Array.isArray(parsed.tags) ? parsed.tags.map(String) : [],
-        category: String(parsed.category || "社区分享").slice(0, 40),
+        category: String(parsed.category || "").slice(0, 40),
         description: String(parsed.description || ""),
         author: {
-          name: String(rawAuthor.name || "local"),
+          name: String(rawAuthor.name || ""),
           url:
             typeof rawAuthor.url === "string" && rawAuthor.url.startsWith("https://") ? rawAuthor.url : undefined,
           license: typeof rawAuthor.license === "string" ? rawAuthor.license : null,
@@ -223,12 +225,12 @@ export const parsePresetInput = (rawInput: string): PresetItem => {
     const inferred = inferKindAndScopes(strengths, adjustments);
     return {
       id: `json-${Date.now()}`,
-      name: String(first.name || "导入预设").slice(0, 48),
+      name: String(first.name || "").slice(0, 48),
       kind: inferred.kind,
       scopes: inferred.scopes,
-      category: String(first.category || "商业精修").slice(0, 24),
+      category: String(first.category || "").slice(0, 24),
       source: "community",
-      author: "local",
+      author: "",
       preset: String(rec.preset || "commercial_portrait"),
       strengths,
       adjustments,
@@ -245,16 +247,16 @@ export const parsePresetInput = (rawInput: string): PresetItem => {
     const inferred = inferKindAndScopes(strengths, adjustments);
     return {
       id: `json-${Date.now()}`,
-      name: String(parsed.name || parsed.display_name || "自定义配方").slice(0, 48),
+      name: String(parsed.name || parsed.display_name || "").slice(0, 48),
       kind: inferred.kind,
       scopes: inferred.scopes,
-      category: String(parsed.category || "商业精修").slice(0, 24),
+      category: String(parsed.category || "").slice(0, 24),
       source: "community",
-      author: "local",
+      author: "",
       preset: String(parsed.preset || "commercial_portrait"),
       strengths,
       adjustments,
     };
   }
-  throw new Error("JSON 缺少 preset / payload 或 strengths 字段。");
+  throw new PresetError("missingPayload");
 };
