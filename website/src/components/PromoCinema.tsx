@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
-import { Laptop, Monitor, QrCode, Smartphone } from "lucide-react";
-import { COPY, type Lang } from "../data/i18n";
+import { Laptop, Monitor, Pause, Play, QrCode, Smartphone, Volume2, VolumeX } from "lucide-react";
+import { COPY, LOCALES, type Lang } from "../i18n";
 import { PROMO_FILMS } from "../data/showcase";
 import type { GitHubSyncState } from "../hooks/useGitHubSync";
 
@@ -30,7 +30,10 @@ function handleButtonSpotlight(e: PointerEvent<HTMLElement>) {
 
 export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
   const t = COPY[lang];
-  const isEn = lang === "en";
+  const { autoplayOriginal } = LOCALES[lang];
+  const [showFilm, setShowFilm] = useState(autoplayOriginal);
+  const [muted, setMuted] = useState(true);
+  const [playing, setPlaying] = useState(false);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
@@ -43,7 +46,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
   const [preloadNext, setPreloadNext] = useState(false);
 
   const [visible, setVisible] = useState(true);
-  const [canAutoplay, setCanAutoplay] = useState(true);
+  const [canAutoplay, setCanAutoplay] = useState(false);
   const [playbackMode, setPlaybackMode] = useState<"auto" | "play" | "pause">("auto");
 
   const activeFilmIndex = slotFilms[activeSlot];
@@ -78,7 +81,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
     };
   }, []);
 
-  const shouldPlay = visible && (playbackMode === "play" || (playbackMode === "auto" && canAutoplay));
+  const shouldPlay = showFilm && visible && (playbackMode === "play" || (playbackMode === "auto" && canAutoplay));
 
   // Sync play/pause on the active slot
   useEffect(() => {
@@ -88,13 +91,13 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
       inactiveVideo.pause();
     }
     if (!activeVideo) return;
-    activeVideo.muted = true;
+    activeVideo.muted = muted;
     if (!shouldPlay) {
       activeVideo.pause();
     } else if (activeVideo.paused) {
       playSafe(activeVideo);
     }
-  }, [activeSlot, slotFilms, shouldPlay]);
+  }, [activeSlot, slotFilms, shouldPlay, muted]);
 
   useEffect(() => {
     return () => {
@@ -109,7 +112,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
 
     const nextVideo = videoRefs.current[nextSlot];
     if (nextVideo) {
-      nextVideo.muted = true;
+      nextVideo.muted = muted;
       try {
         nextVideo.currentTime = 0;
       } catch {
@@ -132,7 +135,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
         return updated;
       });
     }, 460);
-  }, [activeSlot, slotFilms]);
+  }, [activeSlot, slotFilms, muted]);
 
   const togglePlay = () => {
     const activeVideo = videoRefs.current[activeSlot];
@@ -158,14 +161,32 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
     <section
       className="hero-cinema"
       id="top"
-      aria-label={isEn ? activeFilm.titleEn : activeFilm.titleZh}
+      aria-label={showFilm ? t.films[activeFilm.id] : t.heroTitle}
     >
       <div className="container">
-        <h1 className="visually-hidden">{t.heroTitle}</h1>
-
         <div className="hero-stage-wrap">
-          <div ref={stageRef} className="cinema-frame">
-            {([0, 1] as const).map((slot) => {
+          <div ref={stageRef} className={showFilm ? "cinema-frame" : "cinema-frame intro-still"}>
+            {!showFilm && (
+              <>
+                <img src={`${import.meta.env.BASE_URL}assets/window-light.jpg`} alt="" width={1280} height={580} />
+                <div className="intro-copy">
+                  <h1>{t.heroTitle}</h1>
+                  <p>{t.heroSubtitle}</p>
+                  <button
+                    className="btn btn--surface btn--sm"
+                    onClick={() => {
+                      setPlaybackMode("play");
+                      setShowFilm(true);
+                    }}
+                  >
+                    <Play size={14} aria-hidden="true" />
+                    {t.watchDemo}
+                  </button>
+                </div>
+              </>
+            )}
+            {showFilm && <h1 className="visually-hidden">{t.heroTitle}</h1>}
+            {showFilm && ([0, 1] as const).map((slot) => {
               const filmIdx = slotFilms[slot];
               const film = PROMO_FILMS[filmIdx] || PROMO_FILMS[0];
               const isActive = slot === activeSlot;
@@ -179,12 +200,14 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
                   }}
                   className={`cinema-video${isActive ? " is-active" : ""}`}
                   src={shouldAttachSrc ? film.src : undefined}
-                  poster={film.poster}
-                  muted
+                  poster={autoplayOriginal ? film.poster : undefined}
+                  muted={muted}
                   playsInline
                   preload={isActive ? "auto" : preloadNext ? "auto" : "none"}
                   aria-hidden={!isActive}
+                  onPause={() => { if (isActive) setPlaying(false); }}
                   onPlaying={() => {
+                    if (isActive) setPlaying(true);
                     if (isActive && !preloadNext) {
                       setPreloadNext(true);
                     }
@@ -203,9 +226,21 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
               );
             })}
 
-            <div className="cinema-progress-track" aria-hidden="true">
-              <div ref={progressBarRef} className="cinema-progress-fill" />
-            </div>
+            {showFilm && (
+              <>
+                <div className="film-controls">
+                  <button type="button" aria-label={playing ? t.videoPause : t.videoPlay} onClick={togglePlay}>
+                    {playing ? <Pause size={16} /> : <Play size={16} />}
+                  </button>
+                  <button type="button" aria-label={muted ? t.videoUnmute : t.videoMute} onClick={() => setMuted(!muted)}>
+                    {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                  </button>
+                </div>
+                <div className="cinema-progress-track" aria-hidden="true">
+                  <div ref={progressBarRef} className="cinema-progress-fill" />
+                </div>
+              </>
+            )}
           </div>
 
           <div className="cinema-bar">
@@ -216,7 +251,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
                 rel="noopener noreferrer"
                 className="btn btn--primary btn--hero"
                 onPointerMove={handleButtonSpotlight}
-                aria-label={isEn ? "Download Windows installer" : "下载 Windows 桌面安装包"}
+                aria-label={t.windowsAria}
               >
                 <Monitor size={16} strokeWidth={2.1} aria-hidden="true" />
                 <span>{t.btnWindows}</span>
@@ -228,7 +263,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
                 rel="noopener noreferrer"
                 className="btn btn--primary btn--hero"
                 onPointerMove={handleButtonSpotlight}
-                aria-label={isEn ? "Download Mac for Apple Silicon" : "下载 Mac 正式版（仅限 M 系列）"}
+                aria-label={t.macAria}
                 aria-describedby="mac-signing"
                 title={`${t.dlMacName} · ${t.dlMacMeta}`}
               >
@@ -242,7 +277,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
                 rel="noopener noreferrer"
                 className="btn btn--surface btn--hero"
                 onPointerMove={handleButtonSpotlight}
-                aria-label={isEn ? "Download Android APK" : "下载 Android APK"}
+                aria-label={t.androidAria}
               >
                 <Smartphone size={16} strokeWidth={1.9} aria-hidden="true" />
                 <span>{t.btnAndroid}</span>

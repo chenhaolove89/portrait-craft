@@ -1,3 +1,5 @@
+import { feedbackPageUrl, type FeedbackCode, type CategoryKey, type PlatformKey } from "../../shared/feedback";
+
 export interface Env {
   GITHUB_OWNER: string;
   GITHUB_REPO: string;
@@ -9,9 +11,6 @@ export interface Env {
   /** Optional encrypted secret: WeCom group bot webhook URL */
   WECOM_WEBHOOK_URL?: string;
 }
-
-type CategoryKey = "bug" | "feature" | "raw" | "tether" | "other";
-type PlatformKey = "windows" | "android" | "website";
 
 export interface FeedbackPayload {
   category?: string;
@@ -34,6 +33,7 @@ const CATEGORY_META: Record<CategoryKey, { label: string; ghLabel: string; prefi
 
 const PLATFORM_LABELS: Record<PlatformKey, string> = {
   windows: "Windows 桌面端",
+  mac: "Mac 桌面端",
   android: "Android 移动端",
   website: "官网 / 其他",
 };
@@ -83,6 +83,25 @@ function jsonResponse(body: unknown, status: number, corsOrigin: string | null):
     headers["Access-Control-Max-Age"] = "86400";
   }
   return new Response(JSON.stringify(body), { status, headers });
+}
+
+// Preserve the original error strings for clients deployed before the code field.
+const FAILURES = {
+  NOT_FOUND: [404, "Not Found"],
+  ORIGIN_DENIED: [403, "Origin not allowed"],
+  RATE_LIMITED: [429, "提交过于频繁，请 1 分钟后再试。"],
+  INVALID_JSON: [400, "请求格式错误，需为 JSON。"],
+  INVALID_BODY: [400, "请求体必须为 JSON 对象。"],
+  INVALID_FIELD: [400, "字段格式无效，所有表单字段必须为文本字符串。"],
+  MESSAGE_TOO_SHORT: [400, "请至少填写 5 个字的反馈内容。"],
+  MESSAGE_TOO_LONG: [400, "反馈内容请控制在 2000 字以内。"],
+  UNAVAILABLE: [503, "服务端尚未配置 GITHUB_TOKEN。"],
+  TICKET_FAILED: [502, "反馈入库暂时失败，请稍后重试或前往 GitHub 提交。"],
+} as const satisfies Record<FeedbackCode, readonly [number, string]>;
+
+function failure(code: FeedbackCode, origin: string | null) {
+  const [status, error] = FAILURES[code];
+  return jsonResponse({ ok: false, code, error }, status, origin);
 }
 
 async function notifyWeChatChannels(
@@ -155,28 +174,28 @@ export default {
     }
 
     if (request.method !== "POST" || (url.pathname !== "/" && url.pathname !== "/api/feedback")) {
-      return jsonResponse({ ok: false, error: "Not Found" }, 404, corsOrigin);
+      return failure("NOT_FOUND", corsOrigin);
     }
 
     // Reject cross-origin POSTs from unlisted domains
     if (request.headers.get("Origin") && !corsOrigin) {
-      return jsonResponse({ ok: false, error: "Origin not allowed" }, 403, null);
+      return failure("ORIGIN_DENIED", null);
     }
 
     const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
     if (isRateLimited(clientIp)) {
-      return jsonResponse({ ok: false, error: "提交过于频繁，请 1 分钟后再试。" }, 429, corsOrigin);
+      return failure("RATE_LIMITED", corsOrigin);
     }
 
     let rawJson: unknown;
     try {
       rawJson = await request.json();
     } catch {
-      return jsonResponse({ ok: false, error: "请求格式错误，需为 JSON。" }, 400, corsOrigin);
+      return failure("INVALID_JSON", corsOrigin);
     }
 
     if (typeof rawJson !== "object" || rawJson === null || Array.isArray(rawJson)) {
-      return jsonResponse({ ok: false, error: "请求体必须为 JSON 对象。" }, 400, corsOrigin);
+      return failure("INVALID_BODY", corsOrigin);
     }
     const payload = rawJson as Record<string, unknown>;
 
@@ -204,7 +223,7 @@ export default {
       !versionField.ok ||
       !pageUrlField.ok
     ) {
-      return jsonResponse({ ok: false, error: "字段格式无效，所有表单字段必须为文本字符串。" }, 400, corsOrigin);
+      return failure("INVALID_FIELD", corsOrigin);
     }
 
     // Silent drop if honeypot triggered
@@ -213,28 +232,28 @@ export default {
     }
 
     const categoryRaw = (categoryField.value || "other") as CategoryKey;
-    const categoryKey: CategoryKey = categoryRaw in CATEGORY_META ? categoryRaw : "other";
+    const categoryKey: CategoryKey = Object.hasOwn(CATEGORY_META, categoryRaw) ? categoryRaw : "other";
     const meta = CATEGORY_META[categoryKey];
 
     const platformRaw = (platformField.value || "windows") as PlatformKey;
-    const platformKey: PlatformKey = platformRaw in PLATFORM_LABELS ? platformRaw : "windows";
+    const platformKey: PlatformKey = Object.hasOwn(PLATFORM_LABELS, platformRaw) ? platformRaw : "windows";
 
     const message = messageField.value.trim();
     if (message.length < 5) {
-      return jsonResponse({ ok: false, error: "请至少填写 5 个字的反馈内容。" }, 400, corsOrigin);
+      return failure("MESSAGE_TOO_SHORT", corsOrigin);
     }
     if (message.length > 2000) {
-      return jsonResponse({ ok: false, error: "反馈内容请控制在 2000 字以内。" }, 400, corsOrigin);
+      return failure("MESSAGE_TOO_LONG", corsOrigin);
     }
 
     const contact = contactField.value.trim().slice(0, 120);
     const version = versionField.value.trim().slice(0, 32);
-    const pageUrl = pageUrlField.value.trim().slice(0, 200);
+    const pageUrl = feedbackPageUrl(pageUrlField.value).slice(0, 200);
     const ua = (request.headers.get("User-Agent") || "").slice(0, 180);
 
     const githubToken = (env.GITHUB_TOKEN || "").trim();
     if (!githubToken) {
-      return jsonResponse({ ok: false, error: "服务端尚未配置 GITHUB_TOKEN。" }, 503, corsOrigin);
+      return failure("UNAVAILABLE", corsOrigin);
     }
 
     const firstLine = message.split(/\r?\n/)[0].replace(/\s+/g, " ").trim().slice(0, 46);
@@ -256,36 +275,32 @@ export default {
       .filter((line): line is string => line !== null)
       .join("\n");
 
-    const ghRes = await fetch(
-      `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/issues`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${githubToken}`,
-          Accept: "application/vnd.github+json",
-          "Content-Type": "application/json",
-          "User-Agent": "Portrait-Craft-Feedback-Worker/1.0",
-          "X-GitHub-Api-Version": "2022-11-28",
-        },
-        body: JSON.stringify({
-          title: issueTitle,
-          body: issueBody,
-          labels: ["website-feedback", meta.ghLabel],
-        }),
-      }
-    );
-
-    if (!ghRes.ok) {
-      const errText = await ghRes.text().catch(() => "");
-      console.error("GitHub API error:", ghRes.status, errText);
-      return jsonResponse(
-        { ok: false, error: "反馈入库暂时失败，请稍后重试或前往 GitHub 提交。" },
-        502,
-        corsOrigin
+    let created: { number: number; html_url: string };
+    try {
+      const ghRes = await fetch(
+        `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/issues`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${githubToken}`,
+            Accept: "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "Portrait-Craft-Feedback-Worker/1.0",
+            "X-GitHub-Api-Version": "2022-11-28",
+          },
+          body: JSON.stringify({
+            title: issueTitle,
+            body: issueBody,
+            labels: ["website-feedback", meta.ghLabel],
+          }),
+        }
       );
+      if (!ghRes.ok) return failure("TICKET_FAILED", corsOrigin);
+      created = await ghRes.json();
+      if (!created?.number || !created.html_url) return failure("TICKET_FAILED", corsOrigin);
+    } catch {
+      return failure("TICKET_FAILED", corsOrigin);
     }
-
-    const created = (await ghRes.json()) as { number: number; html_url: string };
 
     // Never forward private user contact info to third-party WeChat/ServerChan webhook channels;
     // keep contact details strictly inside the private feedback repository issue.

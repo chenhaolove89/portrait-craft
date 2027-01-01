@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, X } from "lucide-react";
-import { COPY, type Lang } from "../data/i18n";
+import { COPY, format, type Lang } from "../i18n";
+import { PresetError } from "../data/presetError";
+import { fetchOfficialDisplay } from "../data/officialPresets";
 import type { PresetItem } from "../data/presets";
 import { useModalDialog } from "../hooks/useModalDialog";
 
@@ -12,40 +14,49 @@ interface PresetDeepLinkModalProps {
 }
 
 export function PresetDeepLinkModal({ lang, presetParam, onCopy, onToast }: PresetDeepLinkModalProps) {
-  const isEn = lang === "en";
-  const t = COPY[lang];
+  const t = COPY[lang].preset;
   const dialogRef = useRef<HTMLDialogElement>(null);
 
+  const [display, setDisplay] = useState<Awaited<ReturnType<typeof fetchOfficialDisplay>>>();
   const [open, setOpen] = useState(false);
   const [item, setItem] = useState<PresetItem | null>(null);
   const [shareCode, setShareCode] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     void import("../data/presets")
       .then(async (mod) => {
         const parsed = await mod.parsePresetInputAsync(presetParam);
+        if (signal.aborted) return;
         let code = presetParam;
-        try {
-          code = await mod.encodePc2ShareCode(mod.toPc2PresetData(parsed));
-        } catch {
-          if (!parsed.pc2) code = mod.encodeShareCode(parsed);
+        if (/^PC2-[A-Za-z0-9_-]+$/.test(code)) {
+          void fetchOfficialDisplay(code, lang, signal)
+            .then((labels) => { if (!signal.aborted) setDisplay(labels); })
+            .catch(() => {}); // Offline visitors still get the original preset.
+        } else {
+          try {
+            code = await mod.encodePc2ShareCode(mod.toPc2PresetData(parsed));
+          } catch (error) {
+            if (parsed.pc2) throw error;
+            code = mod.encodeShareCode(parsed);
+          }
         }
-        if (!active) return;
+        if (signal.aborted) return;
         setItem(parsed);
         setShareCode(code);
         setOpen(true);
       })
-      .catch(() => {
-        if (!active) return;
-        setError(isEn ? "Invalid preset share code in URL." : "链接中的预设分享码无效。");
+      .catch((error) => {
+        if (signal.aborted) return;
+        setError(t.errors[error instanceof PresetError ? error.code : "invalid"]);
         setOpen(true);
       });
-    return () => {
-      active = false;
-    };
-  }, [presetParam, isEn]);
+    return () => controller.abort();
+  }, [presetParam, lang, t]);
+
+  const name = display?.name || item?.name || t.unnamed;
 
   const { requestClose } = useModalDialog(dialogRef, open, () => setOpen(false));
 
@@ -58,18 +69,14 @@ export function PresetDeepLinkModal({ lang, presetParam, onCopy, onToast }: Pres
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    onToast(
-      isEn
-        ? `Launching Portrait Craft Desktop to install "${item.name}"`
-        : `已唤起桌面端安装「${item.name}」`
-    );
+    onToast(format(t.launching, { name }));
   };
 
   const handleDownloadFile = async () => {
     if (!item) return;
     const mod = await import("../data/presets");
-    mod.downloadPcPresetFile(mod.toPc2PresetData(item));
-    onToast(isEn ? `Downloaded ${item.name}.pcpreset` : `已下载「${item.name}」.pcpreset`);
+    const file = mod.downloadPcPresetFile(mod.toPc2PresetData(item));
+    onToast(format(t.downloaded, { file }));
   };
 
   return (
@@ -82,13 +89,13 @@ export function PresetDeepLinkModal({ lang, presetParam, onCopy, onToast }: Pres
       <div className="dialog-sheet">
         <div className="dialog-head">
           <h1 id="preset-deeplink-title" className="dialog-title">
-            {item ? item.name : isEn ? "Shared Preset" : "预设分享码"}
+            {item ? name : t.title}
           </h1>
           <button
             type="button"
             className="dialog-close"
             onClick={requestClose}
-            aria-label={isEn ? "Close preset dialog" : "关闭预设弹窗"}
+            aria-label={t.close}
           >
             <X size={18} aria-hidden="true" />
           </button>
@@ -101,7 +108,7 @@ export function PresetDeepLinkModal({ lang, presetParam, onCopy, onToast }: Pres
         ) : item ? (
           <div className="preset-deeplink-body">
             <p className="dialog-sub">
-              {item.category}
+              {display?.category || item.category || t.category}
               {item.author ? ` · @${item.author}` : ""}
             </p>
             <div className="qr-actions">
@@ -111,7 +118,7 @@ export function PresetDeepLinkModal({ lang, presetParam, onCopy, onToast }: Pres
                 onClick={() => void handleInstallDesktop()}
               >
                 <ExternalLink size={14} aria-hidden="true" />
-                <span>{isEn ? "Install in Desktop" : "装入桌面端"}</span>
+                <span>{t.install}</span>
               </button>
               <button
                 type="button"
@@ -124,9 +131,9 @@ export function PresetDeepLinkModal({ lang, presetParam, onCopy, onToast }: Pres
               <button
                 type="button"
                 className="btn btn--ghost btn--sm"
-                onClick={() => onCopy(shareCode, t.toastCopiedCode)}
+                onClick={() => onCopy(shareCode, COPY[lang].toastCopiedCode)}
               >
-                {isEn ? "Copy Code" : "复制分享码"}
+                {t.copy}
               </button>
             </div>
           </div>

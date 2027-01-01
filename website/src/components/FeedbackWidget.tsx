@@ -1,11 +1,9 @@
 import { useRef, useState, type FormEvent } from "react";
 import { CheckCircle2, ExternalLink, Loader2, Send, X } from "lucide-react";
-import type { Lang } from "../data/i18n";
-import { REPO_URL } from "../hooks/useGitHubSync";
+import { COPY, format, type Lang } from "../i18n";
+import { CATEGORIES, PLATFORMS, feedbackPageUrl, type CategoryKey, type PlatformKey } from "../../shared/feedback";
+import { publicIssueUrl, feedbackError } from "../data/feedback";
 import { useModalDialog } from "../hooks/useModalDialog";
-
-type CategoryKey = "bug" | "feature" | "raw" | "tether" | "other";
-type PlatformKey = "windows" | "android" | "website";
 
 interface FeedbackWidgetProps {
   lang: Lang;
@@ -16,25 +14,11 @@ interface FeedbackWidgetProps {
 }
 
 const DEFAULT_FEEDBACK_API_URL = "https://portrait-craft-feedback.chenhaolove89.workers.dev/api/feedback";
-const FEEDBACK_API_URL = (import.meta.env.VITE_FEEDBACK_API_URL || DEFAULT_FEEDBACK_API_URL).trim();
-
-const CATEGORIES: { key: CategoryKey; zh: string; en: string }[] = [
-  { key: "bug", zh: "Bug 报错", en: "Bug Report" },
-  { key: "feature", zh: "功能建议", en: "Feature Idea" },
-  { key: "raw", zh: "相机 RAW", en: "Camera RAW" },
-  { key: "tether", zh: "手机联机", en: "Tethering" },
-  { key: "other", zh: "其他", en: "Other" },
-];
-
-const PLATFORMS: { key: PlatformKey; zh: string; en: string }[] = [
-  { key: "windows", zh: "Windows 桌面端", en: "Windows App" },
-  { key: "android", zh: "Android 移动端", en: "Android App" },
-  { key: "website", zh: "官网 / 其他", en: "Website / Other" },
-];
+const FEEDBACK_API_URL = (import.meta.env.VITE_FEEDBACK_API_URL ?? DEFAULT_FEEDBACK_API_URL).trim();
 
 export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: FeedbackWidgetProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const isEn = lang === "en";
+  const t = COPY[lang].feedback;
 
   const [category, setCategory] = useState<CategoryKey>("feature");
   const [platform, setPlatform] = useState<PlatformKey>("windows");
@@ -53,28 +37,18 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
 
   const { requestClose } = useModalDialog(dialogRef, open, handleCloseDone);
 
-  const buildFallbackGithubUrl = () => {
-    const cat = CATEGORIES.find((c) => c.key === category);
-    const params = new URLSearchParams({
-      title: `[${cat ? (isEn ? cat.en : cat.zh) : "Feedback"}] ${message.trim().slice(0, 40)}`,
-      body: `${message.trim()}\n\nPlatform: ${platform} | Version: ${latestTag}`,
-    });
-    return `${REPO_URL}/issues/new?${params.toString()}`;
-  };
-
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg("");
 
     const trimmed = message.trim();
     if (trimmed.length < 5) {
-      setErrorMsg(isEn ? "Please enter at least 5 characters." : "请至少填写 5 个字的反馈描述。");
+      setErrorMsg(t.errors.MESSAGE_TOO_SHORT);
       return;
     }
 
     if (!FEEDBACK_API_URL) {
-      window.open(buildFallbackGithubUrl(), "_blank", "noopener,noreferrer");
-      onToast(isEn ? "Opened GitHub Issue form" : "已为您打开 GitHub 反馈页");
+      setErrorMsg(t.errors.UNAVAILABLE);
       return;
     }
 
@@ -82,6 +56,7 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
     try {
       const res = await fetch(FEEDBACK_API_URL, {
         method: "POST",
+        referrerPolicy: "no-referrer",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           category,
@@ -89,20 +64,21 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
           message: trimmed,
           contact: contact.trim(),
           version: latestTag,
-          pageUrl: window.location.href,
+          pageUrl: feedbackPageUrl(window.location.href),
           website: honeypot,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; id?: number; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; id?: number; code?: string };
       if (!res.ok || !data.ok) {
-        throw new Error(data.error || (isEn ? "Submission failed. Please try again." : "提交失败，请稍后重试。"));
+        setErrorMsg(feedbackError(t, data.code));
+        return;
       }
       setSubmittedId(typeof data.id === "number" ? data.id : 0);
       setMessage("");
       setContact("");
-      onToast(isEn ? "Feedback received — thank you!" : "反馈已送达开发者，感谢支持！");
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : isEn ? "Network error." : "网络连接异常，请稍后重试。");
+      onToast(t.received);
+    } catch {
+      setErrorMsg(t.network);
     } finally {
       setSubmitting(false);
     }
@@ -119,19 +95,15 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
         <div className="dialog-head">
           <div>
             <h1 id="feedback-dialog-title" className="dialog-title">
-              {isEn ? "Send Feedback" : "意见反馈"}
+              {t.title}
             </h1>
-            <p className="dialog-sub">
-              {isEn
-                ? "No GitHub account required — sent privately to the maintainer."
-                : "无需 GitHub 账号，直达开发者私有收件箱。"}
-            </p>
+            <p className="dialog-sub">{t.private}</p>
           </div>
           <button
             type="button"
             className="dialog-close"
             onClick={requestClose}
-            aria-label={isEn ? "Close feedback dialog" : "关闭反馈窗口"}
+            aria-label={t.close}
           >
             <X size={18} aria-hidden="true" />
           </button>
@@ -140,26 +112,18 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
         {submittedId !== null ? (
           <div className="feedback-success">
             <CheckCircle2 size={32} className="feedback-success-icon" aria-hidden="true" />
-            <h2>{isEn ? "Feedback Received" : "已收到你的反馈"}</h2>
-            <p>
-              {submittedId > 0
-                ? isEn
-                  ? `Logged privately as ticket #${submittedId}.`
-                  : `已建档为私有工单 #${submittedId}，开发者会尽快跟进。`
-                : isEn
-                  ? "Thank you for helping improve Portrait Craft."
-                  : "感谢帮助 Portrait Craft 变得更好。"}
-            </p>
+            <h2>{t.received}</h2>
+            <p>{submittedId > 0 ? format(t.ticket, { id: submittedId }) : t.thanks}</p>
             <div className="feedback-success-actions">
               <button
                 type="button"
                 className="btn btn--surface btn--sm"
                 onClick={() => setSubmittedId(null)}
               >
-                {isEn ? "Send another" : "再发一条"}
+                {t.again}
               </button>
               <button type="button" className="btn btn--primary btn--sm" onClick={requestClose}>
-                {isEn ? "Done" : "完成"}
+                {t.done}
               </button>
             </div>
           </div>
@@ -177,32 +141,34 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
             />
 
             <div className="field-group">
-              <span className="field-label">{isEn ? "Category" : "反馈类型"}</span>
-              <div className="fb-pill-row" role="group" aria-label={isEn ? "Category" : "反馈类型"}>
+              <span className="field-label">{t.category}</span>
+              <div className="fb-pill-row" role="group" aria-label={t.category}>
                 {CATEGORIES.map((c) => (
                   <button
-                    key={c.key}
+                    key={c}
+                    aria-pressed={category === c}
                     type="button"
-                    className={`fb-pill${category === c.key ? " is-active" : ""}`}
-                    onClick={() => setCategory(c.key)}
+                    className={`fb-pill${category === c ? " is-active" : ""}`}
+                    onClick={() => setCategory(c)}
                   >
-                    {isEn ? c.en : c.zh}
+                    {t.categories[c]}
                   </button>
                 ))}
               </div>
             </div>
 
             <div className="field-group">
-              <span className="field-label">{isEn ? "Platform" : "涉及端"}</span>
-              <div className="fb-pill-row" role="group" aria-label={isEn ? "Platform" : "涉及端"}>
+              <span className="field-label">{t.platform}</span>
+              <div className="fb-pill-row" role="group" aria-label={t.platform}>
                 {PLATFORMS.map((p) => (
                   <button
-                    key={p.key}
+                    key={p}
+                    aria-pressed={platform === p}
                     type="button"
-                    className={`fb-pill${platform === p.key ? " is-active" : ""}`}
-                    onClick={() => setPlatform(p.key)}
+                    className={`fb-pill${platform === p ? " is-active" : ""}`}
+                    onClick={() => setPlatform(p)}
                   >
-                    {isEn ? p.en : p.zh}
+                    {t.platforms[p]}
                   </button>
                 ))}
               </div>
@@ -211,7 +177,7 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
             <div className="field-group">
               <div className="field-label-bar">
                 <label className="field-label" htmlFor="fb-message">
-                  {isEn ? "Details" : "具体描述"}
+                  {t.details}
                 </label>
                 <span className="fb-char-count">{message.length} / 2000</span>
               </div>
@@ -223,17 +189,13 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
                 className="dark-textarea"
-                placeholder={
-                  isEn
-                    ? "Describe the bug, camera model, or feature idea…"
-                    : "请描述遇到的问题、期望的修图功能，或需要适配的相机型号…"
-                }
+                placeholder={t.placeholder}
               />
             </div>
 
             <div className="field-group">
               <label className="field-label" htmlFor="fb-contact">
-                {isEn ? "Contact (Optional — kept private)" : "联系方式（选填 · 仅开发者私密可见）"}
+                {t.contact}
               </label>
               <input
                 id="fb-contact"
@@ -244,7 +206,7 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
                 value={contact}
                 onChange={(e) => setContact(e.target.value)}
                 className="dark-input"
-                placeholder={isEn ? "Email or WeChat ID…" : "可留微信号或邮箱，方便回复进展…"}
+                placeholder={t.contactHint}
               />
             </div>
 
@@ -256,13 +218,13 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
 
             <div className="feedback-footer">
               <a
-                href={buildFallbackGithubUrl()}
+                href={publicIssueUrl(t, category, platform, latestTag)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="fb-gh-fallback"
               >
                 <ExternalLink size={13} aria-hidden="true" />
-                <span>{isEn ? "Attach screenshots on GitHub" : "附截图请走 GitHub Issue"}</span>
+                <span>{t.public}</span>
               </a>
 
               <button type="submit" className="btn btn--primary btn--sm" disabled={submitting}>
@@ -271,7 +233,7 @@ export function FeedbackWidget({ lang, latestTag, open, onClose, onToast }: Feed
                 ) : (
                   <Send size={13} aria-hidden="true" />
                 )}
-                <span>{submitting ? (isEn ? "Sending…" : "提交中…") : isEn ? "Submit" : "提交"}</span>
+                <span>{submitting ? t.sending : t.submit}</span>
               </button>
             </div>
           </form>

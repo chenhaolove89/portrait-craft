@@ -3,29 +3,9 @@
  * Byte-compatible with Python `portrait_craft.core.community` and Desktop `shareCodeV2.ts`.
  */
 
+import { PresetError, WIRE_DEFAULTS } from "./presetError";
+
 export type PresetKindV2 = "portrait" | "scene" | "combo" | "modifier";
-
-export const KIND_LABELS: Record<PresetKindV2, { zh: string; en: string }> = {
-  portrait: { zh: "人物预设", en: "Portrait" },
-  scene: { zh: "场景色彩", en: "Scene" },
-  combo: { zh: "一键组合", en: "Combo" },
-  modifier: { zh: "专项微调", en: "Modifier" },
-};
-
-export const SCOPE_LABELS: Record<string, { zh: string; en: string }> = {
-  "portrait.skin": { zh: "肤质底妆", en: "Skin" },
-  "portrait.wrinkle_detail": { zh: "祛纹细节", en: "Details" },
-  "portrait.makeup": { zh: "妆容", en: "Makeup" },
-  "portrait.face_reshape": { zh: "面部微调", en: "Face" },
-  "portrait.body_reshape": { zh: "体态塑形", en: "Body" },
-  "portrait.clothing": { zh: "衣物整理", en: "Clothing" },
-  "scene.tone_color": { zh: "影调色彩", en: "Tone" },
-  "scene.hsl_grading": { zh: "HSL与色轮", en: "HSL & Wheels" },
-  "scene.regions": { zh: "分区调色", en: "Regions" },
-  "scene.lighting_backdrop": { zh: "重打光/背景", en: "Lighting" },
-  "scene.lut": { zh: "3D LUT", en: "3D LUT" },
-  "scene.detail_effects": { zh: "细节暗角", en: "Effects" },
-};
 
 export interface Pc2PresetData {
   kind: PresetKindV2;
@@ -77,7 +57,7 @@ function base64UrlToBytes(b64url: string): Uint8Array {
 
 async function zlibCompress(input: Uint8Array): Promise<Uint8Array> {
   if (typeof CompressionStream === "undefined") {
-    throw new Error("当前浏览器不支持 CompressionStream 压缩接口。");
+    throw new PresetError("compression");
   }
   const stream = new Blob([input.slice().buffer]).stream().pipeThrough(new CompressionStream("deflate"));
   const buf = await new Response(stream).arrayBuffer();
@@ -86,7 +66,7 @@ async function zlibCompress(input: Uint8Array): Promise<Uint8Array> {
 
 async function zlibDecompress(input: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream === "undefined") {
-    throw new Error("当前浏览器不支持 DecompressionStream 解压接口。");
+    throw new PresetError("decompression");
   }
   const stream = new Blob([input.slice().buffer]).stream().pipeThrough(new DecompressionStream("deflate"));
   const reader = stream.getReader();
@@ -99,7 +79,7 @@ async function zlibDecompress(input: Uint8Array): Promise<Uint8Array> {
       size += value.byteLength;
       if (size > MAX_DECOMPRESSED_BYTES) {
         await reader.cancel();
-        throw new Error("分享码解压体积超过 256 KB 安全上限。");
+        throw new PresetError("tooLarge");
       }
       chunks.push(value);
     }
@@ -142,8 +122,8 @@ export async function encodePc2ShareCode(data: Pc2PresetData): Promise<string> {
   const compact: Record<string, unknown> = {
     v: 2,
     k: data.kind,
-    n: String(data.name || "开放预设").trim().slice(0, 60),
-    c: String(data.category || "社区分享").trim().slice(0, 40),
+    n: String(data.name || "").trim().slice(0, 60) || WIRE_DEFAULTS.name,
+    c: String(data.category || "").trim().slice(0, 40) || WIRE_DEFAULTS.category,
     sc: data.scopes.length ? data.scopes : [data.kind === "scene" ? "scene.tone_color" : "portrait.skin"],
   };
   if (data.description?.trim()) compact.d = data.description.trim().slice(0, 240);
@@ -164,10 +144,10 @@ export async function encodePc2ShareCode(data: Pc2PresetData): Promise<string> {
   if (data.lut_bundle) compact.lb = portableLutReference(data.lut_bundle);
 
   const jsonBytes = new TextEncoder().encode(JSON.stringify(compact));
-  if (jsonBytes.byteLength > MAX_DECOMPRESSED_BYTES) throw new Error("预设体积超过 256 KB。");
+  if (jsonBytes.byteLength > MAX_DECOMPRESSED_BYTES) throw new PresetError("tooLarge");
   const compressed = await zlibCompress(jsonBytes);
   const code = `PC2-${bytesToBase64Url(compressed)}`;
-  if (code.length > MAX_CODE_LENGTH) throw new Error("分享码过长，请下载 .pcpreset 文件。");
+  if (code.length > MAX_CODE_LENGTH) throw new PresetError("tooLong");
   return code;
 }
 
@@ -187,14 +167,14 @@ export async function decodePc2ShareCode(rawInput: string): Promise<Pc2PresetDat
     const match = trimmed.match(/PC2-[A-Za-z0-9_-]{12,}/);
     if (match) token = match[0];
   }
-  if (!token) throw new Error("未识别到有效的 PC2- 分享码。");
-  if (token.length > MAX_CODE_LENGTH) throw new Error("分享码长度超过上限。");
+  if (!token) throw new PresetError("invalidPc2");
+  if (token.length > MAX_CODE_LENGTH) throw new PresetError("tooLong");
 
   const bytes = base64UrlToBytes(token.slice(4));
   const inflated = await zlibDecompress(bytes);
   const parsed = JSON.parse(new TextDecoder().decode(inflated)) as Record<string, unknown>;
   if (!parsed || parsed.v !== 2 || !Array.isArray(parsed.sc)) {
-    throw new Error("PC2 分享码数据结构无效。");
+    throw new PresetError("invalidPc2");
   }
   const kindRaw = String(parsed.k || "scene");
   const kind: PresetKindV2 =
@@ -204,12 +184,12 @@ export async function decodePc2ShareCode(rawInput: string): Promise<Pc2PresetDat
   const rawAuthor = presetRecord(parsed.a) ?? {};
   return {
     kind,
-    name: String(parsed.n || "分享预设").slice(0, 60),
-    category: String(parsed.c || "社区分享").slice(0, 40),
+    name: String(parsed.n || "").slice(0, 60),
+    category: String(parsed.c || "").slice(0, 40),
     description: String(parsed.d || "").slice(0, 240),
     tags: Array.isArray(parsed.t) ? parsed.t.map(String).slice(0, 12) : [],
     author: {
-      name: String(rawAuthor.name || "Community Creator").slice(0, 60),
+      name: String(rawAuthor.name || "").slice(0, 60),
       url: typeof rawAuthor.url === "string" && rawAuthor.url.startsWith("https://") ? rawAuthor.url : undefined,
       license: typeof rawAuthor.license === "string" ? rawAuthor.license : null,
     },
@@ -231,21 +211,31 @@ export function buildDeepLinkInstallUrl(code: string): string {
   return `portraitcraft://preset/install?code=${encodeURIComponent(code)}`;
 }
 
-export function buildPcPresetV2Json(data: Pc2PresetData): string {
-  const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-  const slug = data.name
+// The file schema requires ASCII ids. Keep the old Latin slug and distinguish
+// non-Latin names without transliterating the original name or the filename.
+function presetSlug(name: string): string {
+  const slug = name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_|_$/g, "")
-    .slice(0, 24) || "preset";
+    .slice(0, 24);
+  if (slug || !name) return slug || "preset";
+  let id = 2166136261;
+  for (const byte of new TextEncoder().encode(name)) id = Math.imul(id ^ byte, 16777619);
+  return `preset_${(id >>> 0).toString(16)}`;
+}
+
+export function buildPcPresetV2Json(data: Pc2PresetData): string {
+  const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const slug = presetSlug(data.name);
   return JSON.stringify(
     {
       schema: "portrait-craft.preset",
       version: 2,
       id: `community:${data.kind}:${slug}`,
       kind: data.kind,
-      name: data.name,
-      category: data.category,
+      name: data.name || WIRE_DEFAULTS.name,
+      category: data.category || WIRE_DEFAULTS.category,
       tags: data.tags,
       description: data.description,
       builtin: false,
@@ -258,7 +248,6 @@ export function buildPcPresetV2Json(data: Pc2PresetData): string {
       origin: {
         source: "community",
         imported_at: now,
-        fidelity_note: "100% 白盒参数，支持双槽位叠加与微调",
       },
       scopes: data.scopes,
       default_strength: data.default_strength ?? 1.0,
@@ -278,7 +267,7 @@ export function buildPcPresetV2Json(data: Pc2PresetData): string {
   );
 }
 
-export function downloadPcPresetFile(data: Pc2PresetData): void {
+export function downloadPcPresetFile(data: Pc2PresetData): string {
   const blob = new Blob([buildPcPresetV2Json(data)], { type: "application/json;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const safeName = (data.name || "portrait-craft-preset")
@@ -293,4 +282,5 @@ export function downloadPcPresetFile(data: Pc2PresetData): void {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+  return a.download;
 }

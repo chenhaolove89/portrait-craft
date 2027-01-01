@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { Download, X } from "lucide-react";
-import { COPY, type Lang } from "../data/i18n";
+import { COPY, type Lang } from "../i18n";
 import type { GitHubSyncState } from "../hooks/useGitHubSync";
 import { useModalDialog } from "../hooks/useModalDialog";
 
@@ -14,7 +14,6 @@ interface QrDownloadDialogProps {
 
 export function QrDownloadDialog({ lang, gh, open, onClose, onCopy }: QrDownloadDialogProps) {
   const t = COPY[lang];
-  const isEn = lang === "en";
   const dialogRef = useRef<HTMLDialogElement>(null);
   const { requestClose } = useModalDialog(dialogRef, open, onClose);
 
@@ -34,7 +33,7 @@ export function QrDownloadDialog({ lang, gh, open, onClose, onCopy }: QrDownload
             type="button"
             className="dialog-close"
             onClick={requestClose}
-            aria-label={isEn ? "Close QR modal" : "关闭二维码弹窗"}
+            aria-label={t.qrClose}
           >
             <X size={18} aria-hidden="true" />
           </button>
@@ -49,10 +48,10 @@ export function QrDownloadDialog({ lang, gh, open, onClose, onCopy }: QrDownload
             title={t.qrCaption}
           >
             <img
-              src="./assets/mobile-apk-qr.svg"
+              src={`${import.meta.env.BASE_URL}assets/mobile-apk-qr.svg`}
               width={200}
               height={200}
-              alt={isEn ? "Portrait Craft Android APK QR code" : "Portrait Craft Android APK 下载二维码"}
+              alt={t.qrAlt}
             />
             <span>{t.qrCaption}</span>
           </a>
@@ -62,7 +61,7 @@ export function QrDownloadDialog({ lang, gh, open, onClose, onCopy }: QrDownload
           <div className="qr-actions">
             <a href={gh.apkUrl} target="_blank" rel="noopener noreferrer" className="btn btn--primary btn--sm">
               <Download size={14} aria-hidden="true" />
-              <span>{gh.apkSize ? `Android .apk (${gh.apkSize})` : "Android .apk"}</span>
+              <span>{gh.apkSize ? `${t.dlApk} (${gh.apkSize})` : t.dlApk}</span>
             </a>
             <button
               type="button"

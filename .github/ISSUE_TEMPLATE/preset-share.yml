@@ -1,59 +1,48 @@
-name: "分享人像预设 (Preset Share)"
-description: "投稿你的 Portrait Craft 精修预设，通过后将自动展示在官网「预设广场」中"
-title: "[预设] "
+name: Share a preset
+description: Publish a PC2 or legacy PC1 preset · 分享预设 · プリセットを共有
+title: "[Preset] "
 labels: ["preset-share"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢分享你的 **Portrait Craft** 人像精修预设！
-        提交后，官网的「预设广场」会自动从带有 `preset-share` 标签的公开 Issue 中同步展示你的预设（支持 `PC1-...` 分享码或桌面端导出的 `.json` 配方）。
-
+        This issue and its preset are **public**. Only share material you can distribute.
+        The desktop community feed can read codes from open issues labeled `preset-share`.
+        Try the website with `https://chenhaolove89.github.io/portrait-craft/?preset=PC2-...` using your complete code.
+        [简体中文](https://github.com/chenhaolove89/portrait-craft/blob/main/CONTRIBUTING.md#简体中文) · [日本語](https://github.com/chenhaolove89/portrait-craft/blob/main/CONTRIBUTING.md#日本語)
   - type: input
     id: preset_name
     attributes:
-      label: "预设名称"
-      description: "给你的预设起一个简短好记的名字"
-      placeholder: "例如：法式复古胶片人像"
+      label: Preset name · 预设名称 · プリセット名
     validations:
       required: true
-
-  - type: dropdown
+  - type: input
     id: category
     attributes:
-      label: "风格分类"
-      options:
-        - 商业精修
-        - 原生自然
-        - 影棚氛围
-        - 儿童安全
+      label: Style category · 风格分类 · カテゴリー
+      placeholder: "Portrait, 商业精修, フィルム…"
     validations:
       required: true
-
   - type: textarea
     id: summary
     attributes:
-      label: "适用场景与效果说明"
-      description: "简要介绍适用光线、肤质特点或修图亮点（1–2 句话即可）"
-      placeholder: "适合室内柔光棚拍，保留自然毛孔肌理同时提亮肤色通透度。"
+      label: When to use it · 适用场景与效果 · 用途と効果
+      description: Mention lighting, intended effect and any external LUT requirements.
     validations:
       required: true
-
   - type: textarea
     id: payload
     attributes:
-      label: "分享码 (PC1-...) 或配方 JSON"
-      description: "在官网「分享码工作台」生成的 PC1-... 分享码，或直接粘贴 Portrait Craft 导出的 .json 内容"
-      placeholder: "PC1-eyJ2IjoxLCJuIjoi..."
+      label: Share code or recipe JSON · 分享码或配方 · 共有コードまたはレシピ
+      description: Prefer a complete PC2- code. Legacy PC1- codes also work. JSON alone cannot populate the desktop issue feed.
+      placeholder: "PC2-…"
       render: text
     validations:
       required: true
-
   - type: textarea
     id: preview
     attributes:
-      label: "效果对比样张（可选）"
-      description: "可直接将对比图拖拽到下方输入框上传"
-      placeholder: "（可选）拖拽图片至此区域"
+      label: Optional preview · 可选样张 · 作例（任意）
+      description: Obtain permission and remove EXIF and identifying details before posting.
     validations:
       required: false
