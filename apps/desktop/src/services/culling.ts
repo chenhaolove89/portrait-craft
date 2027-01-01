@@ -619,7 +619,6 @@ export function buildEffectiveCullView(
         tags: [],
         reason_codes: [],
         recommendation_code: "dismissed",
-        tag_codes: [],
         recommendation_reason: tr("photoLibrary.aiTagsDismissedManually"),
       };
     }
@@ -786,7 +785,9 @@ export function buildEffectiveCullView(
         ? { avg_score: computeGroupAvgScore(group.photo_paths, nextAiByPath) }
         : {}),
       reason: resolvedReason,
-      reason_code: isManualBest ? "manual_best" : resolvedReason === group.reason ? group.reason_code : undefined,
+      reason_code: isManualBest ? "manual_best"
+        : isUngrouped || (bestPath && !wasPruned && bestPath === group.best_path && !wasManual(group))
+          ? group.reason_code : undefined,
     };
   });
 

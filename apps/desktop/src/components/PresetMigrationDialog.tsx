@@ -1,3 +1,5 @@
+import { PIXCAKE_PORTRAIT_TEMPLATE, PIXCAKE_SCENE_TEMPLATE } from "../i18n/protocol";
+import { tr, locale } from "../i18n";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -42,29 +44,9 @@ import type {
 
 type MigrationTab = "hald" | "pair" | "panel";
 
-const SCOPE_LABELS = new Map(PRESET_SCOPE_META.map((item) => [item.scope, item.label]));
+const scopeById = new Map(PRESET_SCOPE_META.map((item) => [item.scope, item]));
 
-const PIXCAKE_PORTRAIT_TEMPLATE = [
-  "中性灰磨皮 55",
-  "磨皮 45",
-  "肤色美白 50",
-  "祛黑眼圈 45",
-  "祛法令纹 35",
-  "祛眼袋 40",
-  "瘦脸 25",
-  "衣服祛褶 45",
-].join("\n");
 
-const PIXCAKE_SCENE_TEMPLATE = [
-  "曝光 18",
-  "对比度 12",
-  "高光 -25",
-  "阴影 22",
-  "色温 15",
-  "色调 6",
-  "自然饱和度 14",
-  "饱和度 -8",
-].join("\n");
 
 function notifyLutLibraryChanged(): void {
   if (typeof window !== "undefined") {
@@ -80,7 +62,7 @@ function buildPreviewPresetFromDraft(draft: PresetV2CreatePayload, idPrefix: str
     id: `${idPrefix}_${Date.now()}`,
     kind: draft.kind,
     name: draft.name,
-    category: draft.category || "迁移预览",
+    category: draft.category || tr("presetMigrationDialog.migrationPreview"),
     tags: draft.tags || [],
     description: draft.description || "",
     builtin: false,
@@ -136,48 +118,48 @@ export function extractPairMetricItems(
       ? Math.max(0, 1 - fineRatio)
       : readNumericMetric(portrait, "skin_hf_attenuation") ?? readNumericMetric(flat, "skin_hf_attenuation");
   if (hfAttenuation !== undefined) {
-    rows.push({ label: "皮肤高频平滑比", value: `${Math.round(hfAttenuation * 100)}%` });
+    rows.push({ label: tr("presetMigrationDialog.skinSmoothingRatio"), value: `${Math.round(hfAttenuation * 100)}%` });
   }
 
   const skinDeltaL =
     readNumericMetric(portrait, "skin_delta_l_rel", "skin_delta_l") ??
     readNumericMetric(flat, "skin_delta_l_rel", "skin_delta_l");
   if (skinDeltaL !== undefined) {
-    rows.push({ label: "肤色明度 ΔL*", value: `${skinDeltaL >= 0 ? "+" : ""}${skinDeltaL}` });
+    rows.push({ label: tr("presetMigrationDialog.skinLightnessL"), value: `${skinDeltaL >= 0 ? "+" : ""}${skinDeltaL}` });
   }
 
   const skinDeltaIta =
     readNumericMetric(portrait, "delta_ita_deg", "skin_delta_ita_deg") ??
     readNumericMetric(flat, "delta_ita_deg", "skin_delta_ita_deg");
   if (skinDeltaIta !== undefined) {
-    rows.push({ label: "肤色通透 ΔITA°", value: `${skinDeltaIta >= 0 ? "+" : ""}${skinDeltaIta}°` });
+    rows.push({ label: tr("presetMigrationDialog.skinToneIta"), value: `${skinDeltaIta >= 0 ? "+" : ""}${skinDeltaIta}°` });
   }
 
   const jawShrink =
     readNumericMetric(portrait, "jaw_shrink_ratio") ?? readNumericMetric(flat, "jaw_shrink_ratio");
   if (jawShrink !== undefined) {
-    rows.push({ label: "下颌宽度变化", value: `${(jawShrink * 100).toFixed(1)}%` });
+    rows.push({ label: tr("presetMigrationDialog.jawWidthChange"), value: `${(jawShrink * 100).toFixed(1)}%` });
   }
 
   const eyeDelta =
     readNumericMetric(portrait, "eye_open_delta", "eye_height_gain") ??
     readNumericMetric(flat, "eye_open_delta", "eye_height_gain");
   if (eyeDelta !== undefined) {
-    rows.push({ label: "眼裂高度变化", value: `${(eyeDelta * 100).toFixed(1)}%` });
+    rows.push({ label: tr("presetMigrationDialog.eyeOpeningChange"), value: `${(eyeDelta * 100).toFixed(1)}%` });
   }
 
   const sceneDeltaL =
     readNumericMetric(scene, "global_delta_l", "scene_delta_l") ??
     readNumericMetric(flat, "global_delta_l", "scene_delta_l");
   if (sceneDeltaL !== undefined) {
-    rows.push({ label: "画面明度 ΔL*", value: `${sceneDeltaL >= 0 ? "+" : ""}${sceneDeltaL}` });
+    rows.push({ label: tr("presetMigrationDialog.imageLightnessL"), value: `${sceneDeltaL >= 0 ? "+" : ""}${sceneDeltaL}` });
   }
 
   const sceneDeltaB =
     readNumericMetric(scene, "global_delta_b", "scene_delta_b") ??
     readNumericMetric(flat, "global_delta_b", "scene_delta_b");
   if (sceneDeltaB !== undefined) {
-    rows.push({ label: "全局色温倾向 Δb*", value: `${sceneDeltaB >= 0 ? "+" : ""}${sceneDeltaB}` });
+    rows.push({ label: tr("presetMigrationDialog.temperatureShiftB"), value: `${sceneDeltaB >= 0 ? "+" : ""}${sceneDeltaB}` });
   }
 
   return rows;
@@ -189,7 +171,7 @@ export function formatPanelUnmatchedItems(
   if (!items?.length) return "";
   return items
     .map((u) => {
-      const label = u.source_label ?? u.label ?? "未知参数";
+      const label = u.source_label ?? u.label ?? tr("presetMigrationDialog.unknownSetting");
       const val = u.source_value ?? u.value;
       return val !== undefined ? `${label}=${val}` : label;
     })
@@ -218,7 +200,7 @@ export function PresetMigrationDialog({
   const [haldLevel, setHaldLevel] = useState<6 | 8>(6);
   const [haldDownloading, setHaldDownloading] = useState(false);
   const [haldFile, setHaldFile] = useState<File | null>(null);
-  const [haldName, setHaldName] = useState("像素蛋糕色卡克隆");
+  const [haldName, setHaldName] = useState(tr("presetMigrationDialog.pixcakeChartMatch"));
   const [decomposeWhitebox, setDecomposeWhitebox] = useState(true);
   const [keepResidualLut, setKeepResidualLut] = useState(true);
   const [haldBusy, setHaldBusy] = useState(false);
@@ -237,7 +219,7 @@ export function PresetMigrationDialog({
   const [afterFile, setAfterFile] = useState<File | null>(null);
   const [pairMode, setPairMode] = useState<PairInferMode>("both");
   const [pairChildSafe, setPairChildSafe] = useState(false);
-  const [pairNamePrefix, setPairNamePrefix] = useState("像素蛋糕反推");
+  const [pairNamePrefix, setPairNamePrefix] = useState(tr("presetMigrationDialog.pixcakeMatching"));
   const [pairBusy, setPairBusy] = useState(false);
   const [pairSaving, setPairSaving] = useState(false);
   const [pairResult, setPairResult] = useState<PairInferResponse | null>(null);
@@ -247,7 +229,7 @@ export function PresetMigrationDialog({
 
   // --- Tab 3: Commercial Panel Screenshot / Recipe Text Mapping ---
   const [panelSoftware, setPanelSoftware] = useState<CommercialSoftwareProfile>("pixcake");
-  const [panelPresetName, setPanelPresetName] = useState("像素蛋糕参数迁移");
+  const [panelPresetName, setPanelPresetName] = useState(tr("presetMigrationDialog.pixcakeMigration"));
   const [panelChildSafe, setPanelChildSafe] = useState(false);
   const [panelScreenshot, setPanelScreenshot] = useState<File | null>(null);
   const [panelRecipeText, setPanelRecipeText] = useState("");
@@ -356,7 +338,7 @@ export function PresetMigrationDialog({
     if (!pairResult) {
       return { resolvedPortraitDraft: null, resolvedSceneDraft: null };
     }
-    const cleaned = pairNamePrefix.trim() || "像素蛋糕反推";
+    const cleaned = pairNamePrefix.trim() || tr("presetMigrationDialog.pixcakeMatching");
     const bothPresent = Boolean(pairResult.portrait_draft && pairResult.scene_draft);
     const applyName = (
       draft: PresetV2CreatePayload | null,
@@ -364,7 +346,7 @@ export function PresetMigrationDialog({
     ): PresetV2CreatePayload | null => {
       if (!draft) return null;
       const nextName = bothPresent
-        ? `${cleaned.slice(0, 48)} · ${role === "portrait" ? "人物" : "色彩"}`
+        ? `${cleaned.slice(0, 48)} · ${role === "portrait" ? tr("communityPlazaView.portrait") : tr("presetMigrationDialog.color")}`
         : cleaned.slice(0, 60);
       return draft.name === nextName ? draft : { ...draft, name: nextName };
     };
@@ -372,7 +354,7 @@ export function PresetMigrationDialog({
       resolvedPortraitDraft: applyName(pairResult.portrait_draft, "portrait"),
       resolvedSceneDraft: applyName(pairResult.scene_draft, "scene"),
     };
-  }, [pairResult, pairNamePrefix]);
+  }, [locale(), pairResult, pairNamePrefix]);
 
   if (!open) return null;
 
@@ -391,10 +373,10 @@ export function PresetMigrationDialog({
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setToast(
-        `已下载标准 Hald CLUT L${haldLevel} 色卡 PNG。请拖入像素蛋糕/达芬奇/PS 套用调色后以无损 PNG 导出再传回。`,
+        tr("presetMigrationDialog.downloadedHaldClutLPngApply", { haldLevel }),
       );
     } catch (problem) {
-      setHaldError(problem instanceof Error ? problem.message : "下载标准色卡失败。");
+      setHaldError(problem instanceof Error ? problem.message : tr("presetMigrationDialog.chartDownloadFailed"));
     } finally {
       setHaldDownloading(false);
     }
@@ -409,7 +391,7 @@ export function PresetMigrationDialog({
     try {
       const res = await extractHaldClutPreset({
         file: haldFile,
-        name: haldName.trim() || "色卡克隆调色",
+        name: haldName.trim() || tr("presetMigrationDialog.chartMatch"),
         targetSize: 33,
         decomposeWhitebox,
         keepResidualLut,
@@ -432,10 +414,10 @@ export function PresetMigrationDialog({
       }
       if (res.preset) {
         onPresetsImported([res.preset], openRef.current);
-        setToast(`已克隆并入库场景预设「${res.preset.name}」，已自动叠入场景槽位且滑块均可微调。`);
+        setToast(tr("presetMigrationDialog.savedAndAppliedSceneAdjustThe", { name: res.preset.name }));
       }
     } catch (problem) {
-      setHaldError(problem instanceof Error ? problem.message : "色卡提取失败，请确认未裁剪且导出为 PNG。");
+      setHaldError(problem instanceof Error ? problem.message : tr("presetMigrationDialog.chartExtractionFailedCheckForCropping"));
     } finally {
       isSavingRef.current = false;
       setHaldBusy(false);
@@ -470,10 +452,10 @@ export function PresetMigrationDialog({
       }
       if (res.preset) {
         onPresetsImported([res.preset], openRef.current);
-        setToast(`已将 LUT 白盒拆解为可调场景预设「${res.preset.name}」，右侧滑块可直接二次微调。`);
+        setToast(tr("presetMigrationDialog.convertedLutToEditableSceneAdjust", { name: res.preset.name }));
       }
     } catch (problem) {
-      setHaldError(problem instanceof Error ? problem.message : "LUT 白盒拆解失败。");
+      setHaldError(problem instanceof Error ? problem.message : tr("presetMigrationDialog.lutConversionFailed"));
     } finally {
       isSavingRef.current = false;
       setLutDecomposeBusy(false);
@@ -492,15 +474,15 @@ export function PresetMigrationDialog({
         after: afterFile,
         mode: pairMode,
         childSafe: pairChildSafe,
-        namePrefix: pairNamePrefix.trim() || "像素蛋糕反推",
+        namePrefix: pairNamePrefix.trim() || tr("presetMigrationDialog.pixcakeMatching"),
         save: false,
       });
       if (pairSeqRef.current !== seq || !openRef.current) return;
       setPairResult(res);
-      setToast("已完成双图样片反推分析，请核对测量参数后试看或入库。");
+      setToast(tr("presetMigrationDialog.pairAnalyzedCheckTheMeasurementsBefore"));
     } catch (problem) {
       if (pairSeqRef.current !== seq || !openRef.current) return;
-      setPairError(problem instanceof Error ? problem.message : "双图反推失败，请确认上传了两张有效图片。");
+      setPairError(problem instanceof Error ? problem.message : tr("presetMigrationDialog.analysisFailedProvideTwoValidImages"));
     } finally {
       if (pairSeqRef.current === seq) setPairBusy(false);
     }
@@ -511,7 +493,7 @@ export function PresetMigrationDialog({
     const previewPreset = buildPreviewPresetFromDraft(draft, `migration_${key}`);
     onTrialPreset(previewPreset.id, previewPreset);
     setPeekingTrial({ name: draft.name });
-    setToast(`已在当前画布免安装试看「${draft.name}」，退出试看不会污染原有配方。`);
+    setToast(tr("presetMigrationDialog.tryingOnCanvasExitToRestore", { name: draft.name }));
   }
 
   async function handleSavePairDrafts(applyImmediately: boolean) {
@@ -533,7 +515,7 @@ export function PresetMigrationDialog({
       onCancelTrial?.();
       onPresetsImported(created, applyImmediately && openRef.current);
       setToast(
-        `已入库 ${created.length} 个白盒预设（${created.map((p) => p.name).join(" + ")}）${applyImmediately ? "并立即叠加套用" : ""}。`,
+        tr("presetMigrationDialog.savedEditablePresets", { count: created.length, value: created.map((p) => p.name).join(" + "), value3: applyImmediately ? tr("presetMigrationDialog.andApplied") : "" }),
       );
     } catch (problem) {
       if (created.length > 0) {
@@ -542,9 +524,9 @@ export function PresetMigrationDialog({
       setPairError(
         problem instanceof Error
           ? (created.length > 0
-              ? `已入库「${created.map((p) => p.name).join("、")}」，但后续预设保存失败：${problem.message}`
+              ? tr("presetMigrationDialog.savedButTheNextPresetFailed", { value: created.map((p) => p.name).join("、"), message: problem.message })
               : problem.message)
-          : "保存反推预设失败。",
+          : tr("presetMigrationDialog.couldNotSaveInferredPreset"),
       );
     } finally {
       isSavingRef.current = false;
@@ -564,17 +546,17 @@ export function PresetMigrationDialog({
         recipeText: panelRecipeText,
         software: panelSoftware,
         childSafe: panelChildSafe,
-        presetName: panelPresetName.trim() || "商业软件参数迁移",
+        presetName: panelPresetName.trim() || tr("presetMigrationDialog.migrateEditorSettings"),
         save: false,
       });
       if (panelSeqRef.current !== seq || !openRef.current) return;
       setPanelResult(res);
       if (res.mapped_rows.length) {
-        setToast(`已匹配 ${res.mapped_rows.length} 项真实滑块参数，请核对下方对照表后确认入库。`);
+        setToast(tr("presetMigrationDialog.matchedSliderSettingsReviewTheTable", { count: res.mapped_rows.length }));
       }
     } catch (problem) {
       if (panelSeqRef.current !== seq || !openRef.current) return;
-      setPanelError(problem instanceof Error ? problem.message : "参数解析失败。");
+      setPanelError(problem instanceof Error ? problem.message : tr("presetMigrationDialog.couldNotParseSettings"));
     } finally {
       if (panelSeqRef.current === seq) setPanelBusy(false);
     }
@@ -590,9 +572,9 @@ export function PresetMigrationDialog({
       setPeekingTrial(null);
       onCancelTrial?.();
       onPresetsImported([created], applyImmediately && openRef.current);
-      setToast(`已将「${created.name}」入库${applyImmediately ? "并叠加套用" : ""}，所有滑块均为真实可微调数值。`);
+      setToast(tr("presetMigrationDialog.savedAllSlidersRemainEditable", { name: created.name, value: applyImmediately ? tr("presetMigrationDialog.andApplied2") : "" }));
     } catch (problem) {
-      setPanelError(problem instanceof Error ? problem.message : "入库参数映射预设失败。");
+      setPanelError(problem instanceof Error ? problem.message : tr("presetMigrationDialog.couldNotSaveMappedPreset"));
     } finally {
       isSavingRef.current = false;
       setPanelSaving(false);
@@ -601,10 +583,10 @@ export function PresetMigrationDialog({
 
   if (peekingTrial) {
     const peekNode = (
-      <div className="preset-migration-peek-bar" role="region" aria-label="画布试看控制条">
+      <div className="preset-migration-peek-bar" role="region" aria-label={tr("presetMigrationDialog.trialControls")}>
         <span className="preset-migration-peek-label">
           <Eye size={14} aria-hidden="true" />
-          <span>画布试看中：{peekingTrial.name}</span>
+          <span>{tr("presetMigrationDialog.trying")} {peekingTrial.name}</span>
         </span>
         <div className="preset-migration-peek-actions">
           <button
@@ -612,7 +594,7 @@ export function PresetMigrationDialog({
             className="btn btn-primary btn-xs"
             onClick={() => setPeekingTrial(null)}
           >
-            返回迁移向导
+            {tr("presetMigrationDialog.backToMigration")}
           </button>
           <button
             type="button"
@@ -622,7 +604,7 @@ export function PresetMigrationDialog({
               setPeekingTrial(null);
             }}
           >
-            退出试看
+            {tr("communityPlazaView.endTrial")}
           </button>
         </div>
       </div>
@@ -654,16 +636,16 @@ export function PresetMigrationDialog({
           <div className="preset-migration-title-wrap">
             <Wand2 size={16} aria-hidden="true" />
             <div>
-              <h3 id={titleId}>迁移像素蛋糕 / 封闭商业软件预设</h3>
+              <h3 id={titleId}>{tr("presetMigrationDialog.migratePixcakeOrOtherEditorPresets")}</h3>
               <p className="preset-migration-sub">
-                完全离线 · 合规零逆向 · 所有迁移结果写入真实白盒滑块，套用后仍可自由微调
+                {tr("presetMigrationDialog.offlineConversionWithoutReverseEngineeringResults")}
               </p>
             </div>
           </div>
           <button
             type="button"
             className="preset-slot-icon-btn"
-            aria-label="关闭迁移向导"
+            aria-label={tr("presetMigrationDialog.closeMigration")}
             disabled={isSaving}
             onClick={handleClose}
           >
@@ -671,7 +653,7 @@ export function PresetMigrationDialog({
           </button>
         </header>
 
-        <div className="preset-migration-tabs" role="tablist" aria-label="迁移方式">
+        <div className="preset-migration-tabs" role="tablist" aria-label={tr("presetMigrationDialog.migrationMethod")}>
           <button
             type="button"
             role="tab"
@@ -680,7 +662,7 @@ export function PresetMigrationDialog({
             onClick={() => setActiveTab("hald")}
           >
             <Palette size={13} aria-hidden="true" />
-            <span>色卡 1:1 克隆色彩</span>
+            <span>{tr("presetMigrationDialog.matchChartColors")}</span>
           </button>
           <button
             type="button"
@@ -690,7 +672,7 @@ export function PresetMigrationDialog({
             onClick={() => setActiveTab("pair")}
           >
             <ArrowRightLeft size={13} aria-hidden="true" />
-            <span>双图样片反推人物/色彩</span>
+            <span>{tr("presetMigrationDialog.matchTwoPhotos")}</span>
           </button>
           <button
             type="button"
@@ -700,33 +682,33 @@ export function PresetMigrationDialog({
             onClick={() => setActiveTab("panel")}
           >
             <FileSliders size={13} aria-hidden="true" />
-            <span>参数截图 / 配方映射</span>
+            <span>{tr("presetMigrationDialog.screenshotSettings")}</span>
           </button>
         </div>
 
         <div className="preset-migration-body">
           {/* ===================== Tab 1: Hald CLUT + LUT Whitebox Decompose ===================== */}
           {activeTab === "hald" && (
-            <div className="migration-pane" role="tabpanel" aria-label="色卡 1:1 克隆色彩">
+            <div className="migration-pane" role="tabpanel" aria-label={tr("presetMigrationDialog.matchChartColors")}>
               <div className="migration-step-card">
                 <div className="migration-step-head">
                   <span className="migration-step-num">1</span>
                   <div>
-                    <strong>下载标准 Hald CLUT 色卡 PNG</strong>
+                    <strong>{tr("presetMigrationDialog.downloadHaldClutPng")}</strong>
                     <p>
-                      将色卡导入像素蛋糕 / 美图云修 / 醒图 / 达芬奇，套用目标调色预设后请<strong>不要裁剪</strong>并以无损 PNG 导出。
+                      {tr("presetMigrationDialog.applyTheGradeInPixcakeMeitu")}<strong>{tr("presetMigrationDialog.doNotCrop")}</strong>{tr("presetMigrationDialog.exportALosslessPng")}
                     </p>
                   </div>
                 </div>
                 <div className="migration-inline-controls">
-                  <div className="migration-pill-group" role="group" aria-label="色卡精度选择">
+                  <div className="migration-pill-group" role="group" aria-label={tr("presetMigrationDialog.chartResolution")}>
                     <button
                       type="button"
                       className={`preset-kind-pill ${haldLevel === 6 ? "active" : ""}`}
                       aria-pressed={haldLevel === 6}
                       onClick={() => setHaldLevel(6)}
                     >
-                      Level 6 (216×216 · 通用)
+                      {tr("presetMigrationDialog.level6216216Standard")}
                     </button>
                     <button
                       type="button"
@@ -734,7 +716,7 @@ export function PresetMigrationDialog({
                       aria-pressed={haldLevel === 8}
                       onClick={() => setHaldLevel(8)}
                     >
-                      Level 8 (512×512 · 超精)
+                      {tr("presetMigrationDialog.level8512512Fine")}
                     </button>
                   </div>
                   <button
@@ -744,7 +726,7 @@ export function PresetMigrationDialog({
                     onClick={() => void handleDownloadHaldCard()}
                   >
                     <Download size={12} aria-hidden="true" />
-                    {haldDownloading ? "生成中…" : `下载 L${haldLevel} 标准色卡 PNG`}
+                    {haldDownloading ? tr("colorMatchPanel.generating") : tr("presetMigrationDialog.downloadLPng", { haldLevel })}
                   </button>
                 </div>
               </div>
@@ -753,23 +735,23 @@ export function PresetMigrationDialog({
                 <div className="migration-step-head">
                   <span className="migration-step-num">2</span>
                   <div>
-                    <strong>传回套色后的色卡并自动白盒拆解</strong>
+                    <strong>{tr("presetMigrationDialog.uploadGradedChartToExtractSettings")}</strong>
                     <p>
-                      系统自动反算 33³ 3D LUT 并逆向拟合曝光/对比/白平衡/5点曲线/三向色轮/8色 HSL 真实滑块，确保套用后仍可逐项微调。
+                      {tr("presetMigrationDialog.buildA33LutAndFit")}
                     </p>
                   </div>
                 </div>
 
                 <div className="migration-form-grid">
                   <label className="migration-field">
-                    <span>生成预设名称</span>
+                    <span>{tr("presetMigrationDialog.newPresetName")}</span>
                     <input
-                      aria-label="色卡克隆预设名称"
+                      aria-label={tr("presetMigrationDialog.chartPresetName")}
                       value={haldName}
                       maxLength={60}
                       disabled={isSaving}
                       onChange={(event) => setHaldName(event.target.value)}
-                      placeholder="例如：像素蛋糕清透日系暖调"
+                      placeholder={tr("presetMigrationDialog.eGWarmJapanesePortrait")}
                     />
                   </label>
 
@@ -795,7 +777,7 @@ export function PresetMigrationDialog({
                       onClick={() => haldInputRef.current?.click()}
                     >
                       <Upload size={12} aria-hidden="true" />
-                      {haldFile ? `已选：${haldFile.name}` : "选择已套色的色卡 PNG / JPG"}
+                      {haldFile ? tr("presetMigrationDialog.selected", { name: haldFile.name }) : tr("presetMigrationDialog.chooseGradedPngJpg")}
                     </button>
                   </div>
 
@@ -807,7 +789,7 @@ export function PresetMigrationDialog({
                         disabled={isSaving}
                         onChange={(event) => setDecomposeWhitebox(event.target.checked)}
                       />
-                      <span>白盒拆解为可调滑块（影调 + 白平衡 + 曲线 + 三向色轮 + 8色 HSL）</span>
+                      <span>{tr("presetMigrationDialog.convertToSlidersToneWbCurves")}</span>
                     </label>
                     {decomposeWhitebox && (
                       <label className="migration-checkbox">
@@ -817,7 +799,7 @@ export function PresetMigrationDialog({
                           disabled={isSaving}
                           onChange={(event) => setKeepResidualLut(event.target.checked)}
                         />
-                        <span>保留轻量残差 LUT（锁死 ΔE2000 &lt; 1.0 级电影胶片还原度）</span>
+                        <span>{tr("presetMigrationDialog.keepASmallResidualLutTarget")}</span>
                       </label>
                     )}
                   </div>
@@ -830,7 +812,7 @@ export function PresetMigrationDialog({
                       onClick={() => void handleExtractHald()}
                     >
                       <Sparkles size={12} aria-hidden="true" />
-                      {haldBusy ? "正在反算与白盒拆解…" : "提取并入库套用"}
+                      {haldBusy ? tr("presetMigrationDialog.fittingSliders") : tr("presetMigrationDialog.extractSaveAndApply")}
                     </button>
                   </div>
                 </div>
@@ -839,21 +821,21 @@ export function PresetMigrationDialog({
                   <div className="migration-result-box">
                     <div className="migration-result-head">
                       <strong>
-                        <Check size={13} aria-hidden="true" /> 色卡提取完成（Level {haldResult.detected_level}
-                        {haldResult.marker_detected ? " · 角标对齐" : ""}）
+                        <Check size={13} aria-hidden="true" /> {tr("presetMigrationDialog.chartExtractedLevel")} {haldResult.detected_level}
+                        {haldResult.marker_detected ? " " + tr("presetMigrationDialog.alignment") : ""}）
                       </strong>
                       {haldResult.decomposition && (
                         <span className="migration-metric-pill is-good tnum">
-                          组合 ΔE2000 = {haldResult.decomposition.combined_delta_e.toFixed(2)} · R² ={" "}
+                          {tr("presetMigrationDialog.combinedE2000")} {haldResult.decomposition.combined_delta_e.toFixed(2)} · R² ={" "}
                           {(haldResult.decomposition.combined_r2 * 100).toFixed(1)}%
                         </span>
                       )}
                     </div>
                     {haldResult.decomposition && (
                       <div className="migration-metrics-strip tnum">
-                        <span>纯白盒滑块 ΔE2000：{haldResult.decomposition.whitebox_delta_e.toFixed(2)}</span>
-                        <span>白盒解释度 R²：{(haldResult.decomposition.whitebox_r2 * 100).toFixed(1)}%</span>
-                        <span>已拆解：{haldResult.decomposition.mapped_summary.join(" / ")}</span>
+                        <span>{tr("presetMigrationDialog.sliderOnlyE2000")} {haldResult.decomposition.whitebox_delta_e.toFixed(2)}</span>
+                        <span>{tr("presetMigrationDialog.fitR")} {(haldResult.decomposition.whitebox_r2 * 100).toFixed(1)}%</span>
+                        <span>{tr("presetMigrationDialog.extracted")} {haldResult.decomposition.mapped_summary.join(" / ")}</span>
                       </div>
                     )}
                     {haldResult.warnings.map((w, idx) => (
@@ -867,14 +849,14 @@ export function PresetMigrationDialog({
 
               <details className="migration-lut-decompose-drawer">
                 <summary>
-                  <SlidersHorizontal size={12} aria-hidden="true" /> 已有 3D LUT 一键白盒拆解（把黑盒 .cube 变成可调滑块）
+                  <SlidersHorizontal size={12} aria-hidden="true" /> {tr("presetMigrationDialog.convertA3dLutCubeTo")}
                 </summary>
                 <div className="migration-lut-decompose-body">
                   {lutAssets.length > 0 ? (
                     <>
                       <div className="migration-inline-controls">
                         <select
-                          aria-label="选择要拆解的 3D LUT 资产"
+                          aria-label={tr("presetMigrationDialog.chooseA3dLut")}
                           value={selectedLutId}
                           disabled={isSaving}
                           onChange={(event) => {
@@ -890,12 +872,12 @@ export function PresetMigrationDialog({
                           ))}
                         </select>
                         <input
-                          aria-label="拆解后场景预设名称"
+                          aria-label={tr("presetMigrationDialog.resultingSceneName")}
                           value={lutDecomposeName}
                           maxLength={60}
                           disabled={isSaving}
                           onChange={(event) => setLutDecomposeName(event.target.value)}
-                          placeholder="预设名称（留空自动命名）"
+                          placeholder={tr("presetMigrationDialog.presetNameBlankForAuto")}
                         />
                         <button
                           type="button"
@@ -903,20 +885,20 @@ export function PresetMigrationDialog({
                           disabled={!selectedLutId || isSaving}
                           onClick={() => void handleDecomposeExistingLut()}
                         >
-                          {lutDecomposeBusy ? "拆解中…" : "拆解为白盒预设"}
+                          {lutDecomposeBusy ? tr("presetMigrationDialog.converting") : tr("presetMigrationDialog.createEditablePreset")}
                         </button>
                       </div>
                       {lutDecomposeResult && (
                         <div className="migration-metrics-strip tnum">
-                          <span>纯白盒 ΔE2000：{lutDecomposeResult.decomposition.whitebox_delta_e.toFixed(2)}</span>
-                          <span>白盒+轻残差 ΔE2000：{lutDecomposeResult.decomposition.combined_delta_e.toFixed(2)}</span>
+                          <span>{tr("presetMigrationDialog.slidersE2000")} {lutDecomposeResult.decomposition.whitebox_delta_e.toFixed(2)}</span>
+                          <span>{tr("presetMigrationDialog.slidersResidualE2000")} {lutDecomposeResult.decomposition.combined_delta_e.toFixed(2)}</span>
                           <span>R²：{(lutDecomposeResult.decomposition.combined_r2 * 100).toFixed(1)}%</span>
                         </div>
                       )}
                     </>
                   ) : (
                     <p className="migration-muted">
-                      本地 LUT 库暂无外部 `.cube` 文件。拖入 `.cube/.3dl/.look` 到左侧预设面板后即可在此白盒拆解。
+                      {tr("presetMigrationDialog.noExternalCubeFilesDropCube")}
                     </p>
                   )}
                 </div>
@@ -932,14 +914,14 @@ export function PresetMigrationDialog({
 
           {/* ===================== Tab 2: Before/After Pair Inference ===================== */}
           {activeTab === "pair" && (
-            <div className="migration-pane" role="tabpanel" aria-label="双图样片反推人物/色彩">
+            <div className="migration-pane" role="tabpanel" aria-label={tr("presetMigrationDialog.matchTwoPhotos")}>
               <div className="migration-step-card">
                 <div className="migration-step-head">
                   <span className="migration-step-num">1</span>
                   <div>
-                    <strong>上传一对同构图样片（原图 vs 像素蛋糕成片）</strong>
+                    <strong>{tr("presetMigrationDialog.uploadMatchingBeforeAndAfterPhotos")}</strong>
                     <p>
-                      系统基于 478 人脸关键点与皮肤频率分析，本地反推磨皮/美白/祛眼袋/美型等<strong>人物预设</strong>与色温/影调<strong>场景色彩</strong>。
+                      {tr("presetMigrationDialog.use478FaceLandmarksAndSkin")}<strong>{tr("deepLinkInstallDialog.portraitPreset")}</strong>{tr("presetMigrationDialog.andTemperatureTone")}<strong>{tr("deepLinkInstallDialog.sceneColor")}</strong>。
                     </p>
                   </div>
                 </div>
@@ -968,11 +950,11 @@ export function PresetMigrationDialog({
                       onClick={() => beforeInputRef.current?.click()}
                     >
                       {beforePreviewUrl ? (
-                        <img src={beforePreviewUrl} alt="原图预览" className="migration-pair-thumb" />
+                        <img src={beforePreviewUrl} alt={tr("centerViewport.originalPreview")} className="migration-pair-thumb" />
                       ) : (
                         <ImagePlus size={20} aria-hidden="true" />
                       )}
-                      <span>{beforeFile ? `原图：${beforeFile.name}` : "选择原图（未修）"}</span>
+                      <span>{beforeFile ? tr("presetMigrationDialog.original", { name: beforeFile.name }) : tr("presetMigrationDialog.chooseOriginal")}</span>
                     </button>
                   </div>
 
@@ -999,11 +981,11 @@ export function PresetMigrationDialog({
                       onClick={() => afterInputRef.current?.click()}
                     >
                       {afterPreviewUrl ? (
-                        <img src={afterPreviewUrl} alt="成片预览" className="migration-pair-thumb" />
+                        <img src={afterPreviewUrl} alt={tr("presetMigrationDialog.editedPreview")} className="migration-pair-thumb" />
                       ) : (
                         <ImagePlus size={20} aria-hidden="true" />
                       )}
-                      <span>{afterFile ? `成片：${afterFile.name}` : "选择成片（外部软件修后）"}</span>
+                      <span>{afterFile ? tr("presetMigrationDialog.edited", { name: afterFile.name }) : tr("presetMigrationDialog.chooseEditedPhoto")}</span>
                     </button>
                   </div>
                 </div>
@@ -1011,9 +993,9 @@ export function PresetMigrationDialog({
                 <div className="migration-form-grid">
                   <div className="migration-inline-controls">
                     <label className="migration-field">
-                      <span>预设名称前缀</span>
+                      <span>{tr("presetMigrationDialog.namePrefix")}</span>
                       <input
-                        aria-label="双图反推预设名称前缀"
+                        aria-label={tr("presetMigrationDialog.matchedPresetPrefix")}
                         value={pairNamePrefix}
                         maxLength={40}
                         disabled={pairBusy || isSaving}
@@ -1021,9 +1003,9 @@ export function PresetMigrationDialog({
                       />
                     </label>
                     <label className="migration-field">
-                      <span>反推目标</span>
+                      <span>{tr("presetMigrationDialog.matchTarget")}</span>
                       <select
-                        aria-label="双图反推目标模式"
+                        aria-label={tr("presetMigrationDialog.pairAnalysisMode")}
                         value={pairMode}
                         disabled={pairBusy || isSaving}
                         onChange={(event) => {
@@ -1032,9 +1014,9 @@ export function PresetMigrationDialog({
                           setPairResult(null);
                         }}
                       >
-                        <option value="both">人物预设 + 场景色彩（双反推）</option>
-                        <option value="portrait">仅反推人物预设（磨皮/美白/美型）</option>
-                        <option value="scene">仅反推场景色彩（影调/白平衡）</option>
+                        <option value="both">{tr("presetMigrationDialog.portraitAndScene")}</option>
+                        <option value="portrait">{tr("presetMigrationDialog.portraitOnlySkinAndShape")}</option>
+                        <option value="scene">{tr("presetMigrationDialog.sceneOnlyToneAndWb")}</option>
                       </select>
                     </label>
                   </div>
@@ -1051,7 +1033,7 @@ export function PresetMigrationDialog({
                       }}
                     />
                     <ShieldCheck size={13} aria-hidden="true" />
-                    <span>启用护童锁（严格禁用瘦脸/大眼/液化，并限制磨皮与美白上限）</span>
+                    <span>{tr("presetMigrationDialog.childProtectionDisablesSlimmingEyeEnlargement")}</span>
                   </label>
 
                   <div className="migration-action-row">
@@ -1062,7 +1044,7 @@ export function PresetMigrationDialog({
                       onClick={() => void handleRunPairInfer()}
                     >
                       <ArrowRightLeft size={12} aria-hidden="true" />
-                      {pairBusy ? "正在测量人脸与肤色差异…" : "分析并反推白盒参数"}
+                      {pairBusy ? tr("presetMigrationDialog.measuringFaceAndSkinDifferences") : tr("presetMigrationDialog.analyzeAndInferSettings")}
                     </button>
                   </div>
                 </div>
@@ -1071,10 +1053,10 @@ export function PresetMigrationDialog({
               {pairResult && (
                 <div className="migration-result-box">
                   <div className="migration-result-head">
-                    <strong>反推测量结果</strong>
+                    <strong>{tr("presetMigrationDialog.measurements")}</strong>
                     <span className="migration-metric-pill">
-                      人脸检测：原图 {pairResult.face_detected_before ? "✓" : "未检出"} / 成片{" "}
-                      {pairResult.face_detected_after ? "✓" : "未检出"}
+                      {tr("presetMigrationDialog.faceDetectedOriginal")} {pairResult.face_detected_before ? "✓" : tr("presetMigrationDialog.notFound")} {tr("presetMigrationDialog.edited2")}{" "}
+                      {pairResult.face_detected_after ? "✓" : tr("presetMigrationDialog.notFound")}
                     </span>
                   </div>
 
@@ -1093,15 +1075,15 @@ export function PresetMigrationDialog({
                     {resolvedPortraitDraft && (
                       <div className="migration-draft-card">
                         <div>
-                          <strong>人物预设：{resolvedPortraitDraft.name}</strong>
+                          <strong>{tr("presetMigrationDialog.portrait")} {resolvedPortraitDraft.name}</strong>
                           <div className="deep-link-scopes-chips">
                             {resolvedPortraitDraft.scopes.map((scope) => (
                               <span key={scope} className="deep-link-scope-chip">
-                                {SCOPE_LABELS.get(scope) || scope}
+                                {scopeById.get(scope)?.label || scope}
                               </span>
                             ))}
                             {resolvedPortraitDraft.child_safe && (
-                              <span className="deep-link-scope-chip is-safe">护童锁</span>
+                              <span className="deep-link-scope-chip is-safe">{tr("presetMigrationDialog.childProtection")}</span>
                             )}
                           </div>
                         </div>
@@ -1112,7 +1094,7 @@ export function PresetMigrationDialog({
                             disabled={pairBusy || isSaving}
                             onClick={() => handleTrialPairDraft(resolvedPortraitDraft, "portrait")}
                           >
-                            <Eye size={11} aria-hidden="true" /> 画布试看
+                            <Eye size={11} aria-hidden="true" /> {tr("presetMigrationDialog.tryOnCanvas")}
                           </button>
                         )}
                       </div>
@@ -1120,11 +1102,11 @@ export function PresetMigrationDialog({
                     {resolvedSceneDraft && (
                       <div className="migration-draft-card">
                         <div>
-                          <strong>场景色彩：{resolvedSceneDraft.name}</strong>
+                          <strong>{tr("presetMigrationDialog.scene")} {resolvedSceneDraft.name}</strong>
                           <div className="deep-link-scopes-chips">
                             {resolvedSceneDraft.scopes.map((scope) => (
                               <span key={scope} className="deep-link-scope-chip">
-                                {SCOPE_LABELS.get(scope) || scope}
+                                {scopeById.get(scope)?.label || scope}
                               </span>
                             ))}
                           </div>
@@ -1136,7 +1118,7 @@ export function PresetMigrationDialog({
                             disabled={pairBusy || isSaving}
                             onClick={() => handleTrialPairDraft(resolvedSceneDraft, "scene")}
                           >
-                            <Eye size={11} aria-hidden="true" /> 画布试看
+                            <Eye size={11} aria-hidden="true" /> {tr("presetMigrationDialog.tryOnCanvas")}
                           </button>
                         )}
                       </div>
@@ -1157,7 +1139,7 @@ export function PresetMigrationDialog({
                       onClick={() => void handleSavePairDrafts(true)}
                     >
                       <Check size={12} aria-hidden="true" />
-                      {pairSaving ? "保存中…" : "确认入库并叠加应用"}
+                      {pairSaving ? tr("presetLibrary.saving") : tr("presetMigrationDialog.saveAndApply")}
                     </button>
                     <button
                       type="button"
@@ -1165,7 +1147,7 @@ export function PresetMigrationDialog({
                       disabled={pairBusy || isSaving}
                       onClick={() => void handleSavePairDrafts(false)}
                     >
-                      仅保存到预设库
+                      {tr("presetMigrationDialog.saveOnly")}
                     </button>
                   </div>
                 </div>
@@ -1181,14 +1163,14 @@ export function PresetMigrationDialog({
 
           {/* ===================== Tab 3: Commercial Panel OCR & Recipe Text Map ===================== */}
           {activeTab === "panel" && (
-            <div className="migration-pane" role="tabpanel" aria-label="参数截图 / 配方映射">
+            <div className="migration-pane" role="tabpanel" aria-label={tr("presetMigrationDialog.screenshotSettings")}>
               <div className="migration-step-card">
                 <div className="migration-step-head">
                   <span className="migration-step-num">1</span>
                   <div>
-                    <strong>粘贴商业软件修图参数配方，或上传滑块面板截图</strong>
+                    <strong>{tr("presetMigrationDialog.pasteSettingsOrAttachAScreenshot")}</strong>
                     <p>
-                      按开放 JSON 校准映射表转换为 Portrait Craft 真实白盒滑块数值，生成可逐项核验的对照表。
+                      {tr("presetMigrationDialog.theOpenJsonMappingConvertsValues")}
                     </p>
                   </div>
                 </div>
@@ -1196,9 +1178,9 @@ export function PresetMigrationDialog({
                 <div className="migration-form-grid">
                   <div className="migration-inline-controls">
                     <label className="migration-field">
-                      <span>源软件参数体系</span>
+                      <span>{tr("presetMigrationDialog.sourceEditor")}</span>
                       <select
-                        aria-label="源软件参数体系"
+                        aria-label={tr("presetMigrationDialog.sourceEditor")}
                         value={panelSoftware}
                         disabled={panelBusy || isSaving}
                         onChange={(event) => {
@@ -1207,16 +1189,16 @@ export function PresetMigrationDialog({
                           setPanelResult(null);
                         }}
                       >
-                        <option value="pixcake">像素蛋糕 (PixCake)</option>
-                        <option value="meitu">美图云修</option>
-                        <option value="xingtu">醒图</option>
-                        <option value="generic">通用商业修图面板</option>
+                        <option value="pixcake">{tr("presetMigrationDialog.pixcake")}</option>
+                        <option value="meitu">{tr("presetMigrationDialog.meituCloud")}</option>
+                        <option value="xingtu">{tr("presetMigrationDialog.xingtu")}</option>
+                        <option value="generic">{tr("presetMigrationDialog.otherEditor")}</option>
                       </select>
                     </label>
                     <label className="migration-field">
-                      <span>生成预设名称</span>
+                      <span>{tr("presetMigrationDialog.newPresetName")}</span>
                       <input
-                        aria-label="参数映射预设名称"
+                        aria-label={tr("presetMigrationDialog.mappedPresetName")}
                         value={panelPresetName}
                         maxLength={60}
                         disabled={panelBusy || isSaving}
@@ -1230,7 +1212,7 @@ export function PresetMigrationDialog({
                   </div>
 
                   <div className="migration-template-bar">
-                    <span className="migration-muted">快速示例模板：</span>
+                    <span className="migration-muted">{tr("presetMigrationDialog.samples")}</span>
                     <button
                       type="button"
                       className="link-btn"
@@ -1238,11 +1220,11 @@ export function PresetMigrationDialog({
                       onClick={() => {
                         panelSeqRef.current += 1;
                         setPanelRecipeText(PIXCAKE_PORTRAIT_TEMPLATE);
-                        setPanelPresetName("像素蛋糕商业底妆");
+                        setPanelPresetName(tr("presetMigrationDialog.pixcakeStudioSkin"));
                         setPanelResult(null);
                       }}
                     >
-                      填入像素蛋糕人像底妆配方
+                      {tr("presetMigrationDialog.loadSamplePortraitSettings")}
                     </button>
                     <button
                       type="button"
@@ -1251,18 +1233,18 @@ export function PresetMigrationDialog({
                       onClick={() => {
                         panelSeqRef.current += 1;
                         setPanelRecipeText(PIXCAKE_SCENE_TEMPLATE);
-                        setPanelPresetName("像素蛋糕日系通透色彩");
+                        setPanelPresetName(tr("presetMigrationDialog.pixcakeAiryColor"));
                         setPanelResult(null);
                       }}
                     >
-                      填入清透日系调色配方
+                      {tr("presetMigrationDialog.loadSampleColorSettings")}
                     </button>
                   </div>
 
                   <label className="migration-field">
-                    <span>参数配方文本（每行「参数名 数值」，例如：中性灰磨皮 55）</span>
+                    <span>{tr("presetMigrationDialog.oneSourceNameAndValuePer")}</span>
                     <textarea
-                      aria-label="商业软件参数配方文本"
+                      aria-label={tr("presetMigrationDialog.sourceSettingsText")}
                       rows={5}
                       value={panelRecipeText}
                       disabled={panelBusy || isSaving}
@@ -1271,7 +1253,7 @@ export function PresetMigrationDialog({
                         setPanelRecipeText(event.target.value);
                         setPanelResult(null);
                       }}
-                      placeholder={"中性灰磨皮 55\n肤色美白 50\n祛黑眼圈 45\n瘦脸 25"}
+                      placeholder={tr("presetMigrationDialog.pasteSourceParametersAndValues")}
                     />
                   </label>
 
@@ -1298,7 +1280,7 @@ export function PresetMigrationDialog({
                       onClick={() => panelInputRef.current?.click()}
                     >
                       <Upload size={12} aria-hidden="true" />
-                      {panelScreenshot ? `已选截图：${panelScreenshot.name}` : "可选：附加参数面板截图 (OCR)"}
+                      {panelScreenshot ? tr("presetMigrationDialog.screenshot", { name: panelScreenshot.name }) : tr("presetMigrationDialog.attachPanelScreenshotOcrOptional")}
                     </button>
                     {panelScreenshot && (
                       <button
@@ -1312,7 +1294,7 @@ export function PresetMigrationDialog({
                           setPanelResult(null);
                         }}
                       >
-                        清除截图
+                        {tr("presetMigrationDialog.removeScreenshot")}
                       </button>
                     )}
                   </div>
@@ -1329,7 +1311,7 @@ export function PresetMigrationDialog({
                       }}
                     />
                     <ShieldCheck size={13} aria-hidden="true" />
-                    <span>启用护童锁（自动过滤瘦脸/美型并钳制磨皮与美白上限）</span>
+                    <span>{tr("presetMigrationDialog.childProtectionBlocksReshapingAndLimits")}</span>
                   </label>
 
                   <div className="migration-action-row">
@@ -1340,7 +1322,7 @@ export function PresetMigrationDialog({
                       onClick={() => void handleParsePanel()}
                     >
                       <FileSliders size={12} aria-hidden="true" />
-                      {panelBusy ? "正在解析与校准映射…" : "解析生成对照核验表"}
+                      {panelBusy ? tr("presetMigrationDialog.parsingAndMapping") : tr("presetMigrationDialog.buildComparisonTable")}
                     </button>
                   </div>
                 </div>
@@ -1350,10 +1332,10 @@ export function PresetMigrationDialog({
                 <div className="migration-result-box">
                   <div className="migration-result-head">
                     <strong>
-                      参数对照核验表（已匹配 {panelResult.mapped_rows.length} 项
-                      {panelResult.unmatched_items.length ? ` · 未匹配 ${panelResult.unmatched_items.length} 项` : ""}）
+                      {tr("presetMigrationDialog.parameterComparisonMatched")} {panelResult.mapped_rows.length} {tr("appSettingsDialog.items")}
+                      {panelResult.unmatched_items.length ? " " + tr("presetMigrationDialog.unmatched", { count: panelResult.unmatched_items.length }) : ""}）
                     </strong>
-                    <span className="migration-metric-pill">解析引擎：{panelResult.ocr_engine}</span>
+                    <span className="migration-metric-pill">{tr("presetMigrationDialog.parser")} {panelResult.ocr_engine}</span>
                   </div>
 
                   {panelResult.mapped_rows.length > 0 && (
@@ -1361,11 +1343,11 @@ export function PresetMigrationDialog({
                       <table className="migration-map-table">
                         <thead>
                           <tr>
-                            <th>原软件项</th>
-                            <th>原数值</th>
-                            <th>Portrait Craft 滑块</th>
-                            <th>转换真值</th>
-                            <th>状态</th>
+                            <th>{tr("presetMigrationDialog.sourceSetting")}</th>
+                            <th>{tr("presetMigrationDialog.originalValue")}</th>
+                            <th>{tr("presetMigrationDialog.portraitCraftSlider")}</th>
+                            <th>{tr("presetMigrationDialog.mappedValue")}</th>
+                            <th>{tr("presetMigrationDialog.status")}</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -1378,10 +1360,10 @@ export function PresetMigrationDialog({
                               <td>
                                 {row.child_safe_clamped ? (
                                   <span className="migration-status-tag is-clamped">
-                                    {row.note || "护童钳制"}
+                                    {row.note || tr("presetMigrationDialog.childLimit")}
                                   </span>
                                 ) : (
-                                  <span className="migration-status-tag is-ok">已校准</span>
+                                  <span className="migration-status-tag is-ok">{tr("presetMigrationDialog.calibrated")}</span>
                                 )}
                               </td>
                             </tr>
@@ -1393,7 +1375,7 @@ export function PresetMigrationDialog({
 
                   {panelResult.unmatched_items.length > 0 && (
                     <div className="migration-muted">
-                      未匹配项（已跳过）：
+                      {tr("presetMigrationDialog.unmatchedAndSkipped")}
                       {formatPanelUnmatchedItems(panelResult.unmatched_items)}
                     </div>
                   )}
@@ -1413,7 +1395,7 @@ export function PresetMigrationDialog({
                           disabled={panelBusy || isSaving}
                           onClick={() => handleTrialPairDraft(panelResult.draft_preset!, "panel")}
                         >
-                          <Eye size={12} aria-hidden="true" /> 画布试看
+                          <Eye size={12} aria-hidden="true" /> {tr("presetMigrationDialog.tryOnCanvas")}
                         </button>
                       )}
                       <button
@@ -1423,7 +1405,7 @@ export function PresetMigrationDialog({
                         onClick={() => void handleSavePanelDraft(true)}
                       >
                         <Check size={12} aria-hidden="true" />
-                        {panelSaving ? "保存中…" : "确认入库并叠加应用"}
+                        {panelSaving ? tr("presetLibrary.saving") : tr("presetMigrationDialog.saveAndApply")}
                       </button>
                       <button
                         type="button"
@@ -1431,7 +1413,7 @@ export function PresetMigrationDialog({
                         disabled={panelBusy || isSaving}
                         onClick={() => void handleSavePanelDraft(false)}
                       >
-                        仅保存到预设库
+                        {tr("presetMigrationDialog.saveOnly")}
                       </button>
                     </div>
                   )}
@@ -1441,7 +1423,7 @@ export function PresetMigrationDialog({
               {paramMap && (
                 <details className="migration-lut-decompose-drawer">
                   <summary>
-                    查看开放校准映射表（共 {paramMap.rules.length} 条明文规则 · v{paramMap.version}）
+                    {tr("presetMigrationDialog.viewCalibrationMap")} {paramMap.rules.length} {tr("presetMigrationDialog.rulesV")}{paramMap.version}）
                   </summary>
                   <div className="migration-param-map-preview">
                     {paramMap.rules.slice(0, 14).map((rule, idx) => (
@@ -1450,7 +1432,7 @@ export function PresetMigrationDialog({
                       </span>
                     ))}
                     {paramMap.rules.length > 14 && (
-                      <span className="migration-muted">…等共 {paramMap.rules.length} 项（本地开放 JSON 可自由校准）</span>
+                      <span className="migration-muted">{tr("presetMigrationDialog.total")} {paramMap.rules.length} {tr("presetMigrationDialog.itemsEditableInLocalJson")}</span>
                     )}
                   </div>
                 </details>

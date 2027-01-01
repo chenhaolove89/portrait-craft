@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { presetVirtualLights } from "../services/parameterRegistry";
@@ -128,7 +129,7 @@ export function RelightGizmoOverlay({
   }
 
   const slotDragLabel = (slot: LightSlot) =>
-    slot === "key" ? "调整 3D 主光位置" : "调整 3D 轮廓/辅光位置";
+    slot === "key" ? tr("relightGizmoOverlay.move3dKeyLight") : tr("relightGizmoOverlay.move3dRimFillLight");
 
   function handleHandlePointerDown(slot: LightSlot, event: ReactPointerEvent<HTMLButtonElement>) {
     if (suspended || event.button !== 0 || !event.isPrimary || dragRef.current) return;
@@ -225,7 +226,7 @@ export function RelightGizmoOverlay({
     const step = event.deltaY < 0 ? 0.06 : -0.06;
     const nextZ = round3(clamp(light.z + step, 0.05, 1.5));
     const next = buildUpdatedSettings(relight, slot, { z: nextZ, enabled: true });
-    onUpdateRelight(next, true, slot === "key" ? "调整 3D 主光深度 Z" : "调整 3D 轮廓光深度 Z");
+    onUpdateRelight(next, true, slot === "key" ? tr("relightGizmoOverlay.keyLightDepthZ") : tr("relightGizmoOverlay.rimLightDepthZ"));
   };
 
   useEffect(() => {
@@ -249,8 +250,8 @@ export function RelightGizmoOverlay({
     light: VirtualLightSource;
     pct: [number, number];
   }> = [
-    { slot: "key", label: "主光", shortTag: "K", light: keyLight, pct: keyPct },
-    { slot: "rim", label: "轮廓/辅光", shortTag: "R", light: rimLight, pct: rimPct },
+    { slot: "key", label: tr("relightGizmoOverlay.keyLight"), shortTag: "K", light: keyLight, pct: keyPct },
+    { slot: "rim", label: tr("relightGizmoOverlay.rimFill"), shortTag: "R", light: rimLight, pct: rimPct },
   ];
 
   const activeLightForReadout = selectedSlot === "key" ? keyLight : rimLight;
@@ -259,7 +260,7 @@ export function RelightGizmoOverlay({
     <div
       ref={stageRef}
       className={`relight-gizmo-overlay ${drag ? "is-dragging" : ""} ${suspended ? "is-suspended" : ""}`}
-      aria-label="3D 虚拟影棚双光源画布追光交互层"
+      aria-label={tr("relightGizmoOverlay.3dDualLightControls")}
       data-relight-gizmo="active"
       onPointerMove={handleStagePointerMove}
       onPointerUp={handleStagePointerUp}
@@ -339,8 +340,8 @@ export function RelightGizmoOverlay({
             type="button"
             data-light-slot={slot}
             className={`relight-light-handle handle-${slot} ${selectedSlot === slot ? "is-selected" : ""} ${!light.enabled ? "is-disabled" : ""}`}
-            aria-label={`拖拽调整 3D ${label}位置（当前 X=${Math.round(light.x * 100)}% Y=${Math.round(light.y * 100)}% Z=${light.z.toFixed(2)}）`}
-            title={`拖拽定位 ${label} · 滚轮调节 3D 深度 Z（当前 ${light.z.toFixed(2)}）`}
+            aria-label={tr("relightGizmoOverlay.dragXYZ", { label, value: Math.round(light.x * 100), value3: Math.round(light.y * 100), value4: light.z.toFixed(2) })}
+            title={tr("relightGizmoOverlay.dragScrollForZDepth", { label, value: light.z.toFixed(2) })}
             style={{
               left: `${pct[0]}%`,
               top: `${pct[1]}%`,
@@ -355,7 +356,7 @@ export function RelightGizmoOverlay({
               {shortTag}
             </span>
             <span className="relight-handle-caption tnum">
-              {label} {light.enabled ? `${Math.round(light.intensity)}%` : "关"}
+              {label} {light.enabled ? `${Math.round(light.intensity)}%` : tr("relightGizmoOverlay.off")}
             </span>
           </button>
         );
@@ -363,12 +364,12 @@ export function RelightGizmoOverlay({
 
       <div className="relight-gizmo-hud pc-glass-l2 tnum" role="status">
         <span>
-          3D {selectedSlot === "key" ? "主光" : "轮廓/辅光"}
+          3D {selectedSlot === "key" ? tr("relightGizmoOverlay.keyLight") : tr("relightGizmoOverlay.rimFill")}
         </span>
         <span>
           X {Math.round(activeLightForReadout.x * 100)}% · Y {Math.round(activeLightForReadout.y * 100)}% · Z {activeLightForReadout.z.toFixed(2)}
         </span>
-        <span>锥角 {Math.round(activeLightForReadout.cone_angle)}°</span>
+        <span>{tr("relightGizmoOverlay.coneAngle")} {Math.round(activeLightForReadout.cone_angle)}°</span>
       </div>
     </div>
   );

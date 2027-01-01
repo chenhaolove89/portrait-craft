@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { brushDisplaySize, toFramedPointUnclamped, toSourcePoint } from "../services/framing";
@@ -411,7 +412,7 @@ export function FrequencySeparationCanvas({
       <canvas
         ref={canvasRef}
         className={`freq-sep-canvas ${effectiveActive ? "active" : ""} layer-${highLayer ? "high" : "low"}`}
-        aria-label="画布手工高低频双层精修交互层"
+        aria-label={tr("frequencySeparationCanvas.frequencySeparationCanvas")}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishStroke}
@@ -425,7 +426,7 @@ export function FrequencySeparationCanvas({
       {effectiveActive && cloneSourceFramed && cloneSourceFramed.every((v) => v >= 0 && v <= 1) && (
         <div
           className="freq-sep-source-reticle is-high"
-          aria-label="高频克隆纹理源点十字准星"
+          aria-label={tr("frequencySeparationCanvas.textureCloneSourceCrosshair")}
           style={{
             left: `${cloneSourceFramed[0] * 100}%`,
             top: `${cloneSourceFramed[1] * 100}%`,
@@ -433,14 +434,14 @@ export function FrequencySeparationCanvas({
         >
           <span className="reticle-h" aria-hidden="true" />
           <span className="reticle-v" aria-hidden="true" />
-          <span className="reticle-tag" aria-hidden="true">源</span>
+          <span className="reticle-tag" aria-hidden="true">{tr("frequencySeparationCanvas.source")}</span>
         </div>
       )}
 
       {effectiveActive && lowSampleFramed && lowSampleFramed.every((v) => v >= 0 && v <= 1) && (
         <div
           className="freq-sep-source-reticle is-low"
-          aria-label="低频吸色采样点准星"
+          aria-label={tr("frequencySeparationCanvas.lowFrequencySampleCrosshair")}
           style={{
             left: `${lowSampleFramed[0] * 100}%`,
             top: `${lowSampleFramed[1] * 100}%`,
@@ -448,7 +449,7 @@ export function FrequencySeparationCanvas({
         >
           <span className="reticle-h" aria-hidden="true" />
           <span className="reticle-v" aria-hidden="true" />
-          <span className="reticle-tag" aria-hidden="true">色</span>
+          <span className="reticle-tag" aria-hidden="true">{tr("frequencySeparationCanvas.color")}</span>
         </div>
       )}
 

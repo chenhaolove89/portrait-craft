@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CullingState } from "./culling";
 import type { ImageEditHistory } from "./workspace";
@@ -58,7 +59,7 @@ interface SharedWorkspaceOptions {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "协作操作失败，请稍后重试。";
+  return error instanceof Error ? error.message : tr("useSharedWorkspace.collaborationFailedTryAgainLater");
 }
 
 function uniquePaths(paths: readonly string[]): string[] {
@@ -302,7 +303,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
         for (const event of page.events) receiveEvent(projectId, event);
         after = page.events.at(-1)?.revision ?? after;
         if (!page.has_more) break;
-        if (!page.events.length) throw new Error("协作事件分页没有前进，请重新打开项目。");
+        if (!page.events.length) throw new Error(tr("useSharedWorkspace.collaborationEventPagingStalledReopenThe"));
       }
       if (
         !after &&
@@ -328,7 +329,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
 
   const openProject = useCallback((projectId: string) => run("open", async () => {
     const account = sessionRef.current;
-    if (!account) throw new Error("请先登录协作服务。");
+    if (!account) throw new Error(tr("useSharedWorkspace.signInToCollaborateFirst"));
     const generation = ++generationRef.current;
     updateProject(null);
     replaceImages(EMPTY_IMAGES);
@@ -342,7 +343,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     ) return;
     const missing = detail.images.length;
     const matched = Object.values(imagesRef.current).filter((state) => state.localPath).length;
-    setNotice(`已打开“${detail.name}”：匹配 ${matched} 张本机原图${missing - matched > 0 ? `，${missing - matched} 张待匹配` : ""}。`);
+    setNotice(tr("useSharedWorkspace.openedMatchedLocalOriginals", { name: detail.name, matched, value: missing - matched > 0 ? tr("useSharedWorkspace.pending", { matched: missing - matched }) : "" }));
   }), [activateProject, replaceImages, run, updateProject]);
 
   const matchOriginals = useCallback(() => run("match", async () => {
@@ -358,14 +359,14 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     ) return;
     const matched = Object.values(imagesRef.current).filter((state) => state.localPath).length;
     const pending = Object.values(imagesRef.current).filter((state) => state.pending).length;
-    setNotice(`已按原图 SHA-256 匹配 ${matched} 张照片；${pending} 项仍需处理。`);
+    setNotice(tr("useSharedWorkspace.matchedOriginalsBySha256Items", { matched, pending }));
   }), [matchSources, run]);
 
   const importImages = useCallback(() => run("import", async () => {
     const active = projectRef.current;
     const account = sessionRef.current;
-    if (!active || !account) throw new Error("请先打开共享项目。");
-    if (active.role === "viewer") throw new Error("只读成员不能导入或修改共享照片。");
+    if (!active || !account) throw new Error(tr("useSharedWorkspace.openASharedProjectFirst"));
+    if (active.role === "viewer") throw new Error(tr("useSharedWorkspace.viewersCannotImportOrEditShared"));
     const generation = generationRef.current;
     const sources = await fingerprintPaths([...viewRef.current.imagePaths, viewRef.current.previewPath]);
     if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
@@ -385,7 +386,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
         account.token, active.project_id, update.imageId, update,
       );
       if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
-      if (!event.image) throw new Error("协作服务未返回共享照片。");
+      if (!event.image) throw new Error(tr("useSharedWorkspace.theCollaborationServiceReturnedNoShared"));
       const existing = imagesRef.current[update.imageId] ?? {};
       const newestBase =
         existing.base && existing.base.revision > event.image.revision
@@ -417,24 +418,24 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     if (generation !== generationRef.current) return;
     await matchSources(generation);
     if (generation !== generationRef.current) return;
-    setNotice(`已导入 ${imported} 张照片的当前配方、局部画笔和选片；跳过 ${skipped} 张已存在的原图。`);
+    setNotice(tr("useSharedWorkspace.importedRecipesLocalBrushesAndPicks", { imported, skipped }));
   }), [ensureLocalBaselineHistory, fingerprintPaths, localContent, matchSources, run, updateImages, updateProject]);
 
   const importOriginals = useCallback((files: readonly File[]) => run("import", async () => {
     const active = projectRef.current;
     const account = sessionRef.current;
-    if (!active || !account) throw new Error("请先打开共享项目。");
-    if (active.role === "viewer") throw new Error("只读成员不能上传或修改共享照片。");
+    if (!active || !account) throw new Error(tr("useSharedWorkspace.openASharedProjectFirst"));
+    if (active.role === "viewer") throw new Error(tr("useSharedWorkspace.viewersCannotUploadOrEditShared"));
     if (!files.length) return;
     const generation = generationRef.current;
     const client = new CollaborationClient(account.server_url);
     const storage = await client.originalStatus();
     if (generation !== generationRef.current) return;
     setOriginalStorage(storage);
-    if (!storage.enabled) throw new Error("服务器尚未配置原图对象存储。");
+    if (!storage.enabled) throw new Error(tr("useSharedWorkspace.objectStorageForOriginalsIsNot"));
     const oversized = files.find((file) => file.size > storage.max_original_bytes);
     if (oversized) {
-      throw new Error(`${oversized.name} 超过服务器的 ${storage.max_original_bytes} 字节原图上限。`);
+      throw new Error(tr("useSharedWorkspace.exceedsTheServerLimitOfBytes", { name: oversized.name, max_original_bytes: storage.max_original_bytes }));
     }
 
     // Browser File objects carry bytes, not readable native paths. Only fingerprint
@@ -462,7 +463,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
         const detail = await client.project(account.token, active.project_id);
         if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
         const updated = detail.images.find((image) => image.image_id === receipt.image_id);
-        if (!updated?.original_available) throw new Error("服务器未能确认原图绑定。");
+        if (!updated?.original_available) throw new Error(tr("useSharedWorkspace.theServerCouldNotConfirmThe"));
         receiveImage(active.project_id, updated, detail.revision);
         attached += 1;
         continue;
@@ -486,7 +487,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       });
       const event = await client.saveImage(account.token, active.project_id, receipt.image_id, update);
       if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
-      if (!event.image) throw new Error("协作服务未返回已上传的共享照片。");
+      if (!event.image) throw new Error(tr("useSharedWorkspace.theCollaborationServiceDidNotReturn"));
       const existing = imagesRef.current[receipt.image_id] ?? {};
       const newestBase =
         existing.base && existing.base.revision > event.image.revision
@@ -519,15 +520,15 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
     if (generation !== generationRef.current) return;
     await matchSources(generation);
     if (generation !== generationRef.current) return;
-    setNotice(`已上传并导入 ${imported} 张原图，补传 ${attached} 张，跳过 ${skipped} 张已存在原图；当前配方与选片已同步。`);
+    setNotice(tr("useSharedWorkspace.uploadedAndImportedOriginalsFilledIn", { imported, attached, skipped }));
   }), [ensureLocalBaselineHistory, fingerprintPaths, localContent, matchSources, receiveImage, run, updateImages, updateProject]);
 
   const downloadOriginal = useCallback((imageId: string) => run("download", async () => {
     const active = projectRef.current;
     const account = sessionRef.current;
     const image = imagesRef.current[imageId]?.server;
-    if (!active || !account || !image) throw new Error("请先打开共享项目。");
-    if (!image.original_available) throw new Error("服务器尚未收到这张照片的原图字节。");
+    if (!active || !account || !image) throw new Error(tr("useSharedWorkspace.openASharedProjectFirst"));
+    if (!image.original_available) throw new Error(tr("useSharedWorkspace.theServerHasNotReceivedThis"));
     const generation = generationRef.current;
     const client = new CollaborationClient(account.server_url);
     const saved = await saveOriginalFile(
@@ -539,26 +540,26 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       sessionRef.current?.token === account.token &&
       projectRef.current?.project_id === active.project_id
     ) {
-      setNotice(`已保存 ${image.filename}。请将下载文件所在文件夹加入本机图库，再点“匹配当前图库原图”；系统会核验真实 SHA-256。`);
+      setNotice(tr("useSharedWorkspace.savedAddTheDownloadFolderTo", { filename: image.filename }));
     }
   }), [run]);
 
   const saveImage = useCallback((requestedId?: string, force = false, expectedForceRevision?: number) => run("save", async () => {
     const active = projectRef.current;
     const account = sessionRef.current;
-    if (!active || !account) throw new Error("请先打开共享项目。");
-    if (active.role === "viewer") throw new Error("只读成员不能保存共享修改。");
+    if (!active || !account) throw new Error(tr("useSharedWorkspace.openASharedProjectFirst"));
+    if (active.role === "viewer") throw new Error(tr("useSharedWorkspace.viewersCannotSaveSharedChanges"));
     const generation = generationRef.current;
     const imageId = requestedId ?? Object.entries(imagesRef.current)
       .find(([, state]) => state.localPath === viewRef.current.previewPath)?.[0];
-    if (!imageId) throw new Error("当前照片尚未导入共享项目，或尚未匹配到本机原图。");
+    if (!imageId) throw new Error(tr("useSharedWorkspace.thisPhotoHasNotBeenImported"));
     const current = imagesRef.current[imageId];
-    if (!current?.localPath) throw new Error("本机缺少这张共享照片的原图，请先匹配当前图库。");
+    if (!current?.localPath) throw new Error(tr("useSharedWorkspace.localOriginalMissingMatchTheCurrent"));
     const local = localContent(current.localPath, true)!;
     const base = current.base;
     if (!force && base && sameImageContent(local, sharedImageContent(base))) {
       if (current.server && current.server.revision !== base.revision) receiveImage(active.project_id, current.server);
-      setNotice("当前照片没有需要保存的修改。");
+      setNotice(tr("useSharedWorkspace.noChangesToSaveForThis"));
       return;
     }
     if (
@@ -568,7 +569,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
         current.server.revision !== (base?.revision ?? 0))
     ) {
       receiveImage(active.project_id, current.server);
-      setNotice("协作者已更新这张照片。本地修改已保留，请在待接收列表中选择接收或明确覆盖。");
+      setNotice(tr("useSharedWorkspace.aCollaboratorUpdatedThisPhotoLocal"));
       return;
     }
     if (
@@ -578,7 +579,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       current.server.revision !== expectedForceRevision
     ) {
       receiveImage(active.project_id, current.server);
-      setNotice("协作者刚刚推送了更新版本，请先查看最新改动后再确认是否覆盖。");
+      setNotice(tr("useSharedWorkspace.aCollaboratorJustPublishedANewer"));
       return;
     }
     const fingerprint = (await fingerprintPaths([current.localPath]))[0];
@@ -598,13 +599,13 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       if (generation !== generationRef.current) return;
       if (reason instanceof CollaborationRequestError && reason.status === 409 && reason.currentImage) {
         receiveImage(active.project_id, reason.currentImage);
-        setNotice("服务器已有更新版本。本地修改没有丢失，请选择接收或明确保留本地并覆盖。");
+        setNotice(tr("useSharedWorkspace.aNewerVersionExistsOnThe"));
         return;
       }
       throw reason;
     }
     if (generation !== generationRef.current || projectRef.current?.project_id !== active.project_id) return;
-    if (!event.image) throw new Error("协作服务未返回已保存的照片。");
+    if (!event.image) throw new Error(tr("useSharedWorkspace.theCollaborationServiceDidNotReturn2"));
     // Own save succeeded: advance base to the saved revision even if local edits
     // occurred while the PUT was in flight so the user does not self-conflict.
     const latestState = imagesRef.current[imageId] ?? current;
@@ -632,7 +633,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
         images: [...others, newestServer],
       });
     }
-    setNotice(`已保存 ${event.image.filename} 的第 ${event.image.revision} 版。保存期间的新本地修改仍会保留。`);
+    setNotice(tr("useSharedWorkspace.savedAtVersionNewLocalEdits", { filename: event.image.filename, revision: event.image.revision }));
   }), [ensureLocalBaselineHistory, fingerprintPaths, localContent, receiveImage, run, updateImages, updateProject]);
 
   const acceptPending = useCallback((imageId: string) => {
@@ -643,7 +644,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       ...current, base: current.server, pending: undefined,
     });
     setError(null);
-    setNotice(`已接收 ${current.server.filename}；接收前的本地状态可通过撤销找回。`);
+    setNotice(tr("useSharedWorkspace.acceptedUndoToRecoverThePrevious", { filename: current.server.filename }));
   }, [applyRemote, updateImages]);
 
   const login = useCallback((input: AccountInput, bootstrap = false) => run("login", async () => {
@@ -662,7 +663,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
         : { enabled: true, needs_bootstrap: false },
     );
     setServerUrl(url);
-    setNotice(`已登录 ${next.user.display_name}。`);
+    setNotice(tr("useSharedWorkspace.signedInAs", { display_name: next.user.display_name }));
   }), [clearWorkspace, run, serverUrl]);
 
   const changeServer = useCallback((url: string) => {
@@ -696,22 +697,22 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       }
     }
     if (generationRef.current === logoutGen && sessionRef.current === null) {
-      setNotice("已退出协作账号；本地修图历史和原图不受影响。");
+      setNotice(tr("useSharedWorkspace.signedOutLocalHistoryAndOriginals"));
     }
   }, [clearWorkspace]);
 
   const createUser = useCallback((input: AccountInput) => run("account", async () => {
     const account = sessionRef.current;
-    if (!account) throw new Error("请先登录管理员账号。");
+    if (!account) throw new Error(tr("useSharedWorkspace.signInAsAnAdministratorFirst"));
     const generation = generationRef.current;
     const created = await new CollaborationClient(account.server_url).createUser(account.token, input);
     if (generation !== generationRef.current || sessionRef.current?.token !== account.token) return;
-    setNotice(`已创建协作者 ${created.display_name}（${created.username}）。请通过安全渠道告知密码。`);
+    setNotice(tr("useSharedWorkspace.createdCollaboratorShareThePasswordThrough", { display_name: created.display_name, username: created.username }));
   }), [run]);
 
   const createProject = useCallback((name: string) => run("create", async () => {
     const account = sessionRef.current;
-    if (!account) throw new Error("请先登录协作服务。");
+    if (!account) throw new Error(tr("useSharedWorkspace.signInToCollaborateFirst"));
     const generation = ++generationRef.current;
     const client = new CollaborationClient(account.server_url);
     const detail = await client.createProject(account.token, name);
@@ -728,7 +729,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       sessionRef.current?.token !== account.token ||
       projectRef.current?.project_id !== detail.project_id
     ) return;
-    setNotice(`已创建共享项目“${detail.name}”。接下来可导入当前图库并邀请成员。`);
+    setNotice(tr("useSharedWorkspace.createdSharedProjectImportYourLibrary", { name: detail.name }));
   }), [activateProject, run]);
 
   const addMember = useCallback((username: string, role: ProjectRole) => run("member", async () => {
@@ -743,7 +744,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       projectRef.current?.project_id !== active.project_id
     ) return;
     updateProjectDetail(detail);
-    setNotice(`已邀请 ${username}，角色为${role === "editor" ? "编辑者" : "只读成员"}。`);
+    setNotice(tr("useSharedWorkspace.invitedAs", { username, value: role === "editor" ? tr("collaborationPanel.editor") : tr("useSharedWorkspace.viewer") }));
   }), [run, updateProjectDetail]);
 
   const changeMember = useCallback((userId: string, role: ProjectRole) => run("member", async () => {
@@ -758,7 +759,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       projectRef.current?.project_id !== active.project_id
     ) return;
     updateProjectDetail(detail);
-    setNotice("成员角色已更新；对方的实时连接会重新校验权限。");
+    setNotice(tr("useSharedWorkspace.roleUpdatedPermissionsWillBeChecked"));
   }), [run, updateProjectDetail]);
 
   const removeMember = useCallback((userId: string) => run("member", async () => {
@@ -773,7 +774,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       projectRef.current?.project_id !== active.project_id
     ) return;
     updateProjectDetail(detail);
-    setNotice("成员已移除，其后续读取、保存和实时连接都会被拒绝。");
+    setNotice(tr("useSharedWorkspace.memberRemovedFutureReadsSavesAnd"));
   }), [run, updateProjectDetail]);
 
   useEffect(() => {

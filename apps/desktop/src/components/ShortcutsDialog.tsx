@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef } from "react";
 import { Keyboard, X } from "lucide-react";
 import { SHORTCUT_GROUPS } from "../services/shortcuts";
@@ -65,12 +66,12 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
         <header className="shortcuts-header">
           <div className="shortcuts-title-wrap">
             <Keyboard size={18} className="accent-icon" aria-hidden="true" />
-            <h1 id="shortcuts-title">快捷键</h1>
+            <h1 id="shortcuts-title">{tr("appSettingsDialog.keyboardShortcuts")}</h1>
           </div>
           <button
             type="button"
             className="btn btn-glass btn-icon"
-            aria-label="关闭快捷键面板"
+            aria-label={tr("shortcutsDialog.closeShortcuts")}
             autoFocus
             onClick={onClose}
           >
@@ -102,9 +103,9 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
         </div>
 
         <footer className="shortcuts-footer">
-          <span>提示：随时按 <kbd>?</kbd> 打开或关闭本速查面板</span>
+          <span>{tr("shortcutsDialog.press")} <kbd>?</kbd> {tr("shortcutsDialog.toToggleThisPanel")}</span>
           <button type="button" className="btn btn-glass-accent" onClick={onClose}>
-            知道了
+            {tr("shortcutsDialog.gotIt")}
           </button>
         </footer>
       </div>

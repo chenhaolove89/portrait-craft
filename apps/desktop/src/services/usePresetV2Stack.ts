@@ -1,3 +1,6 @@
+import { historyMessage, type HistoryLabel } from "../i18n/history";
+import { tr, locale } from "../i18n";
+import { slotName, presetText } from "./presetText";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchPresetsV2,
@@ -36,7 +39,7 @@ interface UsePresetV2StackOptions {
   onCancelPrefetch: () => void;
   onCommitRecipe: (
     recipe: WorkbenchRecipe,
-    label: string,
+    label: HistoryLabel,
     coalesce?: boolean,
     nextStack?: PresetStackState,
   ) => void;
@@ -72,13 +75,13 @@ export function usePresetV2Stack({
   const activeSlotSummary = useMemo(() => {
     const parts: string[] = [];
     if (activeStack.portrait) {
-      parts.push(`${activeStack.portrait.name}${activeStack.portrait.modified ? "·微调" : ""}`);
+      parts.push(`${slotName(activeStack.portrait)}${activeStack.portrait.modified ? tr("usePresetV2Stack.fineTune") : ""}`);
     }
     if (activeStack.scene) {
-      parts.push(`${activeStack.scene.name}${activeStack.scene.modified ? "·微调" : ""}`);
+      parts.push(`${slotName(activeStack.scene)}${activeStack.scene.modified ? tr("usePresetV2Stack.fineTune") : ""}`);
     }
     return parts.join(" + ");
-  }, [activeStack]);
+  }, [locale(), activeStack]);
 
   const hydratePresetsV2 = useCallback(() => {
     void fetchPresetsV2()
@@ -98,7 +101,7 @@ export function usePresetV2Stack({
                   const refreshed = await fetchPresetsV2();
                   setPresetsV2(refreshed.presets);
                   setLibraryRoot(refreshed.library_root);
-                  onNotice(`已自动将 ${migration.migrated_count} 个旧版预设无感迁移至本地开放预设库。`);
+                  onNotice(tr("usePresetV2Stack.migratedLegacyPresetsToTheLocal", { migrated_count: migration.migrated_count }));
                 }
               } else {
                 localStorage.setItem(migratedKey, new Date().toISOString());
@@ -137,7 +140,7 @@ export function usePresetV2Stack({
       const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
       const lookup = new Map(presetsById);
       lookup.set(preset.id, preset);
-      const { recipe: nextRecipe, stack: nextStack, label } = applyPresetV2ToRecipe(
+      const { recipe: nextRecipe, stack: nextStack, history: label } = applyPresetV2ToRecipe(
         baseRecipe,
         baseStack,
         preset,
@@ -157,16 +160,16 @@ export function usePresetV2Stack({
       let nextStack = isTrialActive && committedStack ? committedStack : activeStack;
       const lookup = new Map(presetsById);
       for (const preset of presets) lookup.set(preset.id, preset);
-      let lastLabel = "";
+      let lastLabel: HistoryLabel = "";
       for (const preset of presets) {
         const res = applyPresetV2ToRecipe(nextRecipe, nextStack, preset, lookup);
         nextRecipe = res.recipe;
         nextStack = res.stack;
-        lastLabel = res.label;
+        lastLabel = res.history;
       }
       const label =
         presets.length > 1
-          ? `叠加预设：${presets.map((item) => item.name).join(" + ")}`
+          ? historyMessage("usePresetV2Stack.stackPreset", { value: presets.map((item) => presetText(item).name).join(" + ") })
           : lastLabel;
       onCommitRecipe(nextRecipe, label, false, nextStack);
     },
@@ -183,7 +186,7 @@ export function usePresetV2Stack({
           slotKind,
           strength,
         );
-        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? tr("usePresetV2Stack.try", { trialEntryName }) : tr("useEditHistory.communityPreview"));
         return;
       }
       const { recipe: nextRecipe, stack: nextStack } = setPresetSlotStrength(
@@ -195,7 +198,7 @@ export function usePresetV2Stack({
       // Use a stable label so continuous range dragging coalesces cleanly into one undo entry.
       onCommitRecipe(
         nextRecipe,
-        slotKind === "portrait" ? "人物预设强度" : "场景色彩强度",
+        slotKind === "portrait" ? tr("usePresetV2Stack.portraitStrength") : tr("usePresetV2Stack.sceneColorStrength"),
         true,
         nextStack,
       );
@@ -213,7 +216,7 @@ export function usePresetV2Stack({
           slotKind,
           enabled,
         );
-        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? tr("usePresetV2Stack.try", { trialEntryName }) : tr("useEditHistory.communityPreview"));
         return;
       }
       const { recipe: nextRecipe, stack: nextStack } = togglePresetSlotEnabled(
@@ -224,7 +227,7 @@ export function usePresetV2Stack({
       );
       onCommitRecipe(
         nextRecipe,
-        `${enabled ? "启用" : "关闭"}${slotKind === "portrait" ? "人物预设" : "场景色彩"}`,
+        `${enabled ? tr("presetStackPanel.enable") : tr("firstRunModelSetupDialog.close")}${slotKind === "portrait" ? tr("deepLinkInstallDialog.portraitPreset") : tr("deepLinkInstallDialog.sceneColor")}`,
         false,
         nextStack,
       );
@@ -241,7 +244,7 @@ export function usePresetV2Stack({
           activeStack,
           slotKind,
         );
-        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? tr("usePresetV2Stack.try", { trialEntryName }) : tr("useEditHistory.communityPreview"));
         return;
       }
       const { recipe: nextRecipe, stack: nextStack } = resetPresetSlotToBaseline(
@@ -251,7 +254,7 @@ export function usePresetV2Stack({
       );
       onCommitRecipe(
         nextRecipe,
-        `复位${slotKind === "portrait" ? "人物预设" : "场景色彩"}至基准`,
+        historyMessage("usePresetV2Stack.resetToBaseline", { value: slotKind === "portrait" ? tr("deepLinkInstallDialog.portraitPreset") : tr("deepLinkInstallDialog.sceneColor") }),
         false,
         nextStack,
       );
@@ -275,10 +278,10 @@ export function usePresetV2Stack({
       nextStack = res.stack;
     }
     if (isTrialActive && onSetTrialPreview) {
-      onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+      onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? tr("usePresetV2Stack.try", { trialEntryName }) : tr("useEditHistory.communityPreview"));
       return true;
     }
-    onCommitRecipe(nextRecipe, "复位叠加预设至基准", false, nextStack);
+    onCommitRecipe(nextRecipe, tr("usePresetV2Stack.resetPresetStackToBaseline"), false, nextStack);
     return true;
   }, [activeStack, isTrialActive, onCancelPrefetch, onCommitRecipe, onSetTrialPreview, recipe, trialEntryName]);
 
@@ -302,14 +305,14 @@ export function usePresetV2Stack({
           onSetTrialPreview(
             nextRecipe,
             nextStack,
-            trialEntryName ? `试看：${trialEntryName}` : "社区试看",
+            trialEntryName ? tr("usePresetV2Stack.try", { trialEntryName }) : tr("useEditHistory.communityPreview"),
           );
         }
         return;
       }
       onCommitRecipe(
         nextRecipe,
-        `清空${slotKind === "portrait" ? "人物预设" : "场景色彩"}槽位`,
+        historyMessage("usePresetV2Stack.clearSlot", { value: slotKind === "portrait" ? tr("deepLinkInstallDialog.portraitPreset") : tr("deepLinkInstallDialog.sceneColor") }),
         false,
         nextStack,
       );
@@ -348,7 +351,7 @@ export function usePresetV2Stack({
       );
       setTrialEntryId(entryId);
       setTrialEntryName(trialPreset.name);
-      onSetTrialPreview?.(nextRecipe, nextStack, `试看：${trialPreset.name}`);
+      onSetTrialPreview?.(nextRecipe, nextStack, tr("usePresetV2Stack.try", { trialEntryName: trialPreset.name }));
     },
     [activeStack, committedRecipe, committedStack, onCancelPrefetch, onSetTrialPreview, presetsById, recipe],
   );
@@ -374,7 +377,7 @@ export function usePresetV2Stack({
       const baseStack = committedStack ?? activeStack;
       const tempLookup = new Map(presetsById);
       tempLookup.set(installed.id, installed);
-      const { recipe: nextRecipe, stack: nextStack, label } = applyPresetV2ToRecipe(
+      const { recipe: nextRecipe, stack: nextStack, history: label } = applyPresetV2ToRecipe(
         baseRecipe,
         baseStack,
         installed,

@@ -1,3 +1,5 @@
+import { presetText } from "../services/presetText";
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
@@ -140,13 +142,13 @@ export function ProjectSettingsDialog({
         new_dir: newDir.trim(),
       });
       if (res && res.relinked_count === 0) {
-        setErrorText("未匹配到任何可恢复的原片，请检查原目录前缀与新目录位置。");
+        setErrorText(tr("projectSettingsDialog.noOriginalsMatchedCheckTheOld"));
       } else if (res && res.still_missing_count > 0) {
         setRelinkNotice(
-          `已重新定位 ${res.relinked_count} 张原片，仍有 ${res.still_missing_count} 张处于离线状态。`,
+          tr("projectSettingsDialog.relinkedOriginalsRemainOffline", { relinked_count: res.relinked_count, still_missing_count: res.still_missing_count }),
         );
       } else {
-        setRelinkNotice("原片目录已重新定位，离线照片已恢复。");
+        setRelinkNotice(tr("projectSettingsDialog.originalsRelinkedAndAvailable"));
       }
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -185,12 +187,12 @@ export function ProjectSettingsDialog({
         <header className="shortcuts-header">
           <div className="shortcuts-title-wrap">
             <Settings2 size={18} className="accent-icon" aria-hidden="true" />
-            <h1 id="project-settings-title">项目设置</h1>
+            <h1 id="project-settings-title">{tr("appSettingsDialog.projectSettings")}</h1>
           </div>
           <button
             type="button"
             className="btn btn-glass btn-icon"
-            aria-label="关闭项目设置"
+            aria-label={tr("projectSettingsDialog.closeProjectSettings")}
             disabled={busy}
             onClick={onClose}
           >
@@ -200,7 +202,7 @@ export function ProjectSettingsDialog({
 
         <div className="project-form-grid">
           <label className="project-field">
-            <span>项目名称 *</span>
+            <span>{tr("createProjectDialog.projectName")}</span>
             <input
               type="text"
               required
@@ -211,7 +213,7 @@ export function ProjectSettingsDialog({
           </label>
 
           <label className="project-field">
-            <span>项目进度状态</span>
+            <span>{tr("projectSettingsDialog.projectStatus")}</span>
             <select value={status} onChange={(e) => setStatus(e.target.value as ProjectStatus)}>
               {PROJECT_STATUS_ORDER.map((st) => (
                 <option key={st} value={st}>
@@ -222,7 +224,7 @@ export function ProjectSettingsDialog({
           </label>
 
           <label className="project-field">
-            <span>客户 / 拍摄主题</span>
+            <span>{tr("projectSettingsDialog.clientTheme")}</span>
             <input
               type="text"
               maxLength={120}
@@ -232,19 +234,19 @@ export function ProjectSettingsDialog({
           </label>
 
           <label className="project-field">
-            <span>默认导出目录</span>
+            <span>{tr("projectSettingsDialog.defaultOutputFolder")}</span>
             <div className="project-path-row">
               <input
                 type="text"
                 value={outputDir}
-                placeholder="例如 D:\Exports\客片"
+                placeholder={tr("projectSettingsDialog.eGDExportsClients")}
                 onChange={(e) => setOutputDir(e.target.value)}
               />
               {isTauri() && (
                 <button
                   type="button"
                   className="btn btn-glass btn-xs"
-                  onClick={() => void pickDirectory(setOutputDir, "选择项目默认导出目录")}
+                  onClick={() => void pickDirectory(setOutputDir, tr("createProjectDialog.chooseDefaultOutputFolder"))}
                 >
                   <FolderOpen size={13} />
                 </button>
@@ -253,31 +255,31 @@ export function ProjectSettingsDialog({
           </label>
 
           <label className="project-field">
-            <span>默认人像预设</span>
+            <span>{tr("projectSettingsDialog.defaultPortraitPreset")}</span>
             <select value={portraitPresetId} onChange={(e) => setPortraitPresetId(e.target.value)}>
-              <option value="">不自动套用</option>
+              <option value="">{tr("createProjectDialog.noAutoApply")}</option>
               {portraitPresets.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name}
+                  {presetText(p).name}
                 </option>
               ))}
             </select>
           </label>
 
           <label className="project-field">
-            <span>默认场景调色预设</span>
+            <span>{tr("projectSettingsDialog.defaultScenePreset")}</span>
             <select value={scenePresetId} onChange={(e) => setScenePresetId(e.target.value)}>
-              <option value="">不自动套用</option>
+              <option value="">{tr("createProjectDialog.noAutoApply")}</option>
               {scenePresets.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name}
+                  {presetText(p).name}
                 </option>
               ))}
             </select>
           </label>
 
           <label className="project-field project-field-full">
-            <span>项目备注</span>
+            <span>{tr("projectSettingsDialog.notes")}</span>
             <textarea
               rows={2}
               maxLength={2000}
@@ -297,21 +299,21 @@ export function ProjectSettingsDialog({
               )}
               <strong>
                 {offlinePaths.length > 0
-                  ? `检测到 ${offlinePaths.length} 张原片离线，可重新定位源目录`
-                  : "原片目录迁移重定位（换盘符或移动文件夹后使用）"}
+                  ? tr("projectSettingsDialog.originalsOfflineRelinkFolder", { count: offlinePaths.length })
+                  : tr("projectSettingsDialog.relinkAfterMovingFoldersOrChanging")}
               </strong>
             </div>
             <div className="project-relink-inputs">
               <input
                 type="text"
-                placeholder="原目录前缀（如 E:\Shoot01）"
+                placeholder={tr("projectSettingsDialog.oldPathPrefixEShoot01")}
                 value={oldPrefix}
                 onChange={(e) => setOldPrefix(e.target.value)}
               />
               <div className="project-path-row">
                 <input
                   type="text"
-                  placeholder="新目录位置（如 D:\Archive\Shoot01）"
+                  placeholder={tr("projectSettingsDialog.newFolderDArchiveShoot01")}
                   value={newDir}
                   onChange={(e) => setNewDir(e.target.value)}
                 />
@@ -319,7 +321,7 @@ export function ProjectSettingsDialog({
                   <button
                     type="button"
                     className="btn btn-glass btn-xs"
-                    onClick={() => void pickDirectory(setNewDir, "选择新的原片文件夹")}
+                    onClick={() => void pickDirectory(setNewDir, tr("projectSettingsDialog.chooseNewSourceFolder"))}
                   >
                     <FolderOpen size={13} />
                   </button>
@@ -330,7 +332,7 @@ export function ProjectSettingsDialog({
                   disabled={busy || !oldPrefix.trim() || !newDir.trim()}
                   onClick={() => void handleRelinkClick()}
                 >
-                  重定位
+                  {tr("projectSettingsDialog.relink")}
                 </button>
               </div>
             </div>
@@ -346,7 +348,7 @@ export function ProjectSettingsDialog({
 
         <footer className="project-modal-footer">
           <button type="button" className="btn btn-glass btn-sm" disabled={busy} onClick={onClose}>
-            取消
+            {tr("aiModelCenterDialog.cancel")}
           </button>
           <button
             type="submit"
@@ -354,7 +356,7 @@ export function ProjectSettingsDialog({
             disabled={busy || !projectName.trim()}
           >
             {busy ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
-            <span>保存项目设置</span>
+            <span>{tr("projectSettingsDialog.saveProjectSettings")}</span>
           </button>
         </footer>
       </form>

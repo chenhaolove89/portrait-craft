@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -28,7 +29,7 @@ export function ColorMatchPanel({
   const matchArea = match?.match_area ?? "all";
   const limited = matchArea !== "all";
   const regional = limited || !!match?.region_match;
-  const areaLutHint = "局部追色依赖照片蒙版，无法导出为全局 LUT";
+  const areaLutHint = tr("colorMatchPanel.localColorMatchingUsesPhotoMasks");
   const split = match?.tone_strength != null || match?.color_strength != null;
   const tone = match?.tone_strength ?? match?.strength ?? 0.75;
   const color = match?.color_strength ?? match?.strength ?? 0.75;
@@ -71,7 +72,7 @@ export function ColorMatchPanel({
     };
   }, [inputPath, activeVirtualCopyId, recipe]);
 
-  const update = (patch: Partial<ColorMatchSettings>, label = "AI 追色") => {
+  const update = (patch: Partial<ColorMatchSettings>, label = tr("colorMatchPanel.aiColorMatch")) => {
     const latest = latestRef.current;
     latest.onChange(
       {
@@ -123,7 +124,7 @@ export function ColorMatchPanel({
         window.dispatchEvent(new CustomEvent("portrait-craft:luts-changed"));
         if (!isCurrent()) return;
         latest.onLutSaved?.(res.asset);
-        const msg = `已生成并存入 3D LUT 库：「${res.asset.name}」(${res.asset.size}³)`;
+        const msg = tr("colorMatchPanel.savedToTheLutLibrary", { name: res.asset.name, count: res.asset.size });
         setExportFeedback(msg);
         latest.onNotice?.(msg);
       } else {
@@ -137,12 +138,12 @@ export function ColorMatchPanel({
         link.remove();
         window.setTimeout(() => URL.revokeObjectURL(url), 1000);
         if (!isCurrent()) return;
-        const msg = `已导出标准 3D LUT 文件：${link.download}`;
+        const msg = tr("colorMatchPanel.exported3dLut", { download: link.download });
         setExportFeedback(msg);
         latest.onNotice?.(msg);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "导出 3D LUT 失败，请重试。";
+      const msg = err instanceof Error ? err.message : tr("colorMatchPanel.lutExportFailedTryAgain");
       const latest = latestRef.current;
       if (!isCurrent()) return;
       setExportError(msg);
@@ -159,17 +160,17 @@ export function ColorMatchPanel({
       setDraftPath("");
       setPathError(null);
       setExportFeedback(null);
-      if (latest.match) latest.onChange({ ...latest.recipe, color_match: null }, "清除 AI 追色");
+      if (latest.match) latest.onChange({ ...latest.recipe, color_match: null }, tr("colorMatchPanel.clearAiMatch"));
       return;
     }
     if (isNetworkOrDevicePath(cleaned)) {
-      setPathError("不支持网络、UNC 或设备路径，请重新选择本地参考样片。");
+      setPathError(tr("colorMatchPanel.networkUncAndDevicePathsAre"));
       return;
     }
     setPathError(null);
     setDraftPath(cleaned);
     if (cleaned !== latest.match?.reference_path) {
-      update({ reference_path: cleaned }, "设置参考样片");
+      update({ reference_path: cleaned }, tr("colorMatchPanel.setReference"));
     }
   };
 
@@ -179,11 +180,11 @@ export function ColorMatchPanel({
     setPicking(true);
     try {
       const picked = await open({
-        title: "选择参考样片",
+        title: tr("colorMatchPanel.selectReference"),
         multiple: false,
         directory: false,
         filters: [{
-          name: "Images",
+          name: tr("colorMatchPanel.images"),
           extensions: [
             "jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff",
             "dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2",
@@ -198,7 +199,7 @@ export function ColorMatchPanel({
       }
       if (typeof picked === "string" && picked) applyPath(picked);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "无法打开参考样片选择窗口。";
+      const msg = err instanceof Error ? err.message : tr("centerViewport.couldNotOpenTheReferencePicker");
       if (
         latestRef.current.inputPath === reqPath &&
         latestRef.current.activeVirtualCopyId === reqCopyId
@@ -215,10 +216,10 @@ export function ColorMatchPanel({
     <div className="color-match-controls">
       <div className="folder-field">
         <label className="field">
-          <span>参考样片路径</span>
+          <span>{tr("colorMatchPanel.referencePath")}</span>
           <input
             type="text"
-            aria-label="参考样片路径"
+            aria-label={tr("colorMatchPanel.referencePath")}
             value={draftPath}
             onChange={(event) => setDraftPath(event.target.value)}
             onBlur={() => applyPath(draftPath)}
@@ -235,8 +236,8 @@ export function ColorMatchPanel({
           <button
             type="button"
             className="btn btn-glass btn-icon"
-            title="浏览参考图"
-            aria-label="浏览参考图"
+            title={tr("colorMatchPanel.browseReferences")}
+            aria-label={tr("colorMatchPanel.browseReferences")}
             disabled={picking}
             onClick={() => void pickReferenceFile()}
           >
@@ -247,8 +248,8 @@ export function ColorMatchPanel({
           <button
             type="button"
             className="btn btn-glass btn-icon"
-            title="清除参考图"
-            aria-label="清除参考图"
+            title={tr("centerViewport.clearReference")}
+            aria-label={tr("centerViewport.clearReference")}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => applyPath("")}
           >
@@ -264,26 +265,26 @@ export function ColorMatchPanel({
           disabled={!draftPath.trim() || draftPath.trim() === match?.reference_path}
           onClick={() => applyPath(draftPath)}
         >
-          <Sparkles size={12} aria-hidden="true" /> 载入并实时预览
+          <Sparkles size={12} aria-hidden="true" /> {tr("colorMatchPanel.loadAndPreview")}
         </button>
         <span className={pathError ? "hint-error" : "empty-muted"} role={pathError ? "alert" : undefined}>
-          {pathError ?? (match?.reference_path ? "已在实时画布与导出链路中同步生效" : "设置后按回车或点击载入即可实时预览")}
+          {pathError ?? (match?.reference_path ? tr("colorMatchPanel.appliedToPreviewAndExport") : tr("colorMatchPanel.pressEnterOrLoadToPreview"))}
         </span>
       </div>
 
       {match && (
         <>
-          <div className="edit-tabs" role="group" aria-label="追色模式">
+          <div className="edit-tabs" role="group" aria-label={tr("colorMatchPanel.matchMode")}>
             {([
-              ["neural_lut", "神经 3D LUT"],
-              ["lut_3d", "3D 智能追色"],
-              ["reinhard", "经典色彩匹配"],
+              ["neural_lut", tr("colorMatchPanel.neural3dLut")],
+              ["lut_3d", tr("colorMatchPanel.smart3dMatch")],
+              ["reinhard", tr("colorMatchPanel.classicMatch")],
             ] as const satisfies ReadonlyArray<[ColorMatchMethod, string]>).map(([mode, label]) => (
               <button
                 key={mode}
                 type="button"
                 aria-pressed={match.method === mode}
-                onClick={() => update({ method: mode }, `追色模式：${label}`)}
+                onClick={() => update({ method: mode }, tr("colorMatchPanel.matchMode2", { label }))}
               >
                 {label}
               </button>
@@ -292,88 +293,88 @@ export function ColorMatchPanel({
           {split ? (
             <>
               <OpticalSlider
-                label="影调强度"
+                label={tr("colorMatchPanel.toneStrength")}
                 min={0}
                 max={1}
                 step={0.01}
                 defaultValue={0.75}
                 suffix="%"
                 value={tone}
-                onChange={(val) => changeStrengths(val, color, true, "追色影调强度")}
+                onChange={(val) => changeStrengths(val, color, true, tr("colorMatchPanel.matchTones"))}
               />
               <OpticalSlider
-                label="色彩强度"
+                label={tr("colorMatchPanel.colorStrength")}
                 min={0}
                 max={1}
                 step={0.01}
                 defaultValue={0.75}
                 suffix="%"
                 value={color}
-                onChange={(val) => changeStrengths(tone, val, true, "追色色彩强度")}
+                onChange={(val) => changeStrengths(tone, val, true, tr("colorMatchPanel.matchColors"))}
               />
             </>
           ) : (
             <OpticalSlider
-              label="追色强度"
+              label={tr("colorMatchPanel.matchStrength")}
               min={0}
               max={1}
               step={0.01}
               defaultValue={0.75}
               suffix="%"
               value={match.strength}
-              onChange={(val) => update({ strength: val }, "追色强度")}
+              onChange={(val) => update({ strength: val }, tr("colorMatchPanel.matchStrength"))}
             />
           )}
           <div className="edit-checks">
-            <label title={split ? "取消后按影调与色彩的平均强度合并" : "分别调整影调和色彩强度"}>
+            <label title={split ? tr("colorMatchPanel.turnOffToAverageToneAnd") : tr("colorMatchPanel.adjustToneAndColorSeparately")}>
               <input
                 type="checkbox"
                 checked={split}
                 onChange={(event) => changeStrengths(
-                  tone, color, event.target.checked, event.target.checked ? "分开调节追色" : "合并追色强度",
+                  tone, color, event.target.checked, event.target.checked ? tr("colorMatchPanel.splitMatching") : tr("colorMatchPanel.linkMatchStrengths"),
                 )}
               />
-              分开调节
+              {tr("colorMatchPanel.separate")}
             </label>
             <label>
               <input
                 type="checkbox"
                 checked={match.protect_skin}
-                onChange={(event) => update({ protect_skin: event.target.checked }, "追色肤色保护")}
+                onChange={(event) => update({ protect_skin: event.target.checked }, tr("colorMatchPanel.skinProtectionDuringMatching"))}
               />
-              保护肤色
+              {tr("colorMatchPanel.protectSkinTones")}
             </label>
             <label>
               <input
                 type="checkbox"
                 checked={match.histogram_match}
-                onChange={(event) => update({ histogram_match: event.target.checked }, "追色直方图匹配")}
+                onChange={(event) => update({ histogram_match: event.target.checked }, tr("colorMatchPanel.matchColorHistograms"))}
               />
-              匹配直方图
+              {tr("colorMatchPanel.matchHistogram")}
             </label>
             <label>
               <input
                 type="checkbox"
                 checked={regional}
                 onChange={(event) => update(
-                  { region_match: event.target.checked, match_area: "all" }, "人物与背景分区追色",
+                  { region_match: event.target.checked, match_area: "all" }, tr("colorMatchPanel.matchSubjectAndBackgroundSeparately"),
                 )}
               />
-              人物与背景分区追色
+              {tr("colorMatchPanel.matchSubjectAndBackgroundSeparately")}
             </label>
           </div>
           {regional && (
-            <div className="edit-tabs" role="group" aria-label="追色范围">
+            <div className="edit-tabs" role="group" aria-label={tr("colorMatchPanel.matchArea")}>
               {([
-                ["all", "全部"],
-                ["subject", "仅人物"],
-                ["background", "仅背景"],
+                ["all", tr("aiModelCenterDialog.all")],
+                ["subject", tr("colorMatchPanel.subjectOnly")],
+                ["background", tr("colorMatchPanel.backgroundOnly")],
               ] as const).map(([area, label]) => (
                 <button
                   key={area}
                   type="button"
                   aria-pressed={matchArea === area}
-                  onClick={() => update({ match_area: area, region_match: true }, "追色范围 · " + label)}
+                  onClick={() => update({ match_area: area, region_match: true }, tr("colorMatchPanel.matchArea2") + " " + label)}
                 >
                   {label}
                 </button>
@@ -385,20 +386,20 @@ export function ColorMatchPanel({
               type="button"
               className="btn btn-glass btn-xs"
               disabled={limited || exportBusy || !match.reference_path.trim()}
-              title={limited ? areaLutHint : "将全局追色存入 LUT 库，不含肤色和分区蒙版"}
+              title={limited ? areaLutHint : tr("colorMatchPanel.saveGlobalMatchWithoutSkinOr")}
               onClick={() => void handleExportLut(true)}
             >
               <BookmarkPlus size={12} aria-hidden="true" />
-              {exportBusy ? "生成中…" : "存入 LUT 库"}
+              {exportBusy ? tr("colorMatchPanel.generating") : tr("colorMatchPanel.saveToLutLibrary")}
             </button>
             <button
               type="button"
               className="btn btn-glass btn-xs"
               disabled={limited || exportBusy || !match.reference_path.trim()}
-              title={limited ? areaLutHint : "导出全局追色为标准 .cube 文件，不含肤色和分区蒙版"}
+              title={limited ? areaLutHint : tr("colorMatchPanel.exportGlobalCubeWithoutSkinOr")}
               onClick={() => void handleExportLut(false)}
             >
-              <Download size={12} aria-hidden="true" /> 导出 .cube
+              <Download size={12} aria-hidden="true" /> {tr("colorMatchPanel.exportCube")}
             </button>
           </div>
           {exportError && <div className="hint-error" role="alert">{exportError}</div>}

@@ -1,3 +1,6 @@
+import { locale } from "../i18n";
+import { tr } from "../i18n";
+import { errorDetail } from "./errorDetail";
 import { isTauri } from "@tauri-apps/api/core";
 import {
   appendSessionTokenQuery,
@@ -43,6 +46,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     response = await fetch(`${getApiBaseUrl()}${path}`, {
       ...init,
       headers: {
+        "Accept-Language": locale(),
         "Content-Type": "application/json",
         ...getSessionAuthHeaders(),
         ...init?.headers,
@@ -53,6 +57,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       response = await fetch(`${getApiBaseUrl()}${path}`, {
         ...init,
         headers: {
+          "Accept-Language": locale(),
           "Content-Type": "application/json",
           ...getSessionAuthHeaders(),
           ...init?.headers,
@@ -60,14 +65,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       });
     }
   } catch {
-    throw new ProjectRequestError("无法连接项目库服务，请检查本地引擎是否运行。", 0);
+    throw new ProjectRequestError(tr("projects.cannotConnectToTheProjectLibrary"), 0);
   }
   if (!response.ok) {
-    let message = `项目请求失败（${response.status}）`;
+    let message = tr("projects.projectRequestFailed", { status: response.status });
     try {
-      const body = (await response.json()) as { detail?: string | Array<{ msg?: string }> };
-      if (typeof body.detail === "string") message = body.detail;
-      if (Array.isArray(body.detail)) message = body.detail.map((item) => item.msg).join("；");
+      const decoded = errorDetail(await response.json(), message);
+      message = decoded.message;
     } catch {
       // Preserve the HTTP status for non-JSON errors.
     }
@@ -184,7 +188,7 @@ export function formatDefaultProjectName(date = new Date(), existingNames: strin
   const yyyy = date.getFullYear();
   const mm = String(date.getMonth() + 1).padStart(2, "0");
   const dd = String(date.getDate()).padStart(2, "0");
-  const base = `${yyyy}-${mm}-${dd} 客片项目`;
+  const base = tr("projects.clientProject", { yyyy, mm, dd });
   const used = new Set(existingNames.map((n) => n.trim()));
   if (!used.has(base)) return base;
   for (let i = 2; i < 100; i += 1) {

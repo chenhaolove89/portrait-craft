@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { loadWorkspace, parseWorkspace, storeWorkspace } from "./workspace";
 import type { PersistedWorkspace } from "./workspace";
@@ -19,11 +20,11 @@ export async function openWorkbench(): Promise<{ workspace: PersistedWorkspace |
     const saved = await invoke<unknown>("load_editor_workspace");
     if (saved === null) return { workspace: loadWorkspace(), error: null };
     const workspace = parseWorkspace(saved);
-    if (!workspace) throw new Error("工作台记录格式无法读取。");
+    if (!workspace) throw new Error(tr("desktopWorkspace.unreadableWorkspaceFormat"));
     return { workspace, error: null };
   } catch (reason) {
     const message = reason instanceof Error ? reason.message : String(reason);
-    return { workspace: null, error: `读取本机工作台记录失败，已暂停自动保存。 ${message}` };
+    return { workspace: null, error: tr("desktopWorkspace.workspaceReadFailedAutosavePaused", { message }) };
   }
 }
 

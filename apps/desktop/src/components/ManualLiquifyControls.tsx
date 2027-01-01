@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { Eye, EyeOff, RotateCcw, Snowflake, Sparkles, Trash2, Undo2, Waves } from "lucide-react";
 import type { EditSettings } from "../types/api";
 import type { LiquifyEditorState, LiquifyToolMode } from "./LiquifyCanvas";
@@ -15,10 +16,10 @@ interface ManualLiquifyControlsProps {
 }
 
 const MODES: Array<{ id: LiquifyToolMode; label: string; title: string }> = [
-  { id: "push", label: "推拉", title: "向前变形推拉刷（Forward Warp）" },
-  { id: "reconstruct", label: "重建", title: "局部衰减回弹复原已液化区域" },
-  { id: "freeze_paint", label: "冻结保护", title: "涂抹冻结保护区，防止背景或脸型被误推拉" },
-  { id: "freeze_erase", label: "擦除冻结", title: "擦除冻结保护蒙版" },
+  { id: "push", get label() { return tr("centerViewport.warp"); }, get title() { return tr("manualLiquifyControls.forwardWarpBrush"); } },
+  { id: "reconstruct", get label() { return tr("manualLiquifyControls.reconstruct"); }, get title() { return tr("manualLiquifyControls.graduallyReverseLocalWarping"); } },
+  { id: "freeze_paint", get label() { return tr("centerViewport.freeze"); }, get title() { return tr("manualLiquifyControls.paintProtectionToPreventUnwantedChanges"); } },
+  { id: "freeze_erase", get label() { return tr("centerViewport.thaw"); }, get title() { return tr("manualLiquifyControls.eraseFreezeMask"); } },
 ];
 
 export function ManualLiquifyControls({
@@ -38,7 +39,7 @@ export function ManualLiquifyControls({
     <div className="liquify-controls">
       <div className="liquify-header-row">
         <span className="liquify-count-badge tnum">
-          <Waves size={12} aria-hidden="true" /> 推拉 {liquifyCount} 笔 · <Snowflake size={11} aria-hidden="true" /> 冻结 {freezeCount} 笔
+          <Waves size={12} aria-hidden="true" /> {tr("centerViewport.warp")} {liquifyCount} {tr("manualLiquifyControls.strokes")} <Snowflake size={11} aria-hidden="true" /> {tr("manualLiquifyControls.freeze")} {freezeCount} {tr("manualLiquifyControls.strokes2")}
         </span>
         <button
           type="button"
@@ -47,11 +48,11 @@ export function ManualLiquifyControls({
           aria-pressed={state.active}
           onClick={() => onState({ active: !state.active })}
         >
-          {state.active ? "退出液化" : "进入画布液化"}
+          {state.active ? tr("manualLiquifyControls.exitLiquify") : tr("manualLiquifyControls.startLiquify")}
         </button>
       </div>
 
-      <div className="edit-tabs liquify-mode-tabs" role="group" aria-label="液化笔刷工具">
+      <div className="edit-tabs liquify-mode-tabs" role="group" aria-label={tr("manualLiquifyControls.liquifyBrush")}>
         {MODES.map((item) => (
           <button
             key={item.id}
@@ -68,7 +69,7 @@ export function ManualLiquifyControls({
 
       <div className="slider-stack">
         <OpticalSlider
-          label="液化半径 ([ / ])"
+          label={tr("manualLiquifyControls.warpRadius")}
           min={0.008}
           max={0.28}
           step={0.004}
@@ -76,11 +77,11 @@ export function ManualLiquifyControls({
           defaultValue={0.06}
           value={state.radius}
           disabled={!previewReady}
-          hint="相对画面边长的液化推拉半径比例"
+          hint={tr("manualLiquifyControls.warpRadiusRelativeToImageSize")}
           onChange={(val) => onState({ radius: val })}
         />
         <OpticalSlider
-          label="推拉力度"
+          label={tr("manualLiquifyControls.warpStrength")}
           min={0.05}
           max={1}
           step={0.01}
@@ -98,25 +99,25 @@ export function ManualLiquifyControls({
           onClick={() => onState({ showFreezeMask: !state.showFreezeMask })}
         >
           {state.showFreezeMask ? <Eye size={12} aria-hidden="true" /> : <EyeOff size={12} aria-hidden="true" />}
-          {state.showFreezeMask ? "显示冻结区" : "隐藏冻结区"}
+          {state.showFreezeMask ? tr("manualLiquifyControls.showFrozenAreas") : tr("manualLiquifyControls.hideFrozenAreas")}
         </button>
         <button
           type="button"
           className="link-btn icon-link"
           disabled={!liquifyCount}
           onClick={onUndoLiquify}
-          title="撤销最后一笔液化"
+          title={tr("manualLiquifyControls.undoLastWarp")}
         >
-          <Undo2 size={12} aria-hidden="true" /> 撤销推拉
+          <Undo2 size={12} aria-hidden="true" /> {tr("manualLiquifyControls.undoWarp")}
         </button>
         {freezeCount > 0 && (
           <button
             type="button"
             className="link-btn icon-link"
             onClick={onUndoFreeze}
-            title="撤销最后一笔冻结蒙版"
+            title={tr("manualLiquifyControls.undoLastFreezeStroke")}
           >
-            <RotateCcw size={12} aria-hidden="true" /> 撤销冻结
+            <RotateCcw size={12} aria-hidden="true" /> {tr("manualLiquifyControls.undoFreeze")}
           </button>
         )}
         <button
@@ -125,7 +126,7 @@ export function ManualLiquifyControls({
           disabled={!liquifyCount}
           onClick={onClearLiquify}
         >
-          <Trash2 size={12} aria-hidden="true" /> 清空液化
+          <Trash2 size={12} aria-hidden="true" /> {tr("manualLiquifyControls.clearWarps")}
         </button>
         {freezeCount > 0 && (
           <button
@@ -133,7 +134,7 @@ export function ManualLiquifyControls({
             className="link-btn local-delete"
             onClick={onClearFreeze}
           >
-            <Sparkles size={12} aria-hidden="true" /> 清空冻结
+            <Sparkles size={12} aria-hidden="true" /> {tr("manualLiquifyControls.clearFreeze")}
           </button>
         )}
       </div>

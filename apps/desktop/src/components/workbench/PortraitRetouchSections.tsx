@@ -1,3 +1,5 @@
+import { historyMessage, type HistoryLabel } from "../../i18n/history";
+import { tr } from "../../i18n";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Lock, SlidersHorizontal, Sparkles, Unlock } from "lucide-react";
 import {
@@ -99,7 +101,7 @@ export interface PortraitRetouchSectionsProps {
   recipe: WorkbenchRecipe;
   presetDefaults: WorkbenchRecipe;
   onSelectPreset: (name: string) => void;
-  onChange: (recipe: WorkbenchRecipe, label?: string) => void;
+  onChange: (recipe: WorkbenchRecipe, label?: HistoryLabel) => void;
   previewImage?: string;
   previewReady: boolean;
   faceRegions: FaceRegion[];
@@ -153,7 +155,7 @@ export function PortraitRetouchSections({
           [field]: { ...settings.facial_details[field], ...partial },
         },
       },
-    }, "Portrait details");
+    }, tr("portraitRetouchSections.portraitDetails"));
 
   const currentCatchlightStyle: CatchlightStyle = settings.facial_details.catchlight_style ?? "natural";
   const updateCatchlightStyle = (style: CatchlightStyle, label: string) =>
@@ -166,7 +168,7 @@ export function PortraitRetouchSections({
           catchlight_style: style,
         },
       },
-    }, `眼神光形态：${label}`);
+    }, tr("portraitRetouchSections.catchlightShape", { label }));
 
   const currentFaceEdit = selectedFace === null
     ? undefined
@@ -229,7 +231,7 @@ export function PortraitRetouchSections({
   const updateShade = <K extends "lipstick_shade" | "lipstick_finish" | "blush_shade" | "contact_lens_shade">(
     field: K,
     value: NonNullable<FaceRetouchOverrides[K]>,
-    label: string,
+    label: HistoryLabel,
   ) => {
     if (selectedFace !== null) {
       const globalDefault =
@@ -241,9 +243,9 @@ export function PortraitRetouchSections({
               ? (recipe.strength_overrides.blush_shade ?? "peach")
               : (recipe.strength_overrides.contact_lens_shade ?? "natural");
       if (value === globalDefault) {
-        onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
+        onChange(clearFaceStrengthField(recipe, selectedFace, field), historyMessage("portraitRetouchSections.resetPerson", { value: selectedFace + 1, label: typeof label === "string" ? label : label.label }));
       } else {
-        onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+        onChange(setFaceStrength(recipe, selectedFace, field, value), historyMessage("portraitRetouchSections.person", { value: selectedFace + 1, label: typeof label === "string" ? label : label.label }));
       }
     } else {
       onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
@@ -254,9 +256,9 @@ export function PortraitRetouchSections({
     if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
       const globalVal = recipe.strength_overrides[field] ?? 0;
       if (Math.abs(value - globalVal) <= 1e-6) {
-        onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
+        onChange(clearFaceStrengthField(recipe, selectedFace, field), historyMessage("portraitRetouchSections.resetPerson", { value: selectedFace + 1, label }));
       } else {
-        onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+        onChange(setFaceStrength(recipe, selectedFace, field, value), historyMessage("portraitRetouchSections.person", { value: selectedFace + 1, label }));
       }
     } else {
       onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
@@ -267,14 +269,14 @@ export function PortraitRetouchSections({
     if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
       const currentFace = recipe.face_edits.find((item) => item.face_index === selectedFace);
       if (!currentFace || currentFace.overrides[field] === undefined) return;
-      onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
+      onChange(clearFaceStrengthField(recipe, selectedFace, field), historyMessage("portraitRetouchSections.resetPerson", { value: selectedFace + 1, label }));
     } else {
       const def = presetDefaults.strength_overrides[field];
       const cur = recipe.strength_overrides[field];
       if (cur === def || (typeof cur === "number" && typeof def === "number" && Math.abs(cur - def) <= 1e-6)) {
         return;
       }
-      onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: def } }, `恢复默认 ${label}`);
+      onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: def } }, historyMessage("portraitRetouchSections.reset", { label }));
     }
   };
 
@@ -302,35 +304,35 @@ export function PortraitRetouchSections({
       const displayScale = range.scale ?? 100;
       const reasonLabel =
         lockedByChildSafe
-          ? "护童锁定"
+          ? tr("portraitRetouchSections.childLock")
           : cappedByChildSafe
-            ? `护童 ≤${Math.round(boundedMax * displayScale)}`
+            ? tr("portraitRetouchSections.childLimit", { value: Math.round(boundedMax * displayScale) })
             : isBodyDep && bodyUnavailable
-              ? (!bodyToneAvailable ? "需姿态模型" : "未检出体态")
+              ? (!bodyToneAvailable ? tr("portraitRetouchSections.poseModelNeeded") : tr("portraitRetouchSections.noPoseFound"))
               : field === "body_skin_tone" && bodyToneDisabled
-                ? (!bodyToneAvailable ? "需姿态模型" : "未检出体态")
+                ? (!bodyToneAvailable ? tr("portraitRetouchSections.poseModelNeeded") : tr("portraitRetouchSections.noPoseFound"))
                 : isClothingDep && clothingUnavailable
-                  ? (clothingModelAvailable ? "未检出衣物" : "需衣物模型")
+                  ? (clothingModelAvailable ? tr("editWorkbench.noClothing") : tr("editWorkbench.clothingModelNeeded"))
                   : isTeethOverridden
-                    ? "已由亮白增强接管"
+                    ? tr("portraitRetouchSections.controlledByWhiteningBoost")
                     : isPreserveTextureIdle
-                      ? "开启磨皮后生效"
+                      ? tr("portraitRetouchSections.enableSmoothingFirst")
                       : undefined;
       const reasonTitle =
         lockedByChildSafe
-          ? "专属「幼童柔护」预设已锁定此项，切换任意常规预设即可解锁"
+          ? tr("portraitRetouchSections.lockedByTheChildPresetSwitch")
           : cappedByChildSafe
-            ? "专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程"
+            ? tr("portraitRetouchSections.childPresetCapStandardPresetsAllow")
             : isBodyDep && bodyUnavailable
-              ? (!bodyToneAvailable ? "需待人体姿态模型就绪后启用" : "当前照片未检出可靠人体姿态，该滑块暂不可用")
+              ? (!bodyToneAvailable ? tr("portraitRetouchSections.requiresTheBodyPoseModel") : tr("portraitRetouchSections.noReliablePoseDetectedThisSlider"))
               : field === "body_skin_tone" && bodyToneDisabled
-                ? (!bodyToneAvailable ? "需待人体姿态模型就绪后启用" : "当前照片未检出可靠人体姿态，该滑块暂不可用")
+                ? (!bodyToneAvailable ? tr("portraitRetouchSections.requiresTheBodyPoseModel") : tr("portraitRetouchSections.noReliablePoseDetectedThisSlider"))
                 : isClothingDep && clothingUnavailable
-                  ? (clothingModelAvailable ? "未检出衣物区域" : "衣物识别模型不可用")
+                  ? (clothingModelAvailable ? tr("editWorkbench.noClothingRegion") : tr("editWorkbench.clothingModelUnavailable"))
                   : isTeethOverridden
-                    ? "已开启「牙齿亮白增强」，当前由该模块统一控制美白强度"
+                    ? tr("portraitRetouchSections.enhancedTeethWhiteningControlsThisStrength")
                     : isPreserveTextureIdle
-                      ? "请先调高「水润磨皮」强度，原生肤质保留比例才会生效"
+                      ? tr("portraitRetouchSections.increaseSkinSmoothingToEnableTexture")
                       : undefined;
       return (
         <OpticalSlider
@@ -441,32 +443,32 @@ export function PortraitRetouchSections({
     switch (tier) {
       case "very_light":
       case "fair":
-        return "瓷白肤质";
+        return tr("portraitRetouchSections.porcelain");
       case "light":
       case "light_medium":
-        return "清透浅肤";
+        return tr("portraitRetouchSections.light");
       case "intermediate":
-        return "自然暖肤";
+        return tr("portraitRetouchSections.warm");
       case "tan":
-        return "健康小麦";
+        return tr("portraitRetouchSections.tan");
       case "brown":
       case "deep":
       case "dark":
-        return "深邃古铜";
+        return tr("portraitRetouchSections.bronze");
       default:
-        return "已识别肤质";
+        return tr("portraitRetouchSections.skinDetected");
     }
   };
   const faceSummaryText = faceRegions.length
-    ? `${faceRegions.length} 位人物${activeDiagnostic ? ` · ${skinTierShortLabel(activeDiagnostic.skin_tone_tier)}` : ""}`
-    : "待检测";
+    ? tr("portraitRetouchSections.people", { count: faceRegions.length, value: activeDiagnostic ? ` · ${skinTierShortLabel(activeDiagnostic.skin_tone_tier)}` : "" })
+    : tr("portraitRetouchSections.pending");
 
   const showPortraitPane = activeCategory === "all" || activeCategory === "portrait";
   const showMakeupPane = activeCategory === "all" || activeCategory === "makeup";
   const showClothingPane = activeCategory === "all" || activeCategory === "clothing";
 
   const renderFaceQuickBar = () => (
-    <div className="face-card-strip" role="group" aria-label="人物精修对象选择">
+    <div className="face-card-strip" role="group" aria-label={tr("portraitRetouchSections.chooseRetouchSubject")}>
       <button
         type="button"
         className={`face-card face-card-all ${selectedFace === null ? "active" : ""}`}
@@ -475,10 +477,10 @@ export function PortraitRetouchSections({
       >
         <span className="face-avatar-box face-avatar-all"><Sparkles size={15} aria-hidden="true" /></span>
         <span className="face-card-meta">
-          <strong>全部人物</strong>
-          <small>同步调整全员</small>
+          <strong>{tr("portraitRetouchSections.everyone")}</strong>
+          <small>{tr("portraitRetouchSections.adjustEveryone")}</small>
         </span>
-        <span className="face-scope-tag">全局</span>
+        <span className="face-scope-tag">{tr("portraitRetouchSections.global")}</span>
       </button>
 
       {faceRegions.map((region) => {
@@ -495,8 +497,8 @@ export function PortraitRetouchSections({
           >
             <FaceAvatar previewSrc={previewImage} box={region} index={region.face_index} />
             <span className="face-card-meta">
-              <strong>人物 {region.face_index + 1}{hasOverride ? " · 独立" : ""}</strong>
-              <small>{diag ? skinTierShortLabel(diag.skin_tone_tier) : "可独立精修"}</small>
+              <strong>{tr("communityPlazaView.portrait")} {region.face_index + 1}{hasOverride ? " " + tr("portraitRetouchSections.individual") : ""}</strong>
+              <small>{diag ? skinTierShortLabel(diag.skin_tone_tier) : tr("portraitRetouchSections.individualEditing")}</small>
             </span>
           </button>
         );
@@ -514,7 +516,7 @@ export function PortraitRetouchSections({
           autoOpen={faceRegions.length > 0 || selectedFace !== null}
           summary={
             <>
-              <span className="summary-title-text">人像对象与智能识别</span>
+              <span className="summary-title-text">{tr("portraitRetouchSections.subjectsAndDetection")}</span>
               <small className="tnum">{faceSummaryText}</small>
             </>
           }
@@ -529,11 +531,11 @@ export function PortraitRetouchSections({
                   <span className={`ita-tier-dot tier-${activeDiagnostic.skin_tone_tier}`} aria-hidden="true" />
                   <strong>{activeDiagnostic.whitening_hint}</strong>
                 </span>
-                <span className="ita-details-toggle-hint">专业数据</span>
+                <span className="ita-details-toggle-hint">{tr("portraitRetouchSections.details")}</span>
               </summary>
               <div className="ita-diagnostic-banner" role="status">
                 <span className="ita-banner-metrics tnum">
-                  ITA {activeDiagnostic.ita_deg}° · L* {activeDiagnostic.l_med} · 增益 {Math.round(activeDiagnostic.effective_whitening_gain * 100)}%
+                  ITA {activeDiagnostic.ita_deg}° · L* {activeDiagnostic.l_med} {tr("portraitRetouchSections.gain")} {Math.round(activeDiagnostic.effective_whitening_gain * 100)}%
                 </span>
               </div>
             </details>
@@ -541,9 +543,9 @@ export function PortraitRetouchSections({
 
           <label
             className="geometry-toggle atelier-switch-row"
-            title="多人合影自动识别年龄与性别：儿童温和护肤、男士保留胡茬并免上女妆，单人手动调节始终优先。"
+            title={tr("portraitRetouchSections.ageAndGenderDetectionAppliesGentle")}
           >
-            <span>多人智能分龄分性别精修</span>
+            <span>{tr("portraitRetouchSections.adaptiveGroupRetouch")}</span>
             <input
               type="checkbox"
               checked={recipe.strength_overrides.auto_subject_adaptation === true}
@@ -553,27 +555,27 @@ export function PortraitRetouchSections({
                   ...recipe.strength_overrides,
                   auto_subject_adaptation: event.target.checked,
                 },
-              }, event.target.checked ? "开启多人智能精修" : "关闭多人智能精修")}
+              }, event.target.checked ? tr("portraitRetouchSections.enableGroupRetouch") : tr("portraitRetouchSections.disableGroupRetouch"))}
             />
           </label>
 
           {selectedFace !== null && (
             <label className="field">
-              <span>人物 {selectedFace + 1} 角色设定</span>
+              <span>{tr("communityPlazaView.portrait")} {selectedFace + 1} {tr("portraitRetouchSections.profile")}</span>
               <select
-                aria-label={`人物 ${selectedFace + 1} 角色设定`}
+                aria-label={tr("portraitRetouchSections.personProfile", { value: selectedFace + 1 })}
                 value={currentFaceEdit?.overrides.subject_role_override ?? "auto"}
                 onChange={(event) => {
                   const role = event.target.value as SubjectRoleOverride;
                   if (role === "auto") {
                     onChange(
                       clearFaceStrengthField(recipe, selectedFace, "subject_role_override"),
-                      `人物 ${selectedFace + 1} 属性恢复自动`,
+                      tr("portraitRetouchSections.detectPersonAutomatically", { value: selectedFace + 1 }),
                     );
                   } else {
                     onChange(
                       setFaceStrength(recipe, selectedFace, "subject_role_override", role),
-                      `人物 ${selectedFace + 1} 设为${SUBJECT_ROLE_OPTIONS.find((o) => o.id === role)?.label ?? role}`,
+                      tr("portraitRetouchSections.setPersonTo", { value: selectedFace + 1, role: SUBJECT_ROLE_OPTIONS.find((o) => o.id === role)?.label ?? role }),
                     );
                   }
                 }}
@@ -587,25 +589,25 @@ export function PortraitRetouchSections({
 
           {selectedFace !== null && currentFaceEdit && hasEffectiveFaceOverride(recipe, currentFaceEdit) && (
             <div className="face-override-actions">
-              <span className="person-hint">当前调节仅针对人物 {selectedFace + 1} 生效</span>
+              <span className="person-hint">{tr("portraitRetouchSections.editingPerson")} {selectedFace + 1} {tr("portraitRetouchSections.only")}</span>
               <button
                 type="button"
                 className="btn btn-glass btn-xs"
-                onClick={() => onChange(clearFaceStrengths(recipe, selectedFace), `重置人物 ${selectedFace + 1}`)}
+                onClick={() => onChange(clearFaceStrengths(recipe, selectedFace), historyMessage("portraitRetouchSections.resetPerson2", { value: selectedFace + 1 }))}
               >
-                恢复全局参数
+                {tr("portraitRetouchSections.useGlobalSettings")}
               </button>
             </div>
           )}
         </CollapsibleDetails>
 
         {/* 人像美化 4 项清晰子分类标签 */}
-        <div className="atelier-subtabs" role="tablist" aria-label="人像精修子分类">
+        <div className="atelier-subtabs" role="tablist" aria-label={tr("portraitRetouchSections.portraitSections")}>
           {([
-            { id: "skin", label: "肤质匀净", count: skinModCount },
-            { id: "detail", label: "祛瑕细节", count: detailModCount },
-            { id: "face", label: "面部重塑", count: faceReshapeModCount },
-            { id: "body", label: "全身美型", count: bodyReshapeModCount },
+            { id: "skin", label: tr("portraitRetouchSections.skin"), count: skinModCount },
+            { id: "detail", label: tr("portraitRetouchSections.details2"), count: detailModCount },
+            { id: "face", label: tr("portraitRetouchSections.reshape"), count: faceReshapeModCount },
+            { id: "body", label: tr("portraitRetouchSections.body"), count: bodyReshapeModCount },
           ] as const).map((tab) => (
             <button
               key={tab.id}
@@ -624,11 +626,11 @@ export function PortraitRetouchSections({
         {/* 子类 1：磨皮与肤色调整 */}
         <div className="atelier-subpane" hidden={activeCategory !== "all" && portraitSubTab !== "skin"}>
           <div className="atelier-group-head">
-            <span className="atelier-group-title">磨皮与肤色调整</span>
+            <span className="atelier-group-title">{tr("portraitRetouchSections.skinAndTone")}</span>
             {skinModCount > 0 ? (
-              <small className="section-mod-count tnum">已调 {skinModCount} 项</small>
+              <small className="section-mod-count tnum">{tr("portraitRetouchSections.edited")} {skinModCount} {tr("appSettingsDialog.items")}</small>
             ) : (
-              <small>单击输值 · 双击复位</small>
+              <small>{tr("portraitRetouchSections.clickToEnterDoubleClickTo")}</small>
             )}
           </div>
           <div className="slider-stack">
@@ -636,7 +638,7 @@ export function PortraitRetouchSections({
             {selectedFace === null && renderPortraitSpecs(SKIN_GLOBAL_TONE_SPECS)}
             {!bodyToneAvailable && (
               <div role="status" className="person-hint text-warn">
-                全身肤色统一需待人体姿态与分割模型就绪后启用。
+                {tr("portraitRetouchSections.bodyToneMatchingRequiresPoseAnd")}
               </div>
             )}
           </div>
@@ -645,16 +647,16 @@ export function PortraitRetouchSections({
         {/* 子类 2：面部瑕疵与细节 */}
         <div className="atelier-subpane" hidden={activeCategory !== "all" && portraitSubTab !== "detail"}>
           <div className="atelier-group-head">
-            <span className="atelier-group-title">面部瑕疵与细节</span>
+            <span className="atelier-group-title">{tr("portraitRetouchSections.blemishesAndDetails")}</span>
             {detailModCount > 0 ? (
-              <small className="section-mod-count tnum">已调 {detailModCount} 项</small>
+              <small className="section-mod-count tnum">{tr("portraitRetouchSections.edited")} {detailModCount} {tr("appSettingsDialog.items")}</small>
             ) : (
-              <small>黑眼圈 · 法令纹 · 眼神光</small>
+              <small>{tr("portraitRetouchSections.darkCirclesSmileLinesCatchlights")}</small>
             )}
           </div>
           <div className="slider-stack">
             {renderPortraitSpecs(WRINKLE_MAKEUP_SPECS)}
-            <div className="edit-subdivider">五官精修与眼神光开关</div>
+            <div className="edit-subdivider">{tr("portraitRetouchSections.facialDetailAndCatchlightToggles")}</div>
             <div className="facial-detail-pack">
               {FACIAL_DETAILS.map(({ field, label }) => {
                 const outerCap = !geometryAvailable && field === "outer_flyaway_removal" ? CHILD_SAFE_MAX_OUTER_FLYAWAY : 1;
@@ -685,11 +687,11 @@ export function PortraitRetouchSections({
                       />
                     </label>
                     <OpticalSlider
-                      label={`${label}强度`}
+                      label={tr("presetStackPanel.strength", { label })}
                       min={0}
                       max={outerCap}
-                      capLabel={outerCap < 1 ? `护童 ≤${Math.round(outerCap * 100)}` : undefined}
-                      capTitle={outerCap < 1 ? "专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程" : undefined}
+                      capLabel={outerCap < 1 ? tr("portraitRetouchSections.childLimit", { value: Math.round(outerCap * 100) }) : undefined}
+                      capTitle={outerCap < 1 ? tr("portraitRetouchSections.childPresetCapStandardPresetsAllow") : undefined}
                       defaultValue={
                         settings.facial_details[field].enabled
                           ? fallbackStrength
@@ -700,8 +702,8 @@ export function PortraitRetouchSections({
                       onChange={(value) => updateFacial(field, { strength: Math.min(outerCap, value) })}
                     />
                   {field === "catchlight" && settings.facial_details.catchlight.enabled && (
-                    <div className="makeup-shade-row" role="group" aria-label="眼神光形态">
-                      <span className="makeup-shade-label">眼神光形态</span>
+                    <div className="makeup-shade-row" role="group" aria-label={tr("portraitRetouchSections.catchlightShape2")}>
+                      <span className="makeup-shade-label">{tr("portraitRetouchSections.catchlightShape2")}</span>
                       <div className="makeup-shade-chips">
                         {CATCHLIGHT_STYLE_OPTIONS.map((opt) => (
                           <button
@@ -727,31 +729,31 @@ export function PortraitRetouchSections({
         {/* 子类 3：面部重塑 */}
         <div className="atelier-subpane" hidden={activeCategory !== "all" && portraitSubTab !== "face"}>
           <div className="atelier-group-head">
-            <span className="atelier-group-title">面部重塑</span>
+            <span className="atelier-group-title">{tr("portraitRetouchSections.reshape")}</span>
             <small className={geometryAvailable ? (faceReshapeModCount > 0 ? "section-mod-count tnum" : "tag-unlocked") : "tag-locked"}>
               {geometryAvailable
                 ? faceReshapeModCount > 0
-                  ? `已调 ${faceReshapeModCount} 项`
-                  : <><Unlock size={11} aria-hidden="true" /> 已解锁</>
-                : <><Lock size={11} aria-hidden="true" /> 护童锁定</>}
+                  ? tr("portraitRetouchSections.adjusted", { faceReshapeModCount })
+                  : <><Unlock size={11} aria-hidden="true" /> {tr("portraitRetouchSections.unlocked")}</>
+                : <><Lock size={11} aria-hidden="true" /> {tr("portraitRetouchSections.childLock")}</>}
             </small>
           </div>
           <div className="slider-stack">
             {!geometryAvailable && (
               <div className="child-safe-guard-box">
-                <p className="person-hint">当前为「幼童柔护」预设，已锁定美型；成人照片切换常规预设即可解锁：</p>
+                <p className="person-hint">{tr("portraitRetouchSections.reshapingIsLockedForChildrenUse")}</p>
                 <div className="guard-switch-btns">
                   <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("studio_portrait")}>
-                    切换「影棚高定」
+                    {tr("portraitRetouchSections.switchToCoutureStudio")}
                   </button>
                   <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("commercial_portrait")}>
-                    切换「商业旗舰」
+                    {tr("portraitRetouchSections.switchToCommercialPro")}
                   </button>
                 </div>
               </div>
             )}
-            <label className="geometry-toggle atelier-switch-row" title="常规预设可用，幼童柔护预设默认锁定。">
-              <span>开启面部重塑</span>
+            <label className="geometry-toggle atelier-switch-row" title={tr("portraitRetouchSections.availableInStandardPresetsLockedFor")}>
+              <span>{tr("portraitRetouchSections.enableReshaping")}</span>
               <input
                 type="checkbox"
                 disabled={!geometryAvailable}
@@ -759,7 +761,7 @@ export function PortraitRetouchSections({
                 onChange={(event) => onChange({
                   ...recipe,
                   strength_overrides: { ...recipe.strength_overrides, allow_face_reshape: event.target.checked },
-                }, "开启面部重塑")}
+                }, tr("portraitRetouchSections.enableReshaping"))}
               />
             </label>
             {geometryEnabled && (
@@ -773,22 +775,22 @@ export function PortraitRetouchSections({
         {/* 子类 4：全身美型 */}
         <div className="atelier-subpane" hidden={activeCategory !== "all" && portraitSubTab !== "body"}>
           <div className="atelier-group-head">
-            <span className="atelier-group-title">全身美型与体态雕塑</span>
+            <span className="atelier-group-title">{tr("portraitRetouchSections.bodyShapingAndPosture")}</span>
             <small className={geometryAvailable ? (bodyReshapeModCount > 0 ? "section-mod-count tnum" : "tag-unlocked") : "tag-locked"}>
               {geometryAvailable
                 ? bodyReshapeModCount > 0
-                  ? `已调 ${bodyReshapeModCount} 项`
-                  : <><Unlock size={11} aria-hidden="true" /> 已解锁</>
-                : <><Lock size={11} aria-hidden="true" /> 护童锁定</>}
+                  ? tr("portraitRetouchSections.adjusted", { faceReshapeModCount: bodyReshapeModCount })
+                  : <><Unlock size={11} aria-hidden="true" /> {tr("portraitRetouchSections.unlocked")}</>
+                : <><Lock size={11} aria-hidden="true" /> {tr("portraitRetouchSections.childLock")}</>}
             </small>
           </div>
           <div className="slider-stack">
             {!geometryAvailable && (
               <div className="child-safe-guard-box">
-                <p className="person-hint">「幼童柔护」预设下已禁止体态液化与拉伸。</p>
+                <p className="person-hint">{tr("portraitRetouchSections.childPresetDisablesBodyWarpingAnd")}</p>
                 <div className="guard-switch-btns">
                   <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("commercial_portrait")}>
-                    切换「商业旗舰」
+                    {tr("portraitRetouchSections.switchToCommercialPro")}
                   </button>
                 </div>
               </div>
@@ -796,13 +798,13 @@ export function PortraitRetouchSections({
             {bodyUnavailable && (
               <div role="status" className="person-hint text-warn">
                 {!bodyToneAvailable
-                  ? "全身美型、手部美肤与腋下/副乳修护需待人体姿态模型就绪后启用。"
-                  : "当前照片未检出可靠人体姿态（如近景特写），美体相关滑块已自动禁用。"}
+                  ? tr("portraitRetouchSections.bodyHandAndUnderarmAdjustmentsRequire")
+                  : tr("portraitRetouchSections.poseUnreliableOftenDueToA")}
               </div>
             )}
             {renderPortraitSpecs(bodyCleanupSpecs)}
-            <label className="geometry-toggle atelier-switch-row" title="常规预设可用，幼童柔护预设默认锁定。">
-              <span>开启全身美型</span>
+            <label className="geometry-toggle atelier-switch-row" title={tr("portraitRetouchSections.availableInStandardPresetsLockedFor")}>
+              <span>{tr("portraitRetouchSections.enableBodyShaping")}</span>
               <input
                 type="checkbox"
                 disabled={!geometryAvailable || bodyUnavailable}
@@ -810,7 +812,7 @@ export function PortraitRetouchSections({
                 onChange={(event) => onChange({
                   ...recipe,
                   strength_overrides: { ...recipe.strength_overrides, allow_body_reshape: event.target.checked },
-                }, "开启全身美型")}
+                }, tr("portraitRetouchSections.enableBodyShaping"))}
               />
             </label>
             {bodyGeometryEnabled && (
@@ -828,11 +830,11 @@ export function PortraitRetouchSections({
           <div className="atelier-compact-faces">{renderFaceQuickBar()}</div>
         )}
         <div className="atelier-group-head">
-          <span className="atelier-group-title">妆容调整</span>
+          <span className="atelier-group-title">{tr("portraitRetouchSections.makeupAdjustments")}</span>
           {makeupModCount > 0 ? (
-            <small className="section-mod-count tnum">已调 {makeupModCount} 项</small>
+            <small className="section-mod-count tnum">{tr("portraitRetouchSections.edited")} {makeupModCount} {tr("appSettingsDialog.items")}</small>
           ) : (
-            <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "口红 · 腮红 · 修容 · 美瞳"}</small>
+            <small>{selectedFace !== null ? tr("portraitRetouchSections.person2", { value: selectedFace + 1 }) : tr("portraitRetouchSections.lipsBlushContourLenses")}</small>
           )}
         </div>
         <div className="slider-stack">
@@ -853,16 +855,16 @@ export function PortraitRetouchSections({
                   max={boundedMax}
                   capLabel={
                     lockedByChildSafe
-                      ? "护童锁定"
+                      ? tr("portraitRetouchSections.childLock")
                       : cappedByChildSafe
-                        ? `护童 ≤${Math.round(boundedMax * 100)}`
+                        ? tr("portraitRetouchSections.childLimit", { value: Math.round(boundedMax * 100) })
                         : undefined
                   }
                   capTitle={
                     lockedByChildSafe
-                      ? "专属「幼童柔护」预设已锁定此项，切换任意常规预设即可解锁"
+                      ? tr("portraitRetouchSections.lockedByTheChildPresetSwitch")
                       : cappedByChildSafe
-                        ? "专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程"
+                        ? tr("portraitRetouchSections.childPresetCapStandardPresetsAllow")
                         : undefined
                   }
                   defaultValue={defaultVal}
@@ -873,8 +875,8 @@ export function PortraitRetouchSections({
                 />
                 {spec.field === "lipstick" && (
                   <>
-                    <div className="makeup-shade-row" role="group" aria-label="唇彩色系">
-                      <span className="makeup-shade-label">唇彩色系</span>
+                    <div className="makeup-shade-row" role="group" aria-label={tr("portraitRetouchSections.lipColors")}>
+                      <span className="makeup-shade-label">{tr("portraitRetouchSections.lipColors")}</span>
                       <div className="makeup-shade-chips">
                         {LIPSTICK_SHADE_OPTIONS.map((opt) => (
                           <button
@@ -882,7 +884,7 @@ export function PortraitRetouchSections({
                             type="button"
                             className={`makeup-shade-chip ${currentLipstickShade === opt.id ? "active" : ""}`}
                             aria-pressed={currentLipstickShade === opt.id}
-                            onClick={() => updateShade("lipstick_shade", opt.id, `唇色 ${opt.label}`)}
+                            onClick={() => updateShade("lipstick_shade", opt.id, historyMessage("portraitRetouchSections.lipColor", { label: opt.label }))}
                           >
                             <span className="shade-swatch-dot" style={{ backgroundColor: opt.color }} aria-hidden="true" />
                             <span>{opt.label}</span>
@@ -891,8 +893,8 @@ export function PortraitRetouchSections({
                       </div>
                     </div>
 
-                    <div className="makeup-shade-row" role="group" aria-label="口红质地">
-                      <span className="makeup-shade-label">口红质地</span>
+                    <div className="makeup-shade-row" role="group" aria-label={tr("portraitRetouchSections.lipFinish")}>
+                      <span className="makeup-shade-label">{tr("portraitRetouchSections.lipFinish")}</span>
                       <div className="makeup-shade-chips">
                         {LIPSTICK_FINISH_OPTIONS.map((opt) => (
                           <button
@@ -900,7 +902,7 @@ export function PortraitRetouchSections({
                             type="button"
                             className={`makeup-shade-chip ${currentLipstickFinish === opt.id ? "active" : ""}`}
                             aria-pressed={currentLipstickFinish === opt.id}
-                            onClick={() => updateShade("lipstick_finish", opt.id, `口红质地 ${opt.label}`)}
+                            onClick={() => updateShade("lipstick_finish", opt.id, historyMessage("portraitRetouchSections.lipFinish2", { label: opt.label }))}
                           >
                             <span>{opt.label}</span>
                           </button>
@@ -910,8 +912,8 @@ export function PortraitRetouchSections({
                   </>
                 )}
                 {spec.field === "blush" && (
-                  <div className="makeup-shade-row" role="group" aria-label="腮红色系">
-                    <span className="makeup-shade-label">腮红色系</span>
+                  <div className="makeup-shade-row" role="group" aria-label={tr("portraitRetouchSections.blushShades")}>
+                    <span className="makeup-shade-label">{tr("portraitRetouchSections.blushShades")}</span>
                     <div className="makeup-shade-chips">
                       {BLUSH_SHADE_OPTIONS.map((opt) => (
                         <button
@@ -919,7 +921,7 @@ export function PortraitRetouchSections({
                           type="button"
                           className={`makeup-shade-chip ${currentBlushShade === opt.id ? "active" : ""}`}
                           aria-pressed={currentBlushShade === opt.id}
-                          onClick={() => updateShade("blush_shade", opt.id, `腮红 ${opt.label}`)}
+                          onClick={() => updateShade("blush_shade", opt.id, historyMessage("portraitRetouchSections.blush", { label: opt.label }))}
                         >
                           <span className="shade-swatch-dot" style={{ backgroundColor: opt.color }} aria-hidden="true" />
                           <span>{opt.label}</span>
@@ -929,8 +931,8 @@ export function PortraitRetouchSections({
                   </div>
                 )}
                 {spec.field === "contact_lens_tint" && (
-                  <div className="makeup-shade-row" role="group" aria-label="美瞳色系">
-                    <span className="makeup-shade-label">美瞳色系</span>
+                  <div className="makeup-shade-row" role="group" aria-label={tr("portraitRetouchSections.lensColors")}>
+                    <span className="makeup-shade-label">{tr("portraitRetouchSections.lensColors")}</span>
                     <div className="makeup-shade-chips">
                       {CONTACT_LENS_SHADE_OPTIONS.map((opt) => (
                         <button
@@ -939,7 +941,7 @@ export function PortraitRetouchSections({
                           disabled={lockedByChildSafe}
                           className={`makeup-shade-chip ${currentContactLensShade === opt.id ? "active" : ""}`}
                           aria-pressed={currentContactLensShade === opt.id}
-                          onClick={() => updateShade("contact_lens_shade", opt.id, `美瞳 ${opt.label}`)}
+                          onClick={() => updateShade("contact_lens_shade", opt.id, historyMessage("portraitRetouchSections.lens", { label: opt.label }))}
                         >
                           <span className="shade-swatch-dot" style={{ backgroundColor: opt.color }} aria-hidden="true" />
                           <span>{opt.label}</span>
@@ -957,11 +959,11 @@ export function PortraitRetouchSections({
       {/* ================= 大类：服饰美化 ================= */}
       <div className="inspector-category-pane clothing-section" hidden={!showClothingPane}>
         <div className="atelier-group-head">
-          <span className="atelier-group-title">服饰美化</span>
+          <span className="atelier-group-title">{tr("inspectorCategoryRail.clothingRetouch")}</span>
           {clothingModCount > 0 ? (
-            <small className="section-mod-count tnum">已调 {clothingModCount} 项</small>
+            <small className="section-mod-count tnum">{tr("portraitRetouchSections.edited")} {clothingModCount} {tr("appSettingsDialog.items")}</small>
           ) : (
-            <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "衣物祛褶 · 去毛屑"}</small>
+            <small>{selectedFace !== null ? tr("portraitRetouchSections.person2", { value: selectedFace + 1 }) : tr("portraitRetouchSections.creasesAndLint")}</small>
           )}
         </div>
         <div className="slider-stack">
@@ -969,20 +971,20 @@ export function PortraitRetouchSections({
 
           {onShowClothingMask && (
             <>
-              <div className="edit-subdivider">衣物区域语义识别</div>
+              <div className="edit-subdivider">{tr("portraitRetouchSections.clothingDetection")}</div>
               <div className="semantic-clothing-controls">
                 <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`} role="status">
-                  {!clothingModelAvailable ? "衣物识别模型不可用" : clothingCoverage === null
-                    ? (previewReady ? "衣物蒙版不可用" : "正在识别衣物…")
+                  {!clothingModelAvailable ? tr("editWorkbench.clothingModelUnavailable") : clothingCoverage === null
+                    ? (previewReady ? tr("editWorkbench.clothingMaskUnavailable") : tr("editWorkbench.detectingClothing"))
                     : clothingCoverage < 0.001
-                      ? "未检测到可靠的衣物区域。"
-                      : `已识别衣物区域，覆盖画面 ${(clothingCoverage * 100).toFixed(1)}%。`}
+                      ? tr("editWorkbench.noReliableClothingRegionDetected")
+                      : tr("portraitRetouchSections.clothingDetectedOfFrame", { value: (clothingCoverage * 100).toFixed(1) })}
                 </div>
                 <label className="geometry-toggle atelier-switch-row">
-                  <span>显示衣物蒙版叠加</span>
+                  <span>{tr("editWorkbench.overlayClothingMask")}</span>
                   <input
                     type="checkbox"
-                    aria-label="显示衣物蒙版叠加"
+                    aria-label={tr("editWorkbench.overlayClothingMask")}
                     disabled={!clothingMaskAvailable || clothingUnavailable}
                     checked={showClothingMask}
                     onChange={(event) => onShowClothingMask(event.target.checked)}
@@ -995,7 +997,7 @@ export function PortraitRetouchSections({
                     onClick={onJumpClothingColor}
                   >
                     <SlidersHorizontal size={13} aria-hidden="true" />
-                    <span>前往「调色 · 衣物」独立调色</span>
+                    <span>{tr("portraitRetouchSections.goToColorClothing")}</span>
                   </button>
                 )}
               </div>

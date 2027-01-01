@@ -1,3 +1,5 @@
+import { historyMessage, type HistoryLabel } from "./i18n/history";
+import { tr } from "./i18n";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { ArrowRight, Copy, Undo2, Upload, X } from "lucide-react";
@@ -398,7 +400,7 @@ export function App({
 
   const commitOrTrial = useCallback((
     updated: WorkbenchRecipe,
-    label = "Adjustments",
+    label: HistoryLabel = historyMessage("app.adjustments"),
     coalesce = true,
     nextStack?: PresetStackState,
   ) => {
@@ -586,7 +588,7 @@ export function App({
       setHealthError(null);
       return true;
     } catch (err) {
-      setHealthError(err instanceof Error ? err.message : "Backend unavailable");
+      setHealthError(err instanceof Error ? err.message : tr("app.backendUnavailable"));
       return false;
     }
   }, []);
@@ -611,7 +613,7 @@ export function App({
           setPresets(loaded);
           const ctx = hydrateContextRef.current;
           if (!ctx.initialWorkspace && !loaded.some((preset) => preset.name === ctx.preset)) {
-            ctx.commit(fromPreset(loaded[0]), `预设：${localizePresetName(loaded[0].name, loaded[0].display_name)}`);
+            ctx.commit(fromPreset(loaded[0]), historyMessage("app.preset", { localizePresetName: localizePresetName(loaded[0].name, loaded[0].display_name) }));
           }
         }
       })
@@ -662,10 +664,10 @@ export function App({
         if (prevCount > 0 && summary.activeCount === 0) {
           if (summary.failedCount > 0) {
             setEditorFeedback(
-              `有 ${summary.failedCount} 个 AI 模型下载失败，点击右上角「AI 模型中心」可切国内镜像重试。`,
+              tr("app.modelDownloadsFailedSwitchMirrorsIn", { failedCount: summary.failedCount }),
             );
           } else {
-            setEditorFeedback("后台 AI 模型已下载完成并自动生效，当前预览已同步更新。");
+            setEditorFeedback(tr("app.aiModelsInstalledPreviewUpdated"));
           }
         }
       } catch {
@@ -731,7 +733,7 @@ export function App({
     onRemoteChange: handleSharedChange,
   });
 
-  const changeRecipe = useCallback((updated: WorkbenchRecipe, label = "调节") => {
+  const changeRecipe = useCallback((updated: WorkbenchRecipe, label: HistoryLabel = historyMessage("app.adjust")) => {
     prefetchSchedulerRef.current?.cancelAll();
     if (isTrialActive) {
       setTrialPreview(updated, reconcileManualEdit(recipe, updated, presetStack), label);
@@ -741,13 +743,13 @@ export function App({
     commit(updated, label, true, nextStack);
   }, [commit, isTrialActive, presetStack, presetV2.computeReconciledStack, recipe, setTrialPreview]);
 
-  const changeCommittedRecipe = useCallback((updated: WorkbenchRecipe, label = "导出设置") => {
+  const changeCommittedRecipe = useCallback((updated: WorkbenchRecipe, label: HistoryLabel = historyMessage("app.exportSettings")) => {
     prefetchSchedulerRef.current?.cancelAll();
     const nextStack = presetV2.computeReconciledStack(committedRecipe, updated);
     commit(updated, label, true, nextStack);
   }, [commit, committedRecipe, presetV2.computeReconciledStack]);
 
-  const changeLocalSettings = useCallback((settings: EditSettings, label = "Local adjustment") => {
+  const changeLocalSettings = useCallback((settings: EditSettings, label: HistoryLabel = historyMessage("app.localAdjustment")) => {
     prefetchSchedulerRef.current?.cancelAll();
     const updated = { ...recipe, adjustments: settings };
     if (isTrialActive) {
@@ -786,7 +788,7 @@ export function App({
     if (selected) {
       commit(
         withPhotoCleanup(fromPreset(selected), committedRecipe),
-        `预设：${localizePresetName(selected.name, selected.display_name)}`,
+        historyMessage("app.preset", { localizePresetName: localizePresetName(selected.name, selected.display_name) }),
         false,
         createEmptyPresetStack(),
       );
@@ -830,7 +832,7 @@ export function App({
       const res = await inspectFolder(path, includeSubfolders);
       if (requestId !== inspectionVersion.current) return;
       if (!res.exists) {
-        setEditorFeedback("找不到照片文件夹，请检查路径。");
+        setEditorFeedback(tr("app.photoFolderNotFoundCheckThe"));
         return;
       }
       setInputDir(res.folder);
@@ -850,7 +852,7 @@ export function App({
       discardPreview();
     } catch (err) {
       if (requestId === inspectionVersion.current) {
-        setEditorFeedback(err instanceof Error ? err.message : "无法载入照片文件夹。");
+        setEditorFeedback(err instanceof Error ? err.message : tr("app.couldNotLoadPhotoFolder"));
       }
     } finally {
       if (activeInspection.current === requestId) setInspecting(false);
@@ -873,7 +875,7 @@ export function App({
       const res = await inspectPaths(cleaned, false, Boolean(options?.restoring));
       if (requestId !== inspectionVersion.current) return;
       if (!res.images.length) {
-        setEditorFeedback("未在传入路径中找到受支持的人像照片。");
+        setEditorFeedback(tr("app.noSupportedPortraitsFoundAtThese"));
         return;
       }
       const singleDroppedFolder =
@@ -920,7 +922,7 @@ export function App({
       }
     } catch (err) {
       if (requestId === inspectionVersion.current) {
-        setEditorFeedback(err instanceof Error ? err.message : "无法载入所选照片或文件夹。");
+        setEditorFeedback(err instanceof Error ? err.message : tr("app.couldNotOpenTheSelection"));
       }
     } finally {
       if (activeInspection.current === requestId) setInspecting(false);
@@ -981,7 +983,7 @@ export function App({
         void handleInspectPaths(onlinePaths, { restoring: true, preservedOfflinePaths });
       } else if (preservedOfflinePaths.length > 0) {
         restoredPreviewPending.current = false;
-        setEditorFeedback("当前项目的原片路径均已离线，请先在项目设置中重新链接原片目录。");
+        setEditorFeedback(tr("app.allOriginalsAreOfflineRelinkThe"));
       }
     } else {
       setRecursive(action.recursive);
@@ -1227,7 +1229,7 @@ export function App({
       if (err instanceof Error && err.name === "AbortError") return;
       if (requestId === previewVersion.current) {
         requestedPreview.current = null;
-        setPreviewError(err instanceof Error ? err.message : "无法生成预览。");
+        setPreviewError(err instanceof Error ? err.message : tr("app.previewFailed"));
       }
     } finally {
       if (previewAbortRef.current === controller) previewAbortRef.current = null;
@@ -1271,7 +1273,7 @@ export function App({
       .catch((err) => {
         if (err instanceof Error && err.name === "AbortError") return;
         if (roiAbortRef.current === controller && expectedVersion === previewVersion.current) {
-          setPreviewError(err instanceof Error ? err.message : "无法生成 1:1 高清局部预览。");
+          setPreviewError(err instanceof Error ? err.message : tr("app.couldNotRenderThe11"));
         }
       })
       .finally(finish);
@@ -1322,7 +1324,7 @@ export function App({
 
   const prepareAgentEdit = useCallback(async (proposal: AgentEditProposal) => {
     if (proposal.sourcePath !== previewSource) {
-      throw new Error("The selected photo changed before the AI preview started. Request the edit again.");
+      throw new Error(tr("app.theSelectedPhotoChangedBeforeThe"));
     }
     prefetchSchedulerRef.current?.cancelAll();
     previewAbortRef.current?.abort();
@@ -1351,7 +1353,7 @@ export function App({
         signal: controller.signal,
       });
       if (requestId !== previewVersion.current) {
-        throw new Error("This AI preview was superseded by a newer workspace change.");
+        throw new Error(tr("app.thisAiPreviewWasSupersededBy"));
       }
       const nextRenderKey = freqViewForRequest !== "composite"
         ? JSON.stringify([recipeRenderKey(proposal.recipe), `fs_${freqViewForRequest}`])
@@ -1373,7 +1375,7 @@ export function App({
       setBodyFaceIndices(preview.body_face_indices ?? []);
       setSelectedFace(null);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "AI preview render failed";
+      const message = err instanceof Error ? err.message : tr("app.aiPreviewRenderFailed");
       if (requestId === previewVersion.current) {
         requestedPreview.current = null;
         setEditorFeedback(message);
@@ -1395,7 +1397,7 @@ export function App({
 
   const applyAgentEdit = useCallback((proposal: AgentEditProposal) => {
     if (proposal.sourcePath !== previewSource || stagedPreview?.id !== proposal.id) {
-      setEditorFeedback("The AI preview is stale. Select its source photo and request the edit again.");
+      setEditorFeedback(tr("app.theAiPreviewIsStaleSelect"));
       return false;
     }
     const nextRenderKey = activeFreqSepView !== "composite"
@@ -1411,21 +1413,21 @@ export function App({
     requestedPreview.current = (hasMissingMask || !renderedMatchesCurrent)
       ? null
       : JSON.stringify([proposal.sourcePath, nextRenderKey, modelKey, maskTarget, localMaskTargetId]);
-    commitOrTrial(proposal.recipe, `AI: ${proposal.changes.join("; ").slice(0, 100)}`, false);
+    commitOrTrial(proposal.recipe, historyMessage("app.ai", { value: proposal.changes.join("; ").slice(0, 100) }), false);
     setEditPreview(stagedPreview.preview);
     setAgentPreview(null);
     setEditorFeedback(
       isTrialActive
-        ? "AI 建议已应用至当前试看画布（未写入撤销历史；安装并保存试看后生效）。"
-        : "AI proposal added to undo history. Camera originals were not changed.",
+        ? tr("app.aiEditsAppliedToTheTrial")
+        : tr("app.aiProposalAddedToUndoHistory"),
     );
     return true;
   }, [activeFreqSepView, commitOrTrial, isTrialActive, localMaskTargetId, maskTarget, modelKey, previewSource, stagedPreview]);
 
   const handleRestoreProject = useCallback(async (result: ProjectRestoreResult) => {
-    if (!result.can_restore) throw new Error("项目依赖检查未通过，当前工作台没有被替换。");
+    if (!result.can_restore) throw new Error(tr("app.projectDependencyCheckFailedCurrentWorkspace"));
     if (activeProject && result.project.project_id !== activeProject.project_id) {
-      throw new Error("仅可恢复当前项目的版本快照，请先返回项目中心切换至目标项目。");
+      throw new Error(tr("app.onlyVersionsOfTheCurrentProject"));
     }
     const { snapshot } = result;
     const requestId = ++inspectionVersion.current;
@@ -1453,7 +1455,7 @@ export function App({
     setSelectedFace(null);
     resetCanvasToolsOnPhotoChange();
     discardPreview();
-    setEditorFeedback(`已恢复第 ${snapshot.version} 版，正在刷新图库…`);
+    setEditorFeedback(tr("app.restoredVersionRefreshingLibrary", { version: snapshot.version }));
     try {
       const inspected = scope.importScope === "paths"
         ? await inspectPaths(scope.importedPaths, false, true)
@@ -1465,11 +1467,11 @@ export function App({
         current, restoredInspection.images.map((image) => image.path), true,
       ));
       restoredPreviewPending.current = false;
-      setEditorFeedback(`已恢复第 ${snapshot.version} 版；原图未修改，其他项目的本地历史已保留。`);
+      setEditorFeedback(tr("app.restoredVersionOriginalsAndOtherProject", { version: snapshot.version }));
     } catch (error) {
       if (requestId === inspectionVersion.current) {
         restoredPreviewPending.current = false;
-        setEditorFeedback(`版本已恢复，但图库刷新失败：${error instanceof Error ? error.message : "请重新检查目录"}`);
+        setEditorFeedback(tr("app.versionRestoredLibraryRefreshFailed", { value: error instanceof Error ? error.message : tr("app.checkTheFolderAgain") }));
       }
     }
   }, [activeProject, clearTrialPreview, discardPreview, recursive, replaceHistories, resetAiCullState, resetCanvasToolsOnPhotoChange, setCulling, setDeliveryVerification]);
@@ -1501,7 +1503,7 @@ export function App({
     const { sourcePath, targets } = syncScope;
     if (!selectedPhoto || sourcePath !== previewSource || targets.some((path) => !selectedPaths.has(path))) {
       setSyncScope(null);
-      setEditorFeedback("当前照片或选区已变化，请重新选择要同步的照片。");
+      setEditorFeedback(tr("app.selectionChangedReselectPhotosToSync"));
       return;
     }
     const reqInspectionVersion = inspectionVersion.current;
@@ -1526,7 +1528,7 @@ export function App({
         }
         setSyncBusy(false);
         setSyncScope(null);
-        setEditorFeedback(`按身份匹配人脸失败：${err instanceof Error ? err.message : "请重试"}`);
+        setEditorFeedback(tr("app.faceMatchingFailed", { value: err instanceof Error ? err.message : tr("app.tryAgain") }));
         return;
       }
       if (syncAbortRef.current === controller) syncAbortRef.current = null;
@@ -1579,7 +1581,7 @@ export function App({
         });
         void handleDelivery(items, nextSessionConsistency);
       } else {
-        setEditorFeedback(`已将参数同步至 ${targets.length} 张照片；请先指定导出文件夹后开始批量导出。`);
+        setEditorFeedback(tr("app.settingsSyncedToPhotosChooseAn", { count: targets.length }));
       }
     }
   }
@@ -1630,14 +1632,14 @@ export function App({
     const nextCount = store[previewSource]?.copies.length ?? prevCount;
     setVirtualCopiesStore(store);
     if (nextCount === prevCount) {
-      setEditorFeedback("每张照片最多保留 12 个虚拟副本，请先删除不需要的副本后再新建。");
+      setEditorFeedback(tr("app.limitOf12VirtualCopiesPer"));
     } else {
       activeVirtualCopyIdRef.current = created.id;
-      commit(committedRecipe, `新建虚拟副本 · ${created.name}`, false, committedPresetStack, {
+      commit(committedRecipe, historyMessage("app.createVirtualCopy", { name: created.name }), false, committedPresetStack, {
         activeCopyId: created.id,
         prevCopyId: prevActiveId,
       });
-      setEditorFeedback(`已创建虚拟副本「${created.name}」（轻量配方快照，不复制原片）。`);
+      setEditorFeedback(tr("app.createdAsAVirtualCopyOf", { name: created.name }));
     }
   }, [activePhotoCopies?.activeId, commit, committedPresetStack, committedRecipe, detachedFromStoredCopy, previewSource, virtualCopiesStore]);
 
@@ -1655,7 +1657,7 @@ export function App({
     if (!targetRecipe || !target) return;
     activeVirtualCopyIdRef.current = target.id;
     setVirtualCopiesStore(store);
-    commit(targetRecipe, `切换虚拟副本 · ${target.name}`, false, targetPresetStack ?? createEmptyPresetStack(), {
+    commit(targetRecipe, historyMessage("app.switchVirtualCopy", { name: target.name }), false, targetPresetStack ?? createEmptyPresetStack(), {
       activeCopyId: target.id,
       prevCopyId: prevActiveId,
     });
@@ -1673,7 +1675,7 @@ export function App({
     setVirtualCopiesStore(store);
     if (nextRecipe) {
       activeVirtualCopyIdRef.current = nextActiveId;
-      commit(nextRecipe, "删除虚拟副本并切回保留方案", false, nextPresetStack ?? createEmptyPresetStack(), {
+      commit(nextRecipe, historyMessage("app.deleteCopyAndReturnToSaved"), false, nextPresetStack ?? createEmptyPresetStack(), {
         activeCopyId: nextActiveId,
         prevCopyId: copyId,
       });
@@ -1690,7 +1692,7 @@ export function App({
   const { autoPilotBusy, handleRunAutoPilot } = useAutoPilot(
     { ...autoPilotScope, source: previewSource, recipe },
     (result) => {
-      commitOrTrial(applyAutoPilot(recipe, result), "AI 智能初修", false);
+      commitOrTrial(applyAutoPilot(recipe, result), historyMessage("app.aiFirstPass"), false);
       setEditorFeedback(result.scene_diagnosis);
     },
     setEditorFeedback,
@@ -1708,7 +1710,7 @@ export function App({
   const headerResolutionLabel = activePreview?.source_size
     ? `${activePreview.source_size[0]}×${activePreview.source_size[1]}`
     : undefined;
-  const headerColorLabel = effectiveColorMatchStrength(recipe.color_match) > 0 ? "仿色激活 · sRGB" : headerResolutionLabel ? "sRGB 16-bit" : undefined;
+  const headerColorLabel = effectiveColorMatchStrength(recipe.color_match) > 0 ? tr("app.colorMatchSrgb") : headerResolutionLabel ? tr("app.srgb16Bit") : undefined;
   const headerFacesCount = activePreview?.faces ?? faceRegions.length ?? 0;
   const isHighZoom = zoomMode === "100" || zoomMode === "200";
   const roiStatusTone: "idle" | "hd" | "loading" = activePreview?.full_resolution_roi
@@ -1717,11 +1719,11 @@ export function App({
       ? "loading"
       : "idle";
   const roiStatusLabel = activePreview?.full_resolution_roi
-    ? "1:1 原生高清"
+    ? tr("app.11FullResolution")
     : previewBusy && isHighZoom
-      ? "高清渲染中"
+      ? tr("app.renderingFullResolution")
       : activePreview
-        ? "适应全局"
+        ? tr("app.fitToScreen")
         : undefined;
 
   const workflowCounts = useMemo(
@@ -1738,28 +1740,28 @@ export function App({
 
   const visibleNotice = previewError ?? editorFeedback;
   const groupActions = (selectedPaths.size > 1 || syncTargets.length > 0 || canUndoSync) && (
-    <div className="photo-group-actions" aria-label="所选照片操作">
-      <span className="tnum" aria-live="polite">已选 <strong>{selectedPaths.size}</strong> 张</span>
+    <div className="photo-group-actions" aria-label={tr("app.selectionActions")}>
+      <span className="tnum" aria-live="polite">{tr("app.selected")} <strong>{selectedPaths.size}</strong> {tr("app.photos")}</span>
       {mode === "library" && selectedPaths.size > 0 && (
         <button
           type="button"
           className="btn btn-glass-accent btn-xs"
           onClick={() => handlePromoteAndEdit(selectedPaths, focusPhoto)}
-          title="将选中的照片标记为留片并直接进入精修池"
+          title={tr("app.markSelectedPhotosAsPicksAnd")}
         >
-          <ArrowRight size={13} aria-hidden="true" /> 送入精修 ({selectedPaths.size})
+          <ArrowRight size={13} aria-hidden="true" /> {tr("app.queue")}{selectedPaths.size})
         </button>
       )}
       <button type="button" className="btn btn-glass btn-xs" disabled={!selectedPhoto || !syncTargets.length}
         onClick={() => setSyncScope({ sourcePath: previewSource, targets: syncTargets })}>
-        <Copy size={13} aria-hidden="true" /> 同步参数
+        <Copy size={13} aria-hidden="true" /> {tr("app.syncSettings")}
       </button>
       {canUndoSync && <button type="button" className="btn btn-glass btn-xs" onClick={undoLastSync}>
-        <Undo2 size={13} aria-hidden="true" /> 撤销上次同步
+        <Undo2 size={13} aria-hidden="true" /> {tr("app.undoLastSync")}
       </button>}
       <button type="button" className="btn btn-glass btn-xs" disabled={!selectedPaths.size}
         onClick={() => { setDeliveryRule("selected"); enterDelivery(); }}>
-        <Upload size={13} aria-hidden="true" /> 导出选中
+        <Upload size={13} aria-hidden="true" /> {tr("app.exportSelected")}
       </button>
     </div>
   );
@@ -1823,34 +1825,34 @@ export function App({
           workflowCounts.kept > 0 ? (
             <button type="button" className="btn btn-primary btn-xs"
               onClick={() => handleSendKeptToEdit(focusPhoto)}>
-              进入精修 ({workflowCounts.kept}) <ArrowRight size={14} aria-hidden="true" />
+              {tr("app.retouch")}{workflowCounts.kept}) <ArrowRight size={14} aria-hidden="true" />
             </button>
           ) : (
             <button type="button" className="btn btn-primary btn-xs" disabled={!selectedPhoto}
               onClick={() => selectedPhoto && handlePromoteAndEdit([selectedPhoto.path], focusPhoto)}>
-              留片并精修 <ArrowRight size={14} aria-hidden="true" />
+              {tr("app.pickAndRetouch")} <ArrowRight size={14} aria-hidden="true" />
             </button>
           )
         ) : mode === "delivery" ? (
           <button type="button" className="btn btn-glass btn-xs" disabled={!previewSource || !canExport || isSubmitting}
             onClick={() => void handleDelivery([{
               input_path: previewSource, recipe: committedRecipe, rating: selectedCulling.rating, flag: selectedCulling.flag,
-            }])}><Upload size={13} aria-hidden="true" /> 导出当前</button>
+            }])}><Upload size={13} aria-hidden="true" /> {tr("app.exportCurrent")}</button>
         ) : undefined}
       />
 
       {projectOfflinePaths.length > 0 && onOpenProjectSettings && (
         <div className="workbench-project-offline-banner" role="alert">
-          <span>当前项目有 {projectOfflinePaths.length} 张原片路径离线（可能移动了文件夹或更换了盘符）。</span>
+          <span>{tr("app.thisProjectHas")} {projectOfflinePaths.length} {tr("app.offlineOriginalsTheFolderOrDrive")}</span>
           <button type="button" className="btn btn-glass btn-xs" onClick={onOpenProjectSettings}>
-            重新定位源目录
+            {tr("app.relinkSourceFolder")}
           </button>
         </div>
       )}
 
       {visibleNotice && <div className="workbench-notice">
         <span role="status">{visibleNotice}</span>
-        <button type="button" className="link-btn icon-link" title="关闭提示" aria-label="关闭提示"
+        <button type="button" className="link-btn icon-link" title={tr("app.dismiss")} aria-label={tr("app.dismiss")}
           onClick={() => { setPreviewError(null); setEditorFeedback(null); }}><X size={15} /></button>
       </div>}
 
@@ -1895,7 +1897,7 @@ export function App({
           </div>
           <div className="workbench-editor" hidden={mode !== "edit"}>
             {mountEditor && <Suspense fallback={
-              <div className="viewer-retouch-loading-mask" role="status" aria-label="加载精修工具">
+              <div className="viewer-retouch-loading-mask" role="status" aria-label={tr("app.loadingRetouchTools")}>
                 <span className="viewer-retouch-spinner" />
               </div>
             }>
@@ -1939,7 +1941,7 @@ export function App({
                 if (paths.length) {
                   void handleInspectPaths(paths);
                 } else if (rawFiles && rawFiles.length) {
-                  setEditorFeedback(`浏览器沙箱未开放本地路径（${rawFiles[0].name}），请使用顶栏「打开文件 / 打开文件夹」或桌面端窗口拖放。`);
+                  setEditorFeedback(tr("app.browserBlockedLocalPathUseOpen", { name: rawFiles[0].name }));
                 }
               }}
               isDraggingOver={draggingWindow}
@@ -2007,7 +2009,7 @@ export function App({
                           },
                         },
                       },
-                      "开启 3D 双光源画布追光",
+                      tr("app.enableDual3dLightsOnCanvas"),
                       false,
                     );
                   } else {
@@ -2054,8 +2056,8 @@ export function App({
           </div>
           <div className="delivery-board" hidden={mode !== "delivery"}>
             <header className="delivery-board-heading">
-              <h1>导出与交付</h1>
-              {previewSource && <span title={previewSource}>当前照片 · {previewSource.split(/[\\/]/).pop()}</span>}
+              <h1>{tr("app.exportAndDelivery")}</h1>
+              {previewSource && <span title={previewSource}>{tr("app.currentPhoto")} {previewSource.split(/[\\/]/).pop()}</span>}
             </header>
             <DeliveryPanel images={images ?? []} culling={culling} histories={histories}
               fallbackRecipe={committedRecipe}
@@ -2189,11 +2191,11 @@ export function App({
                 prefetchSchedulerRef.current?.cancelAll();
                 commit(
                   createNeutralRecipe(committedRecipe),
-                  "重置全部修图",
+                  tr("app.resetAllEdits"),
                   false,
                   createEmptyPresetStack(),
                 );
-                setEditorFeedback("已取消全部修图效果，恢复原图（点击「返回」可撤销）");
+                setEditorFeedback(tr("app.allEditsResetUseBackTo"));
               }}
               historyEntries={historyEntries}
               historyIndex={historyIndex}
@@ -2211,7 +2213,7 @@ export function App({
                   onSetSlotStrength={presetV2.setSlotStrength}
                   onToggleSlotEnabled={presetV2.toggleSlotEnabled} onResetSlot={presetV2.resetSlot}
                   onClearSlot={presetV2.clearSlot} onPresetsChanged={presetV2.updatePresetsV2}
-                  onApplyLegacyRecipe={(r, l) => commit(withPhotoCleanup(r, committedRecipe), l || "导入预设", false, createEmptyPresetStack())}
+                  onApplyLegacyRecipe={(r, l) => commit(withPhotoCleanup(r, committedRecipe), l || tr("app.importPreset"), false, createEmptyPresetStack())}
                   onActiveTabChange={presetV2.setActiveTab} community={presetV2.community}
                 />
               }

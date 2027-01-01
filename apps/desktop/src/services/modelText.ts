@@ -420,3 +420,12 @@ export function modelText(id: string, catalog?: ModelCatalog): ModelText | undef
 export function modelName(model: {id: string; name: string}) {
   return modelText(model.id)?.name ?? model.name;
 }
+
+// Apple profiles use unified memory and never the VRAM requirements in PC tier names.
+export const appleTierNames: Readonly<Record<string, string>> = {
+  get lite() { return tr("modelText.appleLite"); },
+  get standard() { return tr("modelText.appleStandard"); },
+  get pro() { return tr("modelText.applePro"); },
+  get pro_max() { return tr("modelText.appleProMax"); },
+  get ultra() { return tr("modelText.appleUltra"); },
+};

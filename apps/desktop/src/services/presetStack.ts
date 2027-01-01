@@ -1,3 +1,7 @@
+import { historyMessage, type HistoryMessage } from "../i18n/history";
+import { presetDefaults } from "../i18n/protocol";
+import { tr } from "../i18n";
+import { presetText } from "./presetText";
 /**
  * White-box composable Preset v2 slot engine (Phase 1).
  *
@@ -77,18 +81,18 @@ export const SCENE_SCOPES: readonly PresetScope[] = [
 ];
 
 export const PRESET_SCOPE_META: readonly PresetScopeDescriptor[] = [
-  { scope: "portrait.skin", slot: "portrait", label: "皮肤与美白", hint: "中性灰、磨皮、美白、肤色统一、祛瑕疵、全身肤色" },
-  { scope: "portrait.wrinkle_detail", slot: "portrait", label: "祛纹与面部细节", hint: "眼袋、法令纹、油光、颈纹、碎发、牙齿与眼神光" },
-  { scope: "portrait.makeup", slot: "portrait", label: "精致美妆", hint: "口红、腮红、眼影、卧蚕、修容、美瞳与水光肌" },
-  { scope: "portrait.face_reshape", slot: "portrait", label: "五官与脸型美型", hint: "收下颌、脸型流畅、大眼、瘦鼻、微笑嘴角等 16 项" },
-  { scope: "portrait.body_reshape", slot: "portrait", label: "体态与全身美型", hint: "小头、天鹅颈、斜方肌、瘦腰、长腿等 12 项" },
-  { scope: "portrait.clothing", slot: "portrait", label: "衣物整理", hint: "衣物祛褶与去毛屑" },
-  { scope: "scene.tone_color", slot: "scene", label: "基础曝光与曲线", hint: "曝光、对比、高光阴影、白平衡、饱和度与 RGB 曲线" },
-  { scope: "scene.hsl_grading", slot: "scene", label: "HSL、色轮与校准", hint: "8 色 HSL、三向色彩分级、相机校准与去紫边" },
-  { scope: "scene.regions", slot: "scene", label: "分区调色", hint: "主体、背景、衣物三分区独立调色与 HSL" },
-  { scope: "scene.lighting_backdrop", slot: "scene", label: "重打光与背景", hint: "虚拟重打光、背景板净化/替换、景深虚化" },
-  { scope: "scene.lut", slot: "scene", label: "3D LUT 滤镜", hint: "绑定 3D .cube LUT 及强度" },
-  { scope: "scene.detail_effects", slot: "scene", label: "画质、暗角与颗粒", hint: "清晰度、锐化、降噪、胶片颗粒、去雾、暗角与修复" },
+  { scope: "portrait.skin", slot: "portrait", get label() { return tr("presetStack.skinAndBrightening"); }, get hint() { return tr("presetStack.dodgeAndBurnSmoothingBrighteningTone"); } },
+  { scope: "portrait.wrinkle_detail", slot: "portrait", get label() { return tr("presetStack.linesAndFacialDetails"); }, get hint() { return tr("presetStack.eyeBagsSmileLinesShineNeck"); } },
+  { scope: "portrait.makeup", slot: "portrait", get label() { return tr("presetStack.makeup"); }, get hint() { return tr("presetStack.lipstickBlushEyeshadowLowerLidsContour"); } },
+  { scope: "portrait.face_reshape", slot: "portrait", get label() { return tr("presetStack.faceAndFeatures"); }, get hint() { return tr("presetStack.16ControlsForTheJawlineFace"); } },
+  { scope: "portrait.body_reshape", slot: "portrait", get label() { return tr("presetStack.postureAndBody"); }, get hint() { return tr("presetStack.12ControlsForHeadSizeNeck"); } },
+  { scope: "portrait.clothing", slot: "portrait", get label() { return tr("presetStack.clothing"); }, get hint() { return tr("presetStack.smoothWrinklesAndRemoveLint"); } },
+  { scope: "scene.tone_color", slot: "scene", get label() { return tr("presetStack.exposureAndCurves"); }, get hint() { return tr("presetStack.exposureContrastHighlightsShadowsWhiteBalance"); } },
+  { scope: "scene.hsl_grading", slot: "scene", get label() { return tr("presetStack.hslWheelsAndCalibration"); }, get hint() { return tr("presetStack.8ColorHslThreeWayGrading"); } },
+  { scope: "scene.regions", slot: "scene", get label() { return tr("presetStack.colorByRegion"); }, get hint() { return tr("presetStack.separateColorAndHslAdjustmentsFor"); } },
+  { scope: "scene.lighting_backdrop", slot: "scene", get label() { return tr("presetStack.relightingAndBackground"); }, get hint() { return tr("presetStack.virtualLightingBackdropCleanupOrReplacement"); } },
+  { scope: "scene.lut", slot: "scene", get label() { return tr("presetStack.3dLutFilter"); }, get hint() { return tr("presetStack.linkA3dCubeLutAnd"); } },
+  { scope: "scene.detail_effects", slot: "scene", get label() { return tr("presetStack.qualityVignetteAndGrain"); }, get hint() { return tr("presetStack.claritySharpeningDenoiseFilmGrainDehaze"); } },
 ];
 
 const HUES: readonly Hue[] = ["red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"];
@@ -1331,12 +1335,21 @@ const VIVID_LEGACY_PRESETS = new Set([
   "night_neon_portrait",
 ]);
 
+function presetAction(
+  key: "presetStack.portraitPreset" | "presetStack.scenePreset" | "presetStack.combinedPreset" | "presetStack.fineAdjustment",
+  preset: PresetV2,
+) {
+  const history = historyMessage(key, { name: presetText(preset).name });
+  if (preset.builtin) history.label_params = { ...history.label_params, presetId: preset.id };
+  return { label: history.label, history };
+}
+
 export function applyPresetV2ToRecipe(
   recipe: WorkbenchRecipe,
   stack: PresetStackState,
   preset: PresetV2,
   presetLookup?: ReadonlyMap<string, PresetV2> | Record<string, PresetV2>,
-): { recipe: WorkbenchRecipe; stack: PresetStackState; label: string } {
+): { recipe: WorkbenchRecipe; stack: PresetStackState; label: string; history: HistoryMessage } {
   const findById = (id?: string | null): PresetV2 | undefined => {
     if (!id || !presetLookup) return undefined;
     if (presetLookup instanceof Map) return presetLookup.get(id);
@@ -1360,7 +1373,7 @@ export function applyPresetV2ToRecipe(
     return {
       recipe: nextRecipe,
       stack: { ...stack, portrait: nextSlot },
-      label: `人物预设：${preset.name}`,
+      ...presetAction("presetStack.portraitPreset", preset),
     };
   }
 
@@ -1377,7 +1390,7 @@ export function applyPresetV2ToRecipe(
     return {
       recipe: nextRecipe,
       stack: { ...stack, scene: nextSlot },
-      label: `场景预设：${preset.name}`,
+      ...presetAction("presetStack.scenePreset", preset),
     };
   }
 
@@ -1413,7 +1426,7 @@ export function applyPresetV2ToRecipe(
     return {
       recipe: nextRecipe,
       stack: nextStack,
-      label: `组合预设：${preset.name}`,
+      ...presetAction("presetStack.combinedPreset", preset),
     };
   }
 
@@ -1681,7 +1694,7 @@ export function applyPresetV2ToRecipe(
   return {
     recipe: patched,
     stack: finalStack,
-    label: `专项微调：${preset.name}`,
+    ...presetAction("presetStack.fineAdjustment", preset),
   };
 }
 
@@ -2895,7 +2908,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 export function parsePresetV2Json(text: string): PresetV2 {
   const raw = JSON.parse(text) as unknown;
   if (!isPlainRecord(raw)) {
-    throw new Error("无效的 Portrait Craft v2 (.pcpreset) 预设文件。");
+    throw new Error(tr("presetStack.invalidPortraitCraftV2PresetFile"));
   }
   const parsed = raw as Partial<PresetV2>;
   if (
@@ -2905,7 +2918,7 @@ export function parsePresetV2Json(text: string): PresetV2 {
     !parsed.name.trim() ||
     !Array.isArray(parsed.scopes)
   ) {
-    throw new Error("无效的 Portrait Craft v2 (.pcpreset) 预设文件。");
+    throw new Error(tr("presetStack.invalidPortraitCraftV2PresetFile"));
   }
 
   const validScopes = Array.from(
@@ -2917,25 +2930,25 @@ export function parsePresetV2Json(text: string): PresetV2 {
     ),
   );
   if (validScopes.length === 0) {
-    throw new Error("预设文件缺少有效的参数作用域 (scopes)。");
+    throw new Error(tr("presetStack.thePresetHasNoValidParameter"));
   }
 
   if (parsed.kind !== undefined && (typeof parsed.kind !== "string" || !VALID_PRESET_KINDS.has(parsed.kind as PresetKind))) {
-    throw new Error("预设文件包含不支持的类型 (kind)。");
+    throw new Error(tr("presetStack.unsupportedPresetTypeKind"));
   }
   const kind: PresetKind =
     parsed.kind && VALID_PRESET_KINDS.has(parsed.kind)
       ? parsed.kind
       : inferPresetKindFromScopes(validScopes);
   if (kind === "portrait" && validScopes.some((sc) => !sc.startsWith("portrait."))) {
-    throw new Error("人物预设 (portrait) 仅允许声明 portrait.* 作用域。");
+    throw new Error(tr("presetStack.portraitPresetsMayOnlyDeclarePortrait"));
   }
   if (kind === "scene" && validScopes.some((sc) => !sc.startsWith("scene."))) {
-    throw new Error("场景预设 (scene) 仅允许声明 scene.* 作用域。");
+    throw new Error(tr("presetStack.scenePresetsMayOnlyDeclareScene"));
   }
 
   if (!isPlainRecord(parsed.payload)) {
-    throw new Error("预设文件缺少有效的参数载荷 (payload)。");
+    throw new Error(tr("presetStack.thePresetHasNoValidParameter2"));
   }
   const rawStrengths = parsed.payload.strengths;
   const rawAdjustments = parsed.payload.adjustments;
@@ -2943,7 +2956,7 @@ export function parsePresetV2Json(text: string): PresetV2 {
     (rawStrengths !== undefined && !isPlainRecord(rawStrengths)) ||
     (rawAdjustments !== undefined && !isPlainRecord(rawAdjustments))
   ) {
-    throw new Error("预设文件的参数结构格式损坏。");
+    throw new Error(tr("presetStack.thePresetParameterStructureIsDamaged"));
   }
 
   const now = new Date().toISOString();
@@ -2961,7 +2974,7 @@ export function parsePresetV2Json(text: string): PresetV2 {
     id: typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : `imported:${Date.now()}`,
     kind,
     name: parsed.name.trim(),
-    category: typeof parsed.category === "string" && parsed.category.trim() ? parsed.category.trim() : "导入预设",
+    category: typeof parsed.category === "string" && parsed.category.trim() ? parsed.category.trim() : presetDefaults.imported,
     tags: Array.isArray(parsed.tags)
       ? parsed.tags.filter((tag): tag is string => typeof tag === "string" && tag.trim().length > 0)
       : [],

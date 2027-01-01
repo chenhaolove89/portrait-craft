@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
@@ -302,7 +303,7 @@ export function MobileP2pDialog({
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
-    setBusyLabel("正在启动内嵌 Tailscale (tsnet) 联机节点…");
+    setBusyLabel(tr("mobileP2pDialog.startingEmbeddedTailscaleTsnet"));
     try {
       const includeAuthKey = opts?.includeAuthKey !== false;
       const next = await doStartTsnetHost({
@@ -319,11 +320,11 @@ export function MobileP2pDialog({
         setTsAuthKey("");
       }
       if (next.needsLogin && next.authUrl) {
-        emitNotice("内嵌 Tailscale 已就绪，请点击「前往浏览器授权登录」完成账号绑定。");
+        emitNotice(tr("mobileP2pDialog.tailscaleReadySignInThroughYour"));
       } else if (next.backendState === "Running") {
-        emitNotice("内嵌 Tailscale 联机已在线，手机扫码 PCM3 二维码即可全网直连。");
+        emitNotice(tr("mobileP2pDialog.tailscaleOnlineScanThePcm3Code"));
       } else if (next.running) {
-        emitNotice("内嵌 Tailscale 节点已启动，正在连接控制平面，请稍候…");
+        emitNotice(tr("mobileP2pDialog.tailscaleStartedConnectingToControlServer"));
       }
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -338,12 +339,12 @@ export function MobileP2pDialog({
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
-    setBusyLabel("正在停止内嵌 Tailscale 节点…");
+    setBusyLabel(tr("mobileP2pDialog.stoppingTailscale"));
     try {
       const next = await doStopTsnetHost(false);
       statusSeqRef.current += 1;
       applyTsnetStatus(next);
-      emitNotice("已停止内嵌 Tailscale 联机节点。");
+      emitNotice(tr("mobileP2pDialog.tailscaleStopped"));
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -357,12 +358,12 @@ export function MobileP2pDialog({
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
-    setBusyLabel("正在退出 Tailscale 账号并清理节点凭证…");
+    setBusyLabel(tr("mobileP2pDialog.signingOutAndClearingNodeCredentials"));
     try {
       const next = await doLogoutTsnetHost();
       statusSeqRef.current += 1;
       applyTsnetStatus(next);
-      emitNotice("已退出内嵌 Tailscale 账号，可重新绑定 Tailscale 或 Headscale。");
+      emitNotice(tr("mobileP2pDialog.signedOutYouCanLinkTailscale"));
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -376,14 +377,14 @@ export function MobileP2pDialog({
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
-    setBusyLabel("正在轮换全局共享密钥并刷新 PCM3/PCM2 二维码…");
+    setBusyLabel(tr("mobileP2pDialog.rotatingSharedKeyAndRefreshingPcm3"));
     try {
       const nextTs = await doRotateTsnetToken();
       statusSeqRef.current += 1;
       applyTsnetStatus(nextTs);
       const nextIroh = await doFetchIrohStatus().catch(() => null);
       if (nextIroh) applyIrohStatus(nextIroh);
-      emitNotice("共享配对密钥已轮换，旧手机配对码已全部吊销失效。");
+      emitNotice(tr("mobileP2pDialog.keyChangedAllPreviousPairingCodes"));
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -406,15 +407,15 @@ export function MobileP2pDialog({
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
-    setBusyLabel("正在保存 Tailscale 自启动设置…");
+    setBusyLabel(tr("mobileP2pDialog.savingTailscaleStartupSettings"));
     try {
       const next = await doStopTsnetHost(true);
       statusSeqRef.current += 1;
       applyTsnetStatus(next);
       if (next.autoStart) {
-        setErrorText("未能关闭内嵌 Tailscale 开机自启动，请重试或检查配置文件权限。");
+        setErrorText(tr("mobileP2pDialog.couldNotDisableAutostartRetryOr"));
       } else {
-        emitNotice("已关闭开机自动上线内嵌 Tailscale。");
+        emitNotice(tr("mobileP2pDialog.tailscaleAutostartOff"));
       }
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -431,7 +432,7 @@ export function MobileP2pDialog({
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
-    setBusyLabel("正在开启备用 QUIC P2P (iroh) 隧道…");
+    setBusyLabel(tr("mobileP2pDialog.startingBackupQuicP2pTunnelIroh"));
     try {
       const next = await doStartIrohHost({
         customRelayUrl: customRelayUrl.trim(),
@@ -442,7 +443,7 @@ export function MobileP2pDialog({
       applyIrohStatus(next);
       const nextTs = await doFetchTsnetStatus().catch(() => null);
       if (nextTs) applyTsnetStatus(nextTs);
-      emitNotice("备用 iroh P2P 隧道已开启，已同步附带进 PCM3 统一二维码。");
+      emitNotice(tr("mobileP2pDialog.backupIrohTunnelIncludedInThe"));
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -456,14 +457,14 @@ export function MobileP2pDialog({
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
-    setBusyLabel("正在停止备用 iroh 隧道…");
+    setBusyLabel(tr("mobileP2pDialog.stoppingIroh"));
     try {
       const next = await doStopIrohHost(false);
       statusSeqRef.current += 1;
       applyIrohStatus(next);
       const nextTs = await doFetchTsnetStatus().catch(() => null);
       if (nextTs) applyTsnetStatus(nextTs);
-      emitNotice("已停止备用 iroh P2P 隧道。");
+      emitNotice(tr("mobileP2pDialog.backupIrohTunnelStopped"));
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -477,14 +478,14 @@ export function MobileP2pDialog({
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
-    setBusyLabel("正在重置配对密钥并刷新二维码…");
+    setBusyLabel(tr("mobileP2pDialog.resettingKeyAndRefreshingCode"));
     try {
       const next = await doRotateIrohToken();
       statusSeqRef.current += 1;
       applyIrohStatus(next);
       const nextTs = await doFetchTsnetStatus().catch(() => null);
       if (nextTs) applyTsnetStatus(nextTs);
-      emitNotice("配对密钥已重置，旧设备配对码已立即失效。");
+      emitNotice(tr("mobileP2pDialog.keyResetPreviousDeviceCodesRevoked"));
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -506,12 +507,12 @@ export function MobileP2pDialog({
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
-    setBusyLabel("正在保存备用 iroh 自启动设置…");
+    setBusyLabel(tr("mobileP2pDialog.savingIrohStartupSettings"));
     try {
       const next = await doStopIrohHost(true);
       statusSeqRef.current += 1;
       applyIrohStatus(next);
-      emitNotice("已关闭备用 iroh 通道开机自启动。");
+      emitNotice(tr("mobileP2pDialog.backupIrohAutostartOff"));
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -522,7 +523,7 @@ export function MobileP2pDialog({
 
   const handleCopy = async (text: string, which: "pcm3" | "pcm2" | "id" | "auth") => {
     if (!navigator.clipboard?.writeText) {
-      setErrorText("当前环境不支持一键复制，请手动选中文本框复制。");
+      setErrorText(tr("mobileP2pDialog.automaticCopyingUnavailableSelectAndCopy"));
       return;
     }
     try {
@@ -534,14 +535,14 @@ export function MobileP2pDialog({
         setCopiedKey((cur) => (cur === which ? null : cur));
       }, 1800);
       const labels: Record<typeof which, string> = {
-        pcm3: "已复制 PCM3 多通道统一配对码",
-        pcm2: "已复制 PCM2 备用打洞配对码",
-        id: "已复制电脑节点公钥",
-        auth: "已复制 Tailscale 登录授权链接",
+        pcm3: tr("mobileP2pDialog.pcm3MultiChannelCodeCopied"),
+        pcm2: tr("mobileP2pDialog.pcm2BackupCodeCopied"),
+        id: tr("mobileP2pDialog.desktopPublicKeyCopied"),
+        auth: tr("mobileP2pDialog.tailscaleSignInLinkCopied"),
       };
       emitNotice(labels[which]);
     } catch {
-      setErrorText("复制失败，请手动选中文本框复制。");
+      setErrorText(tr("mobileP2pDialog.copyFailedSelectAndCopyThe"));
     }
   };
 
@@ -598,23 +599,23 @@ export function MobileP2pDialog({
         <header className="shortcuts-header">
           <div className="shortcuts-title-wrap">
             <Smartphone size={18} className="accent-icon" aria-hidden="true" />
-            <h1 id="mobile-p2p-title">手机互联</h1>
+            <h1 id="mobile-p2p-title">{tr("appSettingsDialog.mobileLink")}</h1>
             <span className={`mobile-p2p-pill ${anyOnline ? "is-online" : "is-idle"}`}>
               {tsOnline
-                ? "已连接"
+                ? tr("appSettingsDialog.connected")
                 : tsnetStatus?.needsLogin
-                  ? "等待授权"
+                  ? tr("mobileP2pDialog.awaitingApproval")
                   : tsStarting
-                    ? "连接中"
+                    ? tr("mobileP2pDialog.connecting")
                     : irohOnline
-                      ? "备用在线"
-                      : "未开启"}
+                      ? tr("mobileP2pDialog.backupOnline")
+                      : tr("appSettingsDialog.off")}
             </span>
           </div>
           <button
             type="button"
             className="btn btn-glass btn-icon"
-            aria-label="关闭手机互联弹窗"
+            aria-label={tr("mobileP2pDialog.closeMobileLink")}
             autoFocus
             onClick={onClose}
           >
@@ -626,8 +627,7 @@ export function MobileP2pDialog({
           <div className="mobile-p2p-empty">
             <Globe size={22} aria-hidden="true" />
             <p>
-              当前处于普通浏览器预览模式。内嵌 Tailscale (tsnet) 与备用 QUIC P2P 宿主内置在
-              Portrait Craft 桌面客户端中，请通过桌面客户端打开此面板。
+              {tr("mobileP2pDialog.browserPreviewOpenThisPanelIn")}
             </p>
           </div>
         ) : (
@@ -638,9 +638,9 @@ export function MobileP2pDialog({
                 <div className="mobile-p2p-feature-row">
                   <ShieldCheck size={17} className="accent-icon" aria-hidden="true" />
                   <div>
-                    <strong>请登录您的 Tailscale 账号完成设备授权（仅首次需要）</strong>
+                    <strong>{tr("mobileP2pDialog.signInToTailscaleToAuthorize")}</strong>
                     <p>
-                      无需安装系统 VPN 客户端、不干扰梯子。登录凭证保存在本机应用目录，绑定后同账号手机自动穿透家里宽带。
+                      {tr("mobileP2pDialog.noSystemVpnRequiredCredentialsStay")}
                     </p>
                   </div>
                 </div>
@@ -654,13 +654,13 @@ export function MobileP2pDialog({
                           setErrorText(
                             err instanceof Error
                               ? err.message
-                              : "无法打开外部浏览器，请点击右侧「复制授权链接」后手动打开。",
+                              : tr("mobileP2pDialog.browserUnavailableCopyTheLinkAnd"),
                           );
                         })
                       }
                     >
                       <ExternalLink size={13} />
-                      <span>前往浏览器授权登录 Tailscale</span>
+                      <span>{tr("mobileP2pDialog.signInToTailscaleInBrowser")}</span>
                     </button>
                   )}
                   {tsnetStatus.authUrl && (
@@ -670,7 +670,7 @@ export function MobileP2pDialog({
                       onClick={() => void handleCopy(tsnetStatus.authUrl!, "auth")}
                     >
                       {copiedKey === "auth" ? <Check size={13} /> : <Copy size={13} />}
-                      <span>{copiedKey === "auth" ? "已复制登录链接" : "复制授权链接"}</span>
+                      <span>{copiedKey === "auth" ? tr("mobileP2pDialog.signInLinkCopied") : tr("mobileP2pDialog.copyAuthorizationLink")}</span>
                     </button>
                   )}
                   <button
@@ -680,7 +680,7 @@ export function MobileP2pDialog({
                     onClick={() => void refreshAll()}
                   >
                     <RefreshCw size={13} />
-                    <span>检查登录状态</span>
+                    <span>{tr("mobileP2pDialog.checkSignIn")}</span>
                   </button>
                   <button
                     type="button"
@@ -689,7 +689,7 @@ export function MobileP2pDialog({
                     onClick={() => void handleStopTsnet()}
                   >
                     <Power size={13} />
-                    <span>取消</span>
+                    <span>{tr("aiModelCenterDialog.cancel")}</span>
                   </button>
                 </div>
               </div>
@@ -699,10 +699,10 @@ export function MobileP2pDialog({
                   <Loader2 size={17} className="accent-icon spin" aria-hidden="true" />
                   <div>
                     <strong>
-                      内嵌 Tailscale 节点正在连接控制平面（状态：{tsnetStatus.backendState || "Starting"}）
+                      {tr("mobileP2pDialog.connectingToTailscaleControlServer")}{tsnetStatus.backendState || tr("mobileP2pDialog.starting")}）
                     </strong>
                     <p>
-                      正在完成 WireGuard 密钥交换与控制面握手，请稍候片刻；如自建 Headscale 地址不可达，可随时点击「停止 / 取消」后修改配置。
+                      {tr("mobileP2pDialog.completingWireguardKeyExchangeAndHandshake")}
                     </p>
                   </div>
                 </div>
@@ -714,7 +714,7 @@ export function MobileP2pDialog({
                     onClick={() => void refreshAll()}
                   >
                     <RefreshCw size={13} />
-                    <span>检查状态</span>
+                    <span>{tr("mobileP2pDialog.checkStatus")}</span>
                   </button>
                   <button
                     type="button"
@@ -723,7 +723,7 @@ export function MobileP2pDialog({
                     onClick={() => void handleStopTsnet()}
                   >
                     <Power size={13} />
-                    <span>停止 / 取消</span>
+                    <span>{tr("mobileP2pDialog.stopCancel")}</span>
                   </button>
                 </div>
               </div>
@@ -733,21 +733,21 @@ export function MobileP2pDialog({
                   {tsnetStatus.unifiedQrSvgDataUrl ? (
                     <img
                       src={tsnetStatus.unifiedQrSvgDataUrl}
-                      alt="Portrait Craft PCM3 多通道统一配对二维码"
+                      alt={tr("mobileP2pDialog.portraitCraftPcm3PairingQrCode")}
                       className="mobile-p2p-qr-img"
                     />
                   ) : (
-                    <div className="mobile-p2p-qr-placeholder">二维码生成中…</div>
+                    <div className="mobile-p2p-qr-placeholder">{tr("mobileP2pDialog.creatingQrCode")}</div>
                   )}
                   <span className="mobile-p2p-qr-caption">
-                    PCM3 多通道码 · 同 Wi-Fi 自动局域网直连，户外 5G 自动走 Tailscale
+                    {tr("mobileP2pDialog.pcm3DirectOnSharedWiFi")}
                   </span>
                 </div>
 
                 <div className="mobile-p2p-detail">
                   <div className="mobile-p2p-code-box">
                     <label htmlFor="desktop-pcm3-code">
-                      PCM3 统一多通道配对码（局域网 + Tailscale{irohOnline ? " + 备用 iroh" : ""}）
+                      {tr("mobileP2pDialog.pcm3PairingCodeLanTailscale")}{irohOnline ? " " + tr("mobileP2pDialog.backupIroh") : ""}）
                     </label>
                     <textarea
                       id="desktop-pcm3-code"
@@ -766,7 +766,7 @@ export function MobileP2pDialog({
                         }
                       >
                         {copiedKey === "pcm3" ? <Check size={13} /> : <Copy size={13} />}
-                        <span>{copiedKey === "pcm3" ? "已复制" : "复制配对码"}</span>
+                        <span>{copiedKey === "pcm3" ? tr("mobileP2pDialog.copied") : tr("mobileP2pDialog.copyPairingCode")}</span>
                       </button>
                       <button
                         type="button"
@@ -774,13 +774,13 @@ export function MobileP2pDialog({
                         disabled={Boolean(busyLabel) || tsnetStatus.usingEnvToken}
                         title={
                           tsnetStatus.usingEnvToken
-                            ? "当前密钥由环境变量 PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN 接管"
-                            : "立即生成新密钥，同时吊销全部通道旧手机"
+                            ? tr("mobileP2pDialog.keyManagedByPortraitCraftReview")
+                            : tr("mobileP2pDialog.createANewKeyAndRevoke")
                         }
                         onClick={() => void handleRotateSharedToken()}
                       >
                         <KeyRound size={13} />
-                        <span>轮换密钥</span>
+                        <span>{tr("mobileP2pDialog.rotateKey")}</span>
                       </button>
                       {tsOnline && (
                         <button
@@ -790,7 +790,7 @@ export function MobileP2pDialog({
                           onClick={() => void handleLogoutTsnet()}
                         >
                           <LogOut size={13} />
-                          <span>退出账号</span>
+                          <span>{tr("mobileP2pDialog.signOut")}</span>
                         </button>
                       )}
                       {(tsOnline || tsStarting) && (
@@ -801,7 +801,7 @@ export function MobileP2pDialog({
                           onClick={() => void handleStopTsnet()}
                         >
                           <Power size={13} />
-                          <span>{tsStarting ? "停止连接" : "停止"}</span>
+                          <span>{tsStarting ? tr("mobileP2pDialog.disconnect") : tr("mobileP2pDialog.stop")}</span>
                         </button>
                       )}
                     </div>
@@ -809,31 +809,30 @@ export function MobileP2pDialog({
 
                   <dl className="mobile-p2p-meta">
                     <div>
-                      <dt>Tailscale 节点地址</dt>
+                      <dt>{tr("mobileP2pDialog.tailscaleAddress")}</dt>
                       <dd className="tnum">
                         {`${tsnetStatus.tailscaleIps[0] ?? "-"}${tsnetStatus.dnsName ? ` (${tsnetStatus.dnsName})` : ""}`}
                       </dd>
                     </div>
                     <div>
-                      <dt>控制面服务器</dt>
+                      <dt>{tr("mobileP2pDialog.controlServer")}</dt>
                       <dd className="tnum">
-                        {tsnetStatus.controlUrl || "Tailscale 官方云（支持 443 DERP 兜底）"}
+                        {tsnetStatus.controlUrl || tr("mobileP2pDialog.tailscaleCloudDerpOn443")}
                       </dd>
                     </div>
                     <div>
-                      <dt>{tsnetStatus.lanUrls.length > 0 ? "本机局域网直连" : "本机后端转发"}</dt>
+                      <dt>{tsnetStatus.lanUrls.length > 0 ? tr("mobileP2pDialog.directLan") : tr("mobileP2pDialog.localForwarding")}</dt>
                       <dd className="tnum">
                         {tsnetStatus.lanUrls[0] || tsnetStatus.backendAddr}（
-                        {tsnetStatus.backendReachable ? "后端在线" : "等待后端启动"}）
+                        {tsnetStatus.backendReachable ? tr("mobileP2pDialog.engineOnline") : tr("mobileP2pDialog.waitingForEngine")}）
                       </dd>
                     </div>
                     <div>
-                      <dt>安全网关统计</dt>
+                      <dt>{tr("mobileP2pDialog.gatewayStatistics")}</dt>
                       <dd className="tnum">
-                        在线对端 {onlinePeerCount} 台 · 已响应 {tsnetStatus.authenticatedRequests} 次
-                        · 活跃流 {tsnetStatus.activeStreams}
+                        {tr("mobileP2pDialog.onlinePeers")} {onlinePeerCount} {tr("mobileP2pDialog.devicesReplies")} {tsnetStatus.authenticatedRequests} {tr("mobileP2pDialog.streams")} {tsnetStatus.activeStreams}
                         {tsnetStatus.rejectedAttempts > 0
-                          ? ` · 已拦截 ${tsnetStatus.rejectedAttempts} 次`
+                          ? " " + tr("mobileP2pDialog.blocked", { rejectedAttempts: tsnetStatus.rejectedAttempts })
                           : ""}
                       </dd>
                     </div>
@@ -845,9 +844,9 @@ export function MobileP2pDialog({
                 <div className="mobile-p2p-feature-row">
                   <Zap size={16} className="accent-icon" aria-hidden="true" />
                   <div>
-                    <strong>内嵌 Tailscale (WireGuard + 443 DERP) 异地联机，无需装 VPN 客户端</strong>
+                    <strong>{tr("mobileP2pDialog.embeddedTailscaleWireguardDerp443No")}</strong>
                     <p>
-                      纯用户态内嵌，不占系统 VPN 槽位、不与梯子冲突。优先 UDP 打洞直连，国内对称 NAT 自动走 443 HTTPS DERP 稳传 50MB RAW，并同步强制 48 位独立密钥 + 手机路由白名单。
+                      {tr("mobileP2pDialog.runsInUserSpaceWithoutTaking")}
                     </p>
                   </div>
                 </div>
@@ -865,8 +864,8 @@ export function MobileP2pDialog({
                     )}
                     <span>
                       {hydrating && !tsnetStatus
-                        ? "正在读取本机联机状态…"
-                        : "一键开启内嵌 Tailscale 异地联机"}
+                        ? tr("mobileP2pDialog.readingConnectionStatus")
+                        : tr("mobileP2pDialog.enableEmbeddedTailscale")}
                     </span>
                   </button>
                   {!tsnetStatus && !hydrating && (
@@ -877,12 +876,12 @@ export function MobileP2pDialog({
                       onClick={() => void refreshAll()}
                     >
                       <RefreshCw size={13} />
-                      <span>重试读取状态</span>
+                      <span>{tr("mobileP2pDialog.retryStatusCheck")}</span>
                     </button>
                   )}
                   {tsnetStatus?.sidecarAvailable === false && (
                     <span className="mobile-p2p-hint-warn">
-                      当前开发包未附带 portrait-craft-tsnet 侧车，可展开下方启用备用 iroh 通道。
+                      {tr("mobileP2pDialog.thisBuildLacksPortraitCraftTsnet")}
                     </span>
                   )}
                 </div>
@@ -898,7 +897,7 @@ export function MobileP2pDialog({
                   disabled={Boolean(busyLabel) || !tsnetStatus || tsnetStatus.sidecarAvailable === false}
                   onChange={(e) => void handleToggleTsnetAutoStart(e.target.checked)}
                 />
-                <span>随桌面版启动自动上线内嵌 Tailscale 节点（开机即连）</span>
+                <span>{tr("mobileP2pDialog.startTailscaleWithTheDesktopApp")}</span>
               </label>
 
               <button
@@ -907,8 +906,8 @@ export function MobileP2pDialog({
                 onClick={() => setShowHeadscaleConfig((v) => !v)}
               >
                 {showHeadscaleConfig
-                  ? "收起自定义 Headscale / Auth Key 配置"
-                  : "高级：自定义 Headscale 控制面 URL / PreAuthKey（支持自建国内 DERP）"}
+                  ? tr("mobileP2pDialog.hideHeadscaleAuthKeySettings")
+                  : tr("mobileP2pDialog.advancedHeadscaleUrlPreauthkeyAndPrivate")}
               </button>
 
               {showHeadscaleConfig && (
@@ -916,7 +915,7 @@ export function MobileP2pDialog({
                   <div className="mobile-p2p-relay-row">
                     <input
                       type="url"
-                      placeholder="控制面 URL（留空使用 Tailscale 官方云；自建填 https://hs.example.com）"
+                      placeholder={tr("mobileP2pDialog.controlUrlBlankForTailscaleE")}
                       value={tsControlUrl}
                       onChange={(e) => {
                         tsControlUrlDirtyRef.current = true;
@@ -927,13 +926,13 @@ export function MobileP2pDialog({
                   <div className="mobile-p2p-relay-row">
                     <input
                       type="password"
-                      placeholder="可选：Tailscale / Headscale Auth Key（免浏览器跳转登录）"
+                      placeholder={tr("mobileP2pDialog.optionalTailscaleHeadscaleAuthKeyFor")}
                       value={tsAuthKey}
                       onChange={(e) => setTsAuthKey(e.target.value)}
                     />
                     <input
                       type="text"
-                      placeholder="节点名（可选）"
+                      placeholder={tr("mobileP2pDialog.nodeNameOptional")}
                       value={tsHostname}
                       onChange={(e) => {
                         tsHostnameDirtyRef.current = true;
@@ -948,7 +947,7 @@ export function MobileP2pDialog({
                       onClick={() => void handleStartTsnet()}
                     >
                       <RefreshCw size={12} />
-                      <span>应用并重连</span>
+                      <span>{tr("mobileP2pDialog.applyAndReconnect")}</span>
                     </button>
                   </div>
                 </div>
@@ -963,9 +962,9 @@ export function MobileP2pDialog({
                 onClick={() => setShowIrohBackup((v) => !v)}
               >
                 {showIrohBackup ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                <span>备用通道：QUIC P2P 打洞隧道 (iroh · 兼容旧版 PCM2)</span>
+                <span>{tr("mobileP2pDialog.backupQuicP2pTunnelIrohPcm2")}</span>
                 <span className={`mobile-p2p-pill ${irohOnline ? "is-online" : "is-idle"}`}>
-                  {irohOnline ? "在线监听中" : "未开启"}
+                  {irohOnline ? tr("mobileP2pDialog.listening") : tr("appSettingsDialog.off")}
                 </span>
               </button>
 
@@ -977,20 +976,20 @@ export function MobileP2pDialog({
                         {irohStatus.qrSvgDataUrl ? (
                           <img
                             src={irohStatus.qrSvgDataUrl}
-                            alt="Portrait Craft Mobile P2P 配对二维码"
+                            alt={tr("mobileP2pDialog.portraitCraftMobileP2pPairingQr")}
                             className="mobile-p2p-qr-img"
                           />
                         ) : (
-                          <div className="mobile-p2p-qr-placeholder">二维码生成中…</div>
+                          <div className="mobile-p2p-qr-placeholder">{tr("mobileP2pDialog.creatingQrCode")}</div>
                         )}
                         <span className="mobile-p2p-qr-caption">
-                          PCM2 备用码 · 兼容旧版 Mobile 客户端
+                          {tr("mobileP2pDialog.pcm2BackupOlderMobileClients")}
                         </span>
                       </div>
 
                       <div className="mobile-p2p-detail">
                         <div className="mobile-p2p-code-box">
-                          <label htmlFor="desktop-pcm2-code">PCM2 异地打洞配对码（含加密密钥）</label>
+                          <label htmlFor="desktop-pcm2-code">{tr("mobileP2pDialog.pcm2RemotePairingCodeWithEncryption")}</label>
                           <textarea
                             id="desktop-pcm2-code"
                             rows={2}
@@ -1008,7 +1007,7 @@ export function MobileP2pDialog({
                               }
                             >
                               {copiedKey === "pcm2" ? <Check size={13} /> : <Copy size={13} />}
-                              <span>{copiedKey === "pcm2" ? "已复制配对码" : "复制配对码"}</span>
+                              <span>{copiedKey === "pcm2" ? tr("mobileP2pDialog.pairingCodeCopied") : tr("mobileP2pDialog.copyPairingCode")}</span>
                             </button>
                             <button
                               type="button"
@@ -1024,7 +1023,7 @@ export function MobileP2pDialog({
                               }
                             >
                               <KeyRound size={13} />
-                              <span>重置配对密钥</span>
+                              <span>{tr("mobileP2pDialog.resetPairingKey")}</span>
                             </button>
                             <button
                               type="button"
@@ -1033,14 +1032,14 @@ export function MobileP2pDialog({
                               onClick={() => void handleStopIroh()}
                             >
                               <Power size={13} />
-                              <span>停止备用通道</span>
+                              <span>{tr("mobileP2pDialog.stopBackupChannel")}</span>
                             </button>
                           </div>
                         </div>
 
                         <dl className="mobile-p2p-meta">
                           <div>
-                            <dt>本机固定节点公钥</dt>
+                            <dt>{tr("mobileP2pDialog.localNodePublicKey")}</dt>
                             <dd>
                               <span className="tnum">
                                 {formatDesktopEndpointFingerprint(irohStatus.endpointId)}
@@ -1050,28 +1049,28 @@ export function MobileP2pDialog({
                                 className="mobile-p2p-inline-copy"
                                 onClick={() => void handleCopy(irohStatus.endpointId, "id")}
                               >
-                                {copiedKey === "id" ? "已复制" : "复制完整公钥"}
+                                {copiedKey === "id" ? tr("mobileP2pDialog.copied") : tr("mobileP2pDialog.copyFullPublicKey")}
                               </button>
                             </dd>
                           </div>
                           <div>
-                            <dt>协助打洞中继</dt>
-                            <dd className="tnum">{irohStatus.relayUrl || "默认全球加密打洞节点"}</dd>
+                            <dt>{tr("mobileP2pDialog.traversalRelay")}</dt>
+                            <dd className="tnum">{irohStatus.relayUrl || tr("mobileP2pDialog.defaultEncryptedGlobalRelay")}</dd>
                           </div>
                           <div>
-                            <dt>本机后端转发</dt>
+                            <dt>{tr("mobileP2pDialog.localForwarding")}</dt>
                             <dd className="tnum">
                               {irohStatus.backendAddr}（
-                              {irohStatus.backendReachable ? "后端在线" : "等待后端启动"} · 零公网暴露）
+                              {irohStatus.backendReachable ? tr("mobileP2pDialog.engineOnline") : tr("mobileP2pDialog.waitingForEngine")} {tr("mobileP2pDialog.noPublicExposure")}
                             </dd>
                           </div>
                           <div>
-                            <dt>实时连接统计</dt>
+                            <dt>{tr("mobileP2pDialog.liveStatistics")}</dt>
                             <dd className="tnum">
-                              已响应手机请求 {irohStatus.authenticatedRequests} 次 · 活跃流{" "}
+                              {tr("mobileP2pDialog.mobileRequestsServed")} {irohStatus.authenticatedRequests} {tr("mobileP2pDialog.streams")}{" "}
                               {irohStatus.activeStreams}
                               {irohStatus.rejectedAttempts > 0
-                                ? ` · 已拦截未授权 ${irohStatus.rejectedAttempts} 次`
+                                ? " " + tr("mobileP2pDialog.unauthorizedRequestsBlocked", { rejectedAttempts: irohStatus.rejectedAttempts })
                                 : ""}
                             </dd>
                           </div>
@@ -1089,8 +1088,8 @@ export function MobileP2pDialog({
                         <ShieldCheck size={13} />
                         <span>
                           {hydrating && !irohStatus
-                            ? "正在读取备用通道状态…"
-                            : "开启备用 iroh P2P 通道"}
+                            ? tr("mobileP2pDialog.readingBackupStatus")
+                            : tr("mobileP2pDialog.startBackupIrohP2p")}
                         </span>
                       </button>
                     </div>
@@ -1104,7 +1103,7 @@ export function MobileP2pDialog({
                         disabled={Boolean(busyLabel) || !irohStatus}
                         onChange={(e) => void handleToggleIrohAutoStart(e.target.checked)}
                       />
-                      <span>随桌面版启动自动开启备用 iroh 通道</span>
+                      <span>{tr("mobileP2pDialog.startIrohWithTheDesktopApp")}</span>
                     </label>
                     <button
                       type="button"
@@ -1112,14 +1111,14 @@ export function MobileP2pDialog({
                       onClick={() => setShowRelayConfig((v) => !v)}
                     >
                       {showRelayConfig
-                        ? "收起自定义 iroh 中继"
-                        : "高级：自定义私有 iroh 中继 (iroh-relay URL，可选)"}
+                        ? tr("mobileP2pDialog.hideCustomRelay")
+                        : tr("mobileP2pDialog.advancedPrivateIrohRelayUrlOptional")}
                     </button>
                     {showRelayConfig && (
                       <div className="mobile-p2p-relay-row">
                         <input
                           type="url"
-                          placeholder="https://relay.yourdomain.com（留空使用内置默认中继）"
+                          placeholder={tr("mobileP2pDialog.httpsRelayYourdomainComBlankFor")}
                           value={customRelayUrl}
                           onChange={(e) => {
                             customRelayUrlDirtyRef.current = true;
@@ -1133,7 +1132,7 @@ export function MobileP2pDialog({
                           onClick={() => void handleStartIroh()}
                         >
                           <RefreshCw size={12} />
-                          <span>应用并重启</span>
+                          <span>{tr("mobileP2pDialog.applyAndRestart")}</span>
                         </button>
                       </div>
                     )}

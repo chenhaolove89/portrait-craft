@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { brushDisplaySize, toFramedPointUnclamped, toSourcePoint } from "../services/framing";
@@ -292,7 +293,7 @@ export function DodgeBurnCanvas({
       <canvas
         ref={canvasRef}
         className={`dodge-burn-canvas ${effectiveActive ? "active" : ""} mode-${state.mode}`}
-        aria-label="画布中性灰加深减淡交互层"
+        aria-label={tr("dodgeBurnCanvas.dodgeAndBurnCanvas")}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishStroke}

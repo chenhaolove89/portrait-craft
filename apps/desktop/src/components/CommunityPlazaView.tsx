@@ -1,3 +1,5 @@
+import { presetText } from "../services/presetText";
+import { tr } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CloudOff,
@@ -27,13 +29,13 @@ import type {
   PresetV2,
 } from "../types/api";
 
-const SCOPE_LABELS = new Map(PRESET_SCOPE_META.map((item) => [item.scope, item.label]));
+const scopeById = new Map(PRESET_SCOPE_META.map((item) => [item.scope, item]));
 
 const KIND_LABELS: Record<PresetKind, string> = {
-  portrait: "人物",
-  scene: "场景",
-  combo: "组合",
-  modifier: "微调",
+  get portrait() { return tr("communityPlazaView.portrait"); },
+  get scene() { return tr("communityPlazaView.scene"); },
+  get combo() { return tr("communityPlazaView.combo"); },
+  get modifier() { return tr("communityPlazaView.modifier"); },
 };
 
 function buildOfflineCatalogFallback(): CommunityCatalogResponse {
@@ -53,7 +55,7 @@ function buildOfflineCatalogFallback(): CommunityCatalogResponse {
     sources: [
       {
         id: "offline-curated",
-        name: "官方离线精选",
+        name: tr("communityPlazaView.officialOfflinePicks"),
         url: "",
         official: true,
         status: "offline_fallback",
@@ -63,10 +65,10 @@ function buildOfflineCatalogFallback(): CommunityCatalogResponse {
     feeds: [],
     entries: picks.map((p) => ({
       id: `offline:${p.id}`,
-      name: `官方精选 · ${p.name}`,
+      name: tr("communityPlazaView.officialPicks", { name: p.name }),
       kind: p.kind,
       category: p.category,
-      tags: [...p.tags, "离线精选"],
+      tags: [...p.tags, tr("communityPlazaView.offlinePicks")],
       description: p.description,
       author: p.author,
       scopes: [...p.scopes],
@@ -74,7 +76,7 @@ function buildOfflineCatalogFallback(): CommunityCatalogResponse {
       swatch: p.swatch ?? null,
       has_external_lut: false,
       feed_id: "offline-curated",
-      feed_name: "官方离线精选",
+      feed_name: tr("communityPlazaView.officialOfflinePicks"),
       preview_preset: p,
     })),
   };
@@ -129,14 +131,14 @@ export function CommunityPlazaView({
       if (refresh) {
         setStatus(
           data.offline_degraded
-            ? `网络受限，已降级加载本地缓存与官方精选（共 ${data.count} 套）。`
-            : `已刷新社区广场与订阅源（共 ${data.count} 套开放预设）。`,
+            ? tr("communityPlazaView.networkRestrictedShowingCachedAndFeatured", { count: data.count })
+            : tr("communityPlazaView.refreshedCommunityFeedsOpenPresets", { count: data.count }),
         );
       }
     } catch {
       if (!mountedRef.current || catalogSeqRef.current !== seq) return;
       setCatalog(buildOfflineCatalogFallback());
-      setStatus("本地引擎或网络离线，已优雅降级展示官方离线精选预设。");
+      setStatus(tr("communityPlazaView.engineOrNetworkOfflineShowingOfficial"));
     } finally {
       if (mountedRef.current && catalogSeqRef.current === seq) {
         setLoading(false);
@@ -148,7 +150,17 @@ export function CommunityPlazaView({
     void loadCatalog(false);
   }, [loadCatalog]);
 
-  const entries = catalog?.entries ?? [];
+  // Rebuild only display metadata on a language change. Keep the original preview preset intact.
+  const entries = catalog?.entries.map((entry) => {
+    if (entry.feed_id !== "offline-curated" || !entry.preview_preset?.builtin) return entry;
+    const text = presetText(entry.preview_preset);
+    return {
+      ...entry, name: tr("communityPlazaView.officialPicks", { name: text.name }),
+      description: text.description, category: text.category,
+      tags: [...text.tags, tr("communityPlazaView.offlinePicks")],
+      feed_name: tr("communityPlazaView.officialOfflinePicks"),
+    };
+  }) ?? [];
   const visibleEntries = useMemo(() => {
     const q = query.trim().toLocaleLowerCase();
     return entries.filter((item) => {
@@ -198,7 +210,7 @@ export function CommunityPlazaView({
       trialSeqRef.current += 1;
       setTrialBusyEntryId(null);
       onCancelTrial();
-      setStatus("已退出试看并完整还原原照片参数。");
+      setStatus(tr("communityPlazaView.trialEndedOriginalSettingsRestored"));
       return;
     }
     const seq = ++trialSeqRef.current;
@@ -207,10 +219,10 @@ export function CommunityPlazaView({
       const trialPreset = await resolveEntryForTrial(entry);
       if (!mountedRef.current || trialSeqRef.current !== seq) return;
       onStartTrial(entry.id, trialPreset);
-      setStatus(`正在免安装实时试看「${entry.name}」（退出试看不会污染当前配方）。`);
+      setStatus(tr("communityPlazaView.tryingWithoutInstallationExitToRestore", { name: entry.name }));
     } catch (problem) {
       if (!mountedRef.current || trialSeqRef.current !== seq) return;
-      setError(problem instanceof Error ? problem.message : "无法加载该预设进行试看。");
+      setError(problem instanceof Error ? problem.message : tr("communityPlazaView.couldNotPreviewPreset"));
     } finally {
       if (mountedRef.current && trialSeqRef.current === seq) {
         setTrialBusyEntryId(null);
@@ -236,14 +248,14 @@ export function CommunityPlazaView({
       } else if (entry.preview_preset) {
         installed = entry.preview_preset;
       } else {
-        throw new Error("该条目缺少有效的安装源。");
+        throw new Error(tr("communityPlazaView.missingInstallationSource"));
       }
       if (!mountedRef.current) return;
       onInstalledPreset(installed);
-      setStatus(`已安装开放预设「${installed.name}」并叠加到对应槽位，右侧滑块可直接微调。`);
+      setStatus(tr("communityPlazaView.installedAndAppliedFineTuneOn", { name: installed.name }));
     } catch (problem) {
       if (!mountedRef.current) return;
-      setError(problem instanceof Error ? problem.message : "安装社区预设失败。");
+      setError(problem instanceof Error ? problem.message : tr("communityPlazaView.presetInstallationFailed"));
     } finally {
       if (mountedRef.current) setInstallingEntryId(null);
     }
@@ -261,11 +273,11 @@ export function CommunityPlazaView({
       if (!mountedRef.current) return;
       setFeedUrl("");
       setFeedName("");
-      setStatus(`已订阅开放预设源「${res.feed.name}」（载入 ${res.entries_count} 套预设）。`);
+      setStatus(tr("communityPlazaView.subscribedToPresetsLoaded", { name: res.feed.name, entries_count: res.entries_count }));
       await loadCatalog(false);
     } catch (problem) {
       if (!mountedRef.current) return;
-      setError(problem instanceof Error ? problem.message : "订阅第三方 feed.json 失败。");
+      setError(problem instanceof Error ? problem.message : tr("communityPlazaView.couldNotSubscribeToFeedJson"));
     } finally {
       if (mountedRef.current) setSubscribing(false);
     }
@@ -278,25 +290,25 @@ export function CommunityPlazaView({
     try {
       await unsubscribeCommunityFeedV2(feedId);
       if (!mountedRef.current) return;
-      setStatus(`已取消订阅「${name}」。`);
+      setStatus(tr("communityPlazaView.unsubscribedFrom", { name }));
       await loadCatalog(false);
     } catch (problem) {
       if (!mountedRef.current) return;
-      setError(problem instanceof Error ? problem.message : "取消订阅失败。");
+      setError(problem instanceof Error ? problem.message : tr("communityPlazaView.couldNotUnsubscribe"));
     } finally {
       if (mountedRef.current) setRemovingFeedId(null);
     }
   }
 
   return (
-    <div className="community-plaza-view" aria-label="开放社区预设广场">
+    <div className="community-plaza-view" aria-label={tr("communityPlazaView.openPresetCommunity")}>
       <div className="community-plaza-toolbar">
-        <div className="community-kind-pills" role="group" aria-label="社区预设类型筛选">
+        <div className="community-kind-pills" role="group" aria-label={tr("communityPlazaView.filterCommunityPresets")}>
           {([
-            ["all", "全部"],
-            ["portrait", "人物"],
-            ["scene", "场景"],
-            ["combo", "组合"],
+            ["all", tr("aiModelCenterDialog.all")],
+            ["portrait", tr("communityPlazaView.portrait")],
+            ["scene", tr("communityPlazaView.scene")],
+            ["combo", tr("communityPlazaView.combo")],
           ] as const).map(([key, label]) => (
             <button
               key={key}
@@ -312,8 +324,8 @@ export function CommunityPlazaView({
         <button
           type="button"
           className="preset-slot-icon-btn"
-          title="刷新官方社区广场与第三方订阅源"
-          aria-label="刷新社区广场"
+          title={tr("communityPlazaView.refreshOfficialAndSubscribedFeeds")}
+          aria-label={tr("communityPlazaView.refreshCommunity")}
           disabled={loading}
           onClick={() => void loadCatalog(true)}
         >
@@ -324,17 +336,17 @@ export function CommunityPlazaView({
       <div className="community-search-row">
         <input
           type="search"
-          aria-label="搜索社区开放预设"
-          placeholder="搜索社区预设、作者或订阅频道…"
+          aria-label={tr("communityPlazaView.searchCommunityPresets")}
+          placeholder={tr("communityPlazaView.searchPresetsCreatorsOrFeeds")}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
         {catalog?.offline_degraded && (
           <span
             className="community-offline-badge"
-            title="当前网络不可达或部分源超时，已自动使用本地缓存与官方精选，不影响编辑体验"
+            title={tr("communityPlazaView.someFeedsAreUnreachableEditingContinues")}
           >
-            <CloudOff size={11} aria-hidden="true" /> 离线缓存
+            <CloudOff size={11} aria-hidden="true" /> {tr("communityPlazaView.offlineCache")}
           </span>
         )}
       </div>
@@ -360,13 +372,13 @@ export function CommunityPlazaView({
                     {entry.name}
                   </strong>
                   {entry.child_safe && (
-                    <span className="preset-slot-badge is-child-safe" title="已通过护童锁安全校验">
-                      <ShieldCheck size={10} aria-hidden="true" /> 护童
+                    <span className="preset-slot-badge is-child-safe" title={tr("communityPlazaView.childSafetyCheckPassed")}>
+                      <ShieldCheck size={10} aria-hidden="true" /> {tr("communityPlazaView.childSafe")}
                     </span>
                   )}
                 </div>
                 <span className="community-card-meta">
-                  {entry.author?.name || "Community"} · {entry.feed_name || "社区广场"}
+                  {entry.author?.name || "Community"} · {entry.feed_name || tr("communityPlazaView.community")}
                 </span>
               </div>
 
@@ -375,11 +387,11 @@ export function CommunityPlazaView({
               <div className="community-card-scopes">
                 {entry.scopes.slice(0, 4).map((scope) => (
                   <span key={scope} className="community-scope-chip">
-                    {SCOPE_LABELS.get(scope) || scope}
+                    {scopeById.get(scope)?.label || scope}
                   </span>
                 ))}
                 {entry.has_external_lut && (
-                  <span className="community-scope-chip is-lut">含 3D LUT</span>
+                  <span className="community-scope-chip is-lut">{tr("communityPlazaView.includes3dLut")}</span>
                 )}
               </div>
 
@@ -391,7 +403,7 @@ export function CommunityPlazaView({
                   onClick={() => void handleToggleTrial(entry)}
                 >
                   {isTrial ? <EyeOff size={11} aria-hidden="true" /> : <Eye size={11} aria-hidden="true" />}
-                  {isTrial ? "退出试看" : isTrialLoading ? "加载中…" : "免安装试看"}
+                  {isTrial ? tr("communityPlazaView.endTrial") : isTrialLoading ? tr("communityPlazaView.loading") : tr("communityPlazaView.tryWithoutInstalling")}
                 </button>
                 <button
                   type="button"
@@ -399,7 +411,7 @@ export function CommunityPlazaView({
                   disabled={anyInstalling}
                   onClick={() => void handleInstall(entry)}
                 >
-                  <Download size={11} aria-hidden="true" /> {isInstalling ? "处理中…" : "安装"}
+                  <Download size={11} aria-hidden="true" /> {isInstalling ? tr("communityPlazaView.processing") : tr("communityPlazaView.install")}
                 </button>
               </div>
             </article>
@@ -408,7 +420,7 @@ export function CommunityPlazaView({
 
         {!loading && visibleEntries.length === 0 && (
           <div className="empty-muted preset-v2-empty">
-            暂无匹配的社区预设，可尝试切换分类或在下方添加第三方 `feed.json` 订阅源。
+            {tr("communityPlazaView.noMatchesTryAnotherCategoryOr")}
           </div>
         )}
       </div>
@@ -417,13 +429,13 @@ export function CommunityPlazaView({
       <details className="community-feeds-drawer">
         <summary>
           <Rss size={12} aria-hidden="true" />
-          <span>第三方开放预设源 (feed.json) · 已订阅 {catalog?.feeds.length ?? 0} 个</span>
+          <span>{tr("communityPlazaView.thirdPartyFeedsSubscribed")} {catalog?.feeds.length ?? 0} {tr("communityPlazaView.feeds")}</span>
         </summary>
         <div className="community-feeds-body">
           <form className="community-feed-form" onSubmit={(e) => void handleSubscribeFeed(e)}>
             <input
               type="url"
-              aria-label="第三方 feed.json 订阅地址"
+              aria-label={tr("communityPlazaView.feedUrlFeedJson")}
               placeholder="https://example.com/feed.json"
               value={feedUrl}
               disabled={subscribing}
@@ -432,8 +444,8 @@ export function CommunityPlazaView({
             <div className="community-feed-form-row">
               <input
                 type="text"
-                aria-label="订阅频道备注名（可选）"
-                placeholder="频道名称（可选）"
+                aria-label={tr("communityPlazaView.feedNicknameOptional")}
+                placeholder={tr("communityPlazaView.channelNameOptional")}
                 value={feedName}
                 maxLength={60}
                 disabled={subscribing}
@@ -444,7 +456,7 @@ export function CommunityPlazaView({
                 className="btn btn-secondary btn-xs"
                 disabled={!feedUrl.trim() || subscribing}
               >
-                <Plus size={11} aria-hidden="true" /> {subscribing ? "校验中…" : "添加源"}
+                <Plus size={11} aria-hidden="true" /> {subscribing ? tr("appSettingsDialog.verifying") : tr("communityPlazaView.addFeed")}
               </button>
             </div>
           </form>
@@ -458,13 +470,13 @@ export function CommunityPlazaView({
                     <div className="community-feed-info">
                       <Globe size={11} aria-hidden="true" />
                       <strong title={feed.url}>{feed.name}</strong>
-                      <small>{src ? `${src.count} 套 · ${src.status === "cached" ? "缓存" : src.status === "live" ? "在线" : "离线"}` : ""}</small>
+                      <small>{src ? tr("communityPlazaView.presets", { count: src.count, value: src.status === "cached" ? tr("communityPlazaView.cached") : src.status === "live" ? tr("communityPlazaView.online") : tr("communityPlazaView.offline") }) : ""}</small>
                     </div>
                     <button
                       type="button"
                       className="preset-v2-mini-btn"
-                      title="取消订阅该源"
-                      aria-label={`取消订阅 ${feed.name}`}
+                      title={tr("communityPlazaView.unsubscribe")}
+                      aria-label={tr("communityPlazaView.unsubscribeFrom", { name: feed.name })}
                       disabled={Boolean(removingFeedId) || subscribing}
                       onClick={() => void handleRemoveFeed(feed.id, feed.name)}
                     >

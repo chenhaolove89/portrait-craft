@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { createEmptyPresetStack } from "./presetStack";
 import { normalizeRecipe } from "./recipes";
 import { sanitizePresetStack } from "./workspace";
@@ -58,7 +59,7 @@ export function loadVirtualCopies(projectId?: string | null): VirtualCopiesStore
           const presetStack = sanitizePresetStack(raw.presetStack);
           return [{
             id: raw.id.slice(0, 64),
-            name: raw.name.trim().slice(0, 48) || "方案",
+            name: raw.name.trim().slice(0, 48) || tr("virtualCopies.version"),
             isOriginal: raw.isOriginal === true,
             createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
             updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
@@ -108,7 +109,7 @@ export function ensurePhotoVirtualCopies(
     copies: [
       {
         id: baseId,
-        name: "原方案",
+        name: tr("virtualCopies.originalVersion"),
         isOriginal: true,
         createdAt: now,
         updatedAt: now,
@@ -159,9 +160,9 @@ export function createVirtualCopy(
     };
   }
   const existingNames = new Set(syncedCopies.map((copy) => copy.name));
-  let defaultName = `副本 ${String.fromCharCode(64 + Math.min(26, syncedCopies.length))}`;
+  let defaultName = tr("virtualCopies.copy", { fromCharCode: String.fromCharCode(64 + Math.min(26, syncedCopies.length)) });
   for (let i = 1; i <= 26; i += 1) {
-    const candidate = `副本 ${String.fromCharCode(64 + i)}`;
+    const candidate = tr("virtualCopies.copy", { fromCharCode: String.fromCharCode(64 + i) });
     if (!existingNames.has(candidate)) {
       defaultName = candidate;
       break;
@@ -262,7 +263,7 @@ export function reconcileVirtualCopyFromHistory(
     if (!targetExists) {
       const restoredCopy: VirtualCopy = {
         id: historyCopyId,
-        name: historyCopyId === "master" ? "原方案" : "已恢复副本",
+        name: historyCopyId === "master" ? tr("virtualCopies.originalVersion") : tr("virtualCopies.restoredCopy"),
         isOriginal: historyCopyId === "master",
         recipe: structuredClone(committedRecipe),
         createdAt: now,

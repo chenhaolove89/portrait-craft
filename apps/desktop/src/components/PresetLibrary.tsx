@@ -1,3 +1,5 @@
+import { presetDefaults } from "../i18n/protocol";
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { Star } from "lucide-react";
 import { validateRecipe } from "../services/client";
@@ -32,7 +34,7 @@ export function PresetLibrary({
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [editorId, setEditorId] = useState<string | null>(null);
   const [name, setName] = useState("");
-  const [category, setCategory] = useState("未分类");
+  const [category, setCategory] = useState(tr("presetLibrary.uncategorized"));
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
   const [importing, setImporting] = useState(false);
@@ -53,7 +55,7 @@ export function PresetLibrary({
       setSaved(entries);
       return true;
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "预设存储空间已满，请导出并清理旧预设。");
+      setError(problem instanceof Error ? problem.message : tr("presetLibrary.presetStorageFullExportAndRemove"));
       return false;
     }
   }
@@ -62,7 +64,7 @@ export function PresetLibrary({
     if (busy) return;
     setEditorId(item?.id ?? "");
     setName(item?.name ?? "");
-    setCategory(item?.category ?? "未分类");
+    setCategory(item?.category ?? tr("presetLibrary.uncategorized"));
     setError("");
     setStatus("");
   }
@@ -75,11 +77,11 @@ export function PresetLibrary({
     const existing = isRename ? savedRef.current.find((item) => item.id === editorId) : undefined;
     if (isRename && !existing) {
       setEditorId(null);
-      setError("该预设已被删除，无法重命名。");
+      setError(tr("presetLibrary.deletedPresetsCannotBeRenamed"));
       return;
     }
     if (savedRef.current.some((item) => item.id !== editorId && item.name.toLocaleLowerCase() === title.toLocaleLowerCase())) {
-      setError("已存在同名预设，请更换名称。");
+      setError(tr("presetLibrary.nameAlreadyInUseChooseAnother"));
       return;
     }
     setSaving(true);
@@ -98,20 +100,20 @@ export function PresetLibrary({
       const latestExisting = existing ? latest.find((item) => item.id === existing.id) : undefined;
       if (isRename && !latestExisting) {
         setEditorId(null);
-        setError("该预设已被删除，无法重命名。");
+        setError(tr("presetLibrary.deletedPresetsCannotBeRenamed"));
         return;
       }
       const item = latestExisting ? {
-        ...latestExisting, name: title, category: category.trim() || "未分类",
+        ...latestExisting, name: title, category: category.trim() || tr("presetLibrary.uncategorized"),
         updated_at: new Date().toISOString(),
       } : createSavedRecipe(title, recipe, { category, thumbnail });
       if (!commit(latestExisting ? latest.map((entry) => entry.id === item.id ? item : entry) : [...latest, item])) return;
       setSelected(item.id);
       setEditorId(null);
-      setStatus((latestExisting ? `已重命名为“${item.name}”。` : `已保存预设“${item.name}”。`) +
-        (thumbnailFailed ? " 缩略图暂不可用，完整参数已保存。" : ""));
+      setStatus((latestExisting ? tr("presetLibrary.renamedTo", { name: item.name }) : tr("presetLibrary.saved", { name: item.name })) +
+        (thumbnailFailed ? " " + tr("presetLibrary.thumbnailUnavailableAllSettingsSaved") : ""));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "无法保存该预设。");
+      setError(problem instanceof Error ? problem.message : tr("presetLibrary.couldNotSavePreset"));
     } finally {
       setSaving(false);
     }
@@ -124,15 +126,15 @@ export function PresetLibrary({
     setStatus("");
     const pending: Array<{ name: string; category: string; favorite: boolean; thumbnail?: string; recipe: unknown }> = [];
     const problems: string[] = [];
-    if (files.length > 16) problems.push("单次最多读取前 16 个文件，其余请分批导入。");
+    if (files.length > 16) problems.push(tr("presetLibrary.onlyTheFirst16FilesAre"));
     try {
       for (const file of files.slice(0, 16)) {
         try {
-          if (file.size > MAX_FILE_BYTES) throw new Error("预设文件超出 16 MB 限制。");
+          if (file.size > MAX_FILE_BYTES) throw new Error(tr("presetLibrary.presetExceeds16Mb"));
           const rawText = await file.text();
           if (isLikelyXmpPreset(rawText, file.name)) {
             const parsedXmp = parseXmpPresetToRecipe(rawText, recipe, file.name);
-            if (pending.length + 1 > 64) throw new Error("单次导入最多包含 64 个预设。");
+            if (pending.length + 1 > 64) throw new Error(tr("presetLibrary.importUpTo64PresetsAt"));
             pending.push({
               name: parsedXmp.name,
               category: parsedXmp.category,
@@ -141,11 +143,11 @@ export function PresetLibrary({
             });
           } else {
             const entries = parseRecipeBundle(rawText);
-            if (pending.length + entries.length > 64) throw new Error("单次导入最多包含 64 个预设。");
+            if (pending.length + entries.length > 64) throw new Error(tr("presetLibrary.importUpTo64PresetsAt"));
             pending.push(...entries);
           }
         } catch (problem) {
-          problems.push(`${file.name}: ${problem instanceof Error ? problem.message : "预设文件格式无效"}`);
+          problems.push(`${file.name}: ${problem instanceof Error ? problem.message : tr("presetLibrary.invalidPresetFormat")}`);
         }
       }
       const additions: SavedRecipe[] = [];
@@ -164,24 +166,24 @@ export function PresetLibrary({
             uniquePresetName(entry.name, [...savedRef.current, ...additions]), imported, entry,
           ));
         } catch (problem) {
-          problems.push(`${entry.name}: ${problem instanceof Error ? problem.message : "预设参数校验失败"}`);
+          problems.push(`${entry.name}: ${problem instanceof Error ? problem.message : tr("presetLibrary.invalidPresetSettings")}`);
         }
       }
       if (additions.length) {
         if (!commit([...savedRef.current, ...additions])) return;
         setSelected(additions[0].id);
         setStatus(
-          `已成功导入 ${additions.length} 个预设。` +
+          tr("presetLibrary.importedPresets", { count: additions.length }) +
           (clearedNonPortableRefs > 0
-            ? `（已清除 ${clearedNonPortableRefs} 项不可用的跨机参考图路径，请在仿色面板重新选择本地参考图）`
+            ? tr("presetLibrary.removedUnavailablePathsSelectLocalReferences", { clearedNonPortableRefs })
             : ""),
         );
-        if (additions.length === 1) onApply(additions[0].recipe, `预设：${additions[0].name}`);
+        if (additions.length === 1) onApply(additions[0].recipe, tr("app.preset", { localizePresetName: additions[0].name }));
       }
       if (problems.length) {
-        setError(`已跳过 ${problems.length} 项：${problems[0]}`);
+        setError(tr("presetLibrary.skipped", { count: problems.length, problems: problems[0] }));
       } else if (!additions.length) {
-        setError("未导入任何预设。");
+        setError(tr("presetLibrary.noPresetsImported"));
       }
     } finally {
       setImporting(false);
@@ -197,7 +199,7 @@ export function PresetLibrary({
     link.download = `${title.replace(/[<>:"/\\|?*]/g, "_").slice(0, 80)}.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setStatus(`已导出 ${entries.length} 个预设${includeLocalMasks ? "（含局部画笔蒙版）" : ""}。`);
+    setStatus(tr("presetLibrary.exportedPresets", { count: entries.length, value: includeLocalMasks ? tr("presetLibrary.includesLocalBrushMasks") : "" }));
   }
 
   function exportCurrent() {
@@ -212,12 +214,12 @@ export function PresetLibrary({
     if (busy) return;
     try {
       const latest = savedRef.current;
-      const copy = createSavedRecipe(uniquePresetName(`${item.name} 副本`, latest), item.recipe, item);
+      const copy = createSavedRecipe(uniquePresetName(tr("presetLibrary.copy", { name: item.name }), latest), item.recipe, item);
       if (!commit([...latest, copy])) return;
       setSelected(copy.id);
-      setStatus(`已复制预设“${item.name}”。`);
+      setStatus(tr("presetLibrary.duplicated", { name: item.name }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "无法复制该预设。");
+      setError(problem instanceof Error ? problem.message : tr("presetLibrary.couldNotDuplicatePreset"));
     }
   }
 
@@ -237,10 +239,10 @@ export function PresetLibrary({
       setSelected(savedEntry.id);
       setShareCodeText("");
       setShareCodeOpen(false);
-      onApply(savedEntry.recipe, `预设：${savedEntry.name}`);
-      setStatus(`已通过分享码导入并应用“${savedEntry.name}”。`);
+      onApply(savedEntry.recipe, tr("app.preset", { localizePresetName: savedEntry.name }));
+      setStatus(tr("presetLibrary.importedAndAppliedFromACode", { name: savedEntry.name }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "分享码无效或参数校验失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetLibrary.invalidCodeOrSettings"));
     } finally {
       setImporting(false);
     }
@@ -250,16 +252,16 @@ export function PresetLibrary({
     setError("");
     try {
       if (!navigator.clipboard?.writeText) {
-        setError("当前环境不支持自动写入剪贴板，请使用导出 JSON 分享。");
+        setError(tr("presetLibrary.clipboardUnavailableExportJsonToShare"));
         return;
       }
       const code = target
         ? encodePresetShareCode({ name: target.name, category: target.category, recipe: target.recipe })
-        : encodePresetShareCode({ name: recipe.preset, category: "商业精修", recipe });
+        : encodePresetShareCode({ name: recipe.preset, category: presetDefaults.retouch, recipe });
       await navigator.clipboard.writeText(code);
-      setStatus(`已复制“${target ? target.name : recipe.preset}”的 PC1 分享码（${code.length} 字符）。`);
+      setStatus(tr("presetLibrary.copiedPc1CodeForCharacters", { preset: target ? target.name : recipe.preset, count: code.length }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "无法复制分享码。");
+      setError(problem instanceof Error ? problem.message : tr("presetLibrary.couldNotCopyCode"));
     }
   }
 
@@ -280,34 +282,34 @@ export function PresetLibrary({
     <div className="preset-library">
       <div className="preset-primary-bar">
         <button type="button" className="btn btn-glass btn-xs preset-bar-btn" disabled={busy} onClick={() => openEditor()}>
-          保存预设
+          {tr("presetLibrary.savePreset")}
         </button>
         <button
           type="button"
           className="btn btn-glass btn-xs preset-bar-btn"
           disabled={busy}
-          title="支持导入 Portrait Craft (.json) 与 Adobe Lightroom / Camera Raw (.xmp) 调色预设"
+          title={tr("presetLibrary.importPortraitCraftJsonOrLightroom")}
           onClick={() => fileInput.current?.click()}
         >
-          {importing ? "正在导入…" : "导入 (.json / .xmp)"}
+          {importing ? tr("collaborationPanel.importing") : tr("presetLibrary.importJsonXmp")}
         </button>
       </div>
       <details className="preset-transfer-drawer">
-        <summary>预设分享与导出</summary>
+        <summary>{tr("presetLibrary.shareAndExport")}</summary>
         <div className="preset-transfer-body">
           <div className="preset-actions">
             <button type="button" className="link-btn" disabled={busy} onClick={() => {
               setShareCodeOpen((prev) => !prev);
               setError("");
-            }}>分享码导入</button>
-            <button type="button" className="link-btn" disabled={busy} onClick={() => void copyShareCode()}>复制分享码</button>
-            <button type="button" className="link-btn" disabled={busy} onClick={exportCurrent}>导出</button>
+            }}>{tr("presetLibrary.importCode")}</button>
+            <button type="button" className="link-btn" disabled={busy} onClick={() => void copyShareCode()}>{tr("presetLibrary.copyShareCode")}</button>
+            <button type="button" className="link-btn" disabled={busy} onClick={exportCurrent}>{tr("deliveryPanel.export")}</button>
             <button type="button" className="link-btn" disabled={busy || !saved.length}
-              onClick={() => download(saved, "portrait-craft-presets")}>导出全部</button>
+              onClick={() => download(saved, "portrait-craft-presets")}>{tr("presetLibrary.exportAll")}</button>
           </div>
           <label className="geometry-toggle preset-mask-export"><input type="checkbox" checked={includeLocalMasks}
-            onChange={(event) => setIncludeLocalMasks(event.target.checked)} /> 导出包含局部画笔蒙版</label>
-          {includeLocalMasks && <small className="person-hint">局部画笔蒙版与构图位置绑定，仅建议用于构图一致的照片。</small>}
+            onChange={(event) => setIncludeLocalMasks(event.target.checked)} /> {tr("presetLibrary.includeLocalBrushMasks")}</label>
+          {includeLocalMasks && <small className="person-hint">{tr("presetLibrary.brushMasksUseFixedPositionsApply")}</small>}
         </div>
       </details>
       <input ref={fileInput} type="file" accept=".json,.xmp,application/json,application/rdf+xml,text/xml" multiple hidden
@@ -316,46 +318,46 @@ export function PresetLibrary({
         <form className="preset-editor" onSubmit={(event) => { event.preventDefault(); void importShareCode(); }}>
           <div className="input-row">
             <input
-              aria-label="预设分享码"
-              placeholder="粘贴 PC1-... 分享码或官网分享链接"
+              aria-label={tr("presetLibrary.presetCode")}
+              placeholder={tr("presetLibrary.pasteAPc1CodeOrOfficial")}
               value={shareCodeText}
               disabled={importing}
               onChange={(event) => setShareCodeText(event.target.value)}
             />
             <button type="submit" className="btn btn-secondary" disabled={!shareCodeText.trim() || importing}>
-              {importing ? "解析中…" : "解析导入"}
+              {importing ? tr("presetLibrary.reading") : tr("presetLibrary.import")}
             </button>
-            <button type="button" className="link-btn" disabled={importing} onClick={() => setShareCodeOpen(false)}>取消</button>
+            <button type="button" className="link-btn" disabled={importing} onClick={() => setShareCodeOpen(false)}>{tr("aiModelCenterDialog.cancel")}</button>
           </div>
         </form>
       )}
       {editorId !== null && (
         <form className="preset-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <div className="input-row">
-            <input aria-label="预设名称" placeholder="输入预设名称" value={name} maxLength={60}
+            <input aria-label={tr("presetLibrary.presetName")} placeholder={tr("presetLibrary.enterAPresetName")} value={name} maxLength={60}
               disabled={saving} onChange={(event) => setName(event.target.value)} />
             <button type="submit" className="btn btn-secondary" disabled={!name.trim() || saving}>
-              {saving ? "保存中…" : editorId ? "重命名" : "保存"}
+              {saving ? tr("presetLibrary.saving") : editorId ? tr("presetLibrary.rename") : tr("presetLibrary.save")}
             </button>
-            <button type="button" className="link-btn" disabled={saving} onClick={() => setEditorId(null)}>取消</button>
+            <button type="button" className="link-btn" disabled={saving} onClick={() => setEditorId(null)}>{tr("aiModelCenterDialog.cancel")}</button>
           </div>
-          <input aria-label="预设分组" placeholder="分组名称（如：婚礼外景）" value={category}
+          <input aria-label={tr("presetLibrary.presetGroup")} placeholder={tr("presetLibrary.groupEGOutdoorWedding")} value={category}
             maxLength={40} disabled={saving} onChange={(event) => setCategory(event.target.value)} />
         </form>
       )}
       {saved.length > 0 && (
         <details className="preset-catalog" open>
-          <summary>我的预设 <span>{saved.length}</span></summary>
+          <summary>{tr("presetLibrary.myPresets")} <span>{saved.length}</span></summary>
           <div className="preset-filters">
-            <input aria-label="搜索预设" type="search" placeholder="搜索我的预设" value={query}
+            <input aria-label={tr("presetLibrary.searchPresets")} type="search" placeholder={tr("presetLibrary.searchMyPresets")} value={query}
               onChange={(event) => setQuery(event.target.value)} />
-            <select aria-label="预设分类筛选" value={categoryFilter}
+            <select aria-label={tr("presetLibrary.filterCategories")} value={categoryFilter}
               onChange={(event) => setCategoryFilter(event.target.value)}>
-              <option value="all">全部分类</option>
+              <option value="all">{tr("presetLibrary.allCategories")}</option>
               {categories.map((item) => <option value={item} key={item}>{item}</option>)}
             </select>
             <label className="geometry-toggle"><input type="checkbox" checked={favoritesOnly}
-              onChange={(event) => setFavoritesOnly(event.target.checked)} /> 仅显示收藏</label>
+              onChange={(event) => setFavoritesOnly(event.target.checked)} /> {tr("presetLibrary.favoritesOnly")}</label>
           </div>
           <div className="saved-presets">
             {visible.map((item) => (
@@ -363,7 +365,7 @@ export function PresetLibrary({
                 <div className="saved-preset-main">
                   <button type="button" className="saved-preset-apply" onClick={() => {
                     setSelected(item.id);
-                    onApply(item.recipe, `预设：${item.name}`);
+                    onApply(item.recipe, tr("app.preset", { localizePresetName: item.name }));
                   }}>
                     {item.thumbnail ? <img src={item.thumbnail} alt="" className="preset-thumbnail" />
                       : <span className="preset-thumbnail preset-thumbnail-empty">{item.name.slice(0, 1).toUpperCase()}</span>}
@@ -371,7 +373,7 @@ export function PresetLibrary({
                   </button>
                   <button type="button" className={`preset-favorite ${item.favorite ? "active" : ""}`}
                     disabled={busy}
-                    aria-label={`${item.favorite ? "取消收藏" : "收藏"} ${item.name}`}
+                    aria-label={`${item.favorite ? tr("presetLibrary.unfavorite") : tr("presetLibrary.favorite")} ${item.name}`}
                     aria-pressed={item.favorite} onClick={() => {
                       if (busy) return;
                       commit(savedRef.current.map((entry) => entry.id === item.id
@@ -381,28 +383,28 @@ export function PresetLibrary({
                   </button>
                 </div>
                 {deleteId === item.id ? (
-                  <div className="preset-item-actions"><span>确认删除该预设？</span>
+                  <div className="preset-item-actions"><span>{tr("presetLibrary.deleteThisPreset")}</span>
                     <button type="button" className="link-btn text-warn" disabled={busy} onClick={() => {
                       if (busy) return;
                       if (!commit(savedRef.current.filter((entry) => entry.id !== item.id))) return;
                       if (selected === item.id) setSelected("");
                       if (editorId === item.id) setEditorId(null);
                       setDeleteId("");
-                      setStatus(`已删除预设“${item.name}”，原图不受影响。`);
-                    }}>确认删除</button>
-                    <button type="button" className="link-btn" disabled={busy} onClick={() => setDeleteId("")}>取消</button>
+                      setStatus(tr("presetLibrary.deletedOriginalPhotosUntouched", { name: item.name }));
+                    }}>{tr("aiModelCenterDialog.confirmDeletion")}</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => setDeleteId("")}>{tr("aiModelCenterDialog.cancel")}</button>
                   </div>
                 ) : (
                   <div className="preset-item-actions">
-                    <button type="button" className="link-btn" disabled={busy} onClick={() => void copyShareCode(item)}>分享码</button>
-                    <button type="button" className="link-btn" disabled={busy} onClick={() => openEditor(item)}>重命名</button>
-                    <button type="button" className="link-btn" disabled={busy} onClick={() => duplicate(item)}>复制</button>
-                    <button type="button" className="link-btn" disabled={busy} onClick={() => { if (!busy) setDeleteId(item.id); }}>删除</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => void copyShareCode(item)}>{tr("presetLibrary.shareCode")}</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => openEditor(item)}>{tr("presetLibrary.rename")}</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => duplicate(item)}>{tr("presetLibrary.copy2")}</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => { if (!busy) setDeleteId(item.id); }}>{tr("aiModelCenterDialog.delete2")}</button>
                   </div>
                 )}
               </article>
             ))}
-            {!visible.length && <div className="empty-muted">暂无匹配的预设。</div>}
+            {!visible.length && <div className="empty-muted">{tr("presetLibrary.noMatchingPresets")}</div>}
           </div>
         </details>
       )}

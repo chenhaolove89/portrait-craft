@@ -1,3 +1,5 @@
+import { historyMessage, newHistoryLabel, type HistoryLabel } from "../i18n/history";
+import { tr } from "../i18n";
 import { useCallback, useRef, useState } from "react";
 import type { PresetStackState, SessionFaceIdentity, WorkbenchRecipe } from "../types/api";
 import { createEmptyPresetStack, reconcileStackForRecipeChange } from "./presetStack";
@@ -11,14 +13,14 @@ const COLLAPSE_WINDOW_MS = 700;
 
 function snapshot(
   recipe: WorkbenchRecipe,
-  label: string,
+  label: HistoryLabel,
   createdAt: string,
   presetStack?: PresetStackState,
   virtualCopyId?: string,
 ): EditHistoryEntry {
   return {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`,
-    label,
+    ...newHistoryLabel(label),
     created_at: createdAt,
     recipe: structuredClone(recipe),
     ...(presetStack && (presetStack.portrait || presetStack.scene)
@@ -34,13 +36,13 @@ export function createHistory(
   presetStack?: PresetStackState,
   virtualCopyId = "master",
 ): ImageEditHistory {
-  return { entries: [snapshot(recipe, "Initial state", createdAt, presetStack, virtualCopyId)], index: 0, updated_at: createdAt };
+  return { entries: [snapshot(recipe, historyMessage("useEditHistory.initialState"), createdAt, presetStack, virtualCopyId)], index: 0, updated_at: createdAt };
 }
 
 export function appendHistory(
   history: ImageEditHistory,
   recipe: WorkbenchRecipe,
-  label: string,
+  label: HistoryLabel,
   createdAt = new Date().toISOString(),
   coalesce = true,
   presetStack?: PresetStackState,
@@ -53,7 +55,9 @@ export function appendHistory(
   const collapse =
     coalesce &&
     previous &&
-    previous.label === label &&
+    (previous.label_key && next.label_key
+      ? previous.label_key === next.label_key && JSON.stringify(previous.label_params) === JSON.stringify(next.label_params)
+      : previous.label === next.label) &&
     previous.virtual_copy_id === next.virtual_copy_id &&
     elapsed >= 0 &&
     elapsed <= COLLAPSE_WINDOW_MS;
@@ -125,7 +129,7 @@ export function syncPhotoHistories(histories: Histories, request: PhotoSyncReque
       reconciledSyncedStack && (reconciledSyncedStack.portrait || reconciledSyncedStack.scene)
         ? reconciledSyncedStack
         : undefined;
-    const updated = appendHistory(before, synced, "分项同步", now, false, syncedStack);
+    const updated = appendHistory(before, synced, historyMessage("useEditHistory.syncSelectedSettings"), now, false, syncedStack);
     next[path] = updated;
     entries.push({ path, beforeId: previous.id, afterId: updated.entries[updated.index].id });
   }
@@ -184,7 +188,7 @@ export function undoPhotoSync(
         reconciledRestoredStack && (reconciledRestoredStack.portrait || reconciledRestoredStack.scene)
           ? reconciledRestoredStack
           : undefined;
-      next[path] = appendHistory(current, restored, "撤销分项同步", now, false, restoredStack);
+      next[path] = appendHistory(current, restored, historyMessage("useEditHistory.undoSelectiveSync"), now, false, restoredStack);
     }
     reverted += 1;
   }
@@ -222,14 +226,14 @@ export function useEditHistory(
   const presetStack: PresetStackState = isTrialActive && trial ? trial.presetStack : committedPresetStack;
 
   const setTrialPreview = useCallback(
-    (nextRecipe: WorkbenchRecipe, nextStack: PresetStackState, label = "社区试看") => {
+    (nextRecipe: WorkbenchRecipe, nextStack: PresetStackState, label: HistoryLabel = historyMessage("useEditHistory.communityPreview")) => {
       setState((current) => ({
         ...current,
         trial: {
           key,
           recipe: structuredClone(nextRecipe),
           presetStack: structuredClone(nextStack),
-          label,
+          label: typeof label === "string" ? label : label.label,
         },
       }));
     },
@@ -256,7 +260,7 @@ export function useEditHistory(
 
   const commit = useCallback((
     updated: WorkbenchRecipe,
-    label = "Adjustments",
+    label: HistoryLabel = historyMessage("app.adjustments"),
     coalesce = true,
     nextStack?: PresetStackState,
     copyMeta?: { activeCopyId?: string; prevCopyId?: string },
@@ -353,7 +357,7 @@ export function useEditHistory(
       return {
         histories,
         lastSync: batch ?? current.lastSync,
-        syncNotice: { text: batch ? `已同步 ${batch.entries.length} 张照片。` : "所选参数已一致。" },
+        syncNotice: { text: batch ? tr("useEditHistory.syncedPhotos", { count: batch.entries.length }) : tr("useEditHistory.selectedSettingsAlreadyMatch") },
         trial: shouldClearTrial ? null : current.trial,
       };
     });
@@ -366,8 +370,8 @@ export function useEditHistory(
         current.histories, current.lastSync, undefined, lastChildSafePresetsRef.current,
       );
       const text = unavailable > 0
-        ? `已撤销 ${reverted} 张照片的同步。${unavailable} 张照片的同步记录已失效。`
-        : reverted > 0 ? `已撤销 ${reverted} 张照片的同步。` : "同步参数已修改或撤销。";
+        ? tr("useEditHistory.undidSyncForPhotosSyncHistory", { reverted, unavailable })
+        : reverted > 0 ? tr("useEditHistory.undidSyncForPhotos", { reverted }) : tr("useEditHistory.syncedSettingsHaveChangedOrWere");
       const shouldClearTrial =
         current.trial !== null && histories[current.trial.key] !== current.histories[current.trial.key];
       return {

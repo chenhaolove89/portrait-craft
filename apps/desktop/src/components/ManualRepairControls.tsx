@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { Cpu, Eraser, ScanFace, ShieldCheck, Stamp, Undo2, WandSparkles } from "lucide-react";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState, RepairTool } from "../services/manualRepair";
@@ -19,11 +20,11 @@ interface ManualRepairControlsProps extends ManualRepairActions {
 }
 
 const TOOLS = [
-  { value: "protect", label: "护痣保护", Icon: ShieldCheck },
-  { value: "heal", label: "修复瑕疵", Icon: WandSparkles },
-  { value: "clone", label: "仿制图章", Icon: Stamp },
-  { value: "skin", label: "皮肤蒙版", Icon: ScanFace },
-  { value: "hairline", label: "发际蒙版", Icon: ScanFace },
+  { value: "protect", get label() { return tr("manualRepairControls.moleProtection"); }, Icon: ShieldCheck },
+  { value: "heal", get label() { return tr("centerViewport.heal"); }, Icon: WandSparkles },
+  { value: "clone", get label() { return tr("centerViewport.cloneStamp"); }, Icon: Stamp },
+  { value: "skin", get label() { return tr("centerViewport.skinMask"); }, Icon: ScanFace },
+  { value: "hairline", get label() { return tr("centerViewport.hairlineMask"); }, Icon: ScanFace },
 ] as const;
 
 export function ManualRepairControls({
@@ -48,18 +49,18 @@ export function ManualRepairControls({
     ...(next === "protect" ? { showMask: true } : {}),
   });
   let instruction: string | null = null;
-  if (!previewReady) instruction = "请先生成预览。";
-  else if (mask && mask !== "protect" && faceCount === 0) instruction = "检测到人脸后可编辑此蒙版。";
-  else if (tool === "protect") instruction = "涂抹酒窝、美人痣、贴纸、眼妆或胡茬，绿色保护区彻底免疫 AI 误修。";
+  if (!previewReady) instruction = tr("localBrushControls.generateAPreviewFirst");
+  else if (mask && mask !== "protect" && faceCount === 0) instruction = tr("manualRepairControls.detectAFaceToEditThis");
+  else if (tool === "protect") instruction = tr("manualRepairControls.paintOverDimplesMolesStickersMakeup");
   else if (tool === "hairline" &&
     (!settings.facial_details.flyaway_removal.enabled || !settings.facial_details.flyaway_removal.strength))
-    instruction = "请先在「面部瑕疵与细节」中开启祛额前碎发。";
-  else if (atLimit) instruction = "已达 64 笔。撤销或清空笔刷后可继续。";
-  else if (tool === "clone" && !state.cloneSource) instruction = "点击照片取样，按住 Alt 可重新取样。";
+    instruction = tr("manualRepairControls.enableForeheadFlyawayRemovalInFacial");
+  else if (atLimit) instruction = tr("manualRepairControls.64StrokesReachedUndoOrClear");
+  else if (tool === "clone" && !state.cloneSource) instruction = tr("manualRepairControls.clickToSampleAltClickTo");
 
   return (
     <div className="manual-repair-controls">
-      <div className="edit-tabs repair-tool-tabs" role="group" aria-label="修复工具">
+      <div className="edit-tabs repair-tool-tabs" role="group" aria-label={tr("centerViewport.repairTools")}>
         {TOOLS.map(({ value, label, Icon }) => (
           <button key={value} type="button" aria-pressed={tool === value} onClick={() => selectTool(value)}>
             <Icon size={14} aria-hidden="true" />{label}
@@ -68,30 +69,30 @@ export function ManualRepairControls({
       </div>
       {(tool === "heal" || tool === null) && onOpenCleanup && (
         <button type="button" className="btn btn-glass btn-xs" onClick={onOpenCleanup}>
-          <Cpu size={12} aria-hidden="true" /> AI 局部消除
+          <Cpu size={12} aria-hidden="true" /> {tr("editWorkbench.aiRemoval")}
         </button>
       )}
       {mask && (
-        <div className="edit-tabs" role="group" aria-label="蒙版笔刷模式">
+        <div className="edit-tabs" role="group" aria-label={tr("manualRepairControls.maskBrushMode")}>
           <button type="button" aria-pressed={brush.mode === "paint"}
-            onClick={() => onState({ brush: { ...brush, mode: "paint" } })}>增加</button>
+            onClick={() => onState({ brush: { ...brush, mode: "paint" } })}>{tr("manualRepairControls.add")}</button>
           <button type="button" aria-pressed={brush.mode === "erase"}
             onClick={() => onState({ brush: { ...brush, mode: "erase" } })}>
-            <Eraser size={14} aria-hidden="true" />擦除
+            <Eraser size={14} aria-hidden="true" />{tr("manualRepairControls.erase")}
           </button>
           <button type="button" aria-pressed={state.showMask}
-            onClick={() => onState({ showMask: !state.showMask })}>显示蒙版</button>
+            onClick={() => onState({ showMask: !state.showMask })}>{tr("localBrushControls.showMask")}</button>
         </div>
       )}
       {tool === "clone" && state.cloneSource && (
         <button type="button" className="btn btn-glass btn-xs" onClick={() => onState({ cloneSource: null })}>
-          重新取样
+          {tr("manualRepairControls.resample")}
         </button>
       )}
       {([
-        ["size", "画笔大小", 0.002, 0.20, 0.002, 0.02],
-        ["feather", "羽化", 0, 1, 0.05, 0.4],
-        ["flow", "强度", 0.05, 1, 0.05, 1],
+        ["size", tr("localBrushControls.brushSize"), 0.002, 0.20, 0.002, 0.02],
+        ["feather", tr("localBrushControls.feather"), 0, 1, 0.05, 0.4],
+        ["flow", tr("manualRepairControls.strength"), 0.05, 1, 0.05, 1],
       ] as const).map(([field, label, min, max, step, def]) => (
         <OpticalSlider
           key={field}
@@ -106,7 +107,7 @@ export function ManualRepairControls({
         />
       ))}
       <OpticalSlider
-        label="数位板压感灵敏度"
+        label={tr("frequencySeparationControls.penPressureSensitivity")}
         min={0}
         max={1}
         step={0.05}
@@ -114,18 +115,18 @@ export function ManualRepairControls({
         scale={100}
         suffix="%"
         value={state.pressureSensitivity ?? 0.85}
-        hint="Wacom/手写笔动态压感与倾角映射护痣/消除/图章单步流量，鼠标自动回退定值"
+        hint={tr("manualRepairControls.pressureAndTiltAdjustProtectionRemoval")}
         onChange={(val) => onState({ pressureSensitivity: val })}
       />
       {instruction && <p className="person-hint" role="status">{instruction}</p>}
       <div className="repair-footer-actions">
         {onUndo && (
           <button type="button" className="btn btn-glass btn-xs" disabled={!count} onClick={onUndo}>
-            <Undo2 size={12} aria-hidden="true" /> 单笔撤销
+            <Undo2 size={12} aria-hidden="true" /> {tr("manualDodgeBurnControls.undoStroke")}
           </button>
         )}
         <button type="button" className="btn btn-glass btn-xs" disabled={!count} onClick={onClear}>
-          清空当前笔刷 ({count})
+          {tr("manualRepairControls.clearBrush")}{count})
         </button>
       </div>
     </div>

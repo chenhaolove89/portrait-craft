@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { brushDisplaySize, toFramedPointUnclamped, toSourcePoint } from "../services/framing";
@@ -656,7 +657,7 @@ export function LiquifyCanvas({
       <canvas
         ref={canvasRef}
         className={`liquify-canvas ${effectiveActive ? "active" : ""} ${state.mode}`}
-        aria-label="画布手工液化交互层"
+        aria-label={tr("liquifyCanvas.liquifyCanvas")}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishStroke}

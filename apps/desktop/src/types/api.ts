@@ -1183,7 +1183,6 @@ export interface PhotoCullAnalysis {
   recommendation_reason: string;
   reason_codes?: string[];
   recommendation_code?: string;
-  tag_codes?: string[];
   tags: string[];
   faces: FaceCullMetrics[];
   cached: boolean;

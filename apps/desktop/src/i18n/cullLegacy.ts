@@ -10,7 +10,7 @@ const legacy: Record<string, string> = {
   "人工最佳": "manual_best", "建议弃片": "reject", "弃片": "reject", "弃": "reject",
 };
 
-// Codes from the engine take precedence over legacy labels. Early desktop drafts used tag_codes.
+// The engine sends one reason code per tag. Older snapshots may have only labels.
 const aliases: Record<string, string> = {
   eyes_closed: "closed_eye", eyes_blurry: "blurry_eye", subject_blurry: "blurry_subject",
   smile_squint: "squint", all_eyes_open: "all_open", eyes_open: "open",
@@ -39,14 +39,14 @@ export function tagTone(code: string, loupe = false) {
 
 export function hasIssue(photo: PhotoCullAnalysis, issue: "closed_eye" | "blurry_eye" | "awkward_mouth") {
   return photo[`has_${issue}`] ?? photo.tags.some((tag, index) => {
-    const code = tagCode(tag, photo.reason_codes?.[index] ?? photo.tag_codes?.[index]);
+    const code = tagCode(tag, photo.reason_codes?.[index]);
     return code === issue || (issue === "blurry_eye" && code === "blurry_subject");
   });
 }
 
 export function manualTags(photo: PhotoCullAnalysis, best: boolean) {
   const kept = photo.tags.flatMap((tag, index) => {
-    const code = tagCode(tag, photo.reason_codes?.[index] ?? photo.tag_codes?.[index]);
+    const code = tagCode(tag, photo.reason_codes?.[index]);
     return code === "manual_best" || (best && code === "reject") ? [] : [{ tag, code }];
   });
   if (best) kept.unshift({ tag: "人工最佳", code: "manual_best" });

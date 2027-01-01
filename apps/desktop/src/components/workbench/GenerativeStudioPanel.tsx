@@ -1,3 +1,4 @@
+import { tr } from "../../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { Brush, Eraser, Eye, Lasso, MousePointer2, Undo2, Users, X } from "lucide-react";
@@ -53,16 +54,16 @@ export function GenerativeStudioPanel({ inputPath, cleanupId, disabled, faceEdit
   }
   return (
     <section className="inspector-card cleanup-panel">
-      <h2 className="inspector-title">AI 局部消除</h2>
+      <h2 className="inspector-title">{tr("editWorkbench.aiRemoval")}</h2>
       <button className="btn btn-accent" type="button" disabled={!inputPath || disabled || removing} onClick={() => setOpen(true)}>
-        <Eraser size={15} /> {cleanupId ? "继续消除" : "选择路人或杂物"}
+        <Eraser size={15} /> {cleanupId ? tr("generativeStudioPanel.continueRemoving") : tr("generativeStudioPanel.selectPeopleOrClutter")}
       </button>
       {cleanupId && <button type="button" className="btn btn-glass" disabled={disabled || removing} onClick={() => void clearLayer()}>
-        移除消除图层
+        {tr("generativeStudioPanel.removeCleanupLayer")}
       </button>}
       {error && <span role="alert">{error}</span>}
-      {disabled && <span role="status">请先结束预设试看。</span>}
-      <button type="button" className="link-btn" onClick={onOpenModelCenter}>管理消除模型</button>
+      {disabled && <span role="status">{tr("generativeStudioPanel.endThePresetTrialFirst")}</span>}
+      <button type="button" className="link-btn" onClick={onOpenModelCenter}>{tr("generativeStudioPanel.manageRemovalModels")}</button>
       {open && inputPath && !disabled && <CleanupDialog
         inputPath={inputPath} cleanupId={cleanupId} onClose={() => setOpen(false)}
         faceEdits={faceEdits} onApply={(id, edits) => { setOpen(false); onApply(id, edits); }}
@@ -136,7 +137,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
   const brushMargin = outline.length ? 0 : expand;
   const [area, setArea] = useState(0);
   const [target, setTarget] = useState<"object" | "bystander">("object");
-  const [busy, setBusy] = useState("正在读取原片…");
+  const [busy, setBusy] = useState(tr("generativeStudioPanel.readingOriginal"));
   const [error, setError] = useState("");
   const [compare, setCompare] = useState(false);
 
@@ -207,14 +208,14 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
     if (!at && people.length) { setMode("people"); return; }
     const controller = new AbortController();
     request.current = controller;
-    setBusy(at ? "正在识别点选区域…" : "正在识别人物…");
+    setBusy(at ? tr("generativeStudioPanel.detectingSelection") : tr("generativeStudioPanel.detectingPeople"));
     try {
       const { outlines } = await selectCleanupRegion(
         { input_path: inputPath, cleanup_id: cleanupId }, base.source_sha256, at, controller.signal,
       );
       if (controller.signal.aborted) return;
       if (!outlines.length) {
-        setError(at ? "未识别出目标，请换个位置点击或手动圈选。" : "没有识别到人物，请尝试点选或圈选。");
+        setError(at ? tr("generativeStudioPanel.targetNotFoundClickElsewhereOr") : tr("generativeStudioPanel.noPeopleDetectedTryClickingOr"));
       } else if (at) {
         choose(outlines[0], false);
       } else {
@@ -236,7 +237,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
     if (mode === "people") return;
     e.preventDefault();
     if (mode === "point") { void detect(point(e)); return; }
-    if (strokes.length >= 64) { setError("最多 64 笔，请先撤销或完成本次消除。"); return; }
+    if (strokes.length >= 64) { setError(tr("generativeStudioPanel.64StrokesMaxUndoOrFinish")); return; }
     setError("");
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -274,7 +275,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
       // Ignore already-released capture.
     }
     if (mode === "lasso") {
-      if (stroke.points.length < 3) { setError("请按住并圈出目标。"); redraw(); return; }
+      if (stroke.points.length < 3) { setError(tr("generativeStudioPanel.holdAndOutlineTheTarget")); redraw(); return; }
       setOutline([stroke.points]);
       setExpand(0);
       setMode("paint");
@@ -292,7 +293,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
     if (busy || !base || drawing.current) return;
     const controller = new AbortController();
     request.current = controller;
-    setBusy(result ? "正在保存图层…" : "正在检查人脸并消除…");
+    setBusy(result ? tr("generativeStudioPanel.savingLayer") : tr("generativeStudioPanel.checkingFacesAndRemoving"));
     setError("");
     const source = { input_path: inputPath, cleanup_id: cleanupId };
     try {
@@ -315,7 +316,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
   }
 
   return (
-    <dialog ref={dialog} className="cleanup-dialog" aria-label="AI 局部消除"
+    <dialog ref={dialog} className="cleanup-dialog" aria-label={tr("editWorkbench.aiRemoval")}
       onKeyDown={(e) => {
         e.stopPropagation();
         if (e.key === "Escape" && busy) {
@@ -327,24 +328,24 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
         if (!busy) onClose();
       }}>
       <header>
-        <strong>AI 局部消除</strong>
+        <strong>{tr("editWorkbench.aiRemoval")}</strong>
         {result ? <span>{result.model_id} · {(result.fraction * 100).toFixed(2)}%</span> : <>
-          {selected && <output className={area > .1 ? "cleanup-over" : ""}>已选约 {(area * 100).toFixed(2)}%</output>}
-          <span>原片坐标 · 单次 ≤ 10% · 累计 ≤ 15%</span>
+          {selected && <output className={area > .1 ? "cleanup-over" : ""}>{tr("generativeStudioPanel.selected")} {(area * 100).toFixed(2)}%</output>}
+          <span>{tr("generativeStudioPanel.originalCoordinates10PerPass15")}</span>
         </>}
         <button
           type="button"
           className="btn btn-glass"
-          aria-label="取消并关闭"
+          aria-label={tr("generativeStudioPanel.cancelAndClose")}
           disabled={!!busy}
-          title={busy ? `${busy}，请稍候` : "取消并关闭"}
+          title={busy ? tr("generativeStudioPanel.pleaseWait", { busy }) : tr("generativeStudioPanel.cancelAndClose")}
           onClick={() => { if (!busy) onClose(); }}
         ><X size={16} /></button>
       </header>
       <div className="cleanup-stage">
         {base && <div className="cleanup-image">
           <img src={result && !compare ? result.evaluated : base.baseline} draggable={false}
-            alt={result && !compare ? "消除后" : "消除前"}
+            alt={result && !compare ? tr("generativeStudioPanel.afterRemoval") : tr("generativeStudioPanel.beforeRemoval")}
             onLoad={(e) => {
               if (overlay.current) {
                 overlay.current.width = e.currentTarget.naturalWidth;
@@ -352,14 +353,14 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
                 redraw();
               }
             }} />
-          <canvas ref={overlay} hidden={!!result} aria-label="涂抹消除区域"
+          <canvas ref={overlay} hidden={!!result} aria-label={tr("generativeStudioPanel.paintAreaToRemove")}
             onPointerDown={start} onPointerMove={move} onPointerUp={finish}
             onPointerCancel={() => { drawing.current = null; redraw(); }}
             onLostPointerCapture={() => { if (drawing.current) { drawing.current = null; redraw(); } }} />
           {!result && mode === "people" && (
-            <svg className="cleanup-people" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="已识别的人物">
+            <svg className="cleanup-people" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label={tr("generativeStudioPanel.detectedPeople")}>
               {people.map((paths, i) => (
-                <path key={i} role="button" tabIndex={0} aria-label={"选择人物 " + (i + 1)}
+                <path key={i} role="button" tabIndex={0} aria-label={tr("generativeStudioPanel.selectPerson") + " " + (i + 1)}
                   d={outlinePath(paths)} fillRule="evenodd" vectorEffect="non-scaling-stroke"
                   onClick={() => choose(paths, true)}
                   onKeyDown={(e) => {
@@ -372,36 +373,36 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
         {busy && <span className="cleanup-busy" role="status">{busy}</span>}
       </div>
       {error && <div role="alert">{error}</div>}
-      {!error && base && !base.model_id && <div role="alert">请先在模型中心安装 LaMa 或 MI-GAN。</div>}
+      {!error && base && !base.model_id && <div role="alert">{tr("generativeStudioPanel.installLamaOrMiGanIn")}</div>}
       {!result && !busy && !error && base?.model_id && (
         <div className="cleanup-hint" role="status">
-          {mode === "people" ? "已识别 " + people.length + " 人，点击需要消除的远处路人。"
-            : mode === "point" ? "点击目标内部，识别后可补涂或擦除。"
-            : mode === "lasso" ? "按住并圈出目标，松开后自动闭合。"
-            : target === "bystander" ? "完整选中远处路人的头部和身体，避开保留人物。"
+          {mode === "people" ? tr("generativeStudioPanel.detected") + " " + people.length + " " + tr("generativeStudioPanel.peopleClickDistantBystandersToRemove")
+            : mode === "point" ? tr("generativeStudioPanel.clickInsideTheTargetRefineBy")
+            : mode === "lasso" ? tr("generativeStudioPanel.drawAroundTheTargetReleaseTo")
+            : target === "bystander" ? tr("generativeStudioPanel.includeTheBystanderSHeadAnd")
             : ""}
         </div>
       )}
-      {!result && <div className="cleanup-tools" role="group" aria-label="选区工具">
+      {!result && <div className="cleanup-tools" role="group" aria-label={tr("generativeStudioPanel.selectionTools")}>
         {!selected && <>
           <button type="button" className="btn btn-glass" disabled={!!busy} aria-pressed={mode === "people"}
-            onClick={() => void detect()}><Users size={15} />识别人物</button>
+            onClick={() => void detect()}><Users size={15} />{tr("generativeStudioPanel.detectPeople")}</button>
           <button type="button" className="btn btn-glass" disabled={!!busy} aria-pressed={mode === "point"}
-            onClick={() => { setError(""); setMode("point"); }}><MousePointer2 size={14} />AI 点选</button>
+            onClick={() => { setError(""); setMode("point"); }}><MousePointer2 size={14} />{tr("localBrushControls.aiSelect")}</button>
           <button type="button" className="btn btn-glass" disabled={!!busy} aria-pressed={mode === "lasso"}
-            onClick={() => { setError(""); setMode("lasso"); }}><Lasso size={14} />圈选</button>
+            onClick={() => { setError(""); setMode("lasso"); }}><Lasso size={14} />{tr("generativeStudioPanel.lasso")}</button>
         </>}
         <button type="button" className="btn btn-glass" disabled={!!busy} aria-pressed={mode === "paint"}
-          onClick={() => { setError(""); setMode("paint"); }}><Brush size={14} />{selected ? "补涂" : "涂抹"}</button>
+          onClick={() => { setError(""); setMode("paint"); }}><Brush size={14} />{selected ? tr("generativeStudioPanel.addPaint") : tr("generativeStudioPanel.paint")}</button>
         <button type="button" className="btn btn-glass" disabled={!!busy || !selected} aria-pressed={mode === "erase"}
-          onClick={() => { setError(""); setMode("erase"); }}><Eraser size={14} />擦除</button>
-        {(mode === "paint" || mode === "erase") && <label>笔刷
-          <input aria-label="笔刷大小" type="range" min={.2} step={.2} max={20} value={size}
+          onClick={() => { setError(""); setMode("erase"); }}><Eraser size={14} />{tr("manualRepairControls.erase")}</button>
+        {(mode === "paint" || mode === "erase") && <label>{tr("generativeStudioPanel.brush")}
+          <input aria-label={tr("generativeStudioPanel.brushSize")} type="range" min={.2} step={.2} max={20} value={size}
             disabled={!!busy} onChange={(e) => setSize(+e.target.value)} />
           <output>{size}%</output>
         </label>}
-        {selected && <label>选区外扩
-          <input aria-label="选区外扩" type="range" min={0} max={30} value={Math.round(expand * 1000)}
+        {selected && <label>{tr("generativeStudioPanel.expandSelection")}
+          <input aria-label={tr("generativeStudioPanel.expandSelection")} type="range" min={0} max={30} value={Math.round(expand * 1000)}
             aria-valuetext={(expand * 100).toFixed(1) + "%"} disabled={!!busy}
             onChange={(e) => { setError(""); setExpand(+e.target.value / 1000); }} />
           <output>{(expand * 100).toFixed(1)}%</output>
@@ -409,24 +410,24 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onA
       </div>}
       <footer>
         {!result ? <>
-          <select aria-label="消除目标" disabled={!!busy} value={target}
+          <select aria-label={tr("generativeStudioPanel.removalTarget")} disabled={!!busy} value={target}
             onChange={(e) => { setError(""); setTarget(e.target.value === "object" ? "object" : "bystander"); }}>
-            <option value="object">去杂物</option><option value="bystander">去远处路人</option>
+            <option value="object">{tr("generativeStudioPanel.clutter")}</option><option value="bystander">{tr("generativeStudioPanel.distantPeople")}</option>
           </select>
           <button type="button" className="btn btn-glass" disabled={!!busy || !selected}
-            onClick={undo}><Undo2 size={14} />撤销</button>
+            onClick={undo}><Undo2 size={14} />{tr("workbenchPanels.undo")}</button>
           {selected && <button type="button" className="btn btn-glass" disabled={!!busy}
             onClick={() => {
               setStrokes([]); setOutline([]); setExpand(0); setError(""); setMode("paint");
-            }}>清空选区</button>}
+            }}>{tr("generativeStudioPanel.clearSelection")}</button>}
         </> : <>
-          <button type="button" className="btn btn-glass" disabled={!!busy} onClick={() => { setResult(undefined); setCompare(false); setError(""); }}>调整选区</button>
+          <button type="button" className="btn btn-glass" disabled={!!busy} onClick={() => { setResult(undefined); setCompare(false); setError(""); }}>{tr("generativeStudioPanel.refineSelection")}</button>
           <button type="button" className="btn btn-glass" aria-pressed={compare} onClick={() => setCompare(!compare)}>
-            <Eye size={14} />{compare ? "查看结果" : "查看消除前"}
+            <Eye size={14} />{compare ? tr("generativeStudioPanel.showResult") : tr("generativeStudioPanel.showBefore")}
           </button>
         </>}
         <button type="button" className="btn btn-accent" onClick={() => void run()}
-          disabled={!!busy || !base?.model_id || !selected || compare}>{result ? "应用到精修" : "预览消除"}</button>
+          disabled={!!busy || !base?.model_id || !selected || compare}>{result ? tr("generativeStudioPanel.applyToEdit") : tr("generativeStudioPanel.previewRemoval")}</button>
       </footer>
     </dialog>
   );

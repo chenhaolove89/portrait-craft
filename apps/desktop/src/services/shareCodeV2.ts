@@ -1,3 +1,5 @@
+import { presetDefaults } from "../i18n/protocol";
+import { tr } from "../i18n";
 /**
  * Desktop `PC2-` (RFC 1950 zlib + Base64URL) share codec & deep-link helper.
  * Byte-compatible with Python `portrait_craft.core.community` and website `shareCodeV2.ts`.
@@ -58,7 +60,7 @@ async function zlibDecompress(input: Uint8Array): Promise<Uint8Array> {
   const limit = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       bytes += chunk.byteLength;
-      if (bytes > MAX_PAYLOAD_BYTES) throw new Error("分享码解压体积超出 256 KB 安全上限。");
+      if (bytes > MAX_PAYLOAD_BYTES) throw new Error(tr("shareCodeV2.expandedCodeExceedsThe256Kb"));
       controller.enqueue(chunk);
     },
   });
@@ -100,7 +102,7 @@ export async function encodePc2ShareCode(
     v: 2,
     k: preset.kind,
     n: preset.name.trim().slice(0, 60),
-    c: (preset.category || "社区分享").trim().slice(0, 40),
+    c: (preset.category || presetDefaults.community).trim().slice(0, 40),
     sc: [...preset.scopes],
   };
   if (preset.description?.trim()) compact.d = preset.description.trim().slice(0, 240);
@@ -133,10 +135,10 @@ export async function encodePc2ShareCode(
   }
 
   const bytes = new TextEncoder().encode(JSON.stringify(compact));
-  if (bytes.byteLength > MAX_PAYLOAD_BYTES) throw new Error("预设体积超过 256 KB。");
+  if (bytes.byteLength > MAX_PAYLOAD_BYTES) throw new Error(tr("shareCodeV2.presetExceeds256Kb"));
   const compressed = await zlibCompress(bytes);
   const code = `${PC2_PREFIX}${bytesToBase64Url(compressed)}`;
-  if (code.length > MAX_CODE_LENGTH) throw new Error("分享码过长，请导出 .pcpreset 文件。");
+  if (code.length > MAX_CODE_LENGTH) throw new Error(tr("shareCodeV2.codeTooLongExportAPcpreset"));
   return code;
 }
 
@@ -156,13 +158,13 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
     const match = trimmed.match(/PC2-[A-Za-z0-9_-]{12,}/);
     if (match) token = match[0];
   }
-  if (!token) throw new Error("未识别到有效的 PC2- 分享码。");
-  if (token.length > MAX_CODE_LENGTH) throw new Error("分享码长度超过上限。");
+  if (!token) throw new Error(tr("shareCodeV2.noValidPc2CodeFound"));
+  if (token.length > MAX_CODE_LENGTH) throw new Error(tr("shareCodeV2.codeExceedsTheLengthLimit"));
 
   const inflated = await zlibDecompress(base64UrlToBytes(token.slice(PC2_PREFIX.length)));
   const rawParsed: unknown = JSON.parse(new TextDecoder().decode(inflated));
   if (!isPlainObject(rawParsed) || rawParsed.v !== 2 || !Array.isArray(rawParsed.sc) || rawParsed.sc.length === 0) {
-    throw new Error("PC2 分享码结构无效。");
+    throw new Error(tr("shareCodeV2.invalidPc2CodeStructure"));
   }
   const data = rawParsed;
   const rawScopes: unknown[] = rawParsed.sc;
@@ -174,18 +176,18 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
     ),
   );
   if (validatedScopes.length === 0) {
-    throw new Error("PC2 分享码缺少有效的参数板块声明。");
+    throw new Error(tr("shareCodeV2.thePc2CodeHasNoValid"));
   }
   const kindRaw = typeof data.k === "string" ? data.k.trim() : "";
   if (kindRaw !== "portrait" && kindRaw !== "scene" && kindRaw !== "combo" && kindRaw !== "modifier") {
-    throw new Error(`PC2 分享码包含不受支持的预设类型：${kindRaw || "空"}。`);
+    throw new Error(tr("shareCodeV2.unsupportedPresetTypeInPc2Code", { value: kindRaw || tr("shareCodeV2.empty") }));
   }
   const kind: PresetKind = kindRaw;
   if (kind === "portrait" && validatedScopes.some((sc) => !sc.startsWith("portrait."))) {
-    throw new Error("人物预设仅允许包含 portrait.* 参数板块。");
+    throw new Error(tr("shareCodeV2.portraitPresetsCanOnlyContainPortrait"));
   }
   if (kind === "scene" && validatedScopes.some((sc) => !sc.startsWith("scene."))) {
-    throw new Error("场景调色预设仅允许包含 scene.* 参数板块。");
+    throw new Error(tr("shareCodeV2.scenePresetsCanOnlyContainScene"));
   }
   const rawAuthor = isPlainObject(data.a) ? data.a : {};
   const trimmedName = typeof data.n === "string" ? data.n.trim() : "";
@@ -195,11 +197,11 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
   const clampedStrength = Math.max(0, Math.min(1.5, rawStrength));
   return {
     kind,
-    name: (trimmedName || "社区预设").slice(0, 60),
-    category: (trimmedCategory || "社区分享").slice(0, 40),
+    name: (trimmedName || presetDefaults.communityPreset).slice(0, 60),
+    category: (trimmedCategory || presetDefaults.community).slice(0, 40),
     tags: Array.isArray(data.t)
       ? Array.from(new Set(data.t.map((item) => String(item).trim()).filter(Boolean))).slice(0, 12)
-      : ["社区分享"],
+      : [presetDefaults.community],
     description: typeof data.d === "string" ? data.d.trim().slice(0, 240) : "",
     author: {
       name: (trimmedAuthorName || "Community Creator").slice(0, 60),
@@ -209,7 +211,7 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
     origin: {
       source: "community",
       imported_at: new Date().toISOString(),
-      fidelity_note: "PC2 开放协议离线解码（已剥离单图路径）",
+      fidelity_note: presetDefaults.pc2Note,
     },
     scopes: validatedScopes,
     default_strength: clampedStrength,
@@ -233,17 +235,17 @@ export function isPortraitCraftDeepLink(raw: string): boolean {
 
 export function buildGitHubSubmitUrl(preset: Pick<PresetV2, "kind" | "name" | "category">, code: string): string {
   const kindLabel: Record<PresetKind, string> = {
-    portrait: "人物预设",
-    scene: "场景色彩",
-    combo: "组合预设",
-    modifier: "专项微调",
+    portrait: tr("deepLinkInstallDialog.portraitPreset"),
+    scene: tr("deepLinkInstallDialog.sceneColor"),
+    combo: tr("deepLinkInstallDialog.comboPreset"),
+    modifier: tr("deepLinkInstallDialog.targetedAdjustment"),
   };
   const params = new URLSearchParams({
     template: "preset-share.yml",
     labels: "preset-share",
     title: `[${kindLabel[preset.kind]}] ${preset.name}`,
     preset_name: preset.name,
-    category: preset.category || "社区分享",
+    category: preset.category || presetDefaults.community,
     payload: code,
   });
   return `${GITHUB_PRESET_ISSUE_BASE}?${params.toString()}`;

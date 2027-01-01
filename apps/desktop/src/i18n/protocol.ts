@@ -7,6 +7,7 @@ export const presetDefaults = {
   pc2Note: "PC2 开放协议离线解码（已剥离单图路径）",
   imported: "导入预设",
   code: "分享码",
+  pc2Sections: (count: number) => `包含 ${count} 个白盒板块`,
   legacy: "旧版导入",
   lightroom: "Lightroom 导入",
 } as const;

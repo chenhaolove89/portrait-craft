@@ -1,3 +1,4 @@
+import { tr } from "../../i18n";
 import { Camera } from "lucide-react";
 import type { PhotoExifSummary, RgbHistogram256 } from "../../types/api";
 
@@ -34,10 +35,10 @@ function buildLinePath(bins: number[], peak: number): string {
 }
 
 function classifySkinHueHint(hueDeg: number): string {
-  if (hueDeg >= 10 && hueDeg <= 32) return "标准暖肤";
-  if (hueDeg < 10 || hueDeg >= 340) return "偏红/洋红";
-  if (hueDeg > 32 && hueDeg <= 58) return "偏黄/暖金";
-  return "环境色偏";
+  if (hueDeg >= 10 && hueDeg <= 32) return tr("darkroomHistogram.warmSkin");
+  if (hueDeg < 10 || hueDeg >= 340) return tr("darkroomHistogram.redMagenta");
+  if (hueDeg > 32 && hueDeg <= 58) return tr("darkroomHistogram.yellowGold");
+  return tr("darkroomHistogram.ambientCast");
 }
 
 export interface DarkroomHistogramProps {
@@ -83,34 +84,34 @@ export function DarkroomHistogram({
   const skinX = skinLuma !== null ? (Math.max(0, Math.min(100, skinLuma)) / 100) * VIEW_W : null;
 
   return (
-    <div className="darkroom-scope-card" aria-label="专业暗房直方图与拍摄参数">
+    <div className="darkroom-scope-card" aria-label={tr("darkroomHistogram.histogramAndCaptureSettings")}>
       {(hasRgb || (histogram && histogram.length > 0)) && (
         <div className="darkroom-hist-box">
           <div className="darkroom-hist-badges">
             <span
               className={`hist-clip-badge ${shadowClip >= 1.5 ? "is-warn" : ""}`}
-              title={`暗部死黑占比 ${shadowClip.toFixed(1)}%`}
+              title={tr("darkroomHistogram.clippedShadows", { value: shadowClip.toFixed(1) })}
             >
-              暗部 {shadowClip.toFixed(1)}%
+              {tr("darkroomHistogram.darks")} {shadowClip.toFixed(1)}%
             </span>
             {skinLuma !== null && (
               <span
                 className="hist-skin-badge"
                 title={
                   skinHue !== null
-                    ? `人脸皮肤明度 ${skinLuma.toFixed(0)}% · 肤色色相 ${skinHue.toFixed(0)}°（${classifySkinHueHint(skinHue)}）`
-                    : `人脸皮肤明度 ${skinLuma.toFixed(0)}%（推荐人像黄金曝光 58%–76%）`
+                    ? tr("darkroomHistogram.skinLightnessHue", { value: skinLuma.toFixed(0), value2: skinHue.toFixed(0), classifySkinHueHint: classifySkinHueHint(skinHue) })
+                    : tr("darkroomHistogram.skinLightnessSuggested5876", { value: skinLuma.toFixed(0) })
                 }
               >
-                肤色 L {skinLuma.toFixed(0)}%
+                {tr("darkroomHistogram.skinL")} {skinLuma.toFixed(0)}%
                 {skinHue !== null ? ` · ${skinHue.toFixed(0)}° ${classifySkinHueHint(skinHue)}` : ""}
               </span>
             )}
             <span
               className={`hist-clip-badge ${highlightClip >= 1.5 ? "is-warn" : ""}`}
-              title={`高光过曝占比 ${highlightClip.toFixed(1)}%`}
+              title={tr("darkroomHistogram.clippedHighlights", { value: highlightClip.toFixed(1) })}
             >
-              高光 {highlightClip.toFixed(1)}%
+              {tr("centerViewport.highlights")} {highlightClip.toFixed(1)}%
             </span>
           </div>
 
@@ -119,7 +120,7 @@ export function DarkroomHistogram({
             viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
             preserveAspectRatio="none"
             role="img"
-            aria-label={hasRgb ? "256 级 RGB 三通道叠加直方图" : "亮度直方图"}
+            aria-label={hasRgb ? tr("darkroomHistogram.256LevelRgbHistogram") : tr("darkroomHistogram.luminanceHistogram")}
           >
             {/* Subtle exposure zone gridlines (25% / 50% / 75%) */}
             <line x1="64" y1="0" x2="64" y2={VIEW_H} className="hist-grid-line" />

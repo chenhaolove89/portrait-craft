@@ -1,3 +1,5 @@
+import { readHistoryLabel, type HistoryMessage } from "../i18n/history";
+import { tr } from "../i18n";
 import type { ActivePresetSlot, ComputeMode, PresetScope, PresetStackState, WorkbenchRecipe } from "../types/api";
 import type { ImportScope } from "./delivery";
 import { normalizeRecipe } from "./recipes";
@@ -11,7 +13,7 @@ const MAX_STORED_ENTRIES = 50;
 // Stay below the common 5 MiB localStorage quota; culling and presets have separate keys.
 const MAX_WORKSPACE_CHARACTERS = 4_500_000;
 
-export interface EditHistoryEntry {
+export interface EditHistoryEntry extends Partial<HistoryMessage> {
   id: string;
   label: string;
   created_at: string;
@@ -145,12 +147,13 @@ function parseHistories(value: unknown): Record<string, ImageEditHistory> {
     const dropped = historyWindowStart(allEntries.length, selected);
     const entries = allEntries.slice(dropped, dropped + MAX_STORED_ENTRIES).map((entry) => {
       const cleanedStack = sanitizePresetStack(entry.preset_stack);
-      const { preset_stack: _raw, virtual_copy_id: rawCopyId, ...rest } = entry;
+      const { preset_stack: _raw, virtual_copy_id: rawCopyId, label_key, label_params, label_param_keys, ...rest } = entry;
       const cleanedCopyId = typeof rawCopyId === "string" && rawCopyId.trim()
         ? rawCopyId.trim().slice(0, 64)
         : undefined;
       return {
         ...rest,
+        ...readHistoryLabel({ label_key, label_params, label_param_keys }, entry.label),
         recipe: normalizeRecipe(entry.recipe),
         ...(cleanedStack ? { preset_stack: cleanedStack } : {}),
         ...(cleanedCopyId ? { virtual_copy_id: cleanedCopyId } : {}),
@@ -489,7 +492,7 @@ export function storeWorkspace(
     serialized = serialize();
   }
   if (serialized.length > budget) {
-    throw new Error("浏览器空间不足，之前的存档已保留。请先导出当前成片再关闭窗口。");
+    throw new Error(tr("workspace.browserStorageFullPreviousSavePreserved"));
   }
   localStorage.setItem(STORAGE_KEY, serialized);
   return { trimmed, characters: serialized.length };

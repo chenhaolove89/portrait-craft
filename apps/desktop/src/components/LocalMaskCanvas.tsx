@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { brushDisplaySize, toFramedPointUnclamped, toSourcePoint } from "../services/framing";
@@ -105,7 +106,7 @@ function paintStroke(
 export function LocalMaskCanvas({
   preview, framing, strokes, opacity = 1, maskColor = "#f0a15c", brush,
   pressureSensitivity = 0.85, active, showMask, hasExternalMask = false, onStroke,
-  cloneSource, onPickSource, label = "Local mask painting canvas",
+  cloneSource, onPickSource, label = tr("localMaskCanvas.localMaskPaintingCanvas"),
 }: LocalMaskCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draftRef = useRef<BrushStroke | null>(null);

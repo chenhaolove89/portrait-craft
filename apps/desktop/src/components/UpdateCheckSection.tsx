@@ -1,3 +1,5 @@
+import { errorDetail } from "../services/errorDetail";
+import { tr } from "../i18n";
 import { useEffect, useState } from "react";
 import { Download, ExternalLink, RefreshCw } from "lucide-react";
 import { formatAssetSize, openExternalReleaseUrl, updatesManagedByStore } from "../services/updater";
@@ -46,18 +48,18 @@ export function UpdateCheckSection({
     setOpenUrlError(null);
     const ok = await openExternalReleaseUrl(url);
     if (!ok) {
-      const msg = `无法自动打开${label}，请手动访问：${url}`;
+      const msg = tr("appSettingsDialog.couldNotOpenVisitManually", { label, url });
       setOpenUrlError(msg);
       onNotice?.(msg);
     }
   }
 
   return (
-    <div className="health-update-box" aria-label="软件版本与自动更新检查">
+    <div className="health-update-box" aria-label={tr("updateCheckSection.versionAndAutomaticUpdates")}>
       <div className="health-update-head">
         <div>
-          <strong>版本与自动更新</strong>
-          <small className="health-update-ver">当前版本 v{displayVersion}</small>
+          <strong>{tr("updateCheckSection.versionAndUpdates")}</strong>
+          <small className="health-update-ver">{tr("appSettingsDialog.versionV")}{displayVersion}</small>
         </div>
         <button
           type="button"
@@ -65,7 +67,7 @@ export function UpdateCheckSection({
           disabled={checking}
           onClick={onCheckNow}
         >
-          <RefreshCw size={12} aria-hidden="true" /> {checking ? "正在检查…" : "检查更新"}
+          <RefreshCw size={12} aria-hidden="true" /> {checking ? tr("appSettingsDialog.checking") : tr("appSettingsDialog.checkForUpdates")}
         </button>
       </div>
 
@@ -75,13 +77,13 @@ export function UpdateCheckSection({
           checked={autoCheckEnabled}
           onChange={(event) => onToggleAutoCheck(event.target.checked)}
         />
-        启动时自动检查 GitHub 新版本（每 4 小时至多检查一次）
+        {tr("updateCheckSection.checkGithubOnStartupAtMost")}
       </label>
 
       {updateResult?.update_available && updateResult.latest_version ? (
         <div className="health-update-card is-available" role="status">
           <div className="health-update-card-head">
-            <strong>发现新版本 v{updateResult.latest_version}</strong>
+            <strong>{tr("appSettingsDialog.updateAvailableV")}{updateResult.latest_version}</strong>
             {updateResult.published_at && (
               <small>{updateResult.published_at.slice(0, 10)}</small>
             )}
@@ -93,20 +95,20 @@ export function UpdateCheckSection({
             <button
               type="button"
               className="btn btn-accent btn-xs"
-              onClick={() => void handleOpenUrl(downloadUrl, "新版本下载链接")}
+              onClick={() => void handleOpenUrl(downloadUrl, tr("appSettingsDialog.updateLinks"))}
             >
               <Download size={12} aria-hidden="true" />{" "}
               {updateResult.recommended_asset_name
-                ? `下载安装包${assetSize ? ` (${assetSize})` : ""}`
-                : "前往下载新版本"}
+                ? tr("appSettingsDialog.downloadInstaller", { value: assetSize ? ` (${assetSize})` : "" })
+                : tr("appSettingsDialog.getUpdate")}
             </button>
             {updateResult.recommended_asset_url && (
               <button
                 type="button"
                 className="btn btn-glass btn-xs"
-                onClick={() => void handleOpenUrl(updateResult.release_url, "版本发布页")}
+                onClick={() => void handleOpenUrl(updateResult.release_url, tr("appSettingsDialog.releasePage"))}
               >
-                <ExternalLink size={12} aria-hidden="true" /> 查看发布说明
+                <ExternalLink size={12} aria-hidden="true" /> {tr("updateCheckSection.viewReleaseNotes")}
               </button>
             )}
             {!isDismissed && (
@@ -115,7 +117,7 @@ export function UpdateCheckSection({
                 className="link-btn"
                 onClick={() => onDismissVersion(updateResult.latest_version!)}
               >
-                忽略此版本
+                {tr("appSettingsDialog.skipThisVersion")}
               </button>
             )}
           </div>
@@ -124,13 +126,13 @@ export function UpdateCheckSection({
           )}
         </div>
       ) : updateResult?.error ? (
-        <p className="health-hint-warn">{updateResult.error}</p>
+        <p className="health-hint-warn">{errorDetail(updateResult, updateResult.error).message}</p>
       ) : updateResult?.checked ? (
         <p className="health-hint-ok">
-          当前已是最新版本（v{displayVersion}）。
+          {tr("appSettingsDialog.currentRelease", { version: displayVersion })}
         </p>
       ) : (
-        <p className="health-update-idle">点击「检查更新」查看 GitHub Releases 最新离线安装包。</p>
+        <p className="health-update-idle">{tr("updateCheckSection.checkForUpdatesToGetThe")}</p>
       )}
     </div>
   );

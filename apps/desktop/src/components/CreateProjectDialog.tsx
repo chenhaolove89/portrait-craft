@@ -1,3 +1,5 @@
+import { presetText } from "../services/presetText";
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
@@ -155,12 +157,12 @@ export function CreateProjectDialog({
         <header className="shortcuts-header">
           <div className="shortcuts-title-wrap">
             <FolderPlus size={18} className="accent-icon" aria-hidden="true" />
-            <h1 id="create-project-title">新建修图项目</h1>
+            <h1 id="create-project-title">{tr("createProjectDialog.newProject")}</h1>
           </div>
           <button
             type="button"
             className="btn btn-glass btn-icon"
-            aria-label="关闭新建项目弹窗"
+            aria-label={tr("createProjectDialog.closeNewProjectDialog")}
             disabled={busy}
             onClick={onClose}
           >
@@ -170,46 +172,46 @@ export function CreateProjectDialog({
 
         <div className="project-form-grid">
           <label className="project-field">
-            <span>项目名称 *</span>
+            <span>{tr("createProjectDialog.projectName")}</span>
             <input
               type="text"
               required
               maxLength={120}
               autoFocus
               value={projectName}
-              placeholder="例如：2026-12-10 林女士法式外拍"
+              placeholder={tr("createProjectDialog.eG20261210Outdoor")}
               onChange={(e) => setProjectName(e.target.value)}
             />
           </label>
 
           <label className="project-field">
-            <span>客户 / 拍摄主题（可选）</span>
+            <span>{tr("createProjectDialog.clientOrThemeOptional")}</span>
             <input
               type="text"
               maxLength={120}
               value={clientName}
-              placeholder="例如：林女士 · 夕阳草坪"
+              placeholder={tr("createProjectDialog.eGAlexSunset")}
               onChange={(e) => setClientName(e.target.value)}
             />
           </label>
 
           <label className="project-field project-field-full">
-            <span>初始源文件夹（可选 · 留空则进入空项目再导入）</span>
+            <span>{tr("createProjectDialog.sourceFolderOptionalImportLaterIf")}</span>
             <div className="project-path-row">
               <input
                 type="text"
                 value={inputDir}
-                placeholder="例如 D:\Photos\2026-12-10（仅引用路径，不复制原片）"
+                placeholder={tr("createProjectDialog.dPhotos20261210Link")}
                 onChange={(e) => setInputDir(e.target.value)}
               />
               {isTauri() && (
                 <button
                   type="button"
                   className="btn btn-glass btn-xs"
-                  onClick={() => void pickDirectory(setInputDir, "选择客片原片文件夹")}
+                  onClick={() => void pickDirectory(setInputDir, tr("createProjectDialog.chooseOriginalsFolder"))}
                 >
                   <FolderOpen size={13} />
-                  <span>浏览</span>
+                  <span>{tr("createProjectDialog.browse")}</span>
                 </button>
               )}
             </div>
@@ -220,20 +222,20 @@ export function CreateProjectDialog({
                   checked={recursive}
                   onChange={(e) => setRecursive(e.target.checked)}
                 />
-                <span>同时扫描子文件夹中的照片</span>
+                <span>{tr("createProjectDialog.includeSubfolders")}</span>
               </label>
             )}
           </label>
 
           <label className="project-field">
             <span>
-              <Sparkles size={12} aria-hidden="true" /> 默认人像预设（可选）
+              <Sparkles size={12} aria-hidden="true" /> {tr("createProjectDialog.defaultPortraitPresetOptional")}
             </span>
             <select value={portraitPresetId} onChange={(e) => setPortraitPresetId(e.target.value)}>
-              <option value="">不自动套用</option>
+              <option value="">{tr("createProjectDialog.noAutoApply")}</option>
               {portraitPresets.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name}
+                  {presetText(p).name}
                 </option>
               ))}
             </select>
@@ -241,47 +243,47 @@ export function CreateProjectDialog({
 
           <label className="project-field">
             <span>
-              <Sparkles size={12} aria-hidden="true" /> 默认场景调色预设（可选）
+              <Sparkles size={12} aria-hidden="true" /> {tr("createProjectDialog.defaultScenePresetOptional")}
             </span>
             <select value={scenePresetId} onChange={(e) => setScenePresetId(e.target.value)}>
-              <option value="">不自动套用</option>
+              <option value="">{tr("createProjectDialog.noAutoApply")}</option>
               {scenePresets.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name}
+                  {presetText(p).name}
                 </option>
               ))}
             </select>
           </label>
 
           <label className="project-field project-field-full">
-            <span>项目默认导出目录（可选）</span>
+            <span>{tr("createProjectDialog.defaultOutputFolderOptional")}</span>
             <div className="project-path-row">
               <input
                 type="text"
                 value={outputDir}
-                placeholder="例如 D:\Exports\2026-12-10-林女士"
+                placeholder={tr("createProjectDialog.eGDExports202612")}
                 onChange={(e) => setOutputDir(e.target.value)}
               />
               {isTauri() && (
                 <button
                   type="button"
                   className="btn btn-glass btn-xs"
-                  onClick={() => void pickDirectory(setOutputDir, "选择项目默认导出目录")}
+                  onClick={() => void pickDirectory(setOutputDir, tr("createProjectDialog.chooseDefaultOutputFolder"))}
                 >
                   <FolderOpen size={13} />
-                  <span>浏览</span>
+                  <span>{tr("createProjectDialog.browse")}</span>
                 </button>
               )}
             </div>
           </label>
 
           <label className="project-field project-field-full">
-            <span>项目备注（可选）</span>
+            <span>{tr("createProjectDialog.projectNotesOptional")}</span>
             <textarea
               rows={2}
               maxLength={2000}
               value={notes}
-              placeholder="例如：交付 20 张精修，保留自然胶片颗粒感，周五前发选片链接"
+              placeholder={tr("createProjectDialog.eG20RetouchedPhotosNatural")}
               onChange={(e) => setNotes(e.target.value)}
             />
           </label>
@@ -295,7 +297,7 @@ export function CreateProjectDialog({
 
         <footer className="project-modal-footer">
           <button type="button" className="btn btn-glass btn-sm" disabled={busy} onClick={onClose}>
-            取消
+            {tr("aiModelCenterDialog.cancel")}
           </button>
           <button
             type="submit"
@@ -303,7 +305,7 @@ export function CreateProjectDialog({
             disabled={busy || !projectName.trim()}
           >
             {busy ? <Loader2 size={14} className="spin" /> : <FolderPlus size={14} />}
-            <span>{inputDir.trim() ? "创建项目并导入照片" : "创建并进入项目"}</span>
+            <span>{inputDir.trim() ? tr("createProjectDialog.createAndImport") : tr("createProjectDialog.createAndOpen")}</span>
           </button>
         </footer>
       </form>

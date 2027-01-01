@@ -1,3 +1,5 @@
+import { presetDefaults } from "../i18n/protocol";
+import { tr } from "../i18n";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -230,9 +232,9 @@ export function useDeepLinkInstall({
             setPendingExpectedSha256(request.expected_sha256);
             setPreview({
               source_type: "pc2",
-              source_label: "社区一键安装 (离线解析)",
+              source_label: tr("useDeepLinkInstall.communityInstallOffline"),
               has_external_lut: Boolean(offlineReq.payload.lut_bundle || offlineReq.payload.adjustments.lut),
-              warnings: ["当前本地引擎离线，确认后将先暂存于内存并直接叠加。"],
+              warnings: [tr("useDeepLinkInstall.theLocalEngineIsOfflineConfirm")],
               preset: offlineReq,
               share_code: candidate,
             });
@@ -277,8 +279,8 @@ export function useDeepLinkInstall({
             const offlinePc1Req: PresetV2CreatePayload = {
               kind: inferPresetKindFromScopes(finalScopes),
               name: entry.name,
-              category: entry.category || "社区分享",
-              tags: ["分享码", "PC1"],
+              category: entry.category || presetDefaults.community,
+              tags: [presetDefaults.code, "PC1"],
               origin: { source: "community", imported_at: new Date().toISOString() },
               scopes: finalScopes,
               child_safe: isChildSafe,
@@ -300,9 +302,9 @@ export function useDeepLinkInstall({
             setPendingExpectedSha256(request.expected_sha256);
             setPreview({
               source_type: "pc1",
-              source_label: "PC1 分享码 (离线解析)",
+              source_label: tr("useDeepLinkInstall.pc1CodeOffline"),
               has_external_lut: Boolean(offlinePc1Req.payload.adjustments.lut),
-              warnings: ["当前本地引擎离线，确认后将先暂存于内存并直接叠加。"],
+              warnings: [tr("useDeepLinkInstall.theLocalEngineIsOfflineConfirm")],
               preset: offlinePc1Req,
               share_code: candidate,
             });
@@ -319,7 +321,7 @@ export function useDeepLinkInstall({
           activeColdStartRef.current = null;
           cleanBrowserColdStartUrl();
         }
-        onNotice(err instanceof Error ? `无法解析社区安装链接：${err.message}` : "无法解析社区安装链接。");
+        onNotice(err instanceof Error ? tr("useDeepLinkInstall.cannotParseTheCommunityInstallLink", { message: err.message }) : tr("useDeepLinkInstall.cannotParseTheCommunityInstallLink2"));
         return false;
       }
     },
@@ -374,13 +376,13 @@ export function useDeepLinkInstall({
     setError("");
     try {
       const payload = buildConfirmInstallPayload(preview, pendingDeepLink, pendingExpectedSha256);
-      if (!payload) throw new Error("缺少安装源参数。");
+      if (!payload) throw new Error(tr("useDeepLinkInstall.missingInstallationSource"));
 
       try {
         const res = await confirmCommunityInstallV2(payload);
         if (!mountedRef.current) return;
         onInstalled(res.preset);
-        onNotice(`已通过社区一键安装入库「${res.preset.name}」并叠加应用。`);
+        onNotice(tr("useDeepLinkInstall.installedFromTheCommunityAndApplied", { name: res.preset.name }));
       } catch (installErr) {
         if (!mountedRef.current) return;
         if (installErr instanceof ApiHttpError || !preview.preset) {
@@ -394,8 +396,8 @@ export function useDeepLinkInstall({
           id: `user:${draft.kind}:offline_${Date.now().toString(36)}`,
           kind: draft.kind,
           name: draft.name,
-          category: draft.category || "社区分享",
-          tags: draft.tags || ["社区分享"],
+          category: draft.category || presetDefaults.community,
+          tags: draft.tags || [presetDefaults.community],
           description: draft.description || "",
           builtin: false,
           favorite: false,
@@ -414,7 +416,7 @@ export function useDeepLinkInstall({
           updated_at: now,
         };
         onInstalled(offlinePreset);
-        onNotice(`当前引擎离线，已将「${offlinePreset.name}」暂存于内存并直接叠加应用。`);
+        onNotice(tr("useDeepLinkInstall.engineOfflineKeptInMemoryAnd", { name: offlinePreset.name }));
       }
       if (mountedRef.current) {
         setPreview(null);
@@ -423,7 +425,7 @@ export function useDeepLinkInstall({
       }
     } catch (err) {
       if (mountedRef.current) {
-        setError(err instanceof Error ? err.message : "安装社区预设失败。");
+        setError(err instanceof Error ? err.message : tr("communityPlazaView.presetInstallationFailed"));
       }
     } finally {
       installingRef.current = false;

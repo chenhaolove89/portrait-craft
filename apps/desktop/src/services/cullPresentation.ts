@@ -31,7 +31,7 @@ export function describe(tag: string, code = tagCode(tag)) {
 
 export function cullTags(photo: PhotoCullAnalysis, loupe = false) {
   return photo.tags.map((tag, index) => {
-    const code = tagCode(tag, photo.reason_codes?.[index] ?? photo.tag_codes?.[index]);
+    const code = tagCode(tag, photo.reason_codes?.[index]);
     return { text: describe(tag, code), tone: tagTone(code, loupe) };
   });
 }

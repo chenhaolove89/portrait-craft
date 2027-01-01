@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useState } from "react";
 import type { ActivePresetSlot, AutoPilotResponse, PresetStackState, WorkbenchRecipe } from "../types/api";
 import { analyzeAutoPilot } from "./client";
@@ -72,7 +73,7 @@ export function useAutoPilot(
     };
     void analyzeAutoPilot(request.source, controller.signal, request.cleanupId).then(
       (result) => finish({ result }),
-      (err) => finish({ error: err instanceof Error ? err.message : "AI 智能初修分析失败，请重试。" }),
+      (err) => finish({ error: err instanceof Error ? err.message : tr("useAutoPilot.aiFirstPassAnalysisFailedTry") }),
     );
     return () => controller.abort();
   }, [request]);

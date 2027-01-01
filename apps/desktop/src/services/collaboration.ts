@@ -1,3 +1,6 @@
+import { locale } from "../i18n";
+import { tr } from "../i18n";
+import { errorDetail } from "./errorDetail";
 import { defaultLocalPort, getApiBaseUrl, getSessionAuthHeaders } from "./client";
 import type {
   AccountInput,
@@ -24,14 +27,14 @@ export function normalizeCollaborationUrl(value: string): string {
   try {
     url = new URL(value.trim());
   } catch {
-    throw new Error("请输入完整的协作服务地址，例如 https://craft.example.com。");
+    throw new Error(tr("collaboration.enterTheFullServerUrlE"));
   }
   const local = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
   if (!["http:", "https:"].includes(url.protocol) || (url.protocol === "http:" && !local)) {
-    throw new Error("非本机协作服务必须使用 HTTPS。");
+    throw new Error(tr("collaboration.remoteCollaborationRequiresHttps"));
   }
   if (url.username || url.password || url.search || url.hash) {
-    throw new Error("协作服务地址不能包含账号、查询参数或片段。");
+    throw new Error(tr("collaboration.serverUrlsCannotContainCredentialsQueries"));
   }
   return url.toString().replace(/\/+$/, "");
 }
@@ -110,33 +113,25 @@ export class CollaborationClient {
       return await fetch(`${this.baseUrl}${path}`, {
         ...init,
         headers: {
+          "Accept-Language": locale(),
           ...(!(init?.body instanceof Blob) ? { "Content-Type": "application/json" } : {}),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
           ...init?.headers,
         },
       });
     } catch {
-      throw new CollaborationRequestError("无法连接协作服务，请检查地址、HTTPS 和后端状态。", 0);
+      throw new CollaborationRequestError(tr("collaboration.checkServerUrlHttpsAndEngine"), 0);
     }
   }
 
   private async ensureSuccess(response: Response): Promise<void> {
     if (response.ok) return;
-    let message = `协作请求失败（${response.status}）`;
+    let message = tr("collaboration.collaborationRequestFailed", { status: response.status });
     let currentImage: import("../types/collaboration").SharedImage | undefined;
     try {
-      const body = await response.json() as {
-        detail?: string | Array<{ msg?: string }> | {
-          message?: string;
-          current_image?: import("../types/collaboration").SharedImage;
-        };
-      };
-      if (typeof body.detail === "string") message = body.detail;
-      else if (Array.isArray(body.detail)) message = body.detail.map((item) => item.msg).join("；");
-      else if (body.detail?.message) {
-        message = body.detail.message;
-        currentImage = body.detail.current_image;
-      }
+      const decoded = errorDetail(await response.json(), message);
+      message = decoded.message;
+      currentImage = decoded.currentImage as typeof currentImage;
     } catch {
       // Preserve the HTTP status for a non-JSON proxy error.
     }
@@ -312,7 +307,7 @@ export function connectCollaborationSocket(options: {
       if (stopped || socket !== ws) return;
       if (event.code === 1008) {
         options.onStatus("offline");
-        options.onFatal("协作登录已失效或项目权限已变化，请重新登录。");
+        options.onFatal(tr("collaboration.sessionExpiredOrPermissionsChangedSign"));
         return;
       }
       attempt += 1;

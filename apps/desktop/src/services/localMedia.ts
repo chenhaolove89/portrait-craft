@@ -1,3 +1,5 @@
+import { nativeFailure } from "../i18n/native";
+import { tr } from "../i18n";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getApiBaseUrl, getBackendConnectionProfile } from "./client";
 
@@ -59,23 +61,23 @@ export async function scanLocalMediaFolder(
   recursive = false,
 ): Promise<LocalFolderScanResult> {
   if (!isTauri()) {
-    throw new Error("本地高速 RAW 扫盘仅在 Tauri 桌面客户端中可用。");
+    throw new Error(tr("localMedia.fastRawScanningRequiresTheTauri"));
   }
-  return invoke<LocalFolderScanResult>("scan_local_media_folder", { dir, recursive });
+  return invoke<LocalFolderScanResult>("scan_local_media_folder", { dir, recursive }).catch(nativeFailure);
 }
 
 export async function extractLocalRawPreview(path: string): Promise<LocalPreviewResult> {
   if (!isTauri()) {
-    throw new Error("RAW 内嵌预览图提取仅在 Tauri 桌面客户端中可用。");
+    throw new Error(tr("localMedia.embeddedRawPreviewExtractionRequiresThe"));
   }
-  return invoke<LocalPreviewResult>("extract_local_raw_preview", { path });
+  return invoke<LocalPreviewResult>("extract_local_raw_preview", { path }).catch(nativeFailure);
 }
 
 export async function computeLocalFileSha256(path: string): Promise<LocalFileFingerprint> {
   if (!isTauri()) {
-    throw new Error("原生流式 SHA-256 计算仅在 Tauri 桌面客户端中可用。");
+    throw new Error(tr("localMedia.streamingSha256RequiresTheDesktop"));
   }
-  return invoke<LocalFileFingerprint>("compute_local_file_sha256", { path });
+  return invoke<LocalFileFingerprint>("compute_local_file_sha256", { path }).catch(nativeFailure);
 }
 
 export async function uploadLocalAssetToActiveBackend(
@@ -84,7 +86,7 @@ export async function uploadLocalAssetToActiveBackend(
   chunkSize?: number,
 ): Promise<ChunkedUploadResult> {
   if (!isTauri()) {
-    throw new Error("原生分片上传仅在 Tauri 桌面客户端中可用。");
+    throw new Error(tr("localMedia.nativeChunkedUploadsRequireTheDesktop"));
   }
   const profile = getBackendConnectionProfile();
   return invoke<ChunkedUploadResult>("upload_local_asset_chunked", {
@@ -93,5 +95,5 @@ export async function uploadLocalAssetToActiveBackend(
     path,
     variant,
     chunkSize: chunkSize ?? null,
-  });
+  }).catch(nativeFailure);
 }

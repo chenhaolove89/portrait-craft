@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 export type SoftProofMode = "off" | "srgb" | "display_p3";
 
 export interface SoftProofStats {
@@ -7,9 +8,9 @@ export interface SoftProofStats {
 }
 
 export const SOFT_PROOF_LABELS: Record<SoftProofMode, string> = {
-  off: "软打样：关",
-  srgb: "软打样 · sRGB",
-  display_p3: "软打样 · Display P3",
+  get off() { return tr("softProof.softProofOff"); },
+  get srgb() { return tr("softProof.softProofSrgb"); },
+  get display_p3() { return tr("softProof.softProofDisplayP3"); },
 };
 
 function srgbToLinear(c: number): number {

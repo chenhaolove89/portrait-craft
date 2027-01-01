@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type { ReviewFlag, ReviewPublicGallery, ReviewSelection } from "../types/review";
 
 export interface ReviewDraft {
@@ -109,5 +110,5 @@ export function storeReviewDraft(
 }
 
 export function selectionLabel(flag: ReviewFlag): string {
-  return flag === "keep" ? "保留" : flag === "reject" ? "排除" : "未标记";
+  return flag === "keep" ? tr("publicReviewApp.keep") : flag === "reject" ? tr("publicReviewApp.exclude") : tr("publicReviewApp.unmarked");
 }
