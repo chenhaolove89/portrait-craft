@@ -373,6 +373,11 @@ def test_culling_api_eye_crop_security_cli_and_mcp(tmp_path: Path) -> None:
         assert report["summary"]["closed_eye_count"] == 1
         good_photo = next(p for p in report["photos"] if p["filename"] == "IMG_001.jpg")
         assert good_photo["burst_role"] == "recommended_best"
+        assert good_photo["recommendation_code"] == "only_eyes_open"
+        assert "closed_eyes_present" in report["groups"][0]["reason_codes"]
+        blink = next(item for item in report["photos"] if item["has_closed_eye"])
+        assert "eyes_closed" in blink["reason_codes"]
+        assert "eyes_closed" in blink["faces"][0]["reason_codes"]
 
         # 2. Eye-crop native loupe endpoint
         box = good_photo["faces"][0]["eye_crop_box"]
@@ -468,6 +473,11 @@ def test_culling_api_eye_crop_security_cli_and_mcp(tmp_path: Path) -> None:
     cli_payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert cli_payload["summary"]["total_photos"] == 2
     assert cli_payload["applied"]["kept_count"] == 1
+    assert "reason_codes" not in cli_payload["photos"][0]
+    assert "reason_codes" not in cli_payload["groups"][0]
+    plain = runner.invoke(cli_app, ["cull", str(in_dir), "--read-root", str(in_dir)])
+    assert plain.exit_code == 0 and "best=" in plain.output
+    assert "冠军" not in plain.output and "闭眼" not in plain.output
 
     # Refuse overwriting original file via CLI --output
     overwrite_res = runner.invoke(

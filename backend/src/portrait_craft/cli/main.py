@@ -311,6 +311,7 @@ def batch(
             art_frame=saved.art_frame,
             export_before_after=saved.export_before_after,
             before_after_layout=saved.before_after_layout,
+            locale=saved.locale,
             recursive=recursive,
             session_tone_consistency=session_tone_consistency,
             session_tone_strength=session_tone_strength,
@@ -693,7 +694,16 @@ def cull(
                 recursive=recursive,
                 max_images=max_images,
             )
-        payload = report.model_dump(mode="json")
+        # Keep the pre-localization CLI JSON/report shape for scripts that validate exact keys.
+        exclude = {
+            "groups": {"__all__": {"reason_codes", "closed_eye_count", "blurry_count"}},
+            "photos": {"__all__": {
+                "reason_codes": True,
+                "recommendation_code": True,
+                "faces": {"__all__": {"reason_codes"}},
+            }},
+        }
+        payload = report.model_dump(mode="json", exclude=exclude if json_output else None)
         if apply:
             applied = await container.culling.apply_strategy(
                 analyses=report.photos,
@@ -708,7 +718,10 @@ def cull(
                 [Path(item.path) for item in report.photos],
             )
             resolved_out.parent.mkdir(parents=True, exist_ok=True)
-            resolved_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            saved = report.model_dump(mode="json", exclude=exclude)
+            if "applied" in payload:
+                saved["applied"] = payload["applied"]
+            resolved_out.write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
         return payload
 
     try:
@@ -728,12 +741,14 @@ def cull(
         f"closed_eyes={summary['closed_eye_count']} blurry={summary['blurry_count']} "
         f"avg_score={summary['avg_score']} ({payload['duration_ms']:.1f}ms)"
     )
-    for group in payload["groups"]:
+    for index, group in enumerate(payload["groups"], 1):
         best_name = Path(group["best_path"]).name
-        typer.echo(f"  [{group['label']}] {len(group['photo_paths'])}张 · 冠军={best_name} · {group['reason']}")
+        kind = "Burst" if group["is_burst"] else "Single"
+        reasons = ", ".join(code.replace("_", " ") for code in group["reason_codes"])
+        typer.echo(f"  [{kind} #{index}] photos={len(group['photo_paths'])} · best={best_name} · {reasons}")
     for photo in payload["photos"]:
         typer.echo(
             f"    - {photo['filename']}: score={photo['overall_score']} "
             f"[{photo['burst_role']} -> {photo['recommended_flag']} {photo['recommended_rating']}★] "
-            f"tags={photo['tags']}"
+            f"tags={', '.join(code.replace('_', ' ') for code in photo['reason_codes'])}"
         )
