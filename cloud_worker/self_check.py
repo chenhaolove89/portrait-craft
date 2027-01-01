@@ -4,7 +4,7 @@ Supports both:
   1. Local / Colab environment check + in-memory ASGI loopback smoke test:
        python -m cloud_worker.self_check --local
   2. Live remote Cloudflare Tunnel / GPU server check:
-       python -m cloud_worker.self_check --url https://xxxx.trycloudflare.com --token <TOKEN> [--smoke-slot matte]
+       python -m cloud_worker.self_check --url https://xxxx.trycloudflare.com [--smoke-slot matte]
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import os
+import secrets
 import sys
 import time
 from io import BytesIO
@@ -30,7 +32,7 @@ from cloud_worker.model_registry import (
 )
 from cloud_worker.server import create_worker_app
 
-REQUIRED_PACKAGES: tuple[str, ...] = ("fastapi", "uvicorn", "PIL", "numpy")
+REQUIRED_PACKAGES: tuple[str, ...] = ("fastapi", "uvicorn", "httpx", "PIL", "numpy", "python_multipart")
 ML_PACKAGES: tuple[str, ...] = ("torch", "diffusers", "transformers", "accelerate", "huggingface_hub")
 
 
@@ -45,12 +47,12 @@ def check_installed_packages() -> dict[str, bool]:
 async def run_local_self_check(
     *,
     gpu_info: CloudGpuInfo | None = None,
-    commercial_only: bool = False,
+    commercial_only: bool | None = None,
 ) -> dict[str, Any]:
     """Run hardware probe, package audit, and in-memory ASGI loopback smoke tests."""
     gpu = gpu_info or probe_cloud_gpu()
     packages = check_installed_packages()
-    token = "self-check-ephemeral-token"
+    token = secrets.token_urlsafe(32)
 
     def _smoke_matte(
         spec: CloudSlotSpec,
@@ -161,7 +163,7 @@ async def run_local_self_check(
             "tier_code": gpu.tier_code,
             "resident_mode": gpu.resident_mode,
         },
-        "commercial_only": commercial_only,
+        "commercial_only": worker.state.slot_manager.commercial_only,
         "packages": packages,
         "unlocked_slot_count": len(slots),
         "unlocked_models": [
@@ -186,6 +188,8 @@ async def run_remote_self_check(
 ) -> dict[str, Any]:
     """Probe a live remote Cloud Slot Worker over HTTPS (e.g. Cloudflare Quick Tunnel)."""
     url = base_url.rstrip("/")
+    if token and httpx.URL(url).scheme != "https" and httpx.URL(url).host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("A remote Worker requires HTTPS.")
     headers: dict[str, str] = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -277,9 +281,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Portrait-Craft Cloud Slot Worker 一键自检工具")
     parser.add_argument("--local", action="store_true", help="运行本机/Colab GPU 检测与内存 ASGI 环回冒烟测试")
     parser.add_argument("--url", type=str, default="", help="检测已启动的远端 Cloud Worker HTTPS 地址")
-    parser.add_argument("--token", type=str, default="", help="远端 Worker Bearer Token")
+    parser.add_argument("--token", type=str, default=os.getenv("PORTRAIT_CRAFT_CLOUD_TOKEN", ""), help="远端 Worker Bearer Token")
     parser.add_argument("--smoke-slot", type=str, default=None, help="对远端指定槽位发送合成图进行实测（如 matte）")
-    parser.add_argument("--commercial-only", action="store_true", help="仅检查纯商用合规模型")
+    parser.add_argument("--commercial-only", action=argparse.BooleanOptionalAction, default=None, help="仅检查纯商用合规模型")
     parser.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 格式结果")
     args = parser.parse_args(argv)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sys
 from pathlib import Path
 
@@ -33,6 +34,8 @@ from portrait_craft.compute.cloud_provider import (  # noqa: E402
 from portrait_craft.compute.local_provider import LocalComputeProvider  # noqa: E402
 from portrait_craft.runtime import create_container  # noqa: E402
 
+_WORKER_TOKEN = secrets.token_urlsafe(32)
+
 
 def _make_gpu(name: str, vram_mb: int) -> CloudGpuInfo:
     tier, code, resident = classify_cloud_tier(vram_mb)
@@ -48,7 +51,7 @@ def _make_gpu(name: str, vram_mb: int) -> CloudGpuInfo:
 
 async def test_cloud_slot_roundtrip_with_colab_g4_96gb_worker() -> None:
     """End-to-end test: CloudComputeProvider <-> cloud_worker (Colab G4 RTX PRO 6000 96GB)."""
-    token = "colab-ultra-secret-token-32-bytes"
+    token = _WORKER_TOKEN
     gpu_g4 = _make_gpu("NVIDIA RTX PRO 6000 Blackwell Server Edition", 98304)
 
     def fake_matte_runner(spec, image, _mask, _refs, params):
@@ -92,7 +95,7 @@ async def test_cloud_slot_roundtrip_with_colab_g4_96gb_worker() -> None:
         assert "minimax-h3-image-33b-cloud" in slot_ids
         assert "sapiens2-seg-5b-bf16-cloud" in slot_ids
         assert "birefnet-v2-4k-cloud" in slot_ids
-        assert "seedvr2-7b-fp16-cloud" in slot_ids
+        assert "seedvr2-7b-fp16-cloud" not in slot_ids
         assert "flux2-dev-32b-bf16-cloud" in slot_ids
 
         # 2. Binary multipart Slot Offload for 16-bit matte
@@ -131,50 +134,50 @@ async def test_cloud_slot_roundtrip_with_colab_g4_96gb_worker() -> None:
 
 
 def test_cloud_worker_vram_tiering_and_commercial_only_filter() -> None:
-    # Colab A100 40GB -> T5 Cloud Studio (excludes 76GB+ MiniMax H3, includes Sapiens2-5B & SeedVR2-7B)
+    # Colab A100 40GB -> T5 Cloud Studio (excludes 76GB+ MiniMax H3, includes Sapiens2-5B)
     worker_a100_40g = create_worker_app(
-        auth_token="",
+        auth_token=_WORKER_TOKEN,
         commercial_only=False,
         gpu_info=_make_gpu("NVIDIA A100-SXM4-40GB", 40960),
     )
     with TestClient(worker_a100_40g) as client:
-        caps = client.get("/v1/capabilities").json()
+        caps = client.get("/v1/capabilities", headers={"Authorization": f"Bearer {_WORKER_TOKEN}"}).json()
         assert caps["cloud_tier"] == "cloud_studio"
         assert caps["tier_code"] == "T5"
         assert caps["resident_mode"] is False
         ids = {s["model_id"] for s in caps["slots"]}
         assert "sapiens2-seg-5b-bf16-cloud" in ids
-        assert "seedvr2-7b-fp16-cloud" in ids
+        assert "seedvr2-7b-fp16-cloud" not in ids
         assert "minimax-h3-image-33b-cloud" not in ids
 
-    # Colab L4 24GB -> T4 Ultra (excludes 36GB+ models, includes 1B Sapiens2, ObjectClear, OSDFace, Depth Pro 2)
+    # Colab L4 24GB -> T4 Ultra (excludes 36GB+ models, includes 1B Sapiens2, ObjectClear, Depth Pro 2)
     worker_l4 = create_worker_app(
-        auth_token="",
+        auth_token=_WORKER_TOKEN,
         commercial_only=False,
         gpu_info=_make_gpu("NVIDIA L4", 24576),
     )
     with TestClient(worker_l4) as client:
-        caps = client.get("/v1/capabilities").json()
+        caps = client.get("/v1/capabilities", headers={"Authorization": f"Bearer {_WORKER_TOKEN}"}).json()
         assert caps["cloud_tier"] == "ultra"
         assert caps["tier_code"] == "T4"
         ids = {s["model_id"] for s in caps["slots"]}
         assert "sapiens2-seg-1b-bf16-cloud" in ids
         assert "objectclear-cvpr26-cloud" in ids
-        assert "osdface-cvpr25-cloud" in ids
+        assert "osdface-cvpr25-cloud" not in ids
         assert "sapiens2-seg-5b-bf16-cloud" not in ids
 
     # --commercial-only mode on 96GB G4 strictly serves ONLY commercial_safe (Apache-2.0 / MIT)
     worker_comm = create_worker_app(
-        auth_token="",
+        auth_token=_WORKER_TOKEN,
         commercial_only=True,
         gpu_info=_make_gpu("NVIDIA RTX PRO 6000 Blackwell", 98304),
     )
     with TestClient(worker_comm) as client:
-        caps = client.get("/v1/capabilities").json()
+        caps = client.get("/v1/capabilities", headers={"Authorization": f"Bearer {_WORKER_TOKEN}"}).json()
         assert caps["commercial_only"] is True
         assert all(s["license_tier"] == "commercial_safe" and s["commercial_ok"] for s in caps["slots"])
         ids = {s["model_id"] for s in caps["slots"]}
-        assert "seedvr2-7b-fp16-cloud" in ids
+        assert "seedvr2-7b-fp16-cloud" not in ids
         assert "qwen-image-edit-2511-bf16-cloud" in ids
         assert "moge3-vitg-cloud" in ids
         assert "objectclear-cvpr26-cloud" not in ids
@@ -183,7 +186,8 @@ def test_cloud_worker_vram_tiering_and_commercial_only_filter() -> None:
 
 def test_personal_cloud_api_config_and_url_security(tmp_path: Path) -> None:
     worker = create_worker_app(
-        auth_token="my-cloud-token",
+        auth_token=_WORKER_TOKEN,
+        commercial_only=False,
         gpu_info=_make_gpu("NVIDIA RTX PRO 6000 Blackwell", 98304),
     )
     mock_client = httpx.AsyncClient(
@@ -216,14 +220,14 @@ def test_personal_cloud_api_config_and_url_security(tmp_path: Path) -> None:
         # Configure valid HTTPS Colab Tunnel URL + Token
         ok = client.put(
             "/api/models/personal/cloud",
-            json={"base_url": "https://colab-demo.trycloudflare.com", "token": "my-cloud-token"},
+            json={"base_url": "https://colab-demo.trycloudflare.com", "token": _WORKER_TOKEN},
         )
         assert ok.status_code == 200
         body = ok.json()
         assert body["configured"] is True
         assert body["status"] == "ready"
         assert body["has_token"] is True
-        assert "my-cloud-token" not in json.dumps(body)  # Never leaks secret token back
+        assert _WORKER_TOKEN not in json.dumps(body)  # Never leaks secret token back
         assert body["capabilities"]["cloud_tier"] == "cloud_flagship"
         assert body["capabilities"]["tier_code"] == "T6"
 
@@ -261,7 +265,8 @@ async def test_cloud_worker_multi_ref_upload_preserves_numeric_order() -> None:
         )
 
     worker = create_worker_app(
-        auth_token="ref-token",
+        auth_token=_WORKER_TOKEN,
+        commercial_only=False,
         gpu_info=_make_gpu("NVIDIA RTX PRO 6000 Blackwell", 98304),
         custom_runners={"generative_edit": fake_multi_ref_edit},
     )
@@ -271,7 +276,7 @@ async def test_cloud_worker_multi_ref_upload_preserves_numeric_order() -> None:
     ) as client:
         provider = CloudComputeProvider(
             base_url="https://colab-ref.trycloudflare.com",
-            token="ref-token",
+            token=_WORKER_TOKEN,
             client=client,
         )
         src = Image.new("RGB", (32, 32), (50, 50, 50))
@@ -325,7 +330,8 @@ def test_cloud_slot_bridge_wires_heavy_ai_vision_suite_with_cache_and_fallback(
         return SlotInferenceOutput(image=Image.new("RGB", image.size, (210, 185, 175)), output_kind="rgb")
 
     worker = create_worker_app(
-        auth_token="bridge-secret",
+        auth_token=_WORKER_TOKEN,
+        commercial_only=False,
         gpu_info=_make_gpu("NVIDIA RTX PRO 6000 Blackwell", 98304),
         custom_runners={
             "matte": make_matte,
@@ -342,7 +348,7 @@ def test_cloud_slot_bridge_wires_heavy_ai_vision_suite_with_cache_and_fallback(
     )
     provider = CloudComputeProvider(
         base_url="https://colab-bridge.trycloudflare.com",
-        token="bridge-secret",
+        token=_WORKER_TOKEN,
         client=async_client,
     )
     bridge = CloudSlotBridge(provider, failure_cooldown_seconds=60.0)
@@ -407,7 +413,8 @@ def test_personal_cloud_slot_preview_rejects_whole_image_generation(tmp_path: Pa
         return SlotInferenceOutput(image=Image.fromarray(rgb, mode="RGB"), output_kind="rgb")
 
     worker = create_worker_app(
-        auth_token="preview-token",
+        auth_token=_WORKER_TOKEN,
+        commercial_only=False,
         gpu_info=_make_gpu("NVIDIA RTX PRO 6000 Blackwell", 98304),
         custom_runners={"generative_relight": fake_relight},
     )
@@ -436,7 +443,7 @@ def test_personal_cloud_slot_preview_rejects_whole_image_generation(tmp_path: Pa
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 43001)) as client:
         assert client.put(
             "/api/models/personal/cloud",
-            json={"base_url": "https://colab-preview.trycloudflare.com", "token": "preview-token"},
+            json={"base_url": "https://colab-preview.trycloudflare.com", "token": _WORKER_TOKEN},
         ).status_code == 200
 
         res = client.post(
@@ -449,3 +456,82 @@ def test_personal_cloud_slot_preview_rejects_whole_image_generation(tmp_path: Pa
         )
         assert res.status_code == 422
         assert "局部消除" in res.json()["detail"]
+
+
+@pytest.mark.parametrize("token", ["", "short", "x" * 48, "0123456789abcdef" * 3, "change-me-" + "abcdefghijklmnopqrstuvwxyz"])
+def test_workers_reject_unconfigured_or_weak_credentials_before_parsing(token, monkeypatch):
+    from portrait_craft.api.cloud_worker import create_cloud_worker_app
+
+    monkeypatch.setenv("PORTRAIT_CRAFT_CLOUD_TOKEN", token)
+    monkeypatch.setenv("PORTRAIT_CRAFT_WORKER_TOKEN", token)
+    for app in [create_worker_app(gpu_info=_make_gpu("L4", 24576)), create_cloud_worker_app()]:
+        with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as client:
+            assert client.get("/v1/health").status_code == 503
+            assert client.get("/v1/capabilities").status_code == 503
+            assert client.post("/v1/slots/matte", content=b"broken").status_code == 503
+            assert client.get("/openapi.json").status_code == 503
+
+
+@pytest.mark.parametrize(("args", "new", "legacy", "expected"), [
+    ([], None, None, True),
+    ([], None, "0", False),
+    ([], None, "1", True),
+    ([], "0", "1", False),
+    ([], "invalid", "0", True),
+    (["--commercial-only"], "0", "0", True),
+    (["--no-commercial-only"], "1", "1", False),
+])
+def test_worker_cli_and_self_check_license_precedence(monkeypatch, args, new, legacy, expected):
+    import uvicorn
+    from cloud_worker import self_check, server
+
+    for name, value in [("PORTRAIT_CRAFT_COMMERCIAL_ONLY", new), ("CLOUD_WORKER_COMMERCIAL_ONLY", legacy)]:
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PORTRAIT_CRAFT_CLOUD_TOKEN", _WORKER_TOKEN)
+    monkeypatch.setattr(sys, "argv", ["server", *args])
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: started.append(app))
+    server.main()
+    with TestClient(started[0]) as client:
+        auth = ("Authorization", f"Bearer {_WORKER_TOKEN}")
+        assert client.get("/v1/capabilities", headers=[auth, auth]).status_code == 401
+        caps = client.get("/v1/capabilities", headers=[auth]).json()
+        assert caps["commercial_only"] is expected
+        assert all(s["slot"] not in {"restore", "face_restore"} for s in caps["slots"])
+        if expected:
+            assert all(s["commercial_ok"] for s in caps["slots"])
+    reports = []
+    monkeypatch.setattr(self_check, "_format_report", lambda report: reports.append(report) or "")
+    assert self_check.main(["--local", *args]) == 0
+    assert reports[0]["commercial_only"] is expected
+
+
+def test_runner_by_model_id_still_obeys_license_and_vram():
+    from cloud_worker.model_registry import CLOUD_SLOT_SPECS, CloudSlotManager
+
+    spec = next(s for s in CLOUD_SLOT_SPECS if s.slot == "face_restore")
+    runners = {spec.model_id: lambda *_args: None}
+    gpu = _make_gpu("G4", 98304)
+    assert CloudSlotManager(gpu_info=gpu, custom_runners=runners, commercial_only=False).resolve_spec(spec.slot) == spec
+    assert CloudSlotManager(gpu_info=gpu, custom_runners=runners, commercial_only=True).resolve_spec(spec.slot) is None
+    small = _make_gpu("small", spec.min_vram_mb - 1)
+    assert CloudSlotManager(gpu_info=small, custom_runners=runners, commercial_only=False).resolve_spec(spec.slot) is None
+
+
+def test_worker_self_check_dependencies_and_colab_environment():
+    from cloud_worker.self_check import REQUIRED_PACKAGES
+
+    root = _REPO_ROOT / "cloud_worker"
+    requirements = (root / "requirements.txt").read_text().lower()
+    for package in REQUIRED_PACKAGES:
+        dist = "pillow" if package == "PIL" else package.replace("_", "-")
+        assert f"{dist}>=" in requirements.replace("[standard]", "")
+    notebook = json.loads((root / "colab_launcher.ipynb").read_text(encoding="utf-8"))
+    code = "\n".join("".join(cell["source"]) for cell in notebook["cells"])
+    assert "COMMERCIAL_ONLY = True" in code
+    assert code.index("os.environ['PORTRAIT_CRAFT_COMMERCIAL_ONLY']") < code.index("cloud_worker.self_check")
+    assert "env['PORTRAIT_CRAFT_COMMERCIAL_ONLY']" in code
+    assert "CLOUD_TOKEN = {token}" not in code

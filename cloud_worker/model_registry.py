@@ -413,6 +413,9 @@ class CloudSlotManager:
             pass
         return self.gpu
 
+    def _custom_runner(self, spec: CloudSlotSpec) -> SlotRunnerFn | None:
+        return self._custom_runners.get(spec.model_id) or self._custom_runners.get(spec.slot)
+
     def available_specs(self, *, slot: str | None = None) -> list[CloudSlotSpec]:
         vram = self.gpu.vram_total_mb
         out: list[CloudSlotSpec] = []
@@ -421,8 +424,8 @@ class CloudSlotManager:
                 continue
             if self.commercial_only and spec.license_tier != "commercial_safe":
                 continue
-            # Allow listing all models on CPU-fallback only when explicitly mocked,
-            # otherwise filter strictly by detected GPU VRAM.
+            if spec.slot in {"restore", "face_restore"} and self._custom_runner(spec) is None:
+                continue
             if vram > 0 and spec.min_vram_mb > vram:
                 continue
             out.append(spec)
@@ -999,7 +1002,7 @@ class CloudSlotManager:
         extra_refs = list(refs or [])
 
         # Custom hook (by model_id or by slot) enables pluggable specialized models & unit testing
-        hook = self._custom_runners.get(spec.model_id) or self._custom_runners.get(spec.slot)
+        hook = self._custom_runner(spec)
         if hook is not None:
             self._evict_if_not_resident(spec.model_id)
             self._loaded_models[spec.model_id] = True

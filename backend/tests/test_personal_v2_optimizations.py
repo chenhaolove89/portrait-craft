@@ -19,6 +19,7 @@ import asyncio
 import base64
 import io
 import json
+import secrets
 import subprocess
 import sys
 import threading
@@ -62,6 +63,8 @@ from portrait_craft.retouch.relight_fusion import (  # noqa: E402
     fuse_multiband_skin_generative,
 )
 from portrait_craft.runtime import create_container  # noqa: E402
+
+_WORKER_TOKEN = secrets.token_urlsafe(32)
 
 
 def _g4_gpu() -> CloudGpuInfo:
@@ -194,7 +197,8 @@ def test_personal_cloud_unload_endpoint_evicts_worker_models(tmp_path: Path) -> 
         return SlotInferenceOutput(image=Image.fromarray(alpha), output_kind="mask16")
 
     worker = create_worker_app(
-        auth_token="tok-unload",
+        auth_token=_WORKER_TOKEN,
+        commercial_only=False,
         gpu_info=_g4_gpu(),
         custom_runners={"matte": _dummy_matte},
     )
@@ -208,7 +212,7 @@ def test_personal_cloud_unload_endpoint_evicts_worker_models(tmp_path: Path) -> 
         # Connect cloud worker
         conn = client.put(
             "/api/models/personal/cloud",
-            json={"base_url": "https://colab-unload.trycloudflare.com", "token": "tok-unload"},
+            json={"base_url": "https://colab-unload.trycloudflare.com", "token": _WORKER_TOKEN},
         )
         assert conn.status_code == 200
         assert conn.json()["status"] == "ready"
@@ -266,7 +270,7 @@ async def test_cloud_worker_serializes_concurrent_gpu_calls_and_supports_json_pr
         )
 
     worker = create_worker_app(
-        auth_token="tok-dual",
+        auth_token=_WORKER_TOKEN,
         commercial_only=True,
         gpu_info=_g4_gpu(),
         custom_runners={"matte": _slow_matte},
@@ -276,7 +280,7 @@ async def test_cloud_worker_serializes_concurrent_gpu_calls_and_supports_json_pr
     img.save(buf, format="PNG")
     png_bytes = buf.getvalue()
     png_b64 = base64.b64encode(png_bytes).decode("ascii")
-    headers = {"Authorization": "Bearer tok-dual"}
+    headers = {"Authorization": f"Bearer {_WORKER_TOKEN}"}
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=worker),
@@ -377,7 +381,7 @@ def test_vision_suite_human_parsing_cloud_offload_and_cache(tmp_path: Path) -> N
         )
 
     worker = create_worker_app(
-        auth_token="tok-hp",
+        auth_token=_WORKER_TOKEN,
         commercial_only=False,
         gpu_info=_g4_gpu(),
         custom_runners={"human_parsing": _sapiens_runner},
@@ -388,7 +392,7 @@ def test_vision_suite_human_parsing_cloud_offload_and_cache(tmp_path: Path) -> N
     )
     cloud = CloudComputeProvider(
         base_url="https://colab-hp.trycloudflare.com",
-        token="tok-hp",
+        token=_WORKER_TOKEN,
         client=async_client,
     )
     bridge = CloudSlotBridge(cloud)
@@ -827,7 +831,8 @@ def test_cloud_provider_upload_downscale_no_readtimeout_retry_and_error_detail()
         return SlotInferenceOutput(image=Image.new("RGB", (64, 48), (120, 120, 120)), output_kind="rgb")
 
     worker = create_worker_app(
-        auth_token="tok-up",
+        auth_token=_WORKER_TOKEN,
+        commercial_only=False,
         gpu_info=_g4_gpu(),
         custom_runners={"generative_edit": _echo_runner},
     )
@@ -839,7 +844,7 @@ def test_cloud_provider_upload_downscale_no_readtimeout_retry_and_error_detail()
         ) as client:
             provider = CloudComputeProvider(
                 base_url="https://colab-up.trycloudflare.com",
-                token="tok-up",
+                token=_WORKER_TOKEN,
                 client=client,
                 max_retries=2,
             )
@@ -849,11 +854,11 @@ def test_cloud_provider_upload_downscale_no_readtimeout_retry_and_error_detail()
             assert uploaded_sizes == [(2048, 1365)]
             assert uploaded_mask_sizes == [(2048, 1365)]
 
-            # 501 detail message from worker must propagate verbatim into CloudProviderError
+            # An unimplemented slot is unavailable even when called directly.
             with pytest.raises(CloudProviderError) as exc_info:
                 await provider.invoke_slot("restore", Image.new("RGB", (64, 64), (100, 100, 100)))
-            assert "501" in str(exc_info.value)
-            assert "专用推理插件包" in str(exc_info.value)
+            assert "404" in str(exc_info.value)
+            assert "unavailable" in str(exc_info.value)
 
         # ReadTimeout must NEVER retry (prevents 3x GPU inference queue amplification)
         attempts = 0
@@ -869,7 +874,7 @@ def test_cloud_provider_upload_downscale_no_readtimeout_retry_and_error_detail()
         ) as timeout_client:
             timeout_provider = CloudComputeProvider(
                 base_url="https://colab-timeout.trycloudflare.com",
-                token="tok-up",
+                token=_WORKER_TOKEN,
                 client=timeout_client,
                 max_retries=2,
                 retry_backoff_seconds=0.01,
@@ -899,10 +904,14 @@ def test_cloud_slot_bridge_isolates_cooldown_per_slot() -> None:
             output_kind="mask16",
         )
 
+    def broken_restore(*_args):
+        raise NotImplementedError("offline test runner")
+
     worker = create_worker_app(
-        auth_token="tok-cd",
+        auth_token=_WORKER_TOKEN,
+        commercial_only=False,
         gpu_info=_g4_gpu(),
-        custom_runners={"matte": _matte_runner},
+        custom_runners={"matte": _matte_runner, "restore": broken_restore},
     )
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=worker),
@@ -910,13 +919,13 @@ def test_cloud_slot_bridge_isolates_cooldown_per_slot() -> None:
     )
     provider = CloudComputeProvider(
         base_url="https://colab-cd.trycloudflare.com",
-        token="tok-cd",
+        token=_WORKER_TOKEN,
         client=client,
         max_retries=0,
     )
     bridge = CloudSlotBridge(provider, failure_cooldown_seconds=60.0)
 
-    # Trigger 501 failure on `restore` (no custom plugin installed)
+    # Trigger 501 failure on `restore` (custom plugin failure)
     img_f32 = np.full((32, 32, 3), 0.5, dtype=np.float32)
     assert bridge.restore_image(img_f32) is None
     assert bridge.resolve_slot_model("restore") is None
@@ -1338,7 +1347,8 @@ def test_cloud_worker_fp8_dtype_birefnet_unpack_exif_and_gated_hint(
         raise RuntimeError("401 Client Error: Access to gated repo black-forest-labs/FLUX.2-dev denied")
 
     worker = create_worker_app(
-        auth_token="tok-l3",
+        auth_token=_WORKER_TOKEN,
+        commercial_only=False,
         gpu_info=_g4_gpu(),
         custom_runners={"generative_edit": _size_runner, "generative_retouch": _gated_runner},
     )
@@ -1350,7 +1360,7 @@ def test_cloud_worker_fp8_dtype_birefnet_unpack_exif_and_gated_hint(
     with TestClient(worker) as wc:
         resp_ok = wc.post(
             "/v1/slots/generative_edit",
-            headers={"Authorization": "Bearer tok-l3"},
+            headers={"Authorization": f"Bearer {_WORKER_TOKEN}"},
             files={"image": ("rot.jpg", buf.getvalue(), "image/jpeg")},
         )
         assert resp_ok.status_code == 200
@@ -1358,7 +1368,7 @@ def test_cloud_worker_fp8_dtype_birefnet_unpack_exif_and_gated_hint(
 
         resp_gated = wc.post(
             "/v1/slots/generative_retouch",
-            headers={"Authorization": "Bearer tok-l3"},
+            headers={"Authorization": f"Bearer {_WORKER_TOKEN}"},
             files={"image": ("rot.jpg", buf.getvalue(), "image/jpeg")},
         )
         assert resp_gated.status_code == 500
@@ -1448,7 +1458,8 @@ def test_cloud_preview_colorizes_human_parsing_and_surfaces_psd_error_honestly(
         return SlotInferenceOutput(image=Image.fromarray(labels, mode="L"), output_kind="mask16")
 
     worker = create_worker_app(
-        auth_token="tok-hp",
+        auth_token=_WORKER_TOKEN,
+        commercial_only=False,
         gpu_info=_g4_gpu(),
         custom_runners={"human_parsing": _parsing_runner},
     )
@@ -1464,7 +1475,7 @@ def test_cloud_preview_colorizes_human_parsing_and_surfaces_psd_error_honestly(
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45022)) as client:
         assert client.put(
             "/api/models/personal/cloud",
-            json={"base_url": "https://colab-hp.trycloudflare.com", "token": "tok-hp"},
+            json={"base_url": "https://colab-hp.trycloudflare.com", "token": _WORKER_TOKEN},
         ).status_code == 200
         prev_resp = client.post(
             "/api/models/personal/cloud/slots/human_parsing/preview",

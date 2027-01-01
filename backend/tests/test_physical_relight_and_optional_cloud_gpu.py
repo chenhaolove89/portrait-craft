@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from pathlib import Path
 
 import httpx
@@ -218,9 +219,10 @@ async def test_cloud_worker_server_auth_health_and_provider_roundtrip(tmp_path: 
         face_analyzer=_StubFaceAnalyzer(),
         body_analyzer=StaticBodyAnalyzer(),
     )
+    worker_token = secrets.token_urlsafe(32)
     worker_app = create_cloud_worker_app(
         local_compute=local,
-        worker_token="super-secret-gcp-l4-token",
+        worker_token=worker_token,
     )
 
     sample_path = tmp_path / "family.png"
@@ -237,7 +239,7 @@ async def test_cloud_worker_server_auth_health_and_provider_roundtrip(tmp_path: 
 
         cloud = CloudComputeProvider(
             base_url="https://gcp-l4.example.test",
-            token="super-secret-gcp-l4-token",
+            token=worker_token,
             client=client,
         )
         probe = await cloud.test_connection()
