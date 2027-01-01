@@ -1,59 +1,55 @@
-# Portrait-Craft Cloud GPU Slot Worker
+# 独立 PyTorch GPU Worker
 
-独立的云端重型 PyTorch 推理服务（不打包进桌面端，保持本地客户端轻量）。  
-将 **Google AI Ultra 自带的 Colab 高阶 GPU（G4 RTX PRO 6000 96GB / A100 80GB / A100 40GB / L4 24GB / H100）** 或自租云卡（AutoDL / RunPod / Vast.ai）无缝接入本地桌面端（如 RTX 2080 8GB）。
+这个可选服务在受控 GPU 主机或 Colab 上运行。桌面端可把指定任务的图像、蒙版、参考图和参数发到该节点。使用前请确认照片授权、节点归属、临时文件策略及上游模型条款。GPU 型号、配额和费用以服务商实际提供为准。
 
-## 1. 架构特点
-- **本地无损保留**：16-bit RAW 解码、3-Band CIE-LAB 锁毛孔融合、低频光照比值场融合、ArcFace 防换脸门禁与 PSD 多层导出全部留在本地主机。
-- **Slot 级二进制卸载**：`POST /v1/slots/{slot}` 直接通过 `multipart/form-data` 传输无损 PNG / 16-bit Alpha 掩码与深度图，不走低效 Base64，且纯内存推理不落盘。
-- **自动显存档位识别**：`GET /v1/capabilities` 自动识别云端显存并激活：
-  - `16–35 GB`（Colab L4 24G）→ **`T4 Ultra (24G Cloud)`**
-  - `36–75 GB`（Colab A100 40G / L40S 48G / A6000 48G）→ **`T5 Cloud Studio`**
-  - `>= 76 GB`（**Colab G4 RTX PRO 6000 96G Blackwell** / A100 80G / H100 80G）→ **`T6 Cloud Flagship`（零换出多模型热驻留）**
-- **双轨复用（协议隔离）**：加上 `--commercial-only`（或 `CLOUD_WORKER_COMMERCIAL_ONLY=1`）即可只开放 🟢 **Apache-2.0 / MIT** 商用合规模型（如 `SeedVR2-7B FP16`、`Qwen-Image-Edit-2511 BF16`、`MoGe-3 ViT-g`、`DA3MONO-LARGE`、`BiRefNet-HR-Matting`）。
+| 入口 | 端口与令牌 | 接口 |
+| --- | --- | --- |
+| 本目录的 [server.py](server.py)，服务版本 `1.1.0` | 8765，`PORTRAIT_CRAFT_CLOUD_TOKEN` | PyTorch 槽位推理，接受 multipart 或 JSON，支持主动卸载 |
+| [后端另带的 GPU Worker](../deploy/gcp-gpu-worker/README.md) | 容器默认 8080，`PORTRAIT_CRAFT_WORKER_TOKEN` | ONNX 等后端能力，使用 JSON，另有整图接口 |
 
-## 2. 快速启动方式
+## 安全启动
 
-### 方式 A：Google AI Ultra · Google Colab 一键启动（推荐）
-1. 将本目录中的 `colab_launcher.ipynb` 上传到 [Google Colab](https://colab.research.google.com/)。
-2. 在菜单栏选择 `Runtime -> Change runtime type`：
-   - 日常省额度：`L4 (24GB)`（~1.5 CCU/h）
-   - 无损满血推荐：**`G4 (RTX PRO 6000 Blackwell 96GB)`**（~9 CCU/h，单卡即可热驻留全套重型模型）或 `A100 (40GB / 80GB)`
-3. 依次运行 3 个单元格，把打印出来的 `PORTRAIT_CRAFT_CLOUD_URL` 与 `PORTRAIT_CRAFT_CLOUD_TOKEN` 填入本地桌面端：
-   ```bash
-   curl -X PUT http://127.0.0.1:8765/api/models/personal/cloud \
-     -H "Content-Type: application/json" \
-     -d '{"base_url":"https://xxxx.trycloudflare.com","token":"<生成的Token>"}'
-   ```
+**务必先配置令牌**。[鉴权实现](server.py)在令牌为空时直接放行。下面的 Bash 示例在仓库根目录执行，使用已安装 NVIDIA 容器运行环境的主机，仅映射到主机回环地址。运行前通过密钥管理工具向当前环境提供高强度随机 `PORTRAIT_CRAFT_CLOUD_TOKEN`。
 
-### 方式 B：Docker / RunPod / AutoDL / 自建 Linux GPU 服务器
 ```bash
 docker build -f cloud_worker/Dockerfile -t portrait-craft-cloud-worker .
-docker run --gpus all -p 8765:8765 \
-  -e PORTRAIT_CRAFT_CLOUD_TOKEN="replace-with-32-byte-secret" \
-  -e CLOUD_WORKER_COMMERCIAL_ONLY="0" \
-  portrait-craft-cloud-worker
+test -n "$PORTRAIT_CRAFT_CLOUD_TOKEN" && docker run --rm --gpus all -p 127.0.0.1:8765:8765 \
+  -e PORTRAIT_CRAFT_CLOUD_TOKEN \
+  portrait-craft-cloud-worker \
+  python -m cloud_worker.server --host 0.0.0.0 --port 8765 --commercial-only
 ```
 
-## 3. 一键自检与本机权重校验工具
+连入远端时使用经授权的 HTTPS 代理或 SSH 隧道。桌面引擎本身也常用 8765，同机运行时可把映射改为 `127.0.0.1:8877:8765`，并相应修改访问地址。
 
-### 云端 Worker 自检（Colab 或远端隧道）
+安装源码依赖时使用独立 Python 环境。根据 GPU 选择兼容的 PyTorch 构建。[容器](Dockerfile)基于 PyTorch 2.6.0、CUDA 12.4 和 cuDNN 9。
+
 ```bash
-# 在 Colab / GPU 容器内校验显卡档位、依赖包、Bearer 鉴权与多图上传环回
+python -m pip install -r cloud_worker/requirements.txt httpx
 python -m cloud_worker.self_check --local
-
-# 在本机电脑测试已启动的 Colab Cloudflare Tunnel 连通性与指定槽位延迟
-python -m cloud_worker.self_check \
-  --url https://xxxx.trycloudflare.com \
-  --token "<生成的Token>" \
-  --smoke-slot matte
+test -n "$PORTRAIT_CRAFT_CLOUD_TOKEN" && python -m cloud_worker.server --host 127.0.0.1 --port 8765 --commercial-only
 ```
 
-### 本机 RTX 2080 / `sd-cli` GGUF 权重与 ArcFace 门禁体检
+[自检脚本](self_check.py)直接导入 `httpx`，因此上例显式安装。`--local` 会探测设备、检查依赖，并用内存 ASGI 和模拟推理验证鉴权、传输等逻辑。真实模型需另测。
+
+## 连接与检查
+
+1. 在 Worker 所在主机向 `GET /v1/health` 发起无凭据请求，预期返回 401。携带正确 Bearer 令牌后检查 `GET /v1/capabilities` 的 `commercial_only`、`gpu`、`slots` 和 `loaded_in_vram`。不要把仅能探活当成模型就绪。
+2. 在桌面模型中心设置节点根地址和令牌。本机授权接口为 [`PUT /api/models/personal/cloud`](../backend/src/portrait_craft/api/personal_models.py)，请求字段为 `base_url`、`token`。通过 `GET /api/models/personal/cloud` 查询状态。该配置与后端云算力提供方共享，切换节点前记下旧配置。
+3. 用合成图验证实际槽位。首次请求可能下载大文件、消耗 GPU 配额并需要上游授权。下面的 `WORKER_URL` 指向已配置的 HTTPS 地址或本机隧道。命令行参数可能被本机其他进程看到，请在隔离环境中使用短期令牌。
+
 ```bash
-cd backend
-uv run python -m portrait_craft.ai_runtime.personal_doctor \
-  --runtime-dir /path/to/sdcpp \
-  --weights-dir /path/to/gguf-weights \
-  --verify-sha256
+python -m cloud_worker.self_check --url "$WORKER_URL" \
+  --token "$PORTRAIT_CRAFT_CLOUD_TOKEN" --smoke-slot matte
 ```
+
+`POST /v1/slots/{slot}` 接收图像请求。multipart 方式使用 `image`，可带 `mask`、`params_json` 和参考图。`POST /v1/unload` 可请求释放已加载模型。无可选模型时可能返回 404，缺少专用执行代码时返回 501。
+
+## 模型与许可筛选
+
+[注册表](model_registry.py)在 `9dbab24` 定义 **16 个规格、10 个槽位**。其中 5 个规格标为 `commercial_safe`、6 个为 `conditional_community`、5 个为 `personal_non_commercial`。这份表独立于[桌面三份清单](../THIRD_PARTY_LICENSES.md)。`restore` 和 `face_restore` 虽有记录，默认 `run_slot` 没有对应执行分支，需要另行提供 `custom_runners`。其余槽位也要检查模型下载权限、运行环境和显存。
+
+- `--commercial-only` 按本表标签筛选，不构成商用许可确认。当前 CLI 将布尔参数直接传给工厂。未传开关时会覆盖 `CLOUD_WORKER_COMMERCIAL_ONLY` 环境变量，使用命令行或 Docker 时请显式加开关并复核返回值。
+- `classify_cloud_tier` 按 `vram_total_mb` 判档。T2、T3、T4、T5、T6 的下界依次为 7168、10752、14848、36864、77824，低于 7168 为 T1。T6 标记为常驻模式。每个模型另有最低显存条件。
+- [Colab 笔记本](colab_launcher.ipynb)默认检出 `main`、启动本地服务并创建临时 Cloudflare 隧道。仅在专用运行时执行，最后一个代码单元会停止同名旧进程并输出访问令牌。其 `COMMERCIAL_ONLY` 设置仅经环境变量传入，受上述 CLI 行为影响。不要分享带输出或密钥的笔记本。需要严格筛选时使用上面的显式命令。
+
+本地 `sd-cli` 和权重检查属于另一条流程，可在 `backend` 下运行 `uv run python -m portrait_craft.ai_runtime.personal_doctor --help`。

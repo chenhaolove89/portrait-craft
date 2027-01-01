@@ -1,6 +1,9 @@
 # Portrait Craft 开放式可叠加预设生态架构与分期路线图
 
-> **文档状态**：正式立项规划（唯一真相源 / Single Source of Truth）  
+> **历史文档 / 截至 2026-12-10**（2027-01-01 归档）。下文保留当时的设计、进度和验收目标。当前使用方法见[架构与使用指南](architecture-and-usage.md)和[更新记录](../CHANGELOG.md)。
+>
+> **与 `9dbab24` 对照**　[传统预设](../backend/src/portrait_craft/core/presets.py)现有 16 项，[v2 预设](../backend/src/portrait_craft/core/builtin_presets_v2.py)已扩充至人像 18、场景 36、组合 20，共 74 项。官网已迁至 [React 前端](../website/src/App.tsx)，分享码实现见 [shareCodeV2.ts](../website/src/data/shareCodeV2.ts)。下文的 8 项和 10/15/6 是旧基线与阶段计划。
+
 > **适用范围**：`backend`（Python 引擎与本地资产库）、`apps/desktop`（Tauri v2 桌面端工作台）、`website`（开放社区预设广场）  
 > **立项日期**：2026-12-09  
 > **关联文档**：[architecture-and-usage.md](./architecture-and-usage.md) · [commercial-benchmark-roadmap.md](./commercial-benchmark-roadmap.md)
@@ -10,7 +13,7 @@
 ## 一、背景与立项目标
 
 ### 1.1 现状盘点与核心痛点
-基于当前代码基线（`v0.2.2`），Portrait Craft 已具备高度模块化的底层参数域（`RetouchStrengths`、`EditSettings`、`face_edits`）、`recipeSync.ts` 分组同步、基础 Lightroom `.xmp` 导入（`xmpPresetImporter.ts`）、3D `.cube` LUT 托管库（`core/luts.py`）以及官网 `PC1-` 分享码广场（`website/app.js`）。但在真实商业修图体验上存在四大短板：
+基于当前代码基线（`v0.2.2`），Portrait Craft 已具备高度模块化的底层参数域（`RetouchStrengths`、`EditSettings`、`face_edits`）、`recipeSync.ts` 分组同步、基础 Lightroom `.xmp` 导入（`xmpPresetImporter.ts`）、3D `.cube` LUT 托管库（`core/luts.py`）以及官网 `PC1-` 分享码广场（旧版入口现已迁至 [官网前端](../website/src/App.tsx)）。但在真实商业修图体验上存在四大短板：
 
 1. **预设总量偏少且僵化**：内置预设仅 8 套写死在 `backend/src/portrait_craft/core/presets.py`（`BUILTIN_PRESETS`）。
 2. **全量覆盖，无法叠加**：内置预设与自定义预设（`PresetLibrary.tsx`）点击即全量覆盖整份 `WorkbenchRecipe`——切换色调会冲掉人像精修，换人像参数又会丢失调色。
@@ -206,7 +209,7 @@ interface ActivePresetSlot {
 ## 三、本地开放存储架构与 API 规划
 
 ### 3.1 本地托管目录结构（取代 `localStorage`）
-参照并复用 [core/luts.py](file:///d:/portrait-craft/backend/src/portrait_craft/core/luts.py) 中成熟的原子写入与路径安全机制（`PathGuard`、禁止路径穿越、体积上限校验），在用户数据目录下建立开放预设根目录（如 `%APPDATA%/PortraitCraft/library/` 或 `PORTRAIT_CRAFT_DATA_DIR/library/`，界面提供「打开本地预设文件夹」快捷按钮）：
+参照并复用 [core/luts.py](../backend/src/portrait_craft/core/luts.py) 中成熟的原子写入与路径安全机制（`PathGuard`、禁止路径穿越、体积上限校验），在用户数据目录下建立开放预设根目录（如 `%APPDATA%/PortraitCraft/library/` 或 `PORTRAIT_CRAFT_DATA_DIR/library/`，界面提供「打开本地预设文件夹」快捷按钮）：
 
 ```text
 <data_dir>/library/
@@ -291,7 +294,7 @@ flowchart LR
 
 ## 五、开放社区预设生态闭环（Phase 3）
 
-依托现有 [website/app.js](file:///d:/portrait-craft/website/app.js) 的零运维 GitHub 社区广场，将其演进为双向互通的开放生态：
+依托现有 [官网预设模块](../website/src/data/presets.ts) 的零运维 GitHub 社区广场，将其演进为双向互通的开放生态：
 
 1. **分享协议升级：`PC2-`（严格向下兼容 `PC1-`）**
    - 格式：`PC2-<base64url(zlib_deflate(compact_json))>`，压缩后体积较 `PC1-` 缩小约 40%–60%，可轻松放进 URL、二维码、小红书/微信文案。
@@ -396,8 +399,8 @@ flowchart LR
 **目标**：把官网广场、桌面端工作台与第三方创作者连接成真正开放的预设分享网络。
 
 - **协议与官网改动**：
-  - 定义 `PC2-` 分享码编解码器（后端、桌面端、`website/app.js` 三端共用同一规范），向下兼容 `PC1-`。
-  - 升级 `website/app.js` 与 `website/index.html`：支持按 `人物 / 场景 / 组合` 分类筛选、查看预设包含的具体板块标签、下载 `.pcpreset`、以及新增「在桌面端一键安装」按钮（`portraitcraft://preset/install?...`）。
+  - 定义 `PC2-` 分享码编解码器（后端、桌面端、[官网分享码模块](../website/src/data/shareCodeV2.ts) 三端共用同一规范），向下兼容 `PC1-`。
+  - 升级[官网应用入口](../website/src/App.tsx) 与 `website/index.html`：支持按 `人物 / 场景 / 组合` 分类筛选、查看预设包含的具体板块标签、下载 `.pcpreset`、以及新增「在桌面端一键安装」按钮（`portraitcraft://preset/install?...`）。
 - **桌面端改动**：
   - Tauri v2 集成 `tauri-plugin-deep-link` 注册 `portraitcraft://` 协议与单实例唤起转发。
   - 工作台新增「社区广场」面板：直连官方社区源 + 支持添加第三方 `feed.json` 订阅源；支持对当前编辑照片**免安装实时试看**、一键安装到对应槽位、一键脱敏投稿发布。

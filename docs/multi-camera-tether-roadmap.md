@@ -1,7 +1,9 @@
 # Portrait Craft 多品牌相机联机拍摄规划文档（有线 USB OTG + 内嵌无线 FTP）
 
-> **文档定位**：本规划作为 Portrait Craft 移动端（及桌面端联动）多品牌相机接入的唯一真相源。所有架构拆分、厂商私有 PTP 协议实现、无线 FTP 接收、安全约束与验收标准均严格以本文档为准。
+> **历史文档 / 截至 2026-12-10**（2027-01-01 归档）。下文保留当时的设计、进度和验收目标。当前使用方法见[架构与使用指南](architecture-and-usage.md)和[更新记录](../CHANGELOG.md)。
 >
+> **与 `9dbab24` 对照**　[Android 桥](../apps/mobile/android-bridge)已包含五个品牌适配器、通用 PTP 和内嵌 FTP。USB 调度保留在 [SonyPtpUsbDriver.kt](../apps/mobile/android-bridge/SonyPtpUsbDriver.kt)。[JVM 协议测试](../apps/mobile/android-bridge-tests/CameraProtocolAndFtpTests.kt)不等于每个机型、固件或取景模式已实拍验收。
+
 > **核心原则**：
 > 1. **有线优先、无线补位**：以 **纯 Kotlin 原生 USB OTG** 为主力（速度最快、稳定性最高、支持实时取景与软快门）；同步内嵌 **轻量本地 FTP 接收器** 作为免插线全品牌兜底方案。
 > 2. **零回归保护**：完整保留已验证的 Sony Alpha / ZV-E10 联机体验与 **P1-2 原片先落盘 IndexedDB 再 ACK 删缓存** 的防丢片铁律。
@@ -39,7 +41,7 @@ apps/mobile/android-bridge/
 ├── PtpIoChannel.kt                  # 纯接口抽象（Bulk Out/In + Interrupt In + Control Reset），支持 JVM 字节级单测
 ├── PtpTransport.kt                  # ISO 15740 帧收发、ZLP 处理、流式落盘、Interrupt 事件读取、设备信息解析
 ├── CameraSessionAdapter.kt          # 品牌适配器统一接口 + CaptureSink + 统一格式过滤/命名/状态回传
-├── CameraPtpOrchestrator.kt         # USB 权限、热插拔防抖、品牌识别路由、断线自愈、诊断快照导出
+├── SonyPtpUsbDriver.kt             # 调度实现沿用旧文件名，USB 权限、热插拔防抖、品牌识别路由、断线自愈、诊断快照导出
 ├── SonySdioAdapter.kt               # 索尼 Alpha / ZV / FX 私有 SDIO 协议（从原实现无损抽离）
 ├── CanonEosAdapter.kt               # 佳能 EOS R / 5D / M 私有事件、双存、取景与软快门适配器
 ├── NikonMtpAdapter.kt               # 尼康 Z / D 私有事件（卡+SDRAM）、取景与软快门适配器
@@ -182,7 +184,7 @@ apps/mobile/android-bridge/
 
 ### Phase C1：多品牌底座重构 + 佳能 + 尼康 + 内嵌无线 FTP + 诊断工具（优先级：P0）
 - **交付内容**：
-  1. 拆分 [SonyPtpUsbDriver.kt](../apps/mobile/android-bridge/SonyPtpUsbDriver.kt) 为 `PtpIoChannel.kt`、`PtpTransport.kt`（含 USB Interrupt IN 端点读取）、`CameraSessionAdapter.kt`、`CameraPtpOrchestrator.kt`、`SonySdioAdapter.kt`、`GenericPtpAdapter.kt`（Interrupt 优先）；保持外部兼容门面确保零回归。
+  1. 拆分 [SonyPtpUsbDriver.kt](../apps/mobile/android-bridge/SonyPtpUsbDriver.kt) 为 `PtpIoChannel.kt`、`PtpTransport.kt`（含 USB Interrupt IN 端点读取）、`CameraSessionAdapter.kt`、相机调度层（现位于 `SonyPtpUsbDriver.kt`）、`SonySdioAdapter.kt`、`GenericPtpAdapter.kt`（Interrupt 优先）；保持外部兼容门面确保零回归。
   2. 实现 **`CanonEosAdapter.kt`**（佳能 `0x9114/0x9115/0x9116` 事件流 + `0xC181/0xC186` 边拍边传 + `0x9117/0x9118` 释放缓存 + `0x9153` 实时取景 + `0x9128/0x9129` 软快门）。
   3. 实现 **`NikonMtpAdapter.kt`**（尼康 `0x90C7` 事件流 + `0x4002/0xC101` 边拍边传 + `0x9201/0x9203/0x9202` 实时取景 + `0x9207` 软快门）。
   4. 实现 **`EmbeddedFtpReceiver.kt`**（只写鉴权、PASV/EPSV + 同源 PORT 防反弹、路径穿越与扩展名拦截、接入统一 `PendingCapture` 队列与格式过滤）。

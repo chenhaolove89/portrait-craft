@@ -1,6 +1,9 @@
 # Portrait Craft 桌面端项目制修图工作流与跨端项目同步架构规划
 
-> **文档状态**：正式架构规划（唯一真相源 / Single Source of Truth）  
+> **历史文档 / 截至 2026-12-10**（2027-01-01 归档）。下文保留当时的设计、进度和验收目标。当前使用方法见[架构与使用指南](architecture-and-usage.md)和[更新记录](../CHANGELOG.md)。
+>
+> **与 `9dbab24` 对照**　[项目服务](../backend/src/portrait_craft/core/projects.py)已有项目工作区、导入、重连与版本管理。[手机项目接口](../backend/src/portrait_craft/api/remote_mobile.py)已支持同步和照片归档。后续还加入了桌面自动保存合并及迟到手机配方的保护。具体路由、授权和冲突处理以实现为准。
+
 > **适用范围**：`backend`（项目存储引擎、工作区隔离、手机联机项目同步与配方映射）、`apps/desktop`（项目中心 Project Hub、新建向导、项目工作台与旧工作区迁移）、`apps/mobile`（联机项目自动建档、照片归纳与已修参数回传）、`native/tsnet-bridge` + Rust P2P 网关（新增手机同步路由白名单对齐）  
 > **立项日期**：2026-12-10  
 > **关联文档**：[open-preset-ecosystem-roadmap.md](./open-preset-ecosystem-roadmap.md) · [embedded-tailscale-tsnet-roadmap.md](./embedded-tailscale-tsnet-roadmap.md)

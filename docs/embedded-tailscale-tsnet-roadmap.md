@@ -1,6 +1,9 @@
 # Portrait Craft 内嵌 Tailscale (`tsnet`) 多通道异地联机架构与分期路线图
 
-> **文档状态**：正式架构规划（唯一真相源 / Single Source of Truth）  
+> **历史文档 / 截至 2026-12-10**（2027-01-01 归档）。下文保留当时的设计、进度和验收目标。当前使用方法见[架构与使用指南](architecture-and-usage.md)和[更新记录](../CHANGELOG.md)。
+>
+> **与 `9dbab24` 对照**　[Go 桥](../native/tsnet-bridge)、[桌面宿主](../apps/desktop/src-tauri/src/tsnet_host.rs)、[手机选路](../apps/mobile/src/services/homeRigClient.ts)和分片上传已经接入。现在可用 PCM3 统一配对，保留 iroh 备用通道。网络穿透、性能与稳定性需在实际网络验证，见[手机指南](../apps/mobile/README.md)。
+
 > **适用范围**：`native/tsnet-bridge`（跨端 Go `tsnet` 核心）、`apps/desktop`（Windows/macOS 桌面端）、`apps/mobile`（Android APK 与前端）、`backend`（路由/上传分片与安全纵深）、`.github/workflows`（CI/Release 构建链）  
 > **立项日期**：2026-12-09  
 > **关联文档**：[architecture-and-usage.md](./architecture-and-usage.md) · [open-preset-ecosystem-roadmap.md](./open-preset-ecosystem-roadmap.md)
