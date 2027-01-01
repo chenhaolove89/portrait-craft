@@ -262,6 +262,7 @@ export interface NativeBackendStatus {
   token_protected?: boolean;
   sidecar_found?: boolean;
   last_exit_code?: number | null;
+  last_exit_signal?: number | null;
   log_path?: string | null;
   last_error?: string | null;
 }
@@ -338,36 +339,111 @@ export async function restartNativeBackend(): Promise<NativeBackendStatus | null
   return status?.last_error ? { ...status, last_error: nativeMessage(status.last_error) } : status;
 }
 
-export async function waitForNativeBackendReady(options?: {
+export const NATIVE_PORT_TIMEOUT_MS = 120_000;
+const NATIVE_HEALTH_TIMEOUT_MS = 10_000;
+
+export type NativeStartupFailure =
+  | { kind: "exited"; status: NativeBackendStatus }
+  | { kind: "status-unavailable" }
+  | { kind: "port-timeout" }
+  | { kind: "health-failed"; httpStatus?: number };
+
+interface NativeStartupOptions {
   timeoutMs?: number;
   pollIntervalMs?: number;
+  initialStatus?: NativeBackendStatus | null;
   checkStatus?: () => Promise<NativeBackendStatus | null>;
-  checkHealth?: () => Promise<boolean>;
+  checkHealth?: (signal: AbortSignal) => Promise<HealthReport | boolean>;
   onStatus?: (status: NativeBackendStatus) => void;
-}): Promise<boolean> {
-  const timeoutMs = options?.timeoutMs ?? 30000;
-  const pollIntervalMs = options?.pollIntervalMs ?? 180;
-  const checkStatus = options?.checkStatus ?? getNativeBackendStatus;
-  const checkHealth = options?.checkHealth ?? (async () => {
-    try {
-      await fetchHealth({ fast: true });
-      return true;
-    } catch {
-      return false;
-    }
-  });
+}
 
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    const status = await checkStatus();
-    if (!status) return false;
-    syncNativeBindingFromStatus(status);
-    options?.onStatus?.(status);
-    if (!status.starting && status.reachable && await checkHealth()) return true;
-    if (!status.starting && !status.managed_running && !status.reachable) return false;
-    if (Date.now() >= deadline) return false;
-    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+type HealthProbeResult =
+  | { kind: "ready"; version: string | null }
+  | { kind: "health-failed"; httpStatus?: number };
+
+async function probeNativeHealth(
+  status: NativeBackendStatus,
+  signal: AbortSignal,
+): Promise<HealthReport> {
+  const base = getApiBaseUrl();
+  if (status.managed_running && base === "http://127.0.0.1:" + status.port) {
+    // The engine explicitly permits loopback health GETs. Keep this a simple
+    // request so a webview need not preflight the JSON and admin token headers.
+    const response = await fetchEngineResponse(base + "/health?fast=1", {
+      signal,
+      headers: { "Accept-Language": locale() },
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+    });
+    if (!response.ok) throw new ApiHttpError(response.status, response.statusText);
+    return response.json();
   }
+  return fetchHealth({ fast: true, signal });
+}
+
+export async function waitForNativeBackendStartup(
+  options: NativeStartupOptions = {},
+): Promise<HealthProbeResult | NativeStartupFailure> {
+  const pollIntervalMs = options.pollIntervalMs ?? 180;
+  const checkStatus = options.checkStatus ?? getNativeBackendStatus;
+  let deadline = Date.now() + (options.timeoutMs ?? NATIVE_PORT_TIMEOUT_MS);
+  const controller = new AbortController();
+  let pending: Promise<HealthProbeResult> | undefined;
+  let failure: NativeStartupFailure | undefined;
+  let attempts = 0;
+  let status = options.initialStatus ?? await checkStatus();
+  try {
+    while (true) {
+      if (!status) return { kind: "status-unavailable" };
+      syncNativeBindingFromStatus(status);
+      options.onStatus?.(status);
+      if (!status.managed_running && (status.last_exit_code != null || status.last_exit_signal != null
+        || (!status.starting && !status.reachable))) {
+        return { kind: "exited", status };
+      }
+      // Check the child once more after a failed request. Its exit may have
+      // caused that failure, even if a different process now owns the port.
+      if (failure) return failure;
+      if (Date.now() >= deadline) {
+        return attempts ? { kind: "health-failed" } : { kind: "port-timeout" };
+      }
+      if (!status.starting && status.reachable && !pending) {
+        if (attempts++ === 0) deadline = Math.min(deadline, Date.now() + NATIVE_HEALTH_TIMEOUT_MS);
+        const probe = options.checkHealth
+          ? options.checkHealth(controller.signal)
+          : probeNativeHealth(status, controller.signal);
+        pending = probe.then((report): HealthProbeResult => {
+          if (report === true) return { kind: "ready", version: null };
+          if (!report || report.status !== "ok" || typeof report.version !== "string") {
+            return { kind: "health-failed" };
+          }
+          return { kind: "ready", version: report.version };
+        }).catch((error): HealthProbeResult => ({
+          kind: "health-failed",
+          httpStatus: error instanceof ApiHttpError ? error.status : undefined,
+        }));
+      }
+      // Keep polling native process status even if WebKit hangs on a request.
+      const tick = new Promise<null>((resolve) =>
+        setTimeout(() => resolve(null), Math.min(pollIntervalMs, deadline - Date.now())),
+      );
+      const result = pending ? await Promise.race([pending, tick]) : await tick;
+      if (result?.kind === "ready") return result;
+      if (result) {
+        pending = undefined;
+        if (result.httpStatus || attempts >= 3) failure = result;
+        else await tick;
+      }
+      status = await checkStatus();
+    }
+  } finally {
+    controller.abort();
+  }
+}
+
+export async function waitForNativeBackendReady(options?: NativeStartupOptions): Promise<boolean> {
+  return (await waitForNativeBackendStartup(options)).kind === "ready";
 }
 
 export async function initializeNativeBackend(): Promise<void> {
@@ -595,8 +671,8 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
-export function fetchHealth(options?: { fast?: boolean }): Promise<HealthReport> {
-  return requestJson<HealthReport>(options?.fast ? "/health?fast=1" : "/health");
+export function fetchHealth(options?: { fast?: boolean; signal?: AbortSignal }): Promise<HealthReport> {
+  return requestJson<HealthReport>(options?.fast ? "/health?fast=1" : "/health", { signal: options?.signal });
 }
 
 export function fetchPresets(): Promise<PresetConfig[]> {

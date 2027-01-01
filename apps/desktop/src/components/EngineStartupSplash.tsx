@@ -71,7 +71,7 @@ function resolveStageMeta(
             ? tr("engineStartupSplash.connectingTo", { endpoint })
             : tr("engineStartupSplash.checkingSavedCredentials")
           : elapsedSec >= 5
-            ? tr("engineStartupSplash.unpackingAiComponentsCanTake10")
+            ? tr("engineStartupSplash.initializationMayTakeLonger")
             : tr("engineStartupSplash.startingLocalInferenceInTheBackground"),
       };
     case "connecting":
@@ -79,11 +79,13 @@ function resolveStageMeta(
         stepIndex: 1,
         percent: 54,
         headline: isRemote ? tr("engineStartupSplash.connectingToRemoteEngine") : tr("engineStartupSplash.waitingForLocalPort"),
-        detail: endpoint
-          ? tr("engineStartupSplash.waitingForHandshakeWith", { endpoint })
-          : isRemote
-            ? tr("engineStartupSplash.connectingToRemoteEngine2")
-            : tr("engineStartupSplash.waitingForLocalListener"),
+        detail: !isRemote && elapsedSec >= 5
+          ? tr("engineStartupSplash.initializationMayTakeLonger")
+          : endpoint
+            ? tr("engineStartupSplash.waitingForHandshakeWith", { endpoint })
+            : isRemote
+              ? tr("engineStartupSplash.connectingToRemoteEngine2")
+              : tr("engineStartupSplash.waitingForLocalListener"),
       };
     case "verifying":
       return {
