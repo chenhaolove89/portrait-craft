@@ -1,4 +1,4 @@
-import { tr } from "../i18n";
+import { tr, photoUnit } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { Camera, Copy, Lock, MonitorPlay, Sparkles, Square, Wifi } from "lucide-react";
 import { getFtpTetherStatus, startFtpTether, stopFtpTether } from "../services/client";
@@ -204,7 +204,7 @@ export function TetherPanel({
           <Camera size={14} aria-hidden="true" /> {tr("tetherPanel.tetheredEditing")}
           {session && (
             <span className={`tether-summary-badge ${watching ? "is-live" : ""}`}>
-              {watching ? tr("tetherPanel.live") + " " : ""}{tr("tetherPanel.imported")} {session.captured_count} {tr("app.photos")}
+              {watching ? tr("tetherPanel.live") + " " : ""}{tr("tetherPanel.imported")} {session.captured_count} {photoUnit(session.captured_count)}
             </span>
           )}
         </>
@@ -313,7 +313,7 @@ export function TetherPanel({
 
       {session && (
         <div className="delivery-status" role="status">
-          <strong>{statusLabel}</strong> {tr("tetherPanel.imported2")} {session.captured_count} {tr("app.photos")}
+          <strong>{statusLabel}</strong> {tr("tetherPanel.imported2")} {session.captured_count} {photoUnit(session.captured_count)}
           {session.failed_count > 0 ? " " + tr("tetherPanel.failed", { failed_count: session.failed_count }) : ""}
           {session.auto_grade && (
             <span className="tether-status-chip">

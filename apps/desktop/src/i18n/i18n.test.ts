@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import ts from "typescript";
 import {
   formatDate, formatNumber, initializeLanguage, finishLanguageMigration, locale,
-  messages, refreshSystemLanguage, resolveLanguage, setLanguage, tr, type Locale,
+  messages, photoUnit, refreshSystemLanguage, resolveLanguage, setLanguage, tr, type Locale,
 } from "./index";
 import { historyMessage, readHistoryLabel, renderHistoryLabel } from "./history";
 import { nativeMessage } from "./native";
@@ -93,6 +93,8 @@ describe("offline catalogs", () => {
       expect(formatDate("invalid")).toBe("—");
     }
     expect(labels.size).toBe(3);
+    setLanguage("en");
+    expect([0, 1, 2].map(photoUnit)).toEqual(["photos", "photo", "photos"]);
   });
 });
 

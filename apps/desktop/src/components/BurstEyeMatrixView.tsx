@@ -1,4 +1,4 @@
-import { tr } from "../i18n";
+import { tr, photoUnit } from "../i18n";
 import { cullLabel } from "../services/cullPresentation";
 import { useState } from "react";
 import {
@@ -98,7 +98,7 @@ export function BurstEyeMatrixView({
             >
               {selectableGroups.map((group) => (
                 <option key={group.group_id} value={group.group_id}>
-                  {cullLabel(group.label)}（{group.photo_paths.length} {tr("app.photos")}{group.avg_score > 0 ? " " + tr("burstEyeMatrixView.avg", { avg_score: group.avg_score }) : ""}）
+                  {cullLabel(group.label)}（{group.photo_paths.length} {photoUnit(group.photo_paths.length)}{group.avg_score > 0 ? " " + tr("burstEyeMatrixView.avg", { avg_score: group.avg_score }) : ""}）
                 </option>
               ))}
             </select>

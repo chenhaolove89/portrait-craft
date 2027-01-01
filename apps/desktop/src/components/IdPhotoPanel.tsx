@@ -1,4 +1,4 @@
-import { tr, locale } from "../i18n";
+import { tr, photoUnit, locale } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -564,7 +564,7 @@ export function IdPhotoPanel({
       <p className="id-photo-meta-hint">
         {activeSpec.notes} · {activeSheet.name} · {estimatedLayout.orientation} · {tr("idPhotoPanel.estimated")}{" "}
         <strong>
-          {estimatedLayout.columns}×{estimatedLayout.rows} = {estimatedLayout.count} {tr("app.photos")}
+          {estimatedLayout.columns}×{estimatedLayout.rows} = {estimatedLayout.count} {photoUnit(estimatedLayout.count)}
         </strong>
         （300 DPI sRGB）
       </p>

@@ -1,4 +1,4 @@
-import { tr } from "../i18n";
+import { tr, photoUnit } from "../i18n";
 import { useEffect, useRef } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Plus, Sparkles, Star, UserMinus, X } from "lucide-react";
 import { getCulling } from "../services/culling";
@@ -126,7 +126,7 @@ export function Filmstrip({
 
         <div className="filmstrip-meta-actions">
           {selectedPaths.size > 1 && (
-            <span className="filmstrip-sel-badge tnum">{tr("app.selected")} {selectedPaths.size} {tr("app.photos")}</span>
+            <span className="filmstrip-sel-badge tnum">{tr("app.selected")} {selectedPaths.size} {photoUnit(selectedPaths.size)}</span>
           )}
           {onRemoveFromPool && currentPath && (
             <button

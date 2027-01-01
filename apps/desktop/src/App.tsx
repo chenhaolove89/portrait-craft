@@ -1,5 +1,5 @@
 import { historyMessage, type HistoryLabel } from "./i18n/history";
-import { tr } from "./i18n";
+import { tr, photoUnit } from "./i18n";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { ArrowRight, Copy, Undo2, Upload, X } from "lucide-react";
@@ -1741,7 +1741,7 @@ export function App({
   const visibleNotice = previewError ?? editorFeedback;
   const groupActions = (selectedPaths.size > 1 || syncTargets.length > 0 || canUndoSync) && (
     <div className="photo-group-actions" aria-label={tr("app.selectionActions")}>
-      <span className="tnum" aria-live="polite">{tr("app.selected")} <strong>{selectedPaths.size}</strong> {tr("app.photos")}</span>
+      <span className="tnum" aria-live="polite">{tr("app.selected")} <strong>{selectedPaths.size}</strong> {photoUnit(selectedPaths.size)}</span>
       {mode === "library" && selectedPaths.size > 0 && (
         <button
           type="button"

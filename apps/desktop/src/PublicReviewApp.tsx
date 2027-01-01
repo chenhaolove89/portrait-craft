@@ -1,5 +1,4 @@
-import { tr } from "./i18n";
-import { formatDate, locale } from "./i18n";
+import { formatDate, formatNumber, locale, tr } from "./i18n";
 import { LanguageSelect } from "./i18n/LanguageSelect";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -216,9 +215,9 @@ export function PublicReviewApp({ token }: { token: string }) {
         </section>
 
         <div className="review-status-strip" aria-label={tr("publicReviewApp.reviewProgress")}>
-          <span><strong>{gallery.images.length}</strong> {tr("publicReviewApp.photos")}</span>
-          <span><strong>{keptCount}</strong> {tr("publicReviewApp.picks")}</span>
-          <span><strong>{commentCount}</strong> {tr("publicReviewApp.comments")}</span>
+          <span><strong>{formatNumber(gallery.images.length)}</strong> {tr(gallery.images.length === 1 ? "publicReviewApp.onePhoto" : "publicReviewApp.photos")}</span>
+          <span><strong>{formatNumber(keptCount)}</strong> {tr(keptCount === 1 ? "publicReviewApp.onePick" : "publicReviewApp.picks")}</span>
+          <span><strong>{formatNumber(commentCount)}</strong> {tr(commentCount === 1 ? "publicReviewApp.oneComment" : "publicReviewApp.comments")}</span>
           <span className="review-status-submission">{draft.baseVersion > 0
             ? tr("publicReviewApp.versionSentYouCanStillEdit", { baseVersion: draft.baseVersion }) : tr("publicReviewApp.notSubmitted")}</span>
         </div>
@@ -269,11 +268,11 @@ export function PublicReviewApp({ token }: { token: string }) {
             <fieldset className="review-rating"><legend>{tr("publicReviewApp.rating")}</legend>
               <div>{([1, 2, 3, 4, 5] as const).map((rating) => <button type="button" key={rating}
                 className={rating <= selection.rating ? "active" : ""}
-                aria-label={tr("publicReviewApp.stars", { filename: active.filename, rating })} aria-pressed={selection.rating === rating}
-                title={tr("publicReviewApp.starsClickAgainToClear", { rating })}
+                aria-label={tr(rating === 1 ? "publicReviewApp.oneStar" : "publicReviewApp.stars", { filename: active.filename, rating })} aria-pressed={selection.rating === rating}
+                title={tr(rating === 1 ? "publicReviewApp.oneStarClickAgainToClear" : "publicReviewApp.starsClickAgainToClear", { rating })}
                 onClick={() => updateSelection({ rating: selection.rating === rating ? 0 : rating })}>
                 <Star size={29} fill={rating <= selection.rating ? "currentColor" : "none"} /></button>)}</div>
-              <small>{selection.rating ? tr("publicReviewApp.stars2", { rating: selection.rating }) : tr("publicReviewApp.unrated")}</small>
+              <small>{selection.rating ? tr(selection.rating === 1 ? "publicReviewApp.oneStarRating" : "publicReviewApp.stars2", { rating: selection.rating }) : tr("publicReviewApp.unrated")}</small>
             </fieldset>
             <label className="review-comment"><span><MessageSquare size={17} />{tr("publicReviewApp.commentsForThePhotographer")}</span>
               <textarea value={selection.comment} maxLength={2000} rows={5}

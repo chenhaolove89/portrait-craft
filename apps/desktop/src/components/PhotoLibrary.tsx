@@ -1,4 +1,4 @@
-import { tr, locale } from "../i18n";
+import { tr, photoUnit, locale } from "../i18n";
 import { hasIssue } from "../i18n/cullLegacy";
 import { cullLabel, cullReason, recommendation, cullTags } from "../services/cullPresentation";
 import { useEffect, useMemo, useState } from "react";
@@ -501,7 +501,7 @@ export function PhotoLibrary({
         <div className="library-title-block">
           <h1>
             {tr("photoLibrary.cullingWorkspace")}{" "}
-            <small>{visible.length === images.length ? images.length : `${visible.length} / ${images.length}`} {tr("app.photos")}</small>
+            <small>{visible.length === images.length ? images.length : `${visible.length} / ${images.length}`} {photoUnit(images.length)}</small>
           </h1>
           <div className="library-shortcut-hint" aria-label={tr("photoLibrary.cullingShortcuts")}>
             <span><kbd>P</kbd> {tr("photoLibrary.pick")}</span>
@@ -907,7 +907,7 @@ export function PhotoLibrary({
                   >
                     {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
                     <strong>{cullLabel(group.label)}</strong>
-                    <span className="burst-count-badge">{items.length} {tr("app.photos")}</span>
+                    <span className="burst-count-badge">{items.length} {photoUnit(items.length)}</span>
                     {group.is_burst && group.avg_score > 0 && (
                       <span className="burst-avg-badge">{tr("photoLibrary.avg")} {group.avg_score}</span>
                     )}

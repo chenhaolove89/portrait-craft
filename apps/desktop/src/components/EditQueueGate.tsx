@@ -1,4 +1,4 @@
-import { tr } from "../i18n";
+import { tr, photoUnit } from "../i18n";
 import { ArrowLeft, CheckCircle2, Layers, SlidersHorizontal, Sparkles } from "lucide-react";
 
 export interface EditQueueGateProps {
@@ -26,7 +26,7 @@ export function EditQueueGate({
         <div className="edit-queue-steps" aria-hidden="true">
           <span className="eq-step is-done">
             <Layers size={13} />
-            {tr("deliveryPanel.originals")} {totalCount} {tr("app.photos")}
+            {tr("deliveryPanel.originals")} {totalCount} {photoUnit(totalCount)}
           </span>
           <span className="eq-step-arrow">→</span>
           <span className="eq-step is-current">

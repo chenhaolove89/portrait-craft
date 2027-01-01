@@ -67,6 +67,10 @@ export function tr<K extends MessageKey>(key: K, ...args: Args<K>): string {
   return formatMessage(key, args[0]);
 }
 
+export function photoUnit(count: number) {
+  return tr(count === 1 ? "app.onePhoto" : "app.photos");
+}
+
 function apply(language: Language) {
   preference = language;
   active = language === "system" ? browserLocale() : language;

@@ -72,3 +72,23 @@
   .review-header .review-deadline { order: 3; flex-basis: 100%; text-align: start; }
   .public-review .review-wordmark { letter-spacing: .06em; }
 }
+
+/* Allocate scope tabs by text width, especially the longer English "Background". */
+.edit-workbench .btn.btn-xs:not(.btn-icon),
+.edit-workbench .atelier-subtab-btn {
+  min-width: 0;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+}
+.edit-workbench .edit-tabs.edit-scopes {
+  display: flex;
+  gap: 2px;
+}
+.edit-workbench .edit-scopes button {
+  flex: 1 0 auto;
+  padding-inline: 4px;
+  overflow-wrap: normal;
+  white-space: nowrap;
+}

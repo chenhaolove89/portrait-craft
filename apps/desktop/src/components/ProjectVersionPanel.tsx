@@ -221,7 +221,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
     </div>}
     <div className="project-version-list">
       {selected?.versions.map((version) => <div className="project-version-row" key={version.version_id}>
-        <div><strong>{tr("projectVersionPanel.versionPhotos", { version: version.version, count: formatNumber(version.image_count) })}</strong>
+        <div><strong>{tr(version.image_count === 1 ? "projectVersionPanel.versionPhoto" : "projectVersionPanel.versionPhotos", { version: version.version, count: formatNumber(version.image_count) })}</strong>
           {version.note && <span>{version.note}</span>}
           <time dateTime={version.created_at}>{formatDate(version.created_at)}</time></div>
         <button type="button" className="btn btn-secondary" disabled={!!busy}

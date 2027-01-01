@@ -1,4 +1,4 @@
-import { tr } from "../i18n";
+import { tr, photoUnit } from "../i18n";
 import { useMemo, useState } from "react";
 import { ArrowLeft, CheckCircle2, Layers, PackageCheck, ShieldCheck, SlidersHorizontal, Sparkles } from "lucide-react";
 import { buildDeliveryPlan } from "../services/delivery";
@@ -136,7 +136,7 @@ export function DeliveryPanel({
           disabled={!canExport || isSubmitting || plan.items.length === 0}
           onClick={() => onExport(plan.items)}
         >
-          <PackageCheck size={14} /> {tr("deliveryPanel.export")} {plan.items.length} {tr("app.photos")}
+          <PackageCheck size={14} /> {tr("deliveryPanel.export")} {plan.items.length} {photoUnit(plan.items.length)}
         </button>
       </div>
 
