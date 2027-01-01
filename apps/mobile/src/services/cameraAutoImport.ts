@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 /**
  * Local on-device camera auto-import watcher (no home PC required).
  *
@@ -119,7 +120,7 @@ export function isTauriNativeRuntime(): boolean {
 export async function pickCameraDirectoryHandle(): Promise<DirPickerHandle> {
   const picker = (window as WindowWithDirPicker).showDirectoryPicker;
   if (!picker) {
-    throw new Error("当前浏览器暂不支持目录监听授权，请使用 Chrome/Edge 或打包安卓 App。");
+    throw new Error(t("watch.unsupported"));
   }
   return await picker({ mode: "read" });
 }
@@ -241,7 +242,7 @@ export class LocalCameraAutoImporter {
           }
         }
       } catch (err) {
-        callbacks.onError(err instanceof Error ? err.message : "监听相机目录失败");
+        callbacks.onError(err instanceof Error ? err.message : t("watch.failed"));
       } finally {
         this.busy = false;
       }
@@ -306,7 +307,7 @@ export class LocalCameraAutoImporter {
           }
         }
       } catch (err) {
-        callbacks.onError(err instanceof Error ? err.message : "原生目录自动导入失败");
+        callbacks.onError(err instanceof Error ? err.message : t("watch.importFailed"));
       } finally {
         this.busy = false;
       }

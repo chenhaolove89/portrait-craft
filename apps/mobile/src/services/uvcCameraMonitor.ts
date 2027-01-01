@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 /** USB UVC camera discovery (Sony ZV-E10 / HDMI capture cards) & live monitor helpers. */
 
 import type { UvcCameraDevice } from "../types/mobile";
@@ -11,7 +12,7 @@ export function classifyVideoDevice(
   index: number,
 ): UvcCameraDevice {
   const rawLabel = (device.label || "").trim();
-  const label = rawLabel || `视频输入设备 #${index + 1}`;
+  const label = rawLabel || t("uvc.device", { index: index + 1 });
   const isSonyCamera = SONY_CAMERA_RE.test(rawLabel);
   const isExternalUvc = isSonyCamera || EXTERNAL_UVC_RE.test(rawLabel);
   return {
@@ -67,7 +68,7 @@ export interface OpenedUvcStream {
 /** Open a UVC / camera stream preferring 1080p60 while gracefully negotiating down (e.g. ZV-E10 720p30). */
 export async function openUvcCameraStream(deviceId?: string): Promise<OpenedUvcStream> {
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-    throw new Error("当前运行环境不支持摄像头 / UVC 视频流接口。");
+    throw new Error(t("uvc.unsupported"));
   }
 
   const videoConstraints: MediaTrackConstraints = {
@@ -88,7 +89,7 @@ export async function openUvcCameraStream(deviceId?: string): Promise<OpenedUvcS
     width: settings.width ?? 1280,
     height: settings.height ?? 720,
     fps: Math.round(settings.frameRate ?? 30),
-    label: track?.label || "UVC Camera",
+    label: track?.label || t("uvc.camera"),
   };
 }
 
@@ -106,7 +107,7 @@ export function captureVideoFrameDataUrl(
   offscreen.height = Math.max(1, height);
   const ctx = offscreen.getContext("2d");
   if (!ctx) {
-    throw new Error("无法创建离屏画布以定格抓拍画面。");
+    throw new Error(t("uvc.canvas"));
   }
   ctx.drawImage(source, 0, 0, offscreen.width, offscreen.height);
   return {

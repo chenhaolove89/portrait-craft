@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 /** Zero-dependency on-device WebGL2 60fps darkroom engine + offline Canvas exporter. */
 
 import {
@@ -527,7 +528,7 @@ export async function exportOfflineCanvasBlob(
         if (blob) {
           resolve(blob);
         } else {
-          reject(new Error("离线导出失败：当前浏览器无法编码图像 Blob。"));
+          reject(new Error(t("photo.encode")));
         }
       },
       mimeType,

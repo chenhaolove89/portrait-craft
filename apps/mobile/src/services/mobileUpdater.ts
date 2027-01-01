@@ -1,3 +1,5 @@
+import { bridgeText } from "../i18n/bridge";
+import { t } from "../i18n";
 /**
  * Mobile app automatic GitHub Release update checker + native Android in-app APK updater.
  */
@@ -248,7 +250,7 @@ export function selectRecommendedApkAsset(
 }
 
 function summarizeReleaseBody(body: string | undefined): string {
-  if (!body || !body.trim()) return "包含最新功能优化与问题修复，建议更新。";
+  if (!body || !body.trim()) return t("update.notes");
   const text = body.trim();
   return text.length > 600 ? `${text.slice(0, 599).trimEnd()}…` : text;
 }
@@ -294,12 +296,26 @@ export async function checkMobileAppUpdate(
   const allowPrerelease =
     options?.includePrerelease ?? isPrereleaseMobileVersion(normalizedCur);
   const apiUrl = allowPrerelease ? GITHUB_RELEASES_LIST_API : GITHUB_LATEST_RELEASE_API;
+  const failure = (error: string): MobileUpdateCheckResult => ({
+    currentVersion: normalizedCur,
+    latestVersion: null,
+    updateAvailable: false,
+    checked: false,
+    releaseName: null,
+    releaseUrl: GITHUB_RELEASES_PAGE_URL,
+    publishedAt: null,
+    releaseNotes: "",
+    apkName: null,
+    apkUrl: PERMANENT_APK_DOWNLOAD_URL,
+    apkSizeBytes: null,
+    error,
+  });
   try {
     const res = await fetchImpl(apiUrl, {
       headers: { Accept: "application/vnd.github+json" },
     });
     if (!res.ok) {
-      throw new Error(`检查更新失败（GitHub HTTP ${res.status}）`);
+      return failure(t("update.http", { status: res.status }));
     }
     const rawJson = (await res.json()) as unknown;
     const payload = pickReleaseFromResponse(rawJson, allowPrerelease);
@@ -340,21 +356,8 @@ export async function checkMobileAppUpdate(
       apkSizeBytes: asset.sizeBytes,
       error: null,
     };
-  } catch (err) {
-    return {
-      currentVersion: normalizedCur,
-      latestVersion: null,
-      updateAvailable: false,
-      checked: false,
-      releaseName: null,
-      releaseUrl: GITHUB_RELEASES_PAGE_URL,
-      publishedAt: null,
-      releaseNotes: "",
-      apkName: null,
-      apkUrl: PERMANENT_APK_DOWNLOAD_URL,
-      apkSizeBytes: null,
-      error: err instanceof Error ? err.message : "网络连接失败，暂时无法检查更新",
-    };
+  } catch {
+    return failure(t("update.network"));
   }
 }
 
@@ -362,7 +365,8 @@ export function startNativeApkDownload(apkUrl: string): NativeApkUpdateStatus | 
   const bridge = getAndroidNativeBridge();
   if (!bridge) return null;
   try {
-    return JSON.parse(bridge.startApkUpdateDownload(apkUrl)) as NativeApkUpdateStatus;
+    const result = JSON.parse(bridge.startApkUpdateDownload(apkUrl)) as NativeApkUpdateStatus;
+    return { ...result, error: bridgeText(result.errorCode, result.error) };
   } catch {
     return null;
   }
@@ -372,7 +376,8 @@ export function getNativeApkDownloadStatus(): NativeApkUpdateStatus | null {
   const bridge = getAndroidNativeBridge();
   if (!bridge) return null;
   try {
-    return JSON.parse(bridge.getApkUpdateStatus()) as NativeApkUpdateStatus;
+    const result = JSON.parse(bridge.getApkUpdateStatus()) as NativeApkUpdateStatus;
+    return { ...result, error: bridgeText(result.errorCode, result.error) };
   } catch {
     return null;
   }
@@ -382,7 +387,10 @@ export function triggerNativeApkInstall(): NativeApkInstallResult | null {
   const bridge = getAndroidNativeBridge();
   if (!bridge) return null;
   try {
-    return JSON.parse(bridge.installDownloadedApk()) as NativeApkInstallResult;
+    const result = JSON.parse(bridge.installDownloadedApk()) as NativeApkInstallResult;
+    if (result.errorCode) result.error = bridgeText(result.errorCode, result.error);
+    if (result.hintCode) result.message = bridgeText(result.hintCode, result.message);
+    return result;
   } catch {
     return null;
   }

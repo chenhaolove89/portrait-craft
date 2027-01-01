@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
@@ -62,11 +63,11 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
         if (res?.status === "need_install_permission") {
           setNeedInstallPerm(true);
           setInstallNotice(
-            res.message || "请在系统设置开启「允许安装未知应用」，返回后点击「继续安装」。",
+            res.message || t("update.unknownSources"),
           );
         } else if (res?.status === "installer_launched") {
           setNeedInstallPerm(false);
-          setInstallNotice("已唤起安卓系统安装界面，确认后将覆盖升级并保留本地项目。");
+          setInstallNotice(t("update.confirm"));
         } else if (res?.error) {
           setInstallNotice(res.error);
         }
@@ -103,26 +104,26 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
     if (res.status === "need_install_permission") {
       setNeedInstallPerm(true);
       setInstallNotice(
-        res.message || "请在系统设置中允许 Portrait Craft 安装应用更新，返回后再点一次「立即安装」。",
+        res.message || t("update.allow"),
       );
     } else if (res.status === "installer_launched") {
       setNeedInstallPerm(false);
-      setInstallNotice("已调起系统安装器，请点击「更新 / 安装」完成升级。");
+      setInstallNotice(t("update.installer"));
     } else {
-      setInstallNotice(res.error || "调起安装失败，请尝试下方浏览器直接下载。");
+      setInstallNotice(res.error || t("update.installFailed"));
     }
   };
 
   return (
-    <div className="pc-sheet-backdrop" role="dialog" aria-modal="true" aria-label="检查与安装软件更新">
+    <div className="pc-sheet-backdrop" role="dialog" aria-modal="true" aria-label={t("update.dialog")}>
       <div className="pc-sheet pc-update-sheet">
         <div className="pc-sheet-grabber" aria-hidden="true" />
         <header className="pc-sheet-header">
           <div className="pc-sheet-title">
             <Sparkles size={18} />
-            <h2>软件更新 · Portrait Craft</h2>
+            <h2>{t("update.title")}</h2>
           </div>
-          <button type="button" className="pc-icon-btn" onClick={onClose} aria-label="关闭更新弹窗">
+          <button type="button" className="pc-icon-btn" onClick={onClose} aria-label={t("update.close")}>
             <X size={18} />
           </button>
         </header>
@@ -133,13 +134,13 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
               <div>
                 <strong>
                   {updateResult?.updateAvailable && updateResult.latestVersion
-                    ? `发现新版本 v${updateResult.latestVersion}`
-                    : `当前版本 v${updateResult?.currentVersion ?? "0.2.0"}`}
+                    ? t("update.available", { version: updateResult.latestVersion })
+                    : t("update.current", { version: updateResult?.currentVersion ?? "0.2.0" })}
                 </strong>
                 <span className="pc-update-sub">
                   {updateResult?.publishedAt
-                    ? `发布日期：${updateResult.publishedAt.slice(0, 10)}${apkSizeLabel ? ` · ${apkSizeLabel}` : ""}`
-                    : "GitHub Releases 官方签名安装包"}
+                    ? t("update.released", { date: updateResult.publishedAt.slice(0, 10), size: apkSizeLabel ? ` · ${apkSizeLabel}` : "" })
+                    : t("update.signed")}
                 </span>
               </div>
               <button
@@ -149,7 +150,7 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
                 onClick={onCheckNow}
               >
                 <RefreshCw size={13} className={checking ? "pc-spin" : ""} />
-                <span>{checking ? "检查中…" : "重新检查"}</span>
+                <span>{checking ? t("update.checking") : t("update.recheck")}</span>
               </button>
             </div>
 
@@ -160,7 +161,7 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
                 {isDownloading && dlStatus && (
                   <div className="pc-update-progress-box">
                     <div className="pc-update-progress-head">
-                      <span>正在应用内下载新版本 APK…</span>
+                      <span>{t("update.downloading")}</span>
                       <strong>{dlStatus.percent}%</strong>
                     </div>
                     <div className="pc-update-progress-track">
@@ -197,7 +198,7 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
                       onClick={handleInstallReadyApk}
                     >
                       <Download size={16} />
-                      <span>{needInstallPerm ? "已授权，立即安装更新" : "立即安装新版本 APK"}</span>
+                      <span>{needInstallPerm ? t("update.continue") : t("update.install")}</span>
                     </button>
                   ) : (
                     <button
@@ -213,10 +214,10 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
                       )}
                       <span>
                         {isDownloading
-                          ? `下载中 ${dlStatus?.percent ?? 0}%`
+                          ? t("update.percent", { percent: dlStatus?.percent ?? 0 })
                           : isAndroidNative
-                            ? `应用内一键下载并安装${apkSizeLabel ? ` (${apkSizeLabel})` : ""}`
-                            : `下载最新 APK${apkSizeLabel ? ` (${apkSizeLabel})` : ""}`}
+                            ? t("update.downloadInstall", { size: apkSizeLabel ? ` (${apkSizeLabel})` : "" })
+                            : t("update.downloadApk", { size: apkSizeLabel ? ` (${apkSizeLabel})` : "" })}
                       </span>
                     </button>
                   )}
@@ -228,7 +229,7 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
                       onClick={() => openApkUrlInBrowser(updateResult.apkUrl)}
                     >
                       <ExternalLink size={14} />
-                      <span>浏览器直下</span>
+                      <span>{t("update.browser")}</span>
                     </button>
                     {updateResult.latestVersion && (
                       <button
@@ -239,7 +240,7 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
                           onClose();
                         }}
                       >
-                        <span>忽略此版本</span>
+                        <span>{t("update.ignore")}</span>
                       </button>
                     )}
                   </div>
@@ -250,7 +251,7 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
             ) : (
               <div className="pc-feedback pc-feedback-ok">
                 <CheckCircle2 size={14} />
-                <span>当前已是最新版本（v{updateResult?.currentVersion ?? "0.2.0"}）。</span>
+                <span>{t("update.latestVersion", { version: updateResult?.currentVersion ?? "0.2.0" })}</span>
               </div>
             )}
           </div>

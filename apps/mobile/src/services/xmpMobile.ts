@@ -1,3 +1,4 @@
+import { currentLocale, t } from "../i18n";
 /** Built-in mobile portrait presets and lightweight Lightroom .xmp preset importer. */
 
 import {
@@ -5,15 +6,22 @@ import {
   type HueKey,
   type MobileColorRecipe,
   type MobilePreset,
+  type OfflineCategory,
 } from "../types/mobile";
 import { kelvinToRelativeTemp } from "./mobileWebgl";
+
+export const OFFLINE_CATEGORIES = ["all", "film", "wedding", "portrait", "outdoor", "vintage", "night"] as const;
+
+export function filterOfflinePresets(presets: readonly MobilePreset[], category: OfflineCategory) {
+  return category === "all" ? presets : presets.filter((preset) => preset.category === category);
+}
 
 export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   {
     id: "natural_clean",
-    name: "原片净透",
-    badge: "基础",
-    description: "保留真实肤色纹理与自然光影，适合日常人像与家庭纪实。",
+    get name() { return t("preset.natural_clean"); },
+    get badge() { return t("badge.basic"); },
+    get description() { return t("description.natural_clean"); },
     accent: "#c8beb0",
     backendPreset: "natural_family",
     color: {
@@ -32,9 +40,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "japanese_airy",
-    name: "日系清透",
-    badge: "人像",
-    description: "高调通透影调，青蓝清爽背景与通透奶油肤色。",
+    category: "portrait",
+    get name() { return t("preset.japanese_airy"); },
+    get badge() { return t("category.portrait"); },
+    get description() { return t("description.japanese_airy"); },
     accent: "#9ab4c4",
     backendPreset: "cool_glow_portrait",
     color: {
@@ -64,9 +73,9 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "cinema_teal",
-    name: "电影冷青",
-    badge: "风格",
-    description: "暗部冷青分离、高光暖金微润，突出主体立体氛围。",
+    get name() { return t("preset.cinema_teal"); },
+    get badge() { return t("badge.style"); },
+    get description() { return t("description.cinema_teal"); },
     accent: "#6e98a6",
     backendPreset: "vivid_portrait",
     color: {
@@ -95,9 +104,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "golden_film",
-    name: "暖阳胶片",
-    badge: "胶片",
-    description: "午后暖调阳光感，温和柔化高光并微提暗部层次。",
+    category: "film",
+    get name() { return t("preset.golden_film"); },
+    get badge() { return t("category.film"); },
+    get description() { return t("description.golden_film"); },
     accent: "#d6b27c",
     backendPreset: "backlit_warm",
     color: {
@@ -124,9 +134,9 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "studio_commercial",
-    name: "影棚精修",
-    badge: "棚拍",
-    description: "精准中性白平衡与立体对比度，配合家里工作站一键精修。",
+    get name() { return t("preset.studio_commercial"); },
+    get badge() { return t("badge.studio"); },
+    get description() { return t("description.studio_commercial"); },
     accent: "#d6b88d",
     backendPreset: "studio_portrait",
     color: {
@@ -152,10 +162,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "monochrome_noir",
-    name: "高级黑白",
-    badge: "黑白",
-    category: "胶片",
-    description: "高反差胶片级黑白肖像，强化明暗轮廓与情绪张力。",
+    get name() { return t("preset.monochrome_noir"); },
+    get badge() { return t("badge.mono"); },
+    category: "film",
+    get description() { return t("description.monochrome_noir"); },
     accent: "#b4b8c0",
     backendPreset: "natural_family",
     color: {
@@ -176,10 +186,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "fuji_nc",
-    name: "富士 NC 负片",
-    badge: "胶片",
-    category: "胶片",
-    description: "富士 Classic Neg 负片风：暖红肤色搭配青硬冷绿暗调，街拍扫街爆款。",
+    get name() { return t("preset.fuji_nc"); },
+    get badge() { return t("category.film"); },
+    category: "film",
+    get description() { return t("description.fuji_nc"); },
     accent: "#6d9a8b",
     backendPreset: "natural_portrait",
     color: {
@@ -204,10 +214,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "fuji_pro400h",
-    name: "富士 Pro 400H",
-    badge: "日系",
-    category: "人像",
-    description: "柔青空气感过曝胶卷：奶油粉嫩肤色与青蓝柔和暗部，适合外景婚纱与清新写真。",
+    get name() { return t("preset.fuji_pro400h"); },
+    get badge() { return t("badge.japan"); },
+    category: "portrait",
+    get description() { return t("description.fuji_pro400h"); },
     accent: "#a7c4bd",
     backendPreset: "cool_glow_portrait",
     color: {
@@ -231,10 +241,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "kodak_portra",
-    name: "柯达 Portra",
-    badge: "胶片",
-    category: "胶片",
-    description: "经典 Portra 400 人像暖金色，肤色油润高级、黑位柔灰细腻。",
+    get name() { return t("preset.kodak_portra"); },
+    get badge() { return t("category.film"); },
+    category: "film",
+    get description() { return t("description.kodak_portra"); },
     accent: "#d5a976",
     backendPreset: "backlit_warm",
     color: {
@@ -253,10 +263,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "kodak_gold",
-    name: "柯达金 200",
-    badge: "胶片",
-    category: "胶片",
-    description: "复古夏日暖阳琥珀黄调，温暖松弛感适合户外旅行与情侣纪实。",
+    get name() { return t("preset.kodak_gold"); },
+    get badge() { return t("category.film"); },
+    category: "film",
+    get description() { return t("description.kodak_gold"); },
     accent: "#dfb164",
     backendPreset: "backlit_warm",
     color: {
@@ -278,10 +288,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "hk_vintage",
-    name: "王家卫港风",
-    badge: "港风",
-    category: "复古",
-    description: "90 年代胶片电影港风：青绿暗调与琥珀高光撞色、明艳红唇与复古暗角。",
+    get name() { return t("preset.hk_vintage"); },
+    get badge() { return t("badge.hk"); },
+    category: "vintage",
+    get description() { return t("description.hk_vintage"); },
     accent: "#c4705e",
     backendPreset: "vivid_portrait",
     color: {
@@ -306,10 +316,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "hk_flash_night",
-    name: "港风闪光夜景",
-    badge: "夜景",
-    category: "夜景",
-    description: "胶片直闪夜景氛围：主体清亮立体、背景深邃沉静，夜拍情绪拉满。",
+    get name() { return t("preset.hk_flash_night"); },
+    get badge() { return t("category.night"); },
+    category: "night",
+    get description() { return t("description.hk_flash_night"); },
     accent: "#607fa8",
     backendPreset: "vivid_portrait",
     color: {
@@ -328,10 +338,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "wedding_forest",
-    name: "婚礼森系",
-    badge: "婚纱",
-    category: "婚纱",
-    description: "草坪与林间婚纱利器：把刺眼黄绿压为高级青墨绿，保持白纱洁净与通透肤色。",
+    get name() { return t("preset.wedding_forest"); },
+    get badge() { return t("category.wedding"); },
+    category: "wedding",
+    get description() { return t("description.wedding_forest"); },
     accent: "#6d987a",
     backendPreset: "studio_portrait",
     color: {
@@ -353,10 +363,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "wedding_ivory",
-    name: "圣洁白纱",
-    badge: "婚纱",
-    category: "婚纱",
-    description: "酒店与教堂主仪式专用：拉回白纱高光纹理、净化厅内黄紫杂光，肤色高贵莹白。",
+    get name() { return t("preset.wedding_ivory"); },
+    get badge() { return t("category.wedding"); },
+    category: "wedding",
+    get description() { return t("description.wedding_ivory"); },
     accent: "#dfd8cc",
     backendPreset: "studio_portrait",
     color: {
@@ -378,10 +388,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "wedding_xiuhe",
-    name: "中式秀禾红",
-    badge: "国风",
-    category: "婚纱",
-    description: "中式大婚与汉服专属：稳重宫廷朱砂红 + 温润金绣质感，人物肤色清透不发黄。",
+    get name() { return t("preset.wedding_xiuhe"); },
+    get badge() { return t("badge.china"); },
+    category: "wedding",
+    get description() { return t("description.wedding_xiuhe"); },
     accent: "#c94c4c",
     backendPreset: "studio_portrait",
     color: {
@@ -403,10 +413,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "korean_creamy",
-    name: "韩系奶油",
-    badge: "韩系",
-    category: "人像",
-    description: "柔雾低反差杏米奶油肌：清透水光气色与温柔柔焦高光，适合室内与轻写真。",
+    get name() { return t("preset.korean_creamy"); },
+    get badge() { return t("badge.korea"); },
+    category: "portrait",
+    get description() { return t("description.korean_creamy"); },
     accent: "#e5cdb7",
     backendPreset: "cool_glow_portrait",
     color: {
@@ -424,10 +434,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "french_oil",
-    name: "法式油画",
-    badge: "复古",
-    category: "复古",
-    description: "暗调莫兰迪复古庄园风：沉稳棕绿背景、柔和低反差与暖金丝绸受光面。",
+    get name() { return t("preset.french_oil"); },
+    get badge() { return t("category.vintage"); },
+    category: "vintage",
+    get description() { return t("description.french_oil"); },
     accent: "#9f8769",
     backendPreset: "studio_portrait",
     color: {
@@ -450,10 +460,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "seaside_blue",
-    name: "海边蓝调",
-    badge: "外景",
-    category: "外景",
-    description: "蔚蓝滨海日落时刻：清澈海天蓝调搭配通透肤色提亮，海边旅拍防发灰。",
+    get name() { return t("preset.seaside_blue"); },
+    get badge() { return t("category.outdoor"); },
+    category: "outdoor",
+    get description() { return t("description.seaside_blue"); },
     accent: "#5e97c4",
     backendPreset: "cool_glow_portrait",
     color: {
@@ -474,10 +484,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "snow_white",
-    name: "雪景冷白",
-    badge: "外景",
-    category: "外景",
-    description: "冬日雪景清冷通透：自动补足雪地曝光避免发灰，人物白皙红润不发青。",
+    get name() { return t("preset.snow_white"); },
+    get badge() { return t("category.outdoor"); },
+    category: "outdoor",
+    get description() { return t("description.snow_white"); },
     accent: "#c9dcef",
     backendPreset: "cool_glow_portrait",
     color: {
@@ -495,10 +505,10 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
   },
   {
     id: "autumn_maillard",
-    name: "秋日美拉德",
-    badge: "外景",
-    category: "外景",
-    description: "银杏梧桐秋冬焦糖氛围：黄绿统一转醇厚焦糖棕，暖金秋韵高级耐看。",
+    get name() { return t("preset.autumn_maillard"); },
+    get badge() { return t("category.outdoor"); },
+    category: "outdoor",
+    get description() { return t("description.autumn_maillard"); },
     accent: "#b97f4c",
     backendPreset: "backlit_warm",
     color: {
@@ -601,14 +611,23 @@ const XMP_HUE_MAP: readonly [HueKey, string][] = [
  * Parse a Lightroom / Camera Raw `.xmp` preset string into mobile color parameters.
  * Pure string/regex parser so it works identically in browsers, Android WebView, and Node Vitest.
  */
-export function parseLightroomXmp(xmlText: string, fallbackName = "导入 XMP 预设"): XmpImportResult {
+export function parseLightroomXmp(xmlText: string, fallbackName = t("xmp.default")): XmpImportResult {
   if (!xmlText || !xmlText.includes("crs:")) {
-    throw new Error("未检测到有效的 Lightroom / Camera Raw (crs:) XMP 预设参数。");
+    throw new Error(t("xmp.invalid"));
   }
 
-  const nameMatch = xmlText.match(/<crs:Name>\s*<rdf:Alt>\s*<rdf:li[^>]*>([^<]+)<\/rdf:li>/i);
-  const cleanFallback = fallbackName.replace(/\.xmp$/i, "").trim() || "导入 XMP 预设";
-  const name = (nameMatch?.[1]?.trim() || cleanFallback).slice(0, 40);
+  const nameBlock = xmlText.match(/<crs:Name\b[^>]*>([\s\S]*?)<\/crs:Name>/i)?.[1] ?? "";
+  const names = [...nameBlock.matchAll(/<rdf:li\b([^>]*)>([^<]+)<\/rdf:li>/gi)].map(([, attrs, text]) => ({
+    lang: attrs.match(/\bxml:lang\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase(),
+    text: text.trim(),
+  })).filter((item) => item.text);
+  const locale = currentLocale().toLowerCase();
+  const selected = names.find((item) => item.lang === locale)
+    ?? names.find((item) => item.lang?.split("-")[0] === locale.split("-")[0])
+    ?? names.find((item) => item.lang === "x-default")
+    ?? names[0];
+  const cleanFallback = fallbackName.replace(/\.xmp$/i, "").trim() || t("xmp.default");
+  const name = (selected?.text || readCrsTag(xmlText, "Name") || cleanFallback).slice(0, 40);
 
   const color: Partial<MobileColorRecipe> = {};
   const mappedFields: string[] = [];
@@ -616,71 +635,71 @@ export function parseLightroomXmp(xmlText: string, fallbackName = "导入 XMP �
   const exposure = readCrsNumber(xmlText, "Exposure2012") ?? readCrsNumber(xmlText, "Exposure");
   if (exposure !== null) {
     color.exposure = clamp(exposure, -4, 4);
-    mappedFields.push("曝光");
+    mappedFields.push(t("xmp.exposure"));
   }
 
   const contrast = readCrsNumber(xmlText, "Contrast2012") ?? readCrsNumber(xmlText, "Contrast");
   if (contrast !== null) {
     color.contrast = clamp(contrast / 100, -1, 1);
-    mappedFields.push("对比度");
+    mappedFields.push(t("xmp.contrast"));
   }
 
   const highlights = readCrsNumber(xmlText, "Highlights2012");
   if (highlights !== null) {
     color.highlights = clamp(highlights / 100, -1, 1);
-    mappedFields.push("高光");
+    mappedFields.push(t("xmp.highlights"));
   }
 
   const shadows = readCrsNumber(xmlText, "Shadows2012");
   if (shadows !== null) {
     color.shadows = clamp(shadows / 100, -1, 1);
-    mappedFields.push("阴影");
+    mappedFields.push(t("xmp.shadows"));
   }
 
   const whites = readCrsNumber(xmlText, "Whites2012");
   if (whites !== null) {
     color.whites = clamp(whites / 100, -1, 1);
-    mappedFields.push("白场");
+    mappedFields.push(t("xmp.whites"));
   }
 
   const blacks = readCrsNumber(xmlText, "Blacks2012");
   if (blacks !== null) {
     color.blacks = clamp(blacks / 100, -1, 1);
-    mappedFields.push("黑场");
+    mappedFields.push(t("xmp.blacks"));
   }
 
   const absTemp = readCrsNumber(xmlText, "Temperature");
   const incTemp = readCrsNumber(xmlText, "IncrementalTemperature");
   if (absTemp !== null && absTemp >= 1800) {
     color.temperature = clamp(kelvinToRelativeTemp(absTemp), -1, 1);
-    mappedFields.push("色温");
+    mappedFields.push(t("xmp.temperature"));
   } else if (incTemp !== null) {
     color.temperature = clamp(incTemp / 100, -1, 1);
-    mappedFields.push("色温");
+    mappedFields.push(t("xmp.temperature"));
   }
 
   const tint = readCrsNumber(xmlText, "Tint") ?? readCrsNumber(xmlText, "IncrementalTint");
   if (tint !== null) {
     color.tint = clamp(tint / 100, -1, 1);
-    mappedFields.push("色调");
+    mappedFields.push(t("xmp.tint"));
   }
 
   const vibrance = readCrsNumber(xmlText, "Vibrance");
   if (vibrance !== null) {
     color.vibrance = clamp(vibrance / 100, -1, 1);
-    mappedFields.push("自然饱和度");
+    mappedFields.push(t("xmp.vibrance"));
   }
 
   const saturation = readCrsNumber(xmlText, "Saturation");
   if (saturation !== null) {
     color.saturation = clamp(saturation / 100, -1, 1);
-    mappedFields.push("饱和度");
+    mappedFields.push(t("xmp.saturation"));
   }
 
   const vignette = readCrsNumber(xmlText, "PostCropVignetteAmount");
   if (vignette !== null) {
     color.vignette = clamp(vignette, -100, 100);
-    mappedFields.push("暗角");
+    mappedFields.push(t("xmp.vignette"));
   }
 
   const hsl = createEmptyHsl();
@@ -700,11 +719,11 @@ export function parseLightroomXmp(xmlText: string, fallbackName = "导入 XMP �
   }
   if (hslTouched) {
     color.hsl = hsl;
-    mappedFields.push("8色HSL");
+    mappedFields.push(t("xmp.hsl"));
   }
 
   if (mappedFields.length === 0) {
-    throw new Error("XMP 文件中未包含可映射的调色参数。");
+    throw new Error(t("xmp.empty"));
   }
 
   return { name, color, mappedFields };

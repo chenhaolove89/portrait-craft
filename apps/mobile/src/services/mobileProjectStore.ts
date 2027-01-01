@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 /**
  * Persistent shoot-project storage for Portrait Craft Mobile.
  *
@@ -100,7 +101,7 @@ export class MobileProjectStore {
         }
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error ?? new Error("IndexedDB open failed"));
+      req.onerror = () => reject(req.error ?? new Error(t("store.open")));
     });
   }
 
@@ -114,7 +115,7 @@ export class MobileProjectStore {
       const tx = db.transaction(stores, mode);
       const committed = new Promise<void>((resolve, reject) => {
         tx.oncomplete = () => resolve();
-        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+        tx.onabort = () => reject(tx.error ?? new Error(t("store.abort")));
       });
       const [result] = await Promise.all([work(tx), committed]);
       return result;
@@ -126,7 +127,7 @@ export class MobileProjectStore {
   private idbReq<T>(request: IDBRequest<T>): Promise<T> {
     return new Promise((resolve, reject) => {
       request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"));
+      request.onerror = () => reject(request.error ?? new Error(t("store.request")));
     });
   }
 
@@ -230,7 +231,7 @@ export class MobileProjectStore {
     const all = await this.listProjects();
     const existing = all.find((p) => p.id === projectId);
     if (!existing) {
-      throw new Error(`未找到拍摄项目：${projectId}`);
+      throw new Error(t("store.notFound", { id: projectId }));
     }
     const updated: MobileProject = {
       ...existing,

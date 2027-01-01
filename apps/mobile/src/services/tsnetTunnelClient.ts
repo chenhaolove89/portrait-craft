@@ -1,3 +1,5 @@
+import { bridgeText, type CodedNotice } from "../i18n/bridge";
+import { t } from "../i18n";
 /** Embedded Tailscale (`tsnet`) Android bridge client & `PCM3:` unified pairing codec. */
 
 import type {
@@ -75,11 +77,11 @@ export function isUnifiedPairingCode(raw: string): boolean {
 
 export function encodeUnifiedPairingCode(payload: UnifiedPairingPayloadV3): string {
   if (payload.v !== 3) {
-    throw new Error("PCM3 统一配对码版本号必须为 3。");
+    throw new Error(t("ts.version"));
   }
   const token = payload.token.trim();
   if (token.length < 8) {
-    throw new Error("PCM3 配对码缺少有效访问密钥 Token（至少 8 位）。");
+    throw new Error(t("ts.token"));
   }
   const lanUrls = Array.isArray(payload.lanUrls)
     ? payload.lanUrls
@@ -101,24 +103,24 @@ export function encodeUnifiedPairingCode(payload: UnifiedPairingPayloadV3): stri
 export function parseUnifiedPairingCode(raw: string): UnifiedPairingPayloadV3 {
   const text = raw.trim();
   if (!text.startsWith(PAIRING_V3_PREFIX)) {
-    throw new Error("统一多通道配对码必须以 PCM3: 开头。");
+    throw new Error(t("ts.prefix"));
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(base64UrlDecode(text.slice(PAIRING_V3_PREFIX.length)));
   } catch {
-    throw new Error("PCM3 配对码解码失败，请确认已复制完整配对码或重新扫码。");
+    throw new Error(t("ts.decode"));
   }
   if (typeof parsed !== "object" || parsed === null) {
-    throw new Error("PCM3 配对码结构损坏。");
+    throw new Error(t("ts.corrupt"));
   }
   const rec = parsed as Record<string, unknown>;
   if (rec.v !== 3) {
-    throw new Error(`不支持的 PCM3 配对码版本：${String(rec.v)}`);
+    throw new Error(t("ts.unsupported", { version: String(rec.v) }));
   }
   const token = typeof rec.token === "string" ? rec.token.trim() : "";
   if (token.length < 8) {
-    throw new Error("PCM3 配对码缺少有效的访问密钥 Token。");
+    throw new Error(t("ts.invalidToken"));
   }
   const lanUrls = Array.isArray(rec.lanUrls)
     ? rec.lanUrls
@@ -181,7 +183,7 @@ export function parseUnifiedPairingCode(raw: string): UnifiedPairingPayloadV3 {
   }
 
   if (lanUrls.length === 0 && !tailscale && !iroh) {
-    throw new Error("PCM3 配对码未包含任何可用的局域网、Tailscale 或备用 iroh 通道。");
+    throw new Error(t("ts.noRoutes"));
   }
 
   const host = typeof rec.host === "string" && rec.host.trim() ? rec.host.trim() : undefined;
@@ -224,7 +226,7 @@ function parseTsnetStatusJson(raw?: string | null): TsnetClientStatus {
   };
   if (!raw) return fallback;
   try {
-    const parsed = JSON.parse(raw) as Partial<TsnetClientStatus>;
+    const parsed = JSON.parse(raw) as Partial<TsnetClientStatus> & CodedNotice;
     return {
       available: Boolean(parsed.available),
       active: Boolean(parsed.active),
@@ -250,7 +252,7 @@ function parseTsnetStatusJson(raw?: string | null): TsnetClientStatus {
       remoteAddr:
         typeof parsed.remoteAddr === "string" && parsed.remoteAddr ? parsed.remoteAddr : null,
       rttMs: typeof parsed.rttMs === "number" && parsed.rttMs > 0 ? parsed.rttMs : null,
-      lastError: typeof parsed.lastError === "string" && parsed.lastError ? parsed.lastError : null,
+      lastError: bridgeText(parsed.errorCode, parsed.lastError) || null,
     };
   } catch {
     return fallback;
@@ -333,7 +335,7 @@ export async function startEmbeddedTsnetClient(
 ): Promise<TsnetClientStatus> {
   const bridge = getAndroidBridge();
   if (!bridge?.startTsnetClientAsync && !bridge?.startTsnetClient) {
-    throw new Error("当前运行环境未包含内嵌 Tailscale (tsnet) 原生桥接。");
+    throw new Error(t("ts.noBridge"));
   }
   const payload = JSON.stringify({
     targetHost: req.targetHost.trim(),
@@ -347,12 +349,12 @@ export async function startEmbeddedTsnetClient(
     ? await invokeAndroidTsnetAsync(
         (callbackId) => bridge.startTsnetClientAsync!(payload, callbackId),
         15_000,
-        "启动内嵌 Tailscale 通道超时（15 秒），请重试。",
+        t("ts.startTimeout"),
       )
     : bridge.startTsnetClient!(payload);
   const status = parseTsnetStatusJson(rawJson);
   if (!status.available) {
-    throw new Error("当前安装包未内置 portrait_tsnet.aar 引擎。");
+    throw new Error(t("ts.noEngine"));
   }
   if (status.lastError && !status.active && !status.needsLogin) {
     throw new Error(status.lastError);
@@ -376,7 +378,7 @@ export async function logoutEmbeddedTsnetClient(): Promise<TsnetClientStatus> {
     ? await invokeAndroidTsnetAsync(
         (callbackId) => bridge.logoutTsnetClientAsync!(callbackId),
         10_000,
-        "退出内嵌 Tailscale 账号超时（10 秒），请重试。",
+        t("ts.logoutTimeout"),
       )
     : bridge.logoutTsnetClient!();
   return parseTsnetStatusJson(rawJson);
@@ -417,33 +419,33 @@ export function formatHomeRigRouteBadge(conn: HomeRigConnection): string {
       : "";
 
   if (conn.tsnetNeedsLogin) {
-    return "Tailscale 待授权登录";
+    return t("route.login");
   }
 
   switch (conn.transportMode) {
     case "lan_direct":
-      return `局域网直连${rttSuffix}`;
+      return t("route.lan", { rtt: rttSuffix });
     case "system_tailscale":
-      return `系统 Tailscale${rttSuffix}`;
+      return t("route.system", { rtt: rttSuffix });
     case "embedded_tsnet":
       if (conn.tsnetRouteMode === "tailscale_p2p") {
-        return `Tailscale P2P 直连${rttSuffix}`;
+        return t("route.p2p", { rtt: rttSuffix });
       }
       if (conn.tsnetRouteMode === "tailscale_derp") {
         const region = conn.tsnetDerpRegion ? ` (${conn.tsnetDerpRegion})` : "";
-        return `Tailscale DERP 中继${region}${rttSuffix}`;
+        return t("route.derp", { region, rtt: rttSuffix });
       }
-      return `Tailscale 内嵌通道${rttSuffix}`;
+      return t("route.embedded", { rtt: rttSuffix });
     case "p2p_hole_punch":
       if (conn.p2pRouteMode === "p2p_direct") {
-        return `备用 iroh P2P${rttSuffix}`;
+        return t("route.irohP2p", { rtt: rttSuffix });
       }
       if (conn.p2pRouteMode === "encrypted_relay") {
-        return `备用 iroh 中继${rttSuffix}`;
+        return t("route.irohRelay", { rtt: rttSuffix });
       }
-      return `备用 iroh${rttSuffix}`;
+      return t("route.iroh", { rtt: rttSuffix });
     case "direct_http":
     default:
-      return `直连${rttSuffix}`;
+      return t("route.direct", { rtt: rttSuffix });
   }
 }

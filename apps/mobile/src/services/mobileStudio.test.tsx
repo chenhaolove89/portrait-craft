@@ -2,6 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
+import { setLanguage } from "../i18n";
 import {
   buildPatchedMainActivityKt,
   computeAndroidVersionCode,
@@ -99,6 +100,9 @@ import {
   createDefaultReshapeStrengths,
   createDefaultSceneAiSettings,
 } from "../types/mobile";
+
+// Preserve the legacy Chinese UI assertions explicitly.
+setLanguage("zh-CN");
 
 describe("Portrait Craft Mobile pairing & home rig client", () => {
   it("round-trips PCM1 pairing codes and rejects malformed strings", () => {

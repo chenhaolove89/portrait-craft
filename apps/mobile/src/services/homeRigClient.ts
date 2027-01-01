@@ -1,3 +1,4 @@
+import { currentLocale, t } from "../i18n";
 /** Home workstation (BYOC) pairing & authenticated remote API client for Portrait Craft Mobile. */
 
 import {
@@ -84,17 +85,17 @@ function base64UrlDecode(encoded: string): string {
 export function normalizeBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/g, "");
   if (!trimmed) {
-    throw new Error("请输入家庭电脑地址，例如 http://192.168.1.20:8765");
+    throw new Error(t("pair.enterAddress"));
   }
   const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
   let parsed: URL;
   try {
     parsed = new URL(withScheme);
   } catch {
-    throw new Error(`无效的家庭电脑地址：${rawUrl}`);
+    throw new Error(t("pair.badAddress", { address: rawUrl }));
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("仅支持 http:// 或 https:// 地址。");
+    throw new Error(t("pair.protocol"));
   }
   return parsed.origin;
 }
@@ -102,10 +103,10 @@ export function normalizeBaseUrl(rawUrl: string): string {
 /** Encode a pairing payload into compact ``PCM1:`` format (compatible with backend generator). */
 export function encodePairingCode(payload: PairingPayload): string {
   if (payload.v !== 1 || !Array.isArray(payload.urls) || payload.urls.length === 0) {
-    throw new Error("配对码缺少有效的候选地址列表。");
+    throw new Error(t("pair.candidates"));
   }
   if (!payload.token.trim()) {
-    throw new Error("配对码缺少访问密钥 Token。");
+    throw new Error(t("pair.missingToken"));
   }
   const cleaned: PairingPayload = {
     v: 1,
@@ -120,33 +121,33 @@ export function encodePairingCode(payload: PairingPayload): string {
 export function parsePairingCode(raw: string): PairingPayload {
   const text = raw.trim();
   if (!text.startsWith(PAIRING_PREFIX)) {
-    throw new Error("配对码格式无效：必须以 PCM1: 开头。");
+    throw new Error(t("pair.prefix"));
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(base64UrlDecode(text.slice(PAIRING_PREFIX.length)));
   } catch {
-    throw new Error("配对码解码失败，请重新从家里电脑复制完整配对码。");
+    throw new Error(t("pair.decode"));
   }
   if (typeof parsed !== "object" || parsed === null) {
-    throw new Error("配对码结构损坏。");
+    throw new Error(t("pair.corrupt"));
   }
   const record = parsed as Record<string, unknown>;
   if (record.v !== 1) {
-    throw new Error(`不支持的配对码版本：${String(record.v)}`);
+    throw new Error(t("pair.version", { version: String(record.v) }));
   }
   if (!Array.isArray(record.urls) || record.urls.length === 0) {
-    throw new Error("配对码中未包含家庭电脑访问地址。");
+    throw new Error(t("pair.missingAddress"));
   }
   const urls = record.urls
     .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
     .map((item) => normalizeBaseUrl(item));
   if (urls.length === 0) {
-    throw new Error("配对码中没有可用的 http/https 地址。");
+    throw new Error(t("pair.noHttp"));
   }
   const token = typeof record.token === "string" ? record.token.trim() : "";
   if (token.length < 8) {
-    throw new Error("配对码缺少有效的访问令牌。");
+    throw new Error(t("pair.invalidToken"));
   }
   return {
     v: 1,
@@ -163,6 +164,7 @@ export function buildHomeRigHeaders(
 ): Record<string, string> {
   const trimmed = token.trim();
   const headers: Record<string, string> = {
+    "Accept-Language": currentLocale(),
     ...(extra ?? {}),
   };
   if (trimmed) {
@@ -346,14 +348,16 @@ export function buildBackendEditPayload(
 
 async function readErrorDetail(res: Response): Promise<string> {
   try {
-    const data = (await res.json()) as { detail?: unknown };
+    const data = (await res.json()) as { message?: unknown; detail?: unknown; code?: unknown };
+    if (data.code === "tsnetFailed") return t("bridge.tsnetFailed");
+    if (typeof data.message === "string" && data.message.trim()) return data.message;
     if (typeof data.detail === "string" && data.detail.trim()) {
       return data.detail;
     }
   } catch {
     // Fallback to HTTP status message.
   }
-  return `请求失败 (HTTP ${res.status})`;
+  return t("rig.http", { status: res.status });
 }
 
 /** Probe a home workstation endpoint and measure round-trip latency. */
@@ -464,7 +468,7 @@ async function establishP2pConnection(
 ): Promise<HomeRigConnection> {
   const tunnel = await p2pOpener(request);
   if (!tunnel.active || !tunnel.localProxyUrl) {
-    throw new Error("P2P 打洞隧道未返回可用的本地代理端口。");
+    throw new Error(t("rig.noProxy"));
   }
   const probed = await probeHomeRig(tunnel.localProxyUrl, request.token, fetchImpl);
   return {
@@ -490,7 +494,7 @@ async function establishEmbeddedTsnetConnection(
 ): Promise<HomeRigConnection> {
   const ts = ticket.tailscale;
   if (!ts) {
-    throw new Error("PCM3 配对票据未包含 Tailscale 目标节点信息。");
+    throw new Error(t("rig.noTailscale"));
   }
   const targetHost = ts.ips[0] || ts.dnsName || ts.hostname;
   const controlUrl = options?.customControlUrl?.trim() || ts.controlUrl || null;
@@ -521,7 +525,7 @@ async function establishEmbeddedTsnetConnection(
   }
 
   if (!status.active || !status.localProxyUrl) {
-    throw new Error(status.lastError || "内嵌 Tailscale 隧道未返回可用的本地回环代理地址。");
+    throw new Error(status.lastError || t("rig.noLoopback"));
   }
 
   const probed = await probeHomeRig(status.localProxyUrl, ticket.token, fetchImpl, 8000);
@@ -580,7 +584,7 @@ export async function connectWithUnifiedTicket(
   // Explicit manual channel override: backup iroh
   if (preferred === "p2p_hole_punch") {
     if (!ticket.iroh) {
-      throw new Error("当前 PCM3 配对码未包含备用 iroh 通道，请先在桌面端开启备用 iroh 通道。");
+      throw new Error(t("rig.noIroh"));
     }
     const conn = await establishP2pConnection(
       {
@@ -615,9 +619,9 @@ export async function connectWithUnifiedTicket(
       persist(conn);
       return conn;
     }
-    errors.push("局域网直连未命中");
+    errors.push(t("rig.lanFailed"));
     if (preferred === "lan_direct") {
-      throw new Error("局域网直连超时，请确认手机与家里电脑处于同一 Wi-Fi。");
+      throw new Error(t("rig.lanTimeout"));
     }
   }
 
@@ -646,9 +650,9 @@ export async function connectWithUnifiedTicket(
       persist(conn);
       return conn;
     }
-    errors.push("系统 Tailscale 未直达");
+    errors.push(t("rig.systemFailed"));
     if (preferred === "system_tailscale") {
-      throw new Error("无法通过系统 Tailscale 直连目标电脑，请确认系统 Tailscale 已登录开启。");
+      throw new Error(t("rig.systemLogin"));
     }
   }
 
@@ -659,7 +663,7 @@ export async function connectWithUnifiedTicket(
       persist(tsConn);
       return tsConn;
     } catch (err) {
-      errors.push(`内嵌 Tailscale: ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(t("rig.embeddedError", { reason: err instanceof Error ? err.message : String(err) }));
       if (preferred === "embedded_tsnet") {
         throw err;
       }
@@ -684,11 +688,11 @@ export async function connectWithUnifiedTicket(
       persist(p2pConn);
       return p2pConn;
     } catch (err) {
-      errors.push(`备用 iroh: ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(t("rig.irohError", { reason: err instanceof Error ? err.message : String(err) }));
     }
   }
 
-  throw new Error(`多通道连接均未成功（${errors.join("；") || "无可用通道"}）`);
+  throw new Error(t("rig.allFailed", { reason: errors.join(" · ") || t("rig.noRoutes") }));
 }
 
 /** Connect via `PCM3:` (unified multi-channel), `PCM2:` (iroh backup), or legacy `PCM1:` code. */
@@ -726,7 +730,7 @@ export async function connectWithPairingCode(
   }
 
   const parsed = parsePairingCode(code);
-  let lastError = "无法连接到家庭电脑";
+  let lastError = t("rig.unreachable");
   for (const url of parsed.urls) {
     try {
       const result = await probeHomeRig(url, parsed.token, fetchImpl);
@@ -747,7 +751,7 @@ export async function connectWithPairingCode(
       lastError = err instanceof Error ? err.message : String(err);
     }
   }
-  throw new Error(`尝试了 ${parsed.urls.length} 个候选地址均未连通：${lastError}`);
+  throw new Error(t("rig.allAddresses", { count: parsed.urls.length, reason: lastError }));
 }
 
 /** Connect directly over QUIC P2P hole punching using a workstation EndpointId + Token. */
@@ -810,7 +814,7 @@ export async function refreshHomeRigP2pStatus(
         latencyMs: null,
         tsnetNeedsLogin: false,
         tsnetRouteMode: "disconnected",
-        lastError: formatRefreshErrorReason(err, "获取内嵌 Tailscale 状态失败，请重试。"),
+        lastError: formatRefreshErrorReason(err, t("rig.tsStatus")),
       };
     }
 
@@ -843,7 +847,7 @@ export async function refreshHomeRigP2pStatus(
           latencyMs = null;
           lastError = formatRefreshErrorReason(
             err,
-            "无法通过内嵌 Tailscale 连接到家庭电脑，请确认电脑端服务在线。",
+            t("rig.tsOffline"),
           );
         }
       }
@@ -868,7 +872,7 @@ export async function refreshHomeRigP2pStatus(
       latencyMs: null,
       tsnetNeedsLogin: false,
       tsnetRouteMode: st.routeMode || "disconnected",
-      lastError: st.lastError || "内嵌 Tailscale 隧道未运行或已断开，请重新连接。",
+      lastError: st.lastError || t("rig.tsDisconnected"),
     };
   }
 
@@ -886,7 +890,7 @@ export async function refreshHomeRigP2pStatus(
         connected: false,
         latencyMs: null,
         p2pRouteMode: "disconnected",
-        lastError: formatRefreshErrorReason(err, "获取备用 iroh P2P 隧道状态失败。"),
+        lastError: formatRefreshErrorReason(err, t("rig.irohStatus")),
       };
     }
 
@@ -896,7 +900,7 @@ export async function refreshHomeRigP2pStatus(
         connected: false,
         latencyMs: null,
         p2pRouteMode: "disconnected",
-        lastError: "备用 iroh P2P 隧道已断开，请重新连接。",
+        lastError: t("rig.irohDisconnected"),
       };
     }
 
@@ -925,7 +929,7 @@ export async function refreshHomeRigP2pStatus(
           p2pRelayUrl: status.relayUrl ?? conn.p2pRelayUrl ?? null,
           lastError: formatRefreshErrorReason(
             err,
-            "无法通过 P2P 隧道访问家庭电脑，请确认电脑已开机且后端在线。",
+            t("rig.p2pOffline"),
           ),
         };
       }
@@ -958,7 +962,7 @@ export async function refreshHomeRigP2pStatus(
       latencyMs: null,
       lastError: formatRefreshErrorReason(
         err,
-        "无法连接到家庭电脑，请确认电脑在线或重新配对。",
+        t("rig.repair"),
       ),
     };
   }
@@ -998,10 +1002,10 @@ function fileToDataUrl(file: File): Promise<string> {
       if (typeof reader.result === "string") {
         resolve(reader.result);
       } else {
-        reject(new Error("读取本地相册文件失败。"));
+        reject(new Error(t("rig.readLocal")));
       }
     };
-    reader.onerror = () => reject(new Error("读取本地相册文件出错。"));
+    reader.onerror = () => reject(new Error(t("rig.albumError")));
     reader.readAsDataURL(file);
   });
 }
@@ -1090,7 +1094,7 @@ async function uploadFileChunkedResumable(
   const initData = (await initRes.json()) as { upload_id: string; chunk_size?: number };
   const uploadId = initData.upload_id;
   if (!uploadId) {
-    throw new Error("分片上传初始化未返回有效的 upload_id。");
+    throw new Error(t("upload.noId"));
   }
 
   let uploadedBytes = 0;
@@ -1128,8 +1132,8 @@ async function uploadFileChunkedResumable(
     }
     if (!succeeded) {
       const detail =
-        lastChunkErr instanceof Error ? lastChunkErr.message : String(lastChunkErr ?? "网络抖动");
-      throw new Error(`第 ${index + 1}/${totalChunks} 分片上传失败（已重试 ${maxRetries} 次）：${detail}`);
+        lastChunkErr instanceof Error ? lastChunkErr.message : String(lastChunkErr ?? t("upload.network"));
+      throw new Error(t("upload.failed", { chunk: index + 1, total: totalChunks, retries: maxRetries, reason: detail }));
     }
 
     uploadedBytes = end;
@@ -1556,7 +1560,7 @@ export async function syncMobileProjectToHomeRig(
   const mobileProjectId = params.mobileProjectId.trim();
   const projectName = params.projectName.trim();
   if (!mobileProjectId || !projectName) {
-    throw new Error("同步项目缺少有效的手机项目标识或名称。");
+    throw new Error(t("sync.invalidProject"));
   }
   const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/projects/sync`, {
     method: "POST",
@@ -1600,7 +1604,7 @@ export async function ingestPhotoToHomeProject(
 ): Promise<RemoteProjectIngestResponse> {
   const safeProjectId = normalizeDesktopProjectId(desktopProjectId);
   if (!safeProjectId) {
-    throw new Error("无效的桌面端项目 ID，无法归档照片。");
+    throw new Error(t("sync.invalidDesktop"));
   }
   const backendPayload = buildBackendEditPayload(params.recipe, params.strengths, {
     backendPreset: params.backendPreset,

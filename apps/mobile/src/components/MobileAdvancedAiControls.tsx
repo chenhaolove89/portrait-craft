@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import React, { useState } from "react";
 import {
   Eraser,
@@ -36,17 +37,17 @@ interface MobileAdvancedAiControlsProps {
 }
 
 const RELIGHT_PRESETS: ReadonlyArray<{ id: RelightPresetId; label: string }> = [
-  { id: "none", label: "关闭" },
-  { id: "direct_flash", label: "机顶直闪" },
-  { id: "softbox_key", label: "柔光箱" },
-  { id: "octabox_beauty", label: "八角主光" },
-  { id: "rim_contour", label: "条形轮廓" },
-  { id: "ring_fill", label: "环形眼神光" },
-  { id: "soft_fill", label: "柔光" },
-  { id: "studio_left", label: "左主光" },
-  { id: "studio_right", label: "右轮廓" },
-  { id: "top_rim", label: "顶发丝" },
-  { id: "warm_sunset", label: "暖逆光" },
+  { id: "none", get label() { return t("light.off"); } },
+  { id: "direct_flash", get label() { return t("light.flash"); } },
+  { id: "softbox_key", get label() { return t("light.softbox"); } },
+  { id: "octabox_beauty", get label() { return t("light.octabox"); } },
+  { id: "rim_contour", get label() { return t("light.rim"); } },
+  { id: "ring_fill", get label() { return t("light.ring"); } },
+  { id: "soft_fill", get label() { return t("light.soft"); } },
+  { id: "studio_left", get label() { return t("light.left"); } },
+  { id: "studio_right", get label() { return t("light.right"); } },
+  { id: "top_rim", get label() { return t("light.top"); } },
+  { id: "warm_sunset", get label() { return t("light.warm"); } },
 ];
 
 export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> = ({
@@ -74,7 +75,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
   return (
     <div className="pc-pixcake-panel">
       <div className="pc-subbar-row">
-        <div className="pc-subtabs" role="tablist" aria-label="光效与局部修复">
+        <div className="pc-subtabs" role="tablist" aria-label={t("ai.tools")}>
           <button
             type="button"
             role="tab"
@@ -83,7 +84,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
             onClick={() => setSubMode("heal")}
           >
             <Eraser size={12} />
-            <span>祛痘笔</span>
+            <span>{t("ai.heal")}</span>
             {repairsCount > 0 && <span className="pc-subtab-dot" />}
           </button>
           <button
@@ -97,7 +98,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
             }}
           >
             <Lightbulb size={12} />
-            <span>3D补光</span>
+            <span>{t("ai.light")}</span>
             {relightActive && <span className="pc-subtab-dot" />}
           </button>
           <button
@@ -111,7 +112,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
             }}
           >
             <Palette size={12} />
-            <span>AI追色</span>
+            <span>{t("ai.match")}</span>
             {colorMatchActive && <span className="pc-subtab-dot" />}
           </button>
         </div>
@@ -122,7 +123,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
           onClick={onRequestHomeRigMode}
         >
           {computeSource === "home_rig" ? <Server size={11} /> : <Lock size={11} />}
-          <span>{computeSource === "home_rig" ? "电脑渲染" : homeRigConnected ? "切电脑" : "连电脑"}</span>
+          <span>{computeSource === "home_rig" ? t("ai.render") : homeRigConnected ? t("ai.switch") : t("ai.connect")}</span>
         </button>
       </div>
 
@@ -135,40 +136,37 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
               onClick={onToggleSpotHeal}
             >
               <Eraser size={13} />
-              <span>{spotHealActive ? "点涂已开启（点击关闭）" : "开启手指点涂祛痘"}</span>
+              <span>{spotHealActive ? t("ai.healing") : t("ai.healStart")}</span>
             </button>
 
             <div className="pc-inline-actions">
-              <div className="pc-inline-pill-toggle" aria-label="画笔粗细">
+              <div className="pc-inline-pill-toggle" aria-label={t("ai.size")}>
                 <button
                   type="button"
                   className={spotBrushSize < 0.025 ? "is-active" : ""}
                   onClick={() => onChangeSpotBrushSize(0.018)}
                 >
-                  细
-                </button>
+                  {t("ai.small")}</button>
                 <button
                   type="button"
                   className={spotBrushSize >= 0.025 && spotBrushSize < 0.05 ? "is-active" : ""}
                   onClick={() => onChangeSpotBrushSize(0.035)}
                 >
-                  中
-                </button>
+                  {t("ai.medium")}</button>
                 <button
                   type="button"
                   className={spotBrushSize >= 0.05 ? "is-active" : ""}
                   onClick={() => onChangeSpotBrushSize(0.065)}
                 >
-                  粗
-                </button>
+                  {t("ai.large")}</button>
               </div>
               <button
                 type="button"
                 className="pc-icon-btn pc-icon-btn-sm"
                 disabled={repairsCount === 0}
                 onClick={onUndoRepairStroke}
-                title="撤销上一笔"
-                aria-label="撤销上一笔"
+                title={t("ai.undo")}
+                aria-label={t("ai.undo")}
               >
                 <Undo2 size={13} />
               </button>
@@ -177,8 +175,8 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
 
           <p className="pc-heal-hint">
             {repairsCount > 0
-              ? `已记录 ${repairsCount} 处点涂消除标记，在画布涂抹痘印/杂物即可无损消除。`
-              : "开启后直接在上方照片涂抹痘印、黑痣或杂物，连电脑显卡后无损消除。"}
+              ? t("ai.marked", { count: repairsCount })
+              : t("ai.help")}
           </p>
         </div>
       )}
@@ -187,7 +185,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
         <div className="pc-pixcake-stack">
           {relightParam === "strength" ? (
             <PixCakeTickSlider
-              label="3D 补光强度"
+              label={t("light.strength")}
               value={sceneAi.relightStrength}
               min={0}
               max={100}
@@ -202,7 +200,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
                     prev.relightPreset === "none" && val > 0 ? "soft_fill" : prev.relightPreset,
                 }))
               }
-              sectionResetLabel={relightActive && onResetSceneAi ? "关闭" : undefined}
+              sectionResetLabel={relightActive && onResetSceneAi ? t("light.off") : undefined}
               onResetSection={
                 onResetSceneAi
                   ? () =>
@@ -217,7 +215,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
             />
           ) : (
             <PixCakeTickSlider
-              label="光色冷暖"
+              label={t("light.warmth")}
               value={sceneAi.relightWarmth}
               min={-100}
               max={100}
@@ -236,15 +234,13 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
                 className={relightParam === "strength" ? "is-active" : ""}
                 onClick={() => setRelightParam("strength")}
               >
-                光强
-              </button>
+                {t("light.power")}</button>
               <button
                 type="button"
                 className={relightParam === "warmth" ? "is-active" : ""}
                 onClick={() => setRelightParam("warmth")}
               >
-                冷暖
-              </button>
+                {t("light.tone")}</button>
             </div>
             <div className="pc-pill-scroller">
               {RELIGHT_PRESETS.map((p) => (
@@ -272,7 +268,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
       {subMode === "color_match" && (
         <div className="pc-pixcake-stack">
           <PixCakeTickSlider
-            label="AI 追色强度"
+            label={t("ai.matchStrength")}
             value={sceneAi.colorMatchStrength}
             min={0}
             max={1}
@@ -291,18 +287,18 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
               <ImagePlus size={13} />
               <span>
                 {isUploadingRef
-                  ? "上传中…"
+                  ? t("upload.busy")
                   : sceneAi.colorMatchRefName
                     ? sceneAi.colorMatchRefName.slice(0, 12)
-                    : "选参考图"}
+                    : t("ai.reference")}
               </span>
             </button>
             {sceneAi.colorMatchRefPath && (
               <button
                 type="button"
                 className="pc-icon-btn pc-icon-btn-sm"
-                title="清除参考样片"
-                aria-label="清除参考样片"
+                title={t("ai.clear")}
+                aria-label={t("ai.clear")}
                 onClick={() =>
                   onChangeSceneAi((prev) => ({
                     ...prev,
@@ -325,7 +321,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
                   }))
                 }
               />
-              <span>护肤色</span>
+              <span>{t("ai.skin")}</span>
             </label>
           </div>
         </div>

@@ -1,3 +1,4 @@
+import { t, useLocale } from "../i18n";
 import React, { useMemo, useState } from "react";
 import {
   Aperture,
@@ -22,9 +23,10 @@ import {
   type SonyUsbStatus,
   type WirelessFtpStatus,
 } from "../services/sonyUsbCamera";
-import { buildPresetPreviewFilter } from "../services/xmpMobile";
+import { buildPresetPreviewFilter, OFFLINE_CATEGORIES, filterOfflinePresets } from "../services/xmpMobile";
 import type {
   MobileComputeSource,
+  OfflineCategory,
   MobilePreset,
   MobileV2PresetSelection,
   MonitorAssistSettings,
@@ -38,13 +40,11 @@ export type ImportFormatMode = "raw_and_jpeg" | "jpeg_only" | "raw_only";
 
 type PresetSourceTab = "combo" | "scene" | "portrait" | "imported" | "offline";
 
-const OFFLINE_CATEGORIES = ["全部", "胶片", "婚纱", "人像", "外景", "复古", "夜景"] as const;
-
-const NEXT_EFFECT_LABELS: Record<NextPhotoEffectMode, string> = {
-  sync_previous: "同步上一张照片的效果",
-  project_preset: "套用项目默认预设",
-  original: "仅保留原图",
-};
+const nextEffectLabels = (): Record<NextPhotoEffectMode, string> => ({
+  sync_previous: t("tether.previous"),
+  project_preset: t("tether.preset"),
+  original: t("tether.original"),
+});
 
 const IMPORT_FORMAT_LABELS: Record<ImportFormatMode, string> = {
   raw_and_jpeg: "RAW + JPEG",
@@ -53,11 +53,11 @@ const IMPORT_FORMAT_LABELS: Record<ImportFormatMode, string> = {
 };
 
 function kindBadgeLabel(item: RemoteWorkstationPresetV2): string {
-  if (!item.builtin) return "导入";
-  if (item.child_safe) return "护童";
-  if (item.kind === "combo") return "组合";
-  if (item.kind === "portrait") return "人物";
-  return "场景";
+  if (!item.builtin) return t("preset.imported");
+  if (item.child_safe) return t("preset.child");
+  if (item.kind === "combo") return t("preset.combo");
+  if (item.kind === "portrait") return t("preset.person");
+  return t("preset.scene");
 }
 
 export interface MobileBottomControlsProps {
@@ -149,9 +149,10 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   importFormat,
   onCycleImportFormat,
 }) => {
+  const locale = useLocale();
   const hasRemoteLibrary = homeRigConnected && remotePresetsV2.length > 0;
   const [sourceTab, setSourceTab] = useState<PresetSourceTab>("combo");
-  const [offlineCategory, setOfflineCategory] = useState<string>("全部");
+  const [offlineCategory, setOfflineCategory] = useState<OfflineCategory>("all");
 
   const effectiveSourceTab: PresetSourceTab = hasRemoteLibrary ? sourceTab : "offline";
 
@@ -178,10 +179,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   }, [hasRemoteLibrary, effectiveSourceTab, remotePresetsV2]);
 
   const visibleOfflinePresets = useMemo(() => {
-    if (offlineCategory === "全部") return presets;
-    return presets.filter(
-      (p) => (p.category || p.badge) === offlineCategory || p.badge === offlineCategory,
-    );
+    return filterOfflinePresets(presets, offlineCategory);
   }, [presets, offlineCategory]);
 
   const activePresetSummary = useMemo(() => {
@@ -195,16 +193,16 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
       }
       const parts: string[] = [];
       if (activeV2Selection.portraitId) {
-        parts.push(`人: ${byId.get(activeV2Selection.portraitId)?.name ?? "自定义"}`);
+        parts.push(t("preset.personName", { name: byId.get(activeV2Selection.portraitId)?.name ?? t("preset.custom") }));
       }
       if (activeV2Selection.sceneId) {
-        parts.push(`景: ${byId.get(activeV2Selection.sceneId)?.name ?? "自定义"}`);
+        parts.push(t("preset.sceneName", { name: byId.get(activeV2Selection.sceneId)?.name ?? t("preset.custom") }));
       }
       if (parts.length > 0) return parts.join(" + ");
     }
     const localMatch = presets.find((p) => p.id === activePresetId);
-    return localMatch ? localMatch.name : "原图";
-  }, [activeV2Selection, remotePresetsV2, presets, activePresetId]);
+    return localMatch ? localMatch.name : t("photo.original");
+  }, [activeV2Selection, remotePresetsV2, presets, activePresetId, locale]);
 
   const isOriginalSelected =
     activePresetId === null &&
@@ -218,8 +216,8 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   const isWirelessFtpRunning = Boolean(wirelessFtpStatus?.running);
   const protocolLabel = formatCameraProtocolLabel(sonyUsbStatus);
   const cameraDisplayName = isCameraConnected
-    ? sonyUsbStatus.model || "OTG 相机"
-    : sonyUsbStatus.model || "未连接相机";
+    ? sonyUsbStatus.model || t("camera.otg")
+    : sonyUsbStatus.model || t("camera.none");
   const tetherStatusNote = !isCameraConnected
     ? sonyUsbStatus.lastError ||
       (isWirelessFtpRunning && sonyUsbStatus.state === "no_device"
@@ -229,7 +227,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
           : "")
     : sonyUsbStatus.lastError ||
       (sonyUsbStatus.protocolMode === "generic_ptp"
-        ? "已开启拍一张传一张（按相机机身快门自动导原片）"
+        ? t("camera.autoImport")
         : "");
   const showDiagAction =
     Boolean(onCopyCameraDiagnostics) &&
@@ -253,14 +251,14 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   return (
     <section
       className={`pc-pixcake-sheet ${drawerCollapsed ? "is-collapsed" : ""}`}
-      aria-label="联机与预设面板"
+      aria-label={t("tether.panel")}
     >
       {/* Centered Short Handle Bar (Collapse/Expand) */}
       <button
         type="button"
         className="pc-sheet-handle-hit"
         onClick={onToggleDrawerCollapsed}
-        aria-label={drawerCollapsed ? "展开面板" : "收起面板"}
+        aria-label={drawerCollapsed ? t("tether.expand") : t("tether.collapse")}
       >
         <span className="pc-sheet-handle-bar" />
       </button>
@@ -273,13 +271,15 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
               <div className="pc-camera-header-row">
                 <div className="pc-camera-identity">
                   <strong className="pc-camera-name">{cameraDisplayName}</strong>
-                  <span className={`pc-conn-tag ${isCameraConnected ? "is-connected" : ""}`}>
-                    {isCameraConnected
-                      ? `${protocolLabel} · 已连接`
-                      : sonyUsbStatus.state === "connecting"
-                        ? "连接中"
-                        : "未连接"}
-                  </span>
+                  {(isCameraConnected || sonyUsbStatus.model || sonyUsbStatus.state === "connecting") && (
+                    <span className={`pc-conn-tag ${isCameraConnected ? "is-connected" : ""}`}>
+                      {isCameraConnected
+                        ? t("camera.protocolConnected", { protocol: protocolLabel })
+                        : sonyUsbStatus.state === "connecting"
+                          ? t("camera.connecting")
+                          : t("camera.offline")}
+                    </span>
+                  )}
                 </div>
 
                 <div className="pc-camera-quick-actions">
@@ -292,7 +292,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                           onClick={onToggleLiveMonitor}
                         >
                           <Video size={12} />
-                          <span>{liveMonitorOpen ? "看照片" : "取景"}</span>
+                          <span>{liveMonitorOpen ? t("camera.photos") : t("camera.finder")}</span>
                         </button>
                       )}
                       {sonyUsbStatus.supportsRemoteShutter && (
@@ -302,7 +302,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                           onClick={onTriggerShutter}
                         >
                           <Aperture size={12} />
-                          <span>快门</span>
+                          <span>{t("camera.shutter")}</span>
                         </button>
                       )}
                     </>
@@ -313,7 +313,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                         className="pc-mini-pill is-accent"
                         onClick={onConnectSonyUsb}
                       >
-                        <span>连接相机</span>
+                        <span>{t("camera.connect")}</span>
                       </button>
                       <button
                         type="button"
@@ -321,7 +321,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                         onClick={onToggleLiveMonitor}
                       >
                         <Video size={12} />
-                        <span>取景</span>
+                        <span>{t("camera.finder")}</span>
                       </button>
                     </>
                   )}
@@ -343,10 +343,10 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                       type="button"
                       className="pc-mini-pill pc-diag-pill"
                       onClick={onCopyCameraDiagnostics}
-                      title="复制当前相机的 PTP 协议诊断信息（已脱敏）"
+                      title={t("camera.copyDiagnostics")}
                     >
                       <Copy size={11} />
-                      <span>诊断</span>
+                      <span>{t("camera.diagnostics")}</span>
                     </button>
                   )}
                 </div>
@@ -360,7 +360,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                     onClick={() => onToggleAssist("focusPeaking")}
                   >
                     <ScanEye size={12} />
-                    <span>峰值</span>
+                    <span>{t("camera.peaking")}</span>
                   </button>
                   <button
                     type="button"
@@ -368,7 +368,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                     onClick={() => onToggleAssist("zebra")}
                   >
                     <Sun size={12} />
-                    <span>斑马</span>
+                    <span>{t("camera.zebra")}</span>
                   </button>
                   <button
                     type="button"
@@ -376,7 +376,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                     onClick={() => onToggleAssist("grid")}
                   >
                     <Grid3X3 size={12} />
-                    <span>网格</span>
+                    <span>{t("camera.grid")}</span>
                   </button>
                   <button
                     type="button"
@@ -384,7 +384,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                     onClick={() => onToggleAssist("mirror")}
                   >
                     <FlipHorizontal2 size={12} />
-                    <span>镜像</span>
+                    <span>{t("camera.mirror")}</span>
                   </button>
                 </div>
               )}
@@ -395,9 +395,9 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                   className="pc-setting-row"
                   onClick={onCycleNextPhotoEffect}
                 >
-                  <span className="pc-setting-key">下一张照片的效果</span>
+                  <span className="pc-setting-key">{t("tether.effect")}</span>
                   <span className="pc-setting-val">
-                    <span>{NEXT_EFFECT_LABELS[nextPhotoEffect]}</span>
+                    <span>{nextEffectLabels()[nextPhotoEffect]}</span>
                     <ChevronRight size={14} />
                   </span>
                 </button>
@@ -407,9 +407,9 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                   className="pc-setting-row"
                   onClick={onToggleFollowLatestPhoto}
                 >
-                  <span className="pc-setting-key">预览设置</span>
+                  <span className="pc-setting-key">{t("tether.preview")}</span>
                   <span className="pc-setting-val">
-                    <span>{followLatestPhoto ? "定位到最新的照片" : "保持当前照片"}</span>
+                    <span>{followLatestPhoto ? t("tether.latest") : t("tether.stay")}</span>
                     <ChevronRight size={14} />
                   </span>
                 </button>
@@ -419,7 +419,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                   className="pc-setting-row"
                   onClick={onCycleImportFormat}
                 >
-                  <span className="pc-setting-key">导入照片的格式</span>
+                  <span className="pc-setting-key">{t("tether.format")}</span>
                   <span className="pc-setting-val">
                     <span>{IMPORT_FORMAT_LABELS[importFormat]}</span>
                     <ChevronRight size={14} />
@@ -435,15 +435,15 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                     >
                       <span className="pc-setting-key pc-ftp-key">
                         <Wifi size={13} />
-                        <span>无线 FTP 直传</span>
+                        <span>{t("ftp.title")}</span>
                       </span>
                       <span className="pc-setting-val">
                         <span className={isWirelessFtpRunning ? "pc-ftp-live-text" : ""}>
                           {isWirelessFtpRunning
-                            ? `运行中 · 已收 ${wirelessFtpStatus?.receivedCount ?? 0} 张`
+                            ? t("ftp.running", { count: wirelessFtpStatus?.receivedCount ?? 0 })
                             : wirelessFtpSupported
-                              ? "未开启（全品牌免线）"
-                              : "仅手机安装包支持"}
+                              ? t("ftp.disabled")
+                              : t("ftp.androidOnly")}
                         </span>
                         <ChevronRight size={14} />
                       </span>
@@ -452,13 +452,13 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                     {isWirelessFtpRunning && wirelessFtpStatus && (
                       <div className="pc-ftp-details">
                         <div className="pc-ftp-kv-grid">
-                          <span>地址</span>
+                          <span>{t("ftp.address")}</span>
                           <strong>
                             {primaryFtpIp
                               ? `${primaryFtpIp}:${wirelessFtpStatus.port}`
-                              : `请先开启手机热点或连 Wi-Fi（端口 ${wirelessFtpStatus.port}）`}
+                              : t("ftp.enableWifi", { port: wirelessFtpStatus.port })}
                           </strong>
-                          <span>账号 / 密码</span>
+                          <span>{t("ftp.credentials")}</span>
                           <strong>
                             {wirelessFtpStatus.username} / {wirelessFtpStatus.password}
                           </strong>
@@ -474,7 +474,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                               onClick={onCopyWirelessFtpConfig}
                             >
                               <Copy size={11} />
-                              <span>复制 FTP 配置</span>
+                              <span>{t("ftp.copy")}</span>
                             </button>
                           )}
                           <button
@@ -482,7 +482,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                             className="pc-mini-pill"
                             onClick={onToggleWirelessFtp}
                           >
-                            <span>关闭服务</span>
+                            <span>{t("ftp.stop")}</span>
                           </button>
                         </div>
                       </div>
@@ -503,9 +503,9 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                   <span className="pc-host-label">
                     {homeRigConnected
                       ? homeRigLabel
-                        ? `主机精修 · ${homeRigLabel}`
-                        : `主机精修 · 电脑 ${remotePresetsV2.length} 套预设`
-                      : `离线预览 · ${presets.length} 套内置预设`}
+                        ? t("rig.retouch", { name: homeRigLabel })
+                        : t("preset.remoteCount", { count: remotePresetsV2.length })
+                      : t("preset.localCount", { count: presets.length })}
                   </span>
                 </div>
 
@@ -521,12 +521,12 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                         {isRenderingRemote ? (
                           <>
                             <Loader2 size={12} className="pc-spin" />
-                            <span>主机精修中</span>
+                            <span>{t("rig.rendering")}</span>
                           </>
                         ) : (
                           <>
                             <Cpu size={12} />
-                            <span>{computeSource === "home_rig" ? "主机成片" : "切主机成片"}</span>
+                            <span>{computeSource === "home_rig" ? t("rig.result") : t("rig.showResult")}</span>
                           </>
                         )}
                       </button>
@@ -540,17 +540,17 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                         {isSendingToHost ? (
                           <>
                             <Loader2 size={12} className="pc-spin" />
-                            <span>发送中…</span>
+                            <span>{t("rig.sending")}</span>
                           </>
                         ) : (
                           <>
                             <Send size={12} />
-                            <span>发回主机精修</span>
+                            <span>{t("rig.sendRetouch")}</span>
                           </>
                         )}
                       </button>
                     ) : (
-                      <span className="pc-host-ready-hint">选预设即同步主机</span>
+                      <span className="pc-host-ready-hint">{t("preset.syncHint")}</span>
                     )
                   ) : (
                     onOpenHomeRigSheet && (
@@ -560,7 +560,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                         onClick={onOpenHomeRigSheet}
                       >
                         <Cpu size={12} />
-                        <span>连接主机精修</span>
+                        <span>{t("rig.connectRetouch")}</span>
                       </button>
                     )
                   )}
@@ -574,12 +574,12 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                 </span>
                 <button type="button" className="pc-mini-pill" onClick={onImportXmpClick}>
                   <FileUp size={12} />
-                  <span>导入 XMP</span>
+                  <span>{t("preset.import")}</span>
                 </button>
               </div>
 
               {/* Source / Category Filter Chips */}
-              <div className="pc-preset-filter-row" role="tablist" aria-label="预设分类">
+              <div className="pc-preset-filter-row" role="tablist" aria-label={t("preset.categories")}>
                 {hasRemoteLibrary ? (
                   <>
                     <button
@@ -587,21 +587,21 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                       className={`pc-filter-chip ${effectiveSourceTab === "combo" ? "is-active" : ""}`}
                       onClick={() => setSourceTab("combo")}
                     >
-                      一键组合 ({remoteCounts.combo})
+                      {t("preset.combos", { count: remoteCounts.combo })}
                     </button>
                     <button
                       type="button"
                       className={`pc-filter-chip ${effectiveSourceTab === "scene" ? "is-active" : ""}`}
                       onClick={() => setSourceTab("scene")}
                     >
-                      场景色调 ({remoteCounts.scene})
+                      {t("preset.scenes", { count: remoteCounts.scene })}
                     </button>
                     <button
                       type="button"
                       className={`pc-filter-chip ${effectiveSourceTab === "portrait" ? "is-active" : ""}`}
                       onClick={() => setSourceTab("portrait")}
                     >
-                      人物精修 ({remoteCounts.portrait})
+                      {t("preset.portraits", { count: remoteCounts.portrait })}
                     </button>
                     {remoteCounts.imported > 0 && (
                       <button
@@ -609,7 +609,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                         className={`pc-filter-chip ${effectiveSourceTab === "imported" ? "is-active" : ""}`}
                         onClick={() => setSourceTab("imported")}
                       >
-                        我的导入 ({remoteCounts.imported})
+                        {t("preset.imports", { count: remoteCounts.imported })}
                       </button>
                     )}
                     <button
@@ -617,18 +617,18 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                       className={`pc-filter-chip ${effectiveSourceTab === "offline" ? "is-active" : ""}`}
                       onClick={() => setSourceTab("offline")}
                     >
-                      离线 ({presets.length})
+                      {t("preset.offline", { count: presets.length })}
                     </button>
                   </>
                 ) : (
                   OFFLINE_CATEGORIES.map((cat) => (
                     <button
-                      key={cat}
+                      key={t(`category.${cat}`)}
                       type="button"
                       className={`pc-filter-chip ${offlineCategory === cat ? "is-active" : ""}`}
                       onClick={() => setOfflineCategory(cat)}
                     >
-                      {cat}
+                      {t(`category.${cat}`)}
                     </button>
                   ))
                 )}
@@ -648,9 +648,9 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                       loading="lazy"
                       className="pc-preset-thumb-img"
                     />
-                    <span className="pc-preset-badge">原片</span>
+                    <span className="pc-preset-badge">{t("preset.source")}</span>
                   </span>
-                  <span className="pc-preset-name">原图</span>
+                  <span className="pc-preset-name">{t("photo.original")}</span>
                 </button>
 
                 {effectiveSourceTab !== "offline"
@@ -717,13 +717,13 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
       )}
 
       {/* Minimalist 2-Tab Bottom Bar: Back "<" + Tether · Presets */}
-      <nav className="pc-workspace-tabbar" aria-label="工作区导航">
+      <nav className="pc-workspace-tabbar" aria-label={t("workspace.nav")}>
         <button
           type="button"
           className="pc-bar-back-btn"
           onClick={onBackFromBar}
-          aria-label="收起或返回"
-          title="收起面板 / 返回首页"
+          aria-label={t("workspace.back")}
+          title={t("workspace.backHome")}
         >
           <ChevronLeft size={18} />
         </button>
@@ -735,7 +735,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
             onClick={() => handleTabPress("tether")}
           >
             <Camera size={18} />
-            <span>联机</span>
+            <span>{t("workspace.tether")}</span>
             {(isCameraConnected || isWirelessFtpRunning) && (
               <span className="pc-bar-dot is-online" />
             )}
@@ -747,7 +747,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
             onClick={() => handleTabPress("presets")}
           >
             <Sparkles size={18} />
-            <span>预设</span>
+            <span>{t("workspace.presets")}</span>
             {!isOriginalSelected && <span className="pc-bar-dot" />}
           </button>
         </div>

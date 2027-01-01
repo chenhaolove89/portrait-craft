@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 /**
  * Zero-dependency on-device offline camera RAW decoder for Portrait Craft Mobile.
  *
@@ -52,7 +53,7 @@ export function isRawFilename(name: string): boolean {
 }
 
 export function formatRawExifBadge(exif?: RawExifSummary | null): string {
-  if (!exif) return "RAW 原片";
+  if (!exif) return t("raw.original");
   const parts: string[] = [];
   const camera = [exif.make, exif.model]
     .filter((v): v is string => Boolean(v && v.trim()))
@@ -84,7 +85,7 @@ export function formatRawExifBadge(exif?: RawExifSummary | null): string {
   if (exif.iso && exif.iso > 0) {
     parts.push(`ISO ${Math.round(exif.iso)}`);
   }
-  return parts.length > 0 ? parts.join(" · ") : "RAW 原片";
+  return parts.length > 0 ? parts.join(" · ") : t("raw.original");
 }
 
 function readAscii(bytes: Uint8Array, offset: number, length: number): string {
@@ -570,7 +571,7 @@ export function decodeRawBufferLocally(
 ): DecodedLocalRaw {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 16) {
-    throw new Error(`RAW 文件过小，无法解析：${filename}`);
+    throw new Error(t("raw.small", { name: filename }));
   }
 
   // 1. Fujifilm .RAF container header ("FUJIFILMCCD-RAW ").
@@ -670,7 +671,7 @@ export function decodeRawBufferLocally(
     };
   }
 
-  throw new Error(`无法在本地离线解析此 RAW 文件（${filename}），可连家里电脑进行 16-bit 全量解码。`);
+  throw new Error(t("raw.offline", { name: filename }));
 }
 
 /** Browser helper: decode RAW File/ArrayBuffer and auto-rotate vertical EXIF orientations (3/6/8). */
@@ -704,7 +705,7 @@ export async function loadLocalRawPreviewUrl(
           canvas.height = swap ? w : h;
           const ctx = canvas.getContext("2d");
           if (!ctx) {
-            reject(new Error("no 2d context"));
+            reject(new Error(t("raw.canvas")));
             return;
           }
           if (orientation === 6) {
@@ -723,14 +724,14 @@ export async function loadLocalRawPreviewUrl(
               if (blob) {
                 resolve(URL.createObjectURL(blob));
               } else {
-                reject(new Error("toBlob failed"));
+                reject(new Error(t("raw.encode")));
               }
             },
             "image/jpeg",
             0.92,
           );
         };
-        img.onerror = () => reject(new Error("image load failed"));
+        img.onerror = () => reject(new Error(t("raw.load")));
         img.src = rawUrl;
       });
       URL.revokeObjectURL(rawUrl);

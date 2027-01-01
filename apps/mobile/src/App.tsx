@@ -1,3 +1,4 @@
+import { initializeLanguage, t, useLocale } from "./i18n";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
@@ -200,6 +201,7 @@ function recordToPhotoSource(rec: MobileProjectPhotoRecord): MobilePhotoSource {
 }
 
 export const App: React.FC = () => {
+  const locale = useLocale();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const xmpInputRef = useRef<HTMLInputElement | null>(null);
   const remoteDebounceRef = useRef<number | null>(null);
@@ -297,10 +299,10 @@ export const App: React.FC = () => {
 
   const activeProjectRef = useRef<MobileProject | null>(activeProject);
   const [localWrites] = useState(() => new PhotoWriteQueue(420, (projectId) => {
-    if (activeProjectRef.current?.id === projectId) setStatusMessage("编辑自动保存失败");
+    if (activeProjectRef.current?.id === projectId) setStatusMessage(t("sync.saveFailed"));
   }));
   const [desktopWrites] = useState(() => new PhotoWriteQueue(1200, (projectId) => {
-    if (activeProjectRef.current?.id === projectId) setStatusMessage("未能同步到电脑");
+    if (activeProjectRef.current?.id === projectId) setStatusMessage(t("sync.desktopFailed"));
   }));
   const recipeRef = useRef<MobileColorRecipe>(recipe);
   const strengthsRef = useRef<MobilePortraitStrengths>(strengths);
@@ -342,7 +344,7 @@ export const App: React.FC = () => {
 
   const activePresetLabel = useMemo(
     () => presets.find((p) => p.id === activePresetId)?.name ?? null,
-    [presets, activePresetId],
+    [presets, activePresetId, locale],
   );
 
   useEffect(() => {
@@ -561,7 +563,7 @@ export const App: React.FC = () => {
           backendPreset: target.backendPreset ?? backendPresetRef.current,
         });
         if (result.preserved_desktop_edits && activeProjectRef.current?.id === target.projectId) {
-          setStatusMessage("已保留电脑上的较新精修");
+          setStatusMessage(t("sync.keepNewer"));
         }
         return true;
       } catch {
@@ -753,6 +755,7 @@ export const App: React.FC = () => {
       .listProjects()
       .then((all) => {
         if (cancelled) return;
+        initializeLanguage(all.length > 0);
         setProjects(all);
       })
       .catch(() => {});
@@ -810,7 +813,7 @@ export const App: React.FC = () => {
         const conn = homeRigRef.current;
         if (!conn.connected || conn.baseUrl !== homeRig.baseUrl || conn.token !== homeRig.token) return;
         const id = await ensureDesktopProjectSynced(activeProject, conn);
-        if (!id || !await syncPhotoEditsToDesktopProject(snapshot, id, conn)) throw new Error("同步失败");
+        if (!id || !await syncPhotoEditsToDesktopProject(snapshot, id, conn)) throw new Error(t("sync.failed"));
       });
     } else {
       desktopWrites.cancel(projectId, photoId);
@@ -936,7 +939,7 @@ export const App: React.FC = () => {
           }).catch(() => {});
           setLiveMonitorOpen(false);
           setComputeSource("home_rig");
-          setStatusMessage(`已导入 ${cap.filename}`);
+          setStatusMessage(t("photo.imported", { name: cap.filename }));
         }
       } catch {
         // Ignore malformed payloads.
@@ -1015,7 +1018,7 @@ export const App: React.FC = () => {
           ) {
             return;
           }
-          setStatusMessage(err instanceof Error ? err.message : "预览同步失败");
+          setStatusMessage(err instanceof Error ? err.message : t("sync.previewFailed"));
         })
         .finally(() => {
           if (!effectCancelled && remotePreviewSeqRef.current === reqSeq) {
@@ -1190,7 +1193,7 @@ export const App: React.FC = () => {
       }
 
       if (raw) {
-        setStatusMessage(`读取 ${file.name}…`);
+        setStatusMessage(t("photo.reading", { name: file.name }));
         const decoded = await loadLocalRawPreviewUrl(file, file.name);
         const persisted = await appendAndSelectPhoto(
           {
@@ -1212,7 +1215,7 @@ export const App: React.FC = () => {
         if (!persisted) return false;
         if (!keepMonitor) setLiveMonitorOpen(false);
         setComputeSource("offline_local");
-        setStatusMessage(`已导入 ${file.name}`);
+        setStatusMessage(t("photo.imported", { name: file.name }));
         return true;
       }
 
@@ -1236,7 +1239,7 @@ export const App: React.FC = () => {
       if (!persisted) return false;
       if (!keepMonitor) setLiveMonitorOpen(false);
       setComputeSource("offline_local");
-      setStatusMessage(`已导入 ${file.name}`);
+      setStatusMessage(t("photo.imported", { name: file.name }));
       return true;
     },
     [appendAndSelectPhoto],
@@ -1288,7 +1291,7 @@ export const App: React.FC = () => {
         if (options?.openMonitor && next.supportsLiveView) {
           setLiveMonitorOpen(true);
         }
-        setStatusMessage("相机已连接");
+        setStatusMessage(t("camera.connected"));
       } else if (next.lastError) {
         setStatusMessage(next.lastError);
       } else if (next.hintMessage) {
@@ -1304,7 +1307,7 @@ export const App: React.FC = () => {
     if (sonyUsbStatus.pcRemoteActive) {
       const res = triggerSonyRemoteShutter();
       if (res.ok) {
-        setStatusMessage("拍摄中…");
+        setStatusMessage(t("camera.capturing"));
       } else if (res.error) {
         setStatusMessage(res.error);
       }
@@ -1317,13 +1320,13 @@ export const App: React.FC = () => {
 
   const handleToggleWirelessFtp = useCallback(() => {
     if (!isWirelessFtpSupported()) {
-      setStatusMessage("请在 Android 手机安装包中启用无线 FTP 直传");
+      setStatusMessage(t("ftp.useAndroid"));
       return;
     }
     if (wirelessFtpStatus.running) {
       const stopped = stopWirelessFtpReceiver();
       setWirelessFtpStatus(stopped);
-      setStatusMessage("无线 FTP 直传已关闭");
+      setStatusMessage(t("ftp.off"));
       return;
     }
     const started = startWirelessFtpReceiver();
@@ -1332,8 +1335,8 @@ export const App: React.FC = () => {
       const ip = started.hostIps[0];
       setStatusMessage(
         ip
-          ? `无线 FTP 已开启：${ip}:${started.port}`
-          : `无线 FTP 已开启（端口 ${started.port}），请连接热点或 Wi-Fi`,
+          ? t("ftp.started", { ip, port: started.port })
+          : t("ftp.waitNetwork", { port: started.port }),
       );
     } else if (started.lastError) {
       setStatusMessage(started.lastError);
@@ -1341,11 +1344,11 @@ export const App: React.FC = () => {
   }, [wirelessFtpStatus.running]);
 
   const handleCopyWirelessFtpConfig = useCallback(async () => {
-    const ip = wirelessFtpStatus.hostIps[0] || "<手机热点或Wi-Fi IP>";
-    const summary = `主机: ${ip}\n端口: ${wirelessFtpStatus.port}\n用户名: ${wirelessFtpStatus.username}\n密码: ${wirelessFtpStatus.password}\n模式: 被动(PASV)`;
+    const ip = wirelessFtpStatus.hostIps[0] || t("ftp.ipHint");
+    const summary = t("ftp.settings", { host: ip, port: wirelessFtpStatus.port, user: wirelessFtpStatus.username, password: wirelessFtpStatus.password });
     try {
       await navigator.clipboard?.writeText(summary);
-      setStatusMessage("已复制相机 FTP 填写参数");
+      setStatusMessage(t("ftp.copied"));
     } catch {
       setStatusMessage(`FTP ${ip}:${wirelessFtpStatus.port} (${wirelessFtpStatus.username}/${wirelessFtpStatus.password})`);
     }
@@ -1354,14 +1357,14 @@ export const App: React.FC = () => {
   const handleCopyCameraDiagnostics = useCallback(async () => {
     const raw = getCameraDiagnosticsJson();
     if (!raw) {
-      setStatusMessage("当前环境暂不支持导出原生 PTP 诊断日志");
+      setStatusMessage(t("camera.noDiagnostics"));
       return;
     }
     try {
       await navigator.clipboard?.writeText(raw);
-      setStatusMessage("已复制相机 PTP 诊断日志（已脱敏）");
+      setStatusMessage(t("camera.copied"));
     } catch {
-      setStatusMessage("已生成 PTP 诊断信息（剪贴板权限受限）");
+      setStatusMessage(t("camera.clipboardDenied"));
     }
   }, []);
 
@@ -1444,7 +1447,7 @@ export const App: React.FC = () => {
             setUpdateModalOpen(true);
           }
         } else if (interactive) {
-          setStatusMessage(res.error ? res.error : "已是最新版本");
+          setStatusMessage(res.error ? res.error : t("update.latest"));
         }
       } finally {
         setCheckingUpdate(false);
@@ -1474,7 +1477,7 @@ export const App: React.FC = () => {
       try {
         await ingestLocalFile(file, "phone_local");
       } catch (err) {
-        setStatusMessage(err instanceof Error ? err.message : "读取失败");
+        setStatusMessage(err instanceof Error ? err.message : t("photo.readFailed"));
       }
     }
   };
@@ -1508,7 +1511,7 @@ export const App: React.FC = () => {
         .then(setProjects)
         .catch(() => {});
     }
-    setStatusMessage(`预设 · ${preset.name}`);
+    setStatusMessage(t("preset.active", { name: preset.name }));
   }, []);
 
   const handleClearPreset = useCallback(() => {
@@ -1528,7 +1531,7 @@ export const App: React.FC = () => {
         .then(setProjects)
         .catch(() => {});
     }
-    setStatusMessage("原图");
+    setStatusMessage(t("photo.original"));
   }, []);
 
   const handleCreateProject = async (
@@ -1575,7 +1578,7 @@ export const App: React.FC = () => {
     if (homeRigRef.current.connected) {
       void ensureDesktopProjectSynced(created).then((desktopId) => {
         if (desktopId) {
-          setStatusMessage(`已在电脑端同步创建项目 · ${created.name}`);
+          setStatusMessage(t("sync.projectCreated", { name: created.name }));
         }
       });
     }
@@ -1681,12 +1684,12 @@ export const App: React.FC = () => {
               presetId: activePresetId,
               backendPreset,
             }, desktopProjectId, homeRig);
-            if (!synced) throw new Error("同步失败");
+            if (!synced) throw new Error(t("sync.failed"));
           });
         }
       }
     }
-    setStatusMessage("已同步到项目内全部照片");
+    setStatusMessage(t("sync.allDone"));
   };
 
   const handleXmpPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1707,7 +1710,7 @@ export const App: React.FC = () => {
       setPresets((prev) => [customPreset, ...prev]);
       applyPreset(customPreset);
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : "导入失败");
+      setStatusMessage(err instanceof Error ? err.message : t("photo.importFailed"));
     } finally {
       e.target.value = "";
     }
@@ -1728,7 +1731,7 @@ export const App: React.FC = () => {
       { forceSelect: followLatestRef.current },
     ).catch(() => {});
     setComputeSource("offline_local");
-    setStatusMessage(`已保存 ${name}`);
+    setStatusMessage(t("photo.saved", { name }));
   };
 
   // Poll embedded Tailscale / P2P route telemetry every 3s while active or awaiting login,
@@ -1749,7 +1752,7 @@ export const App: React.FC = () => {
             if (!cancelled && conn) {
               setHomeRig(conn);
               if (conn.connected) {
-                setStatusMessage(`网络切换已自愈 · ${formatHomeRigRouteBadge(conn)}`);
+                setStatusMessage(t("rig.recovered", { route: formatHomeRigRouteBadge(conn) }));
               }
             }
           })
@@ -1822,15 +1825,15 @@ export const App: React.FC = () => {
     scheduleP2pRouteUpgradeCheck(conn);
     setStatusMessage(
       conn.tsnetNeedsLogin
-        ? "请在浏览器完成 Tailscale 首次授权登录"
-        : `电脑已连接 · ${formatHomeRigRouteBadge(conn)}`,
+        ? t("rig.firstLogin")
+        : t("rig.connectedVia", { route: formatHomeRigRouteBadge(conn) }),
     );
   };
 
   const handleSwitchTransportChannel = async (channel: PreferredTransportChannel) => {
     const ticket = homeRig.unifiedTicket ?? loadSavedHomeRigConfig()?.unifiedTicket;
     if (!ticket) {
-      throw new Error("当前连接不含多通道 PCM3 票据，请重新扫描桌面端 PCM3 二维码。");
+      throw new Error(t("rig.rescan"));
     }
     const conn = await connectWithUnifiedTicket(ticket, fetch, {
       preferredChannel: channel,
@@ -1840,8 +1843,8 @@ export const App: React.FC = () => {
     scheduleP2pRouteUpgradeCheck(conn);
     setStatusMessage(
       conn.tsnetNeedsLogin
-        ? "请完成 Tailscale 账号授权登录"
-        : `已切换通道 · ${formatHomeRigRouteBadge(conn)}`,
+        ? t("rig.login")
+        : t("rig.switched", { route: formatHomeRigRouteBadge(conn) }),
     );
   };
 
@@ -1853,7 +1856,7 @@ export const App: React.FC = () => {
     const conn = await connectWithManualP2p(params);
     setHomeRig(conn);
     scheduleP2pRouteUpgradeCheck(conn);
-    setStatusMessage("电脑已连接");
+    setStatusMessage(t("rig.connected"));
   };
 
   const handleConnectManual = async (url: string, token: string) => {
@@ -1868,7 +1871,7 @@ export const App: React.FC = () => {
       lastError: null,
       transportMode: "direct_http",
     });
-    setStatusMessage("电脑已连接");
+    setStatusMessage(t("rig.connected"));
   };
 
   const handleRefreshP2pStatus = async () => {
@@ -1882,16 +1885,16 @@ export const App: React.FC = () => {
     setHomeRig(updated);
     if (!updated.connected) {
       if (updated.tsnetNeedsLogin) {
-        const msg = "尚未检测到 Tailscale 浏览器授权完成，请完成登录后重试。";
+        const msg = t("rig.loginPending");
         setStatusMessage(msg);
         throw new Error(msg);
       }
       setComputeSource("offline_local");
-      const reason = updated.lastError || "无法连接到家庭电脑，请确认电脑端已开启并在线。";
-      setStatusMessage(`电脑连接异常：${reason}`);
+      const reason = updated.lastError || t("rig.checkOnline");
+      setStatusMessage(t("rig.connectionError", { reason }));
       throw new Error(reason);
     }
-    setStatusMessage(`已刷新连接 · ${formatHomeRigRouteBadge(updated)}`);
+    setStatusMessage(t("rig.refreshed", { route: formatHomeRigRouteBadge(updated) }));
   };
 
   const handleDisconnect = () => {
@@ -1902,7 +1905,7 @@ export const App: React.FC = () => {
     setActiveTether(null);
     setHomeRig(INITIAL_CONNECTION);
     setComputeSource("offline_local");
-    setStatusMessage("已断开电脑");
+    setStatusMessage(t("rig.disconnected"));
   };
 
   const handleUploadCurrentPhoto = async (
@@ -1910,11 +1913,11 @@ export const App: React.FC = () => {
     onProgress?: (progress: MobileUploadProgress) => void,
   ) => {
     if (!homeRig.connected || !photo) {
-      throw new Error("请先连接电脑并选择本地照片");
+      throw new Error(t("rig.selectLocal"));
     }
     const localFile = await ensureLocalOriginalFile(photo);
     if (!localFile) {
-      throw new Error("该照片本地原片未保存，仅剩缩略图，请重新导入原图后再发送到电脑。");
+      throw new Error(t("rig.thumbnailOnly"));
     }
     const hydratedPhoto: MobilePhotoSource = { ...photo, localFile };
     // Always respect user's manual upload mode (never silently downgrade on DERP/5G).
@@ -1923,14 +1926,14 @@ export const App: React.FC = () => {
       ? localFile
       : (await buildSmartPreviewUploadFile(hydratedPhoto)) ?? localFile;
 
-    if (!activeProject || photo.projectId !== activeProject.id) throw new Error("照片所属项目已切换");
+    if (!activeProject || photo.projectId !== activeProject.id) throw new Error(t("project.changed"));
     const desktopProjectId = await ensureDesktopProjectSynced(activeProject, homeRig);
 
     const uploaded = await uploadMobilePhotoToHomeRig(homeRig, uploadFile, fetch, {
       projectId: desktopProjectId,
       onProgress: (p) => {
         onProgress?.(p);
-        setStatusMessage(`分片上传 ${p.percent}% (${p.chunkIndex}/${p.totalChunks})`);
+        setStatusMessage(t("upload.progress", { percent: p.percent, chunk: p.chunkIndex, total: p.totalChunks }));
       },
     });
     const syncedToDesktopProject = await archiveUpload(hydratedPhoto, activeProject.id, {
@@ -1941,7 +1944,7 @@ export const App: React.FC = () => {
     if (activeProjectRef.current?.id !== activeProject.id || activePhotoIdRef.current !== photo.id) return;
     setLiveMonitorOpen(false);
     setComputeSource("home_rig");
-    setStatusMessage(syncedToDesktopProject ? "已发回主机精修并归档项目" : "已发送至主机精修");
+    setStatusMessage(syncedToDesktopProject ? t("rig.sentArchived") : t("rig.sent"));
   };
 
   const handleSendCurrentPhotoToHost = useCallback(async () => {
@@ -1950,7 +1953,7 @@ export const App: React.FC = () => {
     try {
       await handleUploadCurrentPhoto(false);
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : "发送到主机失败");
+      setStatusMessage(err instanceof Error ? err.message : t("rig.sendFailed"));
     } finally {
       setIsSendingToHost(false);
     }
@@ -1991,12 +1994,12 @@ export const App: React.FC = () => {
 
       if (photo?.remotePath && homeRigRef.current.connected) {
         setComputeSource("home_rig");
-        setStatusMessage(`主机精修 · ${item.name}`);
+        setStatusMessage(t("rig.retouch", { name: item.name }));
       } else if (photo && homeRigRef.current.connected && !isSendingToHost) {
-        setStatusMessage(`正在发回主机套用「${item.name}」…`);
+        setStatusMessage(t("rig.applying", { name: item.name }));
         void handleSendCurrentPhotoToHost();
       } else {
-        setStatusMessage(`已选电脑预设 · ${item.name}`);
+        setStatusMessage(t("rig.preset", { name: item.name }));
       }
     },
     [handleSendCurrentPhotoToHost, isSendingToHost, photo],
@@ -2026,7 +2029,7 @@ export const App: React.FC = () => {
     );
     setLiveMonitorOpen(false);
     setComputeSource("home_rig");
-    setStatusMessage(`已加载 ${img.filename}`);
+    setStatusMessage(t("photo.loaded", { name: img.filename }));
   };
 
   const handleStartRemoteTether = async (watchDir: string) => {
@@ -2055,7 +2058,7 @@ export const App: React.FC = () => {
     if (homeRig.connected && (target.remotePath || restoredLocalFile)) {
       let exportInputPath = target.remotePath;
       if (restoredLocalFile && (!exportInputPath || (target.isRaw && !target.uploadedFullRaw))) {
-        if (!activeProject || activeProject.id !== target.projectId) throw new Error("照片所属项目已切换");
+        if (!activeProject || activeProject.id !== target.projectId) throw new Error(t("project.changed"));
         const desktopProjectId = await ensureDesktopProjectSynced(activeProject, homeRig);
         const up = await uploadMobilePhotoToHomeRig(homeRig, restoredLocalFile, fetch, {
           projectId: desktopProjectId,
@@ -2095,7 +2098,7 @@ export const App: React.FC = () => {
       exportImageUrl = target.localPreviewUrl;
     } else {
       throw new Error(
-        "当前照片仅存有 480px 项目缩略图，缺少本地原片或工作站原图连接，已阻止低清导出。请重新导入原图或连接电脑工作站。",
+        t("photo.preventLowRes"),
       );
     }
 
@@ -2105,7 +2108,7 @@ export const App: React.FC = () => {
         img.crossOrigin = "anonymous";
         await new Promise<void>((resolve, reject) => {
           img.onload = () => resolve();
-          img.onerror = () => reject(new Error("读取图片失败"));
+          img.onerror = () => reject(new Error(t("photo.decodeFailed")));
           img.src = exportImageUrl!;
         });
         const blob = await exportOfflineCanvasBlob(img, r, {
@@ -2131,9 +2134,9 @@ export const App: React.FC = () => {
     setIsExporting(true);
     try {
       const name = await exportOnePhoto(photo);
-      if (name) setStatusMessage("已导出");
+      if (name) setStatusMessage(t("photo.exported"));
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : "导出失败");
+      setStatusMessage(err instanceof Error ? err.message : t("photo.exportFailed"));
     } finally {
       setIsExporting(false);
     }
@@ -2216,7 +2219,7 @@ export const App: React.FC = () => {
                 setLiveMonitorOpen(false);
                 setActiveView("projects");
               }}
-              aria-label="返回项目列表"
+              aria-label={t("project.back")}
             >
               <ChevronLeft size={21} />
               <span className="pc-ws-proj-name">{activeProject.name}</span>
@@ -2227,8 +2230,8 @@ export const App: React.FC = () => {
                 type="button"
                 className="pc-ws-icon-btn"
                 onClick={() => fileInputRef.current?.click()}
-                aria-label="导入照片"
-                title="导入照片"
+                aria-label={t("photo.import")}
+                title={t("photo.import")}
               >
                 <ImagePlus size={18} />
               </button>
@@ -2237,7 +2240,7 @@ export const App: React.FC = () => {
                   type="button"
                   className="pc-ws-route-pill"
                   onClick={() => setConnectSheetOpen(true)}
-                  title="查看与切换家庭电脑连接通道"
+                  title={t("rig.routes")}
                 >
                   {formatHomeRigRouteBadge(homeRig)}
                 </button>
@@ -2246,8 +2249,8 @@ export const App: React.FC = () => {
                 type="button"
                 className={`pc-ws-icon-btn ${homeRig.connected ? "is-online" : ""}`}
                 onClick={() => setConnectSheetOpen(true)}
-                aria-label="更多与连接电脑"
-                title="连接电脑"
+                aria-label={t("rig.more")}
+                title={t("rig.connect")}
               >
                 <MoreHorizontal size={18} />
               </button>
@@ -2257,7 +2260,7 @@ export const App: React.FC = () => {
                 disabled={!photo || isExporting}
                 onClick={() => void handleExport()}
               >
-                {isExporting ? <Loader2 size={13} className="pc-spin" /> : <span>导出</span>}
+                {isExporting ? <Loader2 size={13} className="pc-spin" /> : <span>{t("photo.export")}</span>}
               </button>
             </div>
           </header>
@@ -2305,12 +2308,12 @@ export const App: React.FC = () => {
             {/* Compact Photo Filmstrip when Project Has Multiple Photos */}
             {photos.length > 0 && (
               <div className="pc-filmstrip-wrap">
-                <div className="pc-filmstrip" aria-label="项目照片">
+                <div className="pc-filmstrip" aria-label={t("project.photos")}>
                   <button
                     type="button"
                     className="pc-film-add"
                     onClick={() => fileInputRef.current?.click()}
-                    aria-label="导入照片"
+                    aria-label={t("photo.import")}
                   >
                     <Plus size={14} />
                   </button>
