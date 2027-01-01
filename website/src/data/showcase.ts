@@ -54,7 +54,7 @@ export const PROMO_FILMS: PromoFilm[] = [
     id: "optics",
     src: "./videos/promo-optics.mp4",
     poster: "./videos/promo-optics-poster.jpg",
-    titleZh: "16-bit 光学暗房与 60fps WebGL2 引擎",
+    titleZh: "16-bit 光学暗房与 WebGL2 预览",
     titleEn: "16-Bit Optical Pipeline & WebGL2 Engine",
   },
 ];
@@ -71,8 +71,8 @@ export const HIGHLIGHTS: HighlightItem[] = [
     id: "raw",
     titleZh: "16-bit RAW 与 AI 追色",
     titleEn: "16-Bit RAW & AI Color Match",
-    descZh: "内置 LibRaw 直读主流相机原片，60fps 无损实时调色，支持肤色保护参考追色与 3D LUT 导出。",
-    descEn: "Built-in LibRaw decodes ARW, CR3, NEF, and RAF at 60fps with skin-protected reference color matching and LUT export.",
+    descZh: "LibRaw 解码主流相机 RAW 原片，支持 WebGL2 交互调色、肤色保护参考追色与 3D LUT 导出。",
+    descEn: "Decode ARW, CR3, NEF and RAF with LibRaw, preview adjustments in WebGL2, match reference colors while preserving skin tones and export 3D LUTs.",
   },
   {
     id: "tether",
@@ -100,8 +100,8 @@ export const RELEASES_STATIC: ReleaseNote[] = [
   {
     version: "v0.4.0",
     date: "2026-12-12",
-    zh: "全面神经网络算子化升级（内置 13 款 Apache-2.0/MIT 真实 MIT-Adobe FiveK 摄影师与 16-bit DSLR RAW 训练 ONNX 模型：3D LUT 智能调色、3D 骨相感知 NAFNet 中性灰与除皱、5 类皮肤病灶分割、可微双图反推、抗白纱发灰去雾、AI 自动水平透视扶正、双语口语意图路由）、原生零配置 CUDA + 60fps WebGL2 暗房、60MP 连拍睁眼换眼、18+ 双光源相机 DCP 与 75+ 镜头配置，以及本地 GGUF 视觉模型自动托管。",
-    en: "Full commercial-safe neural operator suite (13 bundled Apache-2.0/MIT ONNX models trained on MIT-Adobe FiveK photographer & 16-bit DSLR RAW portraits: Adaptive 3D LUT, 3D-bone-aware NAFNet neutral gray & dewrinkle, 5-class skin lesion seg, differentiable pair inference, white-gown-safe dehaze, AI Auto-Upright, bilingual intent router), zero-config native CUDA + 60fps WebGL2 darkroom, 60MP burst open-eye swap, 18+ dual-illuminant camera DCPs & 75+ lens profiles, and managed local GGUF VLM runtime.",
+    zh: "内置 13 个 ONNX 微模型，其中 6 个使用程序合成数据，7 个源自 MIT-Adobe FiveK。桌面安装包另含 5 个 MediaPipe 资源。外置模型分为基础、个人和扩展 ONNX 三份清单，使用前请逐项核对许可。",
+    en: "Of the 13 bundled ONNX micro-models, six use synthetic data and seven derive from MIT-Adobe FiveK. Desktop installers also include five MediaPipe assets. Check individual licenses in the base, personal and extended ONNX catalogs before using external models.",
   },
   {
     version: "v0.3.0",
@@ -130,8 +130,8 @@ export const RELEASES_STATIC: ReleaseNote[] = [
   {
     version: "v0.1.0",
     date: "2026-12-08",
-    zh: "首发 Windows 独立离线安装包，集成 LibRaw 16-bit 解码、WebGL2 60fps 暗房与 300 DPI 证件照排版。",
-    en: "Initial standalone Windows offline installer with 16-bit LibRaw decoding, 60fps WebGL2 darkroom, and 300 DPI ID sheets.",
+    zh: "首发 Windows 独立离线安装包，集成 LibRaw 16-bit 解码、WebGL2 暗房与 300 DPI 证件照排版。",
+    en: "Initial standalone Windows offline installer with 16-bit LibRaw decoding, a WebGL2 darkroom and 300 DPI ID sheets.",
   },
 ];
 
@@ -144,9 +144,9 @@ export const FAQ_ITEMS: FaqItem[] = [
   },
   {
     qZh: "没有独立显卡可以运行吗？",
-    aZh: "可以。核心精修、LibRaw 转档与 60fps 预览在核显与 CPU 上均可流畅运行（建议 16 GB 内存）；重型 ONNX 模型推荐 8 GB+ 独显。",
+    aZh: "可以。CPU 或核显可用于基础精修与 RAW 转档，建议配备 16 GB 内存。开启 WebGL2 硬件加速后，交互预览以 60 fps 为目标，实际帧率取决于硬件、预览尺寸和效果复杂度。",
     qEn: "Does it run without a discrete GPU?",
-    aEn: "Yes. Core retouching, RAW decoding, and 60fps previews run on CPU/iGPU (16 GB RAM recommended); heavy ONNX models benefit from 8 GB+ VRAM.",
+    aEn: "Yes. A CPU or integrated GPU can handle basic retouching and RAW conversion. We recommend 16 GB of RAM. With hardware-accelerated WebGL2, interactive previews target 60 fps. Actual rates depend on hardware, preview size and effects.",
   },
   {
     qZh: "支持哪些相机 RAW 格式？",
