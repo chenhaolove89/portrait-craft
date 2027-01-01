@@ -29,6 +29,13 @@ telemetry.fuckclaude.online {
 		respond "Not Found" 404
 	}
 	handle_errors {
+		header {
+			-Server
+			Cache-Control "no-store"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			Strict-Transport-Security "max-age=31536000"
+		}
 		respond "Request failed" {err.status_code}
 	}
 

@@ -71,7 +71,9 @@ def prepare_telemetry_defaults(
         "api_key": resolved_key,
     }
     target.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as fp:
+    with NamedTemporaryFile(
+        "w", encoding="utf-8", dir=target.parent, prefix=f"{target.name}.", suffix=".tmp", delete=False
+    ) as fp:
         tmp = Path(fp.name)
         try:
             json.dump(payload, fp)

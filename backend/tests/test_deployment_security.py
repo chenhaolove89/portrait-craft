@@ -98,6 +98,10 @@ def test_caddy_keeps_existing_sites_and_backs_up_exactly_once(tmp_path, installe
     fragment = (tmp_path / "portrait-craft-telemetry.caddy").read_text()
     assert "events.example.org {" in fragment
     assert "output discard" in fragment and "max_size 4096" in fragment
+    # Caddy handles an oversized request before the ASGI middleware can set headers.
+    error_handler = fragment.split("handle_errors {", 1)[1].split("respond", 1)[0]
+    assert 'Cache-Control "no-store"' in error_handler
+    assert 'X-Content-Type-Options "nosniff"' in error_handler
 
 
 def test_caddy_conflicts_and_validation_failure_never_overwrite(tmp_path, installer, monkeypatch):

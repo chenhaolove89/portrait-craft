@@ -26,6 +26,7 @@ backend/dist/
 .env
 .env.*
 backend/src/portrait_craft/core/telemetry_defaults.json
+backend/src/portrait_craft/core/telemetry_defaults.json.*.tmp
 *.jks
 *.keystore
 keystore.properties
