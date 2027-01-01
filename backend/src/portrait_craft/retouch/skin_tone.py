@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
+from numpy.typing import NDArray
+
+from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LIPS,
     FACEMESH_RIGHT_EYE,
 )
-from numpy.typing import NDArray
-
-from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.portrait_specials import limit_skin_shadow_artifacts
 from portrait_craft.retouch.skin_sculpt import (
     _normalized_gauss,

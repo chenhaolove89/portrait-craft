@@ -35,6 +35,23 @@ def _log_sidecar(message: str) -> None:
             stream.flush()
 
 
+def _configure_matplotlib(data_dir: Path) -> None:
+    """Reuse the font index across onefile extractions, respecting explicit overrides."""
+    if not getattr(sys, "frozen", False):
+        return
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    if "MPLCONFIGDIR" in os.environ:
+        return
+    cache = data_dir / "cache" / "matplotlib"
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # Matplotlib has its own fallback. A cache failure must not prevent startup.
+        _log_sidecar("Matplotlib cache unavailable; using library default")
+        return
+    os.environ["MPLCONFIGDIR"] = str(cache)
+
+
 def _ensure_safe_stdio(data_dir: Path) -> None:
     """Guard against Windows GUI/noconsole frozen processes where stdout/stderr are None."""
     if sys.stdout is not None and sys.stderr is not None:
@@ -177,19 +194,20 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     t0 = time.perf_counter()
     cli_args = list(sys.argv[1:] if argv is None else argv)
-    if sys.platform == "darwin" and cli_args[:1] == ["--apple-model-check"]:
-        from portrait_craft.ai_runtime.apple_check import main as check
+    if sys.platform == "darwin" and cli_args and cli_args[0] in {"--apple-model-check", "--apple-benchmark"}:
+        _configure_matplotlib(resolve_default_data_dir())
+        if cli_args[0] == "--apple-model-check":
+            from portrait_craft.ai_runtime.apple_check import main as apple_command
+        else:
+            from portrait_craft.ai_runtime.apple_benchmark import main as apple_command
 
-        return check(cli_args[1:])
-    if sys.platform == "darwin" and cli_args[:1] == ["--apple-benchmark"]:
-        from portrait_craft.ai_runtime.apple_benchmark import main as benchmark
-
-        return benchmark(cli_args[1:])
+        return apple_command(cli_args[1:])
     args = build_parser().parse_args(cli_args)
     data_dir = resolve_default_data_dir(args.data_dir)
     _ensure_safe_stdio(data_dir)
 
     try:
+        _configure_matplotlib(data_dir)
         if args.self_test:
             report = _run_self_test(data_dir)
             payload = json.dumps(report, ensure_ascii=False)
@@ -202,7 +220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         _log_sidecar(
             f"boot pid={os.getpid()} frozen={bool(getattr(sys, 'frozen', False))} "
-            f"target=http://{args.host}:{args.port} data_dir={data_dir}"
+            f"target=http://{args.host}:{args.port}"
         )
         data_dir.mkdir(parents=True, exist_ok=True)
         os.environ.setdefault("PORTRAIT_CRAFT_DATA_DIR", str(data_dir))
@@ -217,6 +235,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         from portrait_craft.runtime import create_container
 
+        imported = time.perf_counter()
+        _log_sidecar(f"imports ready in {imported - t0:.2f}s")
         requested_admin_token = True if not is_loopback_host(args.host) else None
         admin_required = resolve_admin_token_requirement(
             requested_admin_token,
@@ -230,6 +250,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             jobs_db=data_dir / "jobs.sqlite3",
             collaboration_db=data_dir / "collaboration.sqlite3",
         )
+        _log_sidecar(f"container built in {time.perf_counter() - imported:.2f}s")
         fastapi_app = create_app(container=container, require_admin_token=admin_required)
         _log_sidecar(
             f"app wired in {time.perf_counter() - t0:.2f}s; starting uvicorn on {args.host}:{args.port}"

@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
-    FACEMESH_LEFT_EYEBROW,
-    FACEMESH_LIPS,
-    FACEMESH_RIGHT_EYEBROW,
-)
 from numpy.typing import NDArray
 
 from portrait_craft.core.models import RetouchStrengths
 from portrait_craft.retouch.face import EYE_REGIONS, FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
+    FACEMESH_LEFT_EYEBROW,
+    FACEMESH_LIPS,
+    FACEMESH_RIGHT_EYEBROW,
+)
 from portrait_craft.retouch.tonal_math import (
     lab_to_rgb,
     lab_to_rgb_float,

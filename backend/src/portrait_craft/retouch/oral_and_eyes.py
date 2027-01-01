@@ -6,17 +6,17 @@ import math
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
+from numpy.typing import NDArray
+
+from portrait_craft.core.edit_settings import CatchlightStyle
+from portrait_craft.retouch.face import Landmarks, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_IRIS,
     FACEMESH_LIPS,
     FACEMESH_RIGHT_EYE,
     FACEMESH_RIGHT_IRIS,
 )
-from numpy.typing import NDArray
-
-from portrait_craft.core.edit_settings import CatchlightStyle
-from portrait_craft.retouch.face import Landmarks, RGBImage
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
 _EYE_SPECS = (

@@ -18,18 +18,18 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cv2
-import mediapipe as mp
 import numpy as np
-from mediapipe.tasks import python as mp_tasks
-from mediapipe.tasks.python import vision
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.foundation_models import resolve_foundation_model_path
 from portrait_craft.retouch.mediapipe_runtime import task_resources
+
+if TYPE_CHECKING:
+    from mediapipe.tasks.python import vision
 
 FloatMap = NDArray[np.float32]
 
@@ -225,6 +225,9 @@ class MediaPipeHandAnalyzer:
         if not path.is_file():
             return None
         try:
+            from mediapipe.tasks import python as mp_tasks
+            from mediapipe.tasks.python import vision
+
             opts = vision.HandLandmarkerOptions(
                 base_options=mp_tasks.BaseOptions(model_asset_buffer=path.read_bytes()),
                 running_mode=vision.RunningMode.IMAGE,
@@ -253,11 +256,13 @@ class MediaPipeHandAnalyzer:
             if scale < 1.0
             else image
         )
-        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(thumb, dtype=np.uint8))
         with self._lock:
             landmarker = self._get_landmarker()
             if landmarker is None:
                 return []
+            import mediapipe as mp
+
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(thumb, dtype=np.uint8))
             try:
                 res = landmarker.detect(mp_img)
             except Exception:
@@ -407,6 +412,10 @@ class MediaPipeHairSegmenter:
         )
         with self._lock:
             try:
+                import mediapipe as mp
+                from mediapipe.tasks import python as mp_tasks
+                from mediapipe.tasks.python import vision
+
                 if self._segmenter is None:
                     opts = vision.ImageSegmenterOptions(
                         base_options=mp_tasks.BaseOptions(model_asset_buffer=path.read_bytes()),

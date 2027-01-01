@@ -6,7 +6,11 @@ from collections.abc import Iterable
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
+from numpy.typing import NDArray
+
+from portrait_craft.core.models import RetouchStrengths
+from portrait_craft.retouch.face import Landmarks, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_EYEBROW,
     FACEMESH_LEFT_IRIS,
@@ -15,10 +19,6 @@ from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_RIGHT_EYEBROW,
     FACEMESH_RIGHT_IRIS,
 )
-from numpy.typing import NDArray
-
-from portrait_craft.core.models import RetouchStrengths
-from portrait_craft.retouch.face import Landmarks, RGBImage
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
 EYE_SPECS = (

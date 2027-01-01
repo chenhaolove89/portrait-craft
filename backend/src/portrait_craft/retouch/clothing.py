@@ -8,10 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import cv2
-import mediapipe as mp
 import numpy as np
-from mediapipe.tasks import python as mp_tasks
-from mediapipe.tasks.python import vision
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import RGBImage
@@ -21,6 +18,8 @@ from portrait_craft.retouch.skin_sculpt import _normalized_gauss
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
 if TYPE_CHECKING:
+    from mediapipe.tasks.python import vision
+
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 
 HAIR_CLASS_INDEX = 1
@@ -250,6 +249,10 @@ class MediaPipeClothingSegmenter:
         scale = min(1.0, 768 / max(height, width))
         size = (max(1, round(width * scale)), max(1, round(height * scale)))
         thumbnail = np.ascontiguousarray(cv2.resize(image, size, interpolation=cv2.INTER_AREA))
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_tasks
+        from mediapipe.tasks.python import vision
+
         with self._lock, task_resources():
             if self._segmenter is None:
                 options = vision.ImageSegmenterOptions(

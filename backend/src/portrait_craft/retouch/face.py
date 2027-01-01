@@ -12,24 +12,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import cv2
-import mediapipe as mp
 import numpy as np
-from mediapipe.python.solution_base import SolutionBase
-from mediapipe.python.solutions import face_detection, face_mesh
-from mediapipe.python.solutions.face_mesh_connections import (
+from numpy.typing import NDArray
+
+from portrait_craft.retouch.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_EYEBROW,
     FACEMESH_LIPS,
+    FACEMESH_NUM_LANDMARKS,
     FACEMESH_RIGHT_EYE,
     FACEMESH_RIGHT_EYEBROW,
 )
-from mediapipe.tasks import python as mp_tasks
-from mediapipe.tasks.python import vision
-from numpy.typing import NDArray
-
 from portrait_craft.retouch.mediapipe_runtime import load_solution, task_resources
 
 if TYPE_CHECKING:
+    from mediapipe.python.solution_base import SolutionBase
+    from mediapipe.tasks.python import vision
+
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 
 RGBImage = NDArray[np.uint8]
@@ -376,6 +375,9 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         if not path.is_file():
             return None
         try:
+            from mediapipe.tasks import python as mp_tasks
+            from mediapipe.tasks.python import vision
+
             opts = vision.FaceLandmarkerOptions(
                 base_options=mp_tasks.BaseOptions(model_asset_buffer=path.read_bytes()),
                 running_mode=vision.RunningMode.IMAGE,
@@ -401,6 +403,8 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
 
     def _get_mesh(self) -> SolutionBase:
         if self._mesh is None:
+            from mediapipe.python.solutions import face_mesh
+
             self._mesh = load_solution(
                 face_mesh._BINARYPB_FILE_PATH,
                 side_inputs={
@@ -428,7 +432,7 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
 
         results = self._get_mesh().process(detection_image)
         pixel_scale = np.array([width - 1, height - 1], dtype=np.float32)
-        expected_count = face_mesh.FACEMESH_NUM_LANDMARKS + (10 if self.refine_landmarks else 0)
+        expected_count = FACEMESH_NUM_LANDMARKS + (10 if self.refine_landmarks else 0)
         groups: list[Landmarks] = []
         for detected in results.multi_face_landmarks or []:
             if len(detected.landmark) != expected_count:
@@ -536,6 +540,8 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             return None
         try:
             if self._range_detector is None:
+                from mediapipe.python.solutions import face_detection
+
                 self._range_detector = load_solution(
                     face_detection._FULL_RANGE_GRAPH_FILE_PATH, side_inputs={}, outputs=["detections"],
                 )
@@ -789,7 +795,7 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             bx, by, bw, bh = cv2.boundingRect(np.rint(pts[list(FACE_OVAL)]).astype(np.int32))
             existing_boxes.append((float(bx), float(by), float(bx + bw), float(by + bh)))
 
-        expected_count = face_mesh.FACEMESH_NUM_LANDMARKS + (10 if self.refine_landmarks else 0)
+        expected_count = FACEMESH_NUM_LANDMARKS + (10 if self.refine_landmarks else 0)
         ordered = sorted(detected, key=lambda item: item.score, reverse=True)
         for det in ordered:
             if len(groups) >= self.max_faces:
@@ -887,6 +893,8 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             if scale < 1.0
             else image
         )
+        import mediapipe as mp
+
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(det_img, dtype=np.uint8))
         try:
             res = landmarker.detect(mp_img)
@@ -1007,9 +1015,9 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
     ) -> list[AnalyzedFace]:
         height, width = image.shape[:2]
         faces: list[AnalyzedFace] = []
-        valid_counts = {face_mesh.FACEMESH_NUM_LANDMARKS}
+        valid_counts = {FACEMESH_NUM_LANDMARKS}
         if self.refine_landmarks:
-            valid_counts.add(face_mesh.FACEMESH_NUM_LANDMARKS + 10)
+            valid_counts.add(FACEMESH_NUM_LANDMARKS + 10)
         for normalized in landmark_points:
             points = np.asarray(normalized, dtype=np.float32)
             if points.ndim != 2 or points.shape[1] != 2 or points.shape[0] not in valid_counts:

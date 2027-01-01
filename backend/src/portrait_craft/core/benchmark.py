@@ -11,7 +11,6 @@ from typing import Any, Literal
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import FACEMESH_LIPS
 from pydantic import BaseModel, Field
 
 from portrait_craft.compute.local_provider import LocalComputeProvider
@@ -25,6 +24,7 @@ from portrait_craft.core.precision import read_working_srgb
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.retouch.engine import face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.face_mesh_connections import FACEMESH_LIPS
 from portrait_craft.retouch.identity import (
     SessionIdentityResult,
     SessionPhotoFaces,

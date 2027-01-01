@@ -111,6 +111,11 @@ a = Analysis(
     optimize=0,
 )
 
+# Keep drawing_utils, matplotlib and its data. Only skip the runtime hook that
+# unconditionally replaces MPLCONFIGDIR with a fresh temporary directory before
+# sidecar_main can honor an explicit override or select its persistent cache.
+a.scripts = [entry for entry in a.scripts if entry[0] != "pyi_rth_mplconfig"]
+
 if EXTERNAL_CUDA:
     _cuda_dll_prefixes = (
         "cublas",

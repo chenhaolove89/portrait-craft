@@ -12,17 +12,17 @@ from typing import Any, Protocol
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
+from numpy.typing import NDArray
+
+from portrait_craft.core.models import FaceEdit, SessionToneTarget
+from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_EYEBROW,
     FACEMESH_LIPS,
     FACEMESH_RIGHT_EYE,
     FACEMESH_RIGHT_EYEBROW,
 )
-from numpy.typing import NDArray
-
-from portrait_craft.core.models import FaceEdit, SessionToneTarget
-from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.skin_sculpt import face_axes
 from portrait_craft.retouch.skin_tone import (
     SkinToneMetrics,

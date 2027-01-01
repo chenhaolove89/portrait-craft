@@ -8,6 +8,7 @@ from base64 import b64encode
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +16,6 @@ if TYPE_CHECKING:
     from portrait_craft.retouch.beautygrpo import BeautyGuide
 
 import cv2
-import mediapipe as mp
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
@@ -419,7 +419,12 @@ class LocalComputeProvider(ComputeProvider):
         return predicted[0] if predicted is not None else None
 
     async def healthcheck(self) -> dict[str, Any]:
-        module_root = Path(mp.__file__).resolve().parent
+        # A top-level spec lookup also works with PyInstaller's frozen importer.
+        # Importing the package to read __file__ initializes its drawing stack.
+        spec = find_spec("mediapipe")
+        if spec is None or spec.origin is None:
+            raise ModuleNotFoundError("mediapipe")
+        module_root = Path(spec.origin).resolve().parent
         model_paths = (
             module_root / "modules/face_landmark/face_landmark_front_cpu.binarypb",
             module_root / "modules/face_landmark/face_landmark.tflite",

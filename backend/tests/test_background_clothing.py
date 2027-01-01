@@ -207,7 +207,9 @@ def test_model_adapter_lazy_loads_six_classes_and_closes(
             creations.append(task)
             return task
 
-    monkeypatch.setattr(clothing_module.vision, "ImageSegmenter", _FakeFactory)
+    from mediapipe.tasks.python import vision
+
+    monkeypatch.setattr(vision, "ImageSegmenter", _FakeFactory)
     model_path = tmp_path / "衣物模型.tflite"
     model_path.write_bytes(b"synthetic test model; native inference is covered separately")
     segmenter = MediaPipeClothingSegmenter(model_path)

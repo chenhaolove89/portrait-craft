@@ -6,17 +6,18 @@ import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
-import mediapipe as mp
 import numpy as np
-from mediapipe.tasks.python import vision
-from mediapipe.tasks.python.core.base_options import BaseOptions
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.foundation_models import resolve_foundation_model_path
 from portrait_craft.retouch.mediapipe_runtime import task_resources
+
+if TYPE_CHECKING:
+    from mediapipe.tasks.python import vision
 
 POSE_LANDMARKS = 33
 POSE_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_full.task"
@@ -101,6 +102,9 @@ class MediaPipeBodyAnalyzer(BodyAnalyzer):
                 "Install the optional MediaPipe Pose Landmarker model using the model manifest."
             )
         if self._landmarker is None:
+            from mediapipe.tasks.python import vision
+            from mediapipe.tasks.python.core.base_options import BaseOptions
+
             options = vision.PoseLandmarkerOptions(
                 # Python opens the file so Windows can resolve non-ASCII paths.
                 base_options=BaseOptions(model_asset_buffer=self.model_path.read_bytes()),
@@ -125,6 +129,8 @@ class MediaPipeBodyAnalyzer(BodyAnalyzer):
             (max(1, round(width * scale)), max(1, round(height * scale))),
             interpolation=cv2.INTER_AREA,
         ) if scale < 1.0 else image
+        import mediapipe as mp
+
         mp_image = mp.Image(
             image_format=mp.ImageFormat.SRGB,
             data=np.ascontiguousarray(thumbnail, dtype=np.uint8),

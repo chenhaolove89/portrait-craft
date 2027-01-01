@@ -4,13 +4,6 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
-    FACEMESH_LEFT_EYE,
-    FACEMESH_LEFT_EYEBROW,
-    FACEMESH_LIPS,
-    FACEMESH_RIGHT_EYE,
-    FACEMESH_RIGHT_EYEBROW,
-)
 from numpy.typing import NDArray
 
 from portrait_craft.core.models import RetouchStrengths
@@ -20,6 +13,13 @@ from portrait_craft.retouch.face import (
     Landmarks,
     RGBImage,
     extract_head_euler_degrees,
+)
+from portrait_craft.retouch.face_mesh_connections import (
+    FACEMESH_LEFT_EYE,
+    FACEMESH_LEFT_EYEBROW,
+    FACEMESH_LIPS,
+    FACEMESH_RIGHT_EYE,
+    FACEMESH_RIGHT_EYEBROW,
 )
 from portrait_craft.retouch.face_symmetry import (
     apply_eye_and_brow_symmetry_warp,

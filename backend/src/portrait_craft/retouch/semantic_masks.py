@@ -18,17 +18,17 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
+from numpy.typing import NDArray
+
+from portrait_craft.retouch.clothing import SemanticMatte
+from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_EYEBROW,
     FACEMESH_LIPS,
     FACEMESH_RIGHT_EYE,
     FACEMESH_RIGHT_EYEBROW,
 )
-from numpy.typing import NDArray
-
-from portrait_craft.retouch.clothing import SemanticMatte
-from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.interactive_masks import _fallback_edge_guided_interactive_mask
 from portrait_craft.retouch.liquify import (
     DisplacementPatch,
