@@ -1,69 +1,66 @@
-# Portrait Craft Mobile (`apps/mobile`)
+# Portrait Craft Mobile
 
-与桌面版 `apps/desktop` 同级的移动端工程，基于 **Tauri 2 (Android-ready) + React 18 + TypeScript + Vite 6**，采用 **端侧 WebGL2 离线暗房 + 家庭电脑私有算力协同 (BYOC)** 双引擎架构：
+Android 客户端使用 Tauri 2、React 18、TypeScript 和 Vite 6。公开安装包在 [v0.4.1 正式版](https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.4.1)与 [v0.4.2-beta.2 测试版](https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.4.2-beta.2)。选择带版本号的 `arm64-v8a.apk`，核对同一发布页的 `SHA256SUMS.txt`。主仓 `9dbab24` 与 Beta 版本号相同，尚未重新发包，详见[更新记录](../../CHANGELOG.md)。
 
-- **手机本地离线模式（零网络依赖）**：选中手机相册照片后直接在端侧 WebGL2 60fps 实时调色（曝光 / 对比度 / 高光 / 阴影 / 白场 / 黑场 / 开尔文色温 / 色调 / 自然饱和度 / 饱和度 / 8 色 HSL / 暗角）、导入 Lightroom `.xmp` 预设并离线高清导出，全程不上传任何第三方云端。
-- **家庭工作站满血 AI 模式（BYOC 私有算力）**：使用家里电脑生成的 `PCM1:` 配对码（或局域网 / Tailscale / ZeroTier IP + Token）连接家中运行的 Portrait Craft 后端：
-  - **手机传图家里修**：将手机照片安全上传到家里电脑的 `_mobile_remote/inbox` 暂存区，由家中独立显卡运行全套人像精修管线（中性灰磨皮 / 祛斑祛痘 / 眼袋法令纹 / 牙齿美白 / 白发转黑 / 手部美肤 / 影棚背景修复），手机端实时拉取低流量 WebP 精修预览并下载全尺寸成片。
-  - **远程遥控家里硬盘**：直接输入家中硬盘的照片目录路径，浏览并远程精修相机 RAW 原片，手机零存储压力。
+## 本地与远程工作流
 
-## 1. 本地浏览器快速预览（无需 Android SDK）
+- **本地调色**。导入照片后可使用 WebGL2 调整曝光、色温、HSL 和暗角等参数，再导出成片。预览帧率及可处理尺寸取决于手机和 WebView。请保留相机原片与项目备份。
+- **工作站精修**。在桌面[手机联机面板](../desktop/src/components/MobileP2pDialog.tsx)启用连接，手机在[连接面板](src/components/HomeRigConnectSheet.tsx)使用统一配对码。连接后确认主机和所用通道。远程预览、导出或项目同步可能发送照片和配方。配对码含密钥，请勿公开，泄漏后从桌面轮换。
+- **跨端项目**。[客户端](src/services/homeRigClient.ts)调用[手机接口](../../backend/src/portrait_craft/api/remote_mobile.py)，支持项目同步、照片归档、WebP 预览和原尺寸成片下载。文件超过 4 MiB 时默认尝试分片上传，默认每片 2 MiB。后端单张上传上限为 80 MiB。先让两端自动校时并用副本试传。迟到的手机配方可在桌面撤销历史中检查。
+
+| 配对方式 | 条件 |
+| --- | --- |
+| `PCM3:` 统一配对 | 按票据和设备能力选择局域网、系统 Tailscale、内嵌 tsnet 或备用 iroh。首次使用内嵌网络可能需要登录。 |
+| `PCM2:` | 备用 iroh 隧道，可能直连或经中继。连接质量取决于 NAT 和网络环境。 |
+| `PCM1:` | 兼容旧式主机地址和令牌。工作站回环接口 `GET /api/remote/pairing-info` 需要管理员授权和已配置的令牌才能生成有效码。 |
+
+内嵌通道受[手机接口允许列表](../../native/tsnet-bridge/internal/policy/route_allowlist.go)限制。不要将桌面管理端口暴露到公网。开发时如需单独调试 iroh，先在电脑的 `backend` 目录运行 `uv run portrait-craft serve --host 127.0.0.1 --port 8765`，另开终端在仓库根目录运行下列命令。使用独立桥时核对实际端口和令牌。
 
 ```powershell
-cd d:\portrait-craft\apps\mobile
-npm install
-npm run dev
+cargo run --manifest-path apps/mobile/src-tauri/Cargo.toml --bin p2p-host-bridge -- --backend 127.0.0.1:8765
 ```
 
-打开 `http://localhost:1430`（或在手机浏览器访问同一局域网下的 `http://<你的电脑IP>:1430`）即可触屏体验。
+## 相机与传输
 
-## 2. 家里电脑开启异地 P2P 打洞算力服务（无需公网 IP / 端口映射）
+[USB 调度](android-bridge/SonyPtpUsbDriver.kt)通过 [CameraSessionAdapter](android-bridge/CameraSessionAdapter.kt)选择 Sony、Canon、Nikon、Fujifilm、Panasonic 或通用 PTP 适配器。使用支持数据传输的 OTG 连线，按相机说明设置 USB 模式并允许设备访问。逐项验证取景、快门、文件下载和断线恢复。各品牌的适配代码和 JVM 测试不能保证具体机型与固件支持全部功能。
 
-移动端原生 Rust 层已内置 **`iroh` QUIC P2P NAT 打洞隧道**（优先 UDP 打洞直连，严苛对称型 NAT 自动切端到端加密中继保底，也支持填写自建私有中继 URL）。家里电脑的 Python 后端依然只需安全绑定本机 `127.0.0.1:8765`，无需暴露到公网或局域网：
+[内嵌 FTP](android-bridge/EmbeddedFtpReceiver.kt)适合相机向手机主动传图。仅在可信局域网启用，按屏幕显示填写地址、端口和账号。默认从 2121 探测到 2129，支持被动上传，拒绝远程读取和删除。普通 FTP 没有传输加密，拍摄结束后请关闭接收器。
 
-1. 启动家里电脑本地后端（桌面版自带或在 `backend/` 运行 `uv run portrait-craft serve --host 127.0.0.1 --port 8765`）；
-2. 在家里电脑运行内置的 P2P 打洞宿主桥（持久化电脑公钥与高强度 Token，打印 `PCM2:...` 配对码）：
+## 前端开发
 
-```powershell
-cargo run --manifest-path apps/mobile/src-tauri/Cargo.toml --bin p2p-host-bridge
-```
-
-3. 在手机客户端（Android APK 或 Tauri 桌面壳）打开「家庭算力」面板，扫码或粘贴 `PCM2:...` 配对码即可在户外 4G/5G 直接打洞连回家里电脑修图（旧版 `PCM1:` 局域网/直连配对码仍向下兼容）。
-
-## 3. Android 真机打包与调试（云端免环境自动打包 / 本地打包）
-
-### 方式 A：GitHub Actions 免环境一键打已签名 `.apk`（推荐）
-- 在仓库 **Actions → Build Android Mobile APK → Run workflow** 手动触发（`.github/workflows/mobile-apk.yml` 为按需手动触发，推送 `main` 不会自动构建 APK），云端自动初始化 Android 工程、注入相机/USB OTG/回环隧道权限、编译 `arm64-v8a` Release APK 并通过 `zipalign + apksigner` V2/V3 签名，完成后直接在 Artifact 下载 `Portrait-Craft-Mobile_<version>_arm64-v8a.apk` 传手机安装即可。
-- 发布 `v*` Tag 时，`.github/workflows/release.yml` 会自动将 Windows 安装包与已签名 Android `.apk` 同步发布到 GitHub Release。
-- **正式签名与升级连续性（强校验）**：
-  - 正式发布工作流（`release.yml`）与带 `release_tag` 的 `mobile-apk.yml` **强制要求**在仓库 Secrets 配置固定签名密钥（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`，可选 `ANDROID_KEY_PASSWORD`），并建议配置 `ANDROID_SIGNING_CERT_SHA256` 锁定证书指纹；缺密钥或指纹不匹配将直接构建失败，绝不静默生成临时证书。
-  - `mobile-apk.yml` 仅在无 `release_tag` 且手动勾选 `allow_ephemeral_sign` 时才允许生成 `_ephemeral-debug.apk` 测试包。
-  - **版本升级说明**：`v0.1.0` 与 `v0.2.x` 使用了不同签名证书，从 `v0.1.0` 升级至 `v0.2.x+` 需先卸载旧版再安装；`v0.2.0` 及以后各版本已固定统一证书，支持原位覆盖升级。
-
-### 方式 B：本地 Android Studio / NDK 打包
-
-前置条件（首次本地打包需安装）：
-1. JDK 17、Android Studio（含 Android SDK Platform 35 与 NDK r27+），配置 `ANDROID_HOME` 与 `NDK_HOME`；
-2. 安装 Rust Android 目标：`rustup target add aarch64-linux-android`；
-3. 初始化（自动执行 `scripts/prepare_android_project.mjs` 注入权限）并构建：
+仓库根目录起步，使用 Node.js 22 与 npm。浏览器模式只能验证网页功能。相机权限、USB、原生网络桥和 APK 更新需在 Android 上检查。
 
 ```powershell
-cd d:\portrait-craft\apps\mobile
-npm run android:init
-npm run android:dev      # USB 连接安卓真机调试
-npm run android:build    # 打包发布 APK / AAB
-```
-
-> **索尼 ZV-E10 / UVC 实时取景接线与权限说明**：
-> - **单根 Type-C 直连（视频档）**：ZV-E10 拨至视频档 → `MENU → USB 流式传输` → Type-C 线直连安卓手机，在顶部点击「相机取景」自动识别 UVC 画面并实时套用调色预设（支持峰值对焦、斑马纹、九宫格与定格抓拍）。
-> - **拍照档边取景边拍 RAW**：使用 ZV-E10 Micro-HDMI 口接微型 Type-C HDMI 采集头插手机（全档位 1080p 通用）。
-> - 执行 `npm run android:init` 后，如需在安卓安装包中开启外接 UVC 相机权限，请在生成的 `AndroidManifest.xml` 中确认包含 `android.permission.CAMERA` 与 `<uses-feature android:name="android.hardware.usb.host" android:required="false" />`。
-
-## 4. 校验与测试
-
-```powershell
-cd d:\portrait-craft\apps\mobile
+cd apps/mobile
+npm ci
 npm run typecheck
 npm test
 npm run build
+npm run dev -- --host 127.0.0.1
 ```
+
+打开 `http://127.0.0.1:1430`。未指定 host 时，[Vite](vite.config.ts)默认使用 `TAURI_DEV_HOST` 或 `0.0.0.0`。仅在可信网络内开放局域网预览。
+
+## Android arm64 构建与签名
+
+[独立 APK 工作流](../../.github/workflows/mobile-apk.yml)需手动触发。[发布工作流](../../.github/workflows/release.yml)同时构建 Windows 与 Android。两者的 Android 构建使用 JDK 17、SDK 35、Build Tools 35.0.0、NDK 27.2.12479018、Rust Android 目标和 [Go 工具链](../../native/tsnet-bridge/go.mod)。
+
+下列 Bash 命令从仓库根目录运行。先配置好 SDK、NDK、Java 和 Go 环境。[AAR 构建脚本](../../native/tsnet-bridge/scripts/build_android_aar.sh)会安装 gomobile 工具并可能更新 Go 模块文件。首次初始化后，再通过[准备脚本](scripts/prepare_android_project.mjs)同步桥接文件、Manifest 权限和 Gradle 设置。
+
+```bash
+rustup target add aarch64-linux-android
+bash native/tsnet-bridge/scripts/build_android_aar.sh
+cd apps/mobile
+npm ci
+if [ ! -d src-tauri/gen/android ]; then
+  npx tauri android init --ci --skip-targets-install
+fi
+npm run android:prepare
+npm run android:build -- --apk --target aarch64 --ci
+```
+
+真机调试可在 `apps/mobile` 运行 `npm run android:dev`。本地构建后还需对发布 APK 做对齐、签名和证书校验。
+
+- 发布构建使用 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`。`ANDROID_KEY_PASSWORD` 可选，建议固定 `ANDROID_SIGNING_CERT_SHA256` 校验证书。保管好签名材料，升级要求证书匹配。
+- 手动工作流可从 `portrait-craft-android-apk` 工件取包。仅当未指定 `release_tag` 且显式开启 `allow_ephemeral_sign` 时允许临时签名，生成的调试包不能保证跨次升级。
+- [常规 CI](../../.github/workflows/ci.yml)检查移动前端、Rust 和 [Kotlin 协议与 FTP 测试](android-bridge-tests/CameraProtocolAndFtpTests.kt)。完整 APK 打包、签名和设备验收另行执行。

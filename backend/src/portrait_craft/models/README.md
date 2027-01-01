@@ -1,18 +1,32 @@
-# MediaPipe Model Assets (Downloaded Locally)
+# Portrait Craft model assets
 
-Portrait Craft keeps binary model weights (`.task`, `.tflite`, and PDF model cards) out of Git history.
-Attribution, licensing (`Apache-2.0.txt`), SHA-256 checksums, and known limitations are documented in [`NOTICE.md`](NOTICE.md).
+Three sources of weights are used by the desktop engine. The [license summary](../../../../THIRD_PARTY_LICENSES.md) covers provenance and restrictions. [NOTICE.md](NOTICE.md) contains filenames, credits, upstream URLs and SHA-256 digests.
 
-## Optional Local Bundles
+## Tracked weights
 
-Place the unmodified upstream MediaPipe Apache-2.0 files in this directory to enable local body pose and semantic clothing segmentation:
+At `9dbab24` this directory contains **14 weight files totaling 12,427,805 bytes (11.85 MiB)**.
 
-1. **MediaPipe Pose Landmarker (full, float16)** — `pose_landmarker_full.task`
-   - URL: `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task`
-   - SHA-256: `4eaa5eb7a98365221087693fcc286334cf0858e2eb6e15b506aa4a7ecdcec4ad`
-2. **MediaPipe Selfie Multiclass (256x256, float32)** — `selfie_multiclass_256x256.tflite`
-   - URL: `https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite`
-   - SHA-256: `c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0`
-   - Model card (`multiclass-segmentation-model-card.pdf`): `https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Multiclass%20Segmentation.pdf`
+| Files | Bytes | Verification |
+| --- | ---: | --- |
+| 13 `pc_*.onnx` micro-models | 12,415,953 | [builtin_micro_models.json](builtin_micro_models.json) lists the size and SHA-256 of each file. |
+| `siglip2_iqa_head.npz` | 11,852 | [Calibration script](../../../../scripts/calibrate_siglip2_iqa_head.py) and digest in the notice. The vision encoder is separate. |
 
-FaceMesh, selfie person segmentation, global/masked color grading, and 16-bit precision exports continue to operate normally even when these optional `.task` / `.tflite` files are not downloaded.
+The directory at that commit had 18 tracked files totaling 12,459,258 bytes when counting the JSON, [Apache license](Apache-2.0.txt) and both Markdown files. The directory total changes with documentation edits. The weight total excludes all four metadata files.
+
+## MediaPipe foundation files
+
+[Foundation model definitions](../retouch/foundation_models.py) specify five additional assets totaling 38,129,354 bytes. Desktop packaging fetches them before freezing the engine. A clean checkout contains their definitions and notices. The MediaPipe Python wheel also supplies its own runtime assets.
+
+| Filename | Purpose |
+| --- | --- |
+| `pose_landmarker_full.task` | Body landmarks and pose |
+| `selfie_multiclass_256x256.tflite` | Skin and clothing segmentation |
+| `face_landmarker.task` | Face landmarks, expressions and pose |
+| `hand_landmarker.task` | Hand landmarks |
+| `hair_segmenter.tflite` | Hair mask |
+
+From a [running backend](../api/app.py), use `GET /api/models/foundation` to inspect status and `POST /api/models/install-foundation` to fetch and verify the files. To supply them manually, place the unmodified files together in `PORTRAIT_CRAFT_MODELS_DIR` and check their SHA-256 values against the notice. The resolver also checks the user model root, frozen package data and this source directory. Explicit file overrides take priority. The optional PDF model card is linked in the notice.
+
+## Model Center and personal recipes
+
+The [download manager](../ai_runtime/manager.py) uses `PORTRAIT_CRAFT_MODELS_DIR` when set, then a `PortraitCraft/models` directory under `LOCALAPPDATA`, `XDG_DATA_HOME` or `~/.local/share`. The [base](../ai_runtime/models_manifest.json), [personal](../ai_runtime/personal_models_manifest.json) and [extended ONNX](../ai_runtime/extended_onnx_manifest.json) files describe 35, 28 and 14 entries respectively. Check the selected tier, runtime, license and auxiliary files. These catalogs are separate from the tracked micro-models and the five foundation assets.

@@ -1,57 +1,51 @@
-# Third-Party Open Source & Model Notices (Commercial Distribution)
+# Third-party software and model notices
 
-This notice accompanies commercial distributions of **Portrait Craft Commercial** (desktop thin client and standalone commercial backend / Docker images).
+This notice describes the public **Portrait Craft Personal** source tree at `9dbab24`. The project code uses the [Apache License 2.0](LICENSE). Dependencies, model weights, training data, codecs and optional services have their own terms. Review those terms for the intended use, target platform and distribution method.
 
-All components listed below are permissively licensed or dynamically linked in compliance with their respective licenses. **No non-commercial, CC-BY-NC, academic-research-only, or MIT-Adobe FiveK-derived weights are included or enabled in Commercial Edition.**
+[Edition policy](backend/src/portrait_craft/core/edition.py) enables personal routes, personal manifests, FiveK-related operators and experimental generation. The `commercial_only` catalog filter can restrict model selection. It does not change the edition or remove files from a build. The private `portrait-craft-commercial` repository and its packages are outside this notice.
 
----
+## What ships and what requires a download
 
-## 1. Weak-Copyleft Dynamically Linked Imaging Libraries (LGPL / CDDL)
+| Source | What to check |
+| --- | --- |
+| [Files in Git](backend/src/portrait_craft/models/README.md) | 13 ONNX files totaling 12,415,953 bytes and one 11,852-byte NPZ head. [Model notices](backend/src/portrait_craft/models/NOTICE.md) record individual hashes, credits and provenance. |
+| Desktop engine | [Windows](scripts/build_offline_installer.ps1) and [macOS](scripts/build_offline_installer_macos.sh) builds fetch five MediaPipe assets and verify their SHA-256 digests. [PyInstaller](backend/portrait_craft_sidecar.spec) collects package data and runtime libraries. Inspect the target artifact for the exact binaries. |
+| Store packaging | [MSIX payload](scripts/package_windows_store.py) includes the project license, MediaPipe license text and model NOTICE alongside the app, sidecars and CUDA archive. Distribution review is pending. |
+| Optional features | The Model Center, personal recipes, OCR and remote workers can obtain additional assets. Review each selected file, including auxiliary weights, adapters, encoders and any separately installed executables. |
 
-The following imaging decoders are used strictly via dynamic linking (`.so` / `.dll` / `.pyd`) so users may replace or relink the underlying shared libraries in accordance with LGPL/CDDL obligations:
+The five ONNX operators for skin, color, glasses, quality and face restoration have a [synthetic training script](scripts/train_and_export_builtin_onnx.py). The bilingual intent router is included with the [third group of operators](scripts/train_tier3_neural_operators.py). [SigLIP 2 head calibration](scripts/calibrate_siglip2_iqa_head.py) produces the small regression head. The full vision encoder is a separate download.
 
-| Component | Python / Native Binding | Upstream License | Source / Project URL |
-| :--- | :--- | :--- | :--- |
-| **LibRaw** | `rawpy` (MIT wrapper) | **LGPL-2.1-only OR CDDL-1.0** (dual-licensed; Commercial Edition elects CDDL-1.0 / dynamic LGPL-2.1 compliance) | https://www.libraw.org/ / https://github.com/LibRaw/LibRaw |
-| **libheif** | `pillow-heif` (BSD-3-Clause wrapper) | **LGPL-3.0-or-later** (dynamically linked shared library) | https://github.com/strukturag/libheif |
+**Seven FiveK-related ONNX files are included** in the public tree. [Tier 2](scripts/train_tier2_nafnet_real_portraits.py) covers the adaptive 3D LUT, face sculpting and garment dewrinkling. [Tier 3](scripts/train_tier3_neural_operators.py) covers lesion segmentation, pair regression, dehazing and horizon correction. Review the original pretrained weights, the [MIT-Adobe FiveK dataset](https://data.csail.mit.edu/graphics/fivek/) and the rights to underlying photographs separately. An implementation's license alone cannot establish those rights.
 
-> **Relinking & Source Offer**: Unmodified upstream source archives for the bundled `LibRaw` and `libheif` versions are publicly available from their upstream repositories above and can also be provided upon written request in accordance with LGPL §4 / CDDL §3.
+## Catalog metadata
 
----
+Counts are JSON `models` array entries at `9dbab24`. The columns use the exact `license_tier` values. Only rows tagged `commercial_safe` have `commercial_ok: true` in these files.
 
-## 2. Permissive Core Backend & Native Runtime Libraries
+| Catalog | Version | Entries | `commercial_safe` | `conditional_community` | `personal_non_commercial` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [models_manifest.json](backend/src/portrait_craft/ai_runtime/models_manifest.json) | 2 | 35 | 35 | 0 | 0 |
+| [personal_models_manifest.json](backend/src/portrait_craft/ai_runtime/personal_models_manifest.json) | 1 | 28 | 8 | 12 | 8 |
+| [extended_onnx_manifest.json](backend/src/portrait_craft/ai_runtime/extended_onnx_manifest.json) | 2 | 14 | 0 | 0 | 14 |
 
-| Component | License | Purpose |
-| :--- | :--- | :--- |
-| **FastAPI / Starlette / Uvicorn / Pydantic** | MIT / BSD-3-Clause | REST & WebSocket API framework |
-| **MediaPipe** (`mediapipe`) | Apache-2.0 | Face, pose, hand & hair landmark/segmentation runtime |
-| **ONNX Runtime** (`onnxruntime` / `onnxruntime-gpu`) | MIT | Local & server GPU/CPU neural inference runtime |
-| **OpenCV** (`opencv-python-headless` recommended for commercial server) | Apache-2.0 | Image processing primitives (no nonfree/patented modules enabled) |
-| **NumPy / Pillow / tifffile / imagecodecs / httpx / boto3 / typer / websockets** | BSD / MIT / HPND / Apache-2.0 | Array math, 16-bit TIFF/PNG/JPEG IO, HTTP & S3 storage client |
-| **Tauri 2 / React 18 / TypeScript / Lucide / serde / tokio / iroh** | MIT / Apache-2.0 | Desktop shell, WebGL2 UI, native networking & serialization |
-| **NVIDIA CUDA Runtime / cuDNN / cuBLAS Redistributables** | NVIDIA CUDA Toolkit EULA | Redistributable GPU runtime libraries (Linux official `nvidia/cuda` runtime base or externalized runtime bundle) |
+- The base manifest records 24 Apache-2.0, 9 MIT and 2 BSD-2-Clause entries. Check `license_url` and `attribution_notice` where present.
+- The personal catalog includes local recipes and cloud targets. Conditional entries can have community, attribution, scale or other restrictions. Check `license`, `license_notice` and the upstream model cards.
+- The extended catalog includes restricted InsightFace, CelebAMask-HQ, CodeFormer and other weights. Some recommended packs use these models.
+- The three catalogs contain 77 records and 76 distinct IDs. `insightface-antelopev2-glintr100` occurs in both the personal and extended catalogs. One record can refer to multiple files or require a remote runtime.
 
----
+These labels describe repository policy. SHA-256 checks establish file identity. Neither provides a legal determination about training data, commercial use, redistribution or outputs.
 
-## 3. Built-in Foundation & Self-Owned Commercial Models
+## Runtime software
 
-1. **Google MediaPipe Foundation Models (Apache-2.0)** — unmodified upstream assets; full attribution, SHA-256 hashes, and model cards are preserved in `backend/src/portrait_craft/models/NOTICE.md` and `backend/src/portrait_craft/models/Apache-2.0.txt`:
-   - `face_landmarker.task`
-   - `pose_landmarker_full.task`
-   - `hand_landmarker.task`
-   - `hair_segmenter.tflite`
-   - `selfie_multiclass_256x256.tflite`
-2. **Portrait Craft Self-Owned Synthetic Micro-Models (Apache-2.0, zero third-party photographic training datasets)**:
-   - `pc_skin_unet_v2.onnx` (procedural synthetic degradations)
-   - `pc_neural_color_lut_v1.onnx` (procedural synthetic transforms)
-   - `pc_eyeglass_deglare_v1.onnx` (procedural synthetic glare)
-   - `pc_portrait_iqa_v1.onnx` (procedural synthetic quality regression)
-   - `pc_face_restore_unet_v1.onnx` (procedural synthetic restoration)
-   - `pc_intent_router_v1.onnx` (synthetic CN/EN text intent routing)
-3. **Excluded Research-Provenance Micro-Models**: The 7 built-in micro-models derived from MIT-Adobe FiveK (`pc_fivek_adaptive_3dlut_v1.onnx`, `pc_nafnet_face_sculpt_v1.onnx`, `pc_nafnet_dewrinkle_v1.onnx`, `pc_skin_lesion_seg_v1.onnx`, `pc_pair_param_regressor_v1.onnx`, `pc_neural_dehaze_v1.onnx`, `pc_horizon_upright_v1.onnx`) are **excluded** from Commercial Edition builds and hard-blocked at runtime.
+Use [pyproject.toml](backend/pyproject.toml) and [uv.lock](backend/uv.lock) for Python dependency selection. See the [desktop](apps/desktop/package.json) and [mobile](apps/mobile/package.json) frontend manifests, the [desktop](apps/desktop/src-tauri/Cargo.toml) and [mobile](apps/mobile/src-tauri/Cargo.toml) Rust manifests and the [Go bridge](native/tsnet-bridge/go.mod) for native dependencies. The [cloud worker](cloud_worker/requirements.txt), [website](website/package.json) and [feedback worker](website/worker/package.json) have separate dependency sets.
 
----
+| Component | Licensing and distribution considerations |
+| --- | --- |
+| [rawpy](https://github.com/letmaik/rawpy) and [LibRaw](https://www.libraw.org/) | MIT wrapper. LibRaw offers LGPL 2.1 or CDDL terms. Check the actual wheel and native linkage. |
+| [pillow-heif](https://github.com/bigcat88/pillow_heif) and [libheif](https://github.com/strukturag/libheif) | Review wrapper, LGPL library and individual HEIF codec licenses, including any enabled plugins. |
+| FastAPI, Starlette, Uvicorn, Pydantic, Typer, MCP, HTTPX, websockets, boto3 | Python service and client stack. Retain the applicable MIT, BSD and Apache notices supplied with the selected packages. |
+| MediaPipe 0.10.21, OpenCV contrib, NumPy, Pillow, tifffile, imagecodecs | Image processing and inference. Check Apache, BSD, Pillow and bundled codec notices individually. The desktop dependency is `opencv-contrib-python`. |
+| [ONNX Runtime](https://github.com/microsoft/onnxruntime), ONNX, MLX provider | Platform-dependent builds include different providers. Check MIT, Apache and provider-specific notices, including the MLX plugin NOTICE on Apple Silicon. |
+| NVIDIA CUDA libraries and cuDNN | Windows GPU builds may carry a separate CUDA archive. Check the [CUDA EULA](https://docs.nvidia.com/cuda/eula/) and [cuDNN terms](https://docs.nvidia.com/deeplearning/cudnn/backend/latest/reference/eula.html) for the selected versions and components. |
+| React, TypeScript, Lucide, Tauri, serde, Tokio, iroh, Tailscale tsnet | UI, shell and networking libraries have separate notices, including MIT, Apache, BSD and icon attributions. Check the matching lockfiles and upstream distributions. |
 
-## 4. Optional Downloadable Permissive Model Catalog
-
-All optional weights listed in `backend/src/portrait_craft/ai_runtime/models_manifest.json` carry strictly permissive licenses (**MIT**, **Apache-2.0**, or **BSD-2-Clause**) verified via SHA-256 checksums.
+For redistribution, inventory the shipped binaries and preserve all required copyright, license and attribution notices. Check source availability, replacement or relinking requirements for the particular builds of weak-copyleft components. This summary does not certify a binary distribution or make a source offer.

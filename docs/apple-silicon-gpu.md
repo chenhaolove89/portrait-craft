@@ -1,12 +1,19 @@
 # M 系列 Mac 的本地 AI 推理与验收
 
-[下载 M 系列 Mac GPU 测试版 071e6ea1](https://github.com/chenhaolove89/portrait-craft/releases/download/mac-metal-0.4.2-beta.2-071e6ea1/Portrait-Craft-Preview-0.4.2-beta.2-metal-071e6ea1-arm64.dmg) · [发布说明](https://github.com/chenhaolove89/portrait-craft/releases/tag/mac-metal-0.4.2-beta.2-071e6ea1) · [校验文件](https://github.com/chenhaolove89/portrait-craft/releases/download/mac-metal-0.4.2-beta.2-071e6ea1/SHA256SUMS.txt)
+[下载滑块优化测试版 b7b9d2e4](https://github.com/chenhaolove89/portrait-craft/releases/download/mac-metal-0.4.2-beta.2-b7b9d2e4/Portrait-Craft-Preview-0.4.2-beta.2-metal-b7b9d2e4-arm64.dmg) · [发布说明](https://github.com/chenhaolove89/portrait-craft/releases/tag/mac-metal-0.4.2-beta.2-b7b9d2e4) · [校验文件](https://github.com/chenhaolove89/portrait-craft/releases/download/mac-metal-0.4.2-beta.2-b7b9d2e4/SHA256SUMS.txt) · [中文试用说明](https://github.com/chenhaolove89/portrait-craft/releases/download/mac-metal-0.4.2-beta.2-b7b9d2e4/README.zh-CN.txt)
 
-此版仅供实体机试用，要求 Apple Silicon、macOS 14.5 或以上、原生 arm64。安装包使用临时签名，没有 Developer ID 签名或 Apple 公证。官网正式版和常规 Beta 仍沿用原下载链接。请核对文件名中的 `metal-071e6ea1` 标识。
+截至 2027-01-01，[官网 Mac 测试版](https://chenhaolove89.github.io/portrait-craft/#download-mac-beta)按 [PR #50](https://github.com/chenhaolove89/portrait-craft/pull/50) 指向这个独立的 arm64 DMG。正式版仍是 [v0.4.1](https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.4.1)。[PR #51](https://github.com/chenhaolove89/portrait-craft/pull/51) 将推理、预览和打包改动合入 `main` 的 `9dbab24`，没有重新发包。三个来源的区别见[更新记录](../CHANGELOG.md)。
 
-新包与官网 Mac Beta 的应用名和标识相同，模型目录和运行配置也默认共用。请先退出各版本，保留旧应用并记下原模型设置。使用照片副本测试。
+**测试版要求 Apple Silicon 和 macOS 14.5 或以上**。安装包使用临时签名，未获 Developer ID 签名或 Apple 公证。它与较早的 Mac Beta 同名，默认共用模型目录和配置。请先退出各版本，保留旧应用和原设置，使用照片副本试用。若系统拦截，核对来源和摘要后参照 [Apple 的单项许可说明](https://support.apple.com/zh-cn/102445)。若提示损坏、含恶意软件或校验不符，请停止安装。
 
-MediaPipe 0.10.21 有三个 arm64 原生组件要求 macOS 14.5。打包时会检查主程序、桥接程序和引擎内的原生库。
+## 滑块优化测试版 b7b9d2e4 的验证范围
+
+[构建日志](https://github.com/chenhaolove89/portrait-craft/actions/runs/52747346293)与发布记录对应同一个提交 `b7b9d2e4545e5bce961288fd231db7db1618cc2e`。DMG 为 450,767,310 字节，SHA-256 为 `7b0d13618a34d35455e13a62fe145a98a59ac6404367478d4ed8fe5c99ce2316`。包内引擎的 SHA-256 为 `c1ea70b49e5fe3edc52ad3906cf932a019a66781b7e388c2b68280bb5e628561`。
+
+- [工作台试验](https://github.com/chenhaolove89/portrait-craft/actions/runs/52762794614)在 Pro 和 Ultra 各观察到 8 个滑块的快览变化。实时预览下慢拖美白，按住期间未发出精修请求，松手后各一次。松手到最终画面分别为 833 和 1,015 毫秒。使用系统 WKWebView、产品前端、包内引擎与测试桥接。
+- [新旧包交叉对照](https://github.com/chenhaolove89/portrait-craft/actions/runs/52762794756)使用 720 × 960 样片。默认美白精修请求中位数从旧版的 12.25 秒降到 0.72 秒（Pro），从 8.55 秒降到 0.79 秒（Ultra）。单独美白则从 148 增至 167 毫秒、149 增至 153 毫秒。主要收益来自复用人脸、肤区和修补结果。这里的计时不含首次开图、拖动与屏幕刷新。
+- [三档模型](https://github.com/chenhaolove89/portrait-craft/actions/runs/52762794615)每档 14 项、16 个 ONNX 文件，各测两轮。12 项观察到 MLX 执行，其中人脸解析仍有 CPU 算子。YuNet 人脸检测与 SCHP INT8 人体解析走 CPU。[双系统导出](https://github.com/chenhaolove89/portrait-craft/actions/runs/52762794792)覆盖放大到 2400 万像素的样片。
+- 测试系统是 macOS 15.8.3 和 26.7.3，GitHub 托管 M1 虚拟机只有 7 GiB 统一内存，可能使用交换内存。**16 GB Pro 与 32 GB Ultra 实体机尚待验收**。24 GB Pro Max、最低系统首次安装、真实相机 RAW、持续批量负载和画质也需实机验证。
 
 ## 选哪个模型包
 
@@ -20,7 +27,7 @@ Windows 档位按独立显存划分。Mac 的 CPU、GPU 和应用共用统一内
 
 - 8 GB 统一内存的 Mac 默认进入轻量档。手动调高档位不会增加可用内存。
 - 数字按当前个人版“质量优先”清单统计，包含辅助文件。下载前还要给模型转换、应用缓存和导出留空间。已有相同权重可以复用。原始权重独立下载并校验，安装包不包含推荐包。
-- 人脸解析 SegFormer 和人脸特征 InsightFace 使用非商用权重。商用模式会过滤或替换模型。不要为通过检测而更改授权设置。下文的 14 项验收针对个人版的原始清单。
+- 人脸解析 SegFormer 和人脸特征 InsightFace 使用非商用权重。公开主仓统一为个人版。启用许可筛选后推荐清单可能变化，请先核对[模型许可](../THIRD_PARTY_LICENSES.md)。下文按未额外筛选的个人版质量档统计。
 - CodeFormer、SeedVR2 等选装项、云端模型和需要 CUDA 的 BeautyGRPO 不计入这 14 项。现有 SeedVR2 GGUF 不兼容此版 Mac 运行库，文件即使已经下载也不会作为可用的本地修复模型。模型已下载、实际执行了 MLX、速度更快是三项独立检查。
 
 ## 在实体 Mac 上运行
@@ -51,29 +58,31 @@ bash "/Volumes/Portrait Craft Preview/Check AI Models.command" ultra
 | 画质 | 按任务分别检查遮罩、发丝边缘、法线角误差、嵌入向量相似度等。首轮降噪对照干净原片，要求 PSNR 改善至少 3 dB |
 | 大图 | 将项目样片放大并裁成 4000 × 6000。连续处理深度、抠图、分块降噪。检查原图不变、输出尺寸、局部失真、缓存二次读取逐字节一致且不重新推理 |
 | 内存 | 记录进程峰值、卸载后读数、回退和内存溢出。当前初筛要求进程峰值不超过统一内存的 65%。另查活动监视器的内存压力和交换情况 |
-| 内置模型 | 13 个内置小模型与 CPU 对照。另测固定 512 像素裁片和原生 Metal 3D LUT。LUT 最大绝对误差上限为 0.000002 |
+| 内置模型 | 13 个内置 ONNX 小模型与 CPU 对照，另一个 NPZ 选片头不在这项对照中。另测固定 512 像素裁片和原生 Metal 3D LUT。LUT 最大绝对误差上限为 0.000002 |
 
 报告中的 `complete` 只表示脚本执行到末尾。请检查 `errors`、`issues`、`summary.limitations` 和 `summary.device_check_passed`。物理设备、覆盖范围、内存、对照或大图检查缺失均不能通过实体机验收。内置模型的 `review` 还会列出慢于 CPU 的候选路径。
 
 ### 在 Windows 复核实机报告
 
-请使用[对应测试代码](https://github.com/chenhaolove89/portrait-craft/tree/b17f107f625f8e90d24ff85ec49d9528c86b46e0)，从仓库根目录运行。参数可以是检测工具生成的 ZIP，也可以是同一次检测生成的两个 JSON 所在的目录。工具只在本地读取指定文件，无需解压。下面的命令对应本次测试包。引擎摘要与整个 DMG 的摘要不同，取自同一构建的 `packaged-builtin.json` 中的 `build.engine_sha256`。
+请使用主仓的[报告复核脚本](../scripts/assess_mac_reports.py)，从仓库根目录运行。参数可以是检测工具生成的 ZIP，也可以是同一次检测生成的两个 JSON 所在的目录。工具只在本地读取指定文件，无需解压。下面的命令对应本次测试包。引擎摘要与整个 DMG 的摘要不同，取自同一构建的 `packaged-builtin.json` 中的 `build.engine_sha256`。
 
 只收到一份时用 `--single`，适用于 Pro、Pro Max 或 Ultra。结果中的 `device_passed` 仅表示这台机器的自动检查结论。
 
 ```powershell
-uv run --project backend --frozen python scripts/assess_mac_reports.py --single "D:\验证\Portrait-Craft-pro_max.zip" --revision "071e6ea160be01f3ad7014295818823fa5a54722" --engine-sha256 "f63939363c06d4257e421905b3f0de82f4ac7452fbfcce11b948d6f5c50a817a"
+uv run --project backend --frozen python scripts/assess_mac_reports.py --single "D:\验证\Portrait-Craft-pro_max.zip" --revision "b7b9d2e4545e5bce961288fd231db7db1618cc2e" --engine-sha256 "c1ea70b49e5fe3edc52ad3906cf932a019a66781b7e388c2b68280bb5e628561"
 ```
 
 同时复核两档优先测试的机型时使用 `--pro` 和 `--ultra`。
 
 ```powershell
-uv run --project backend --frozen python scripts/assess_mac_reports.py --pro "D:\验证\Portrait-Craft-pro.zip" --ultra "D:\验证\Portrait-Craft-ultra.zip" --revision "071e6ea160be01f3ad7014295818823fa5a54722" --engine-sha256 "f63939363c06d4257e421905b3f0de82f4ac7452fbfcce11b948d6f5c50a817a"
+uv run --project backend --frozen python scripts/assess_mac_reports.py --pro "D:\验证\Portrait-Craft-pro.zip" --ultra "D:\验证\Portrait-Craft-ultra.zip" --revision "b7b9d2e4545e5bce961288fd231db7db1618cc2e" --engine-sha256 "c1ea70b49e5fe3edc52ad3906cf932a019a66781b7e388c2b68280bb5e628561"
 ```
 
 工具重新核对实际硬件、模型、文件、分块大小、执行精度、内存读数和引擎身份。大图尺寸按机器真实内存判读，低内存虚拟机能通过分块检查，仍会被排除在实体机验收之外。若省略可选的 `--engine-sha256`，只校验两个设备的报告是否来自相同引擎和指定提交。同一提交重新打包可能生成不同的引擎。退出码 0 表示所选检查通过，1 表示存在不通过项，2 表示参数或报告不完整。`tested_at_target_memory` 表示两档都恰好在目标内存容量上通过。这里只审核报告的一致性，不对文件来源做远程认证。转为正式版前仍要复核实拍照片和完整的安装流程。
 
-## 独立测试版 071e6ea1 的检查结果
+## 历史记录 · 2026-12-30 的 071e6ea1 测试版
+
+以下为上一版独立测试的原始记录，复核旧报告时请使用本节的提交号和旧引擎摘要。
 
 [打包提交](https://github.com/chenhaolove89/portrait-craft/tree/071e6ea160be01f3ad7014295818823fa5a54722)与[复测提交](https://github.com/chenhaolove89/portrait-craft/tree/b17f107f625f8e90d24ff85ec49d9528c86b46e0)的产品源码及依赖相同。复测锁定该 DMG，核对安装包和引擎身份。已在未登录状态下完整下载并校验三个发布文件。
 
@@ -152,7 +161,7 @@ Pro、Pro Max 和 Ultra 各有 12 项优先使用 MLX，这 12 项共用到 14 �
 
 ### 源码测试
 
-在 arm64 Mac 上准备 Xcode 命令行工具和 uv，切到[测试提交](https://github.com/chenhaolove89/portrait-craft/tree/b17f107f625f8e90d24ff85ec49d9528c86b46e0)后，从仓库根目录执行。第一条只测内置模型与 LUT，后两条针对已安装的推荐包。用 `--large-photo` 额外运行完整 2400 万像素工作负载。实验室模式允许在虚拟机上测量，报告仍会标记设备条件。
+在 arm64 Mac 上准备 Xcode 命令行工具和 uv，在 [9dbab24](https://github.com/chenhaolove89/portrait-craft/commit/9dbab24a18b9a28c7741785857f8974b71936d1c) 上，从仓库根目录执行。第一条只测内置模型与 LUT，后两条针对已安装的推荐包。用 `--large-photo` 额外运行完整 2400 万像素工作负载。实验室模式允许在虚拟机上测量，报告仍会标记设备条件。
 
 ```bash
 bash scripts/benchmark_apple_silicon.sh --mlx --edge 512 --fixed-crops --runs 3
@@ -177,6 +186,12 @@ uv run --project backend --frozen python -m portrait_craft.ai_runtime.apple_benc
 uv run --python 3.12 scripts/audit_coreml_graphs.py --installed "$env:LOCALAPPDATA/PortraitCraft/models"
 ```
 
+### SeedVR2 在主仓中的状态
+
+[模型管理器](../backend/src/portrait_craft/ai_runtime/manager.py)会跳过 Apple 设备上的旧 SeedVR2 GGUF。[sd.cpp 运行器](../backend/src/portrait_craft/ai_runtime/sdcpp_runner.py)已实现受限的 Mac 实验路径，要求兼容的 `sd-cli`、哈希匹配的 `seedvr2-3b-image-upscale.dgl`，以及分别带摘要的扩散和 VAE 两份必选 `.safetensors` 权重。该路径只接收一张图，检查两倍输出尺寸。
+
+[mac-gguf.yml](../.github/workflows/mac-gguf.yml) 已合入，可手动触发。它从固定提交[构建 Metal CLI](../scripts/build_sdcpp_metal.sh)，再用[专用脚本](../scripts/apple_gguf_smoke.py)下载 INT8 扩散权重和 FP16 VAE，对照内置样片并保存 JSON 与 PNG。最后一次查到的[成功实验](https://github.com/chenhaolove89/portrait-craft/actions/runs/52511999561)来自 2026-12-29 的实验提交 `77abf2b`。未核实主仓合入后成功运行过这项手动流程。该组合没有进入已发布 DMG 或 14 项推荐包，稳定加速与画质均未验收。
+
 ### 安装包复验方式
 
 - 在 GitHub Actions 中选择 `main` 手动运行 Mac 流程。打包验收先运行 `mac-preview.yml`，成功后再对同一提交运行相应测试。验收会核对提交号、DMG 和引擎摘要。若主分支已更新，需为新提交重新打包。仅允许源码测试的任务可在没有匹配安装包时单独测量源码。
@@ -189,6 +204,10 @@ uv run --python 3.12 scripts/audit_coreml_graphs.py --installed "$env:LOCALAPPDA
 - `mac-target-export-lab.yml` 在相同源码、同一台 M1 虚拟机上对照 256 像素分块和目标分块，核对预览、调整曝光和整图导出。自动模式的三个解码摘要须与相同系统上运行的打包引擎一致。另用同一组 MLX 推理结果比较纹理处理前后的像素，避免重复推理影响判断。
 - `mac-photo-lab.yml` 用同一台运行器对照两个源码版本的整图降噪。固定相同的模型、样片与依赖，核对版本、顺序、工作集设置、实际分块、缓存复读及整张浮点输出。
 - `mac-inference-lab.yml` 在源码环境分别测量目标分块、预热后速度和缓存卸载。指定目标尺寸时不篡改硬件读数。精度实验独立运行，不会更改已安装文件和默认计算路径。
+
+## 历史实验记录 · 截至 2026-12-31
+
+以下各节保留原构建、样片和计时口径。文中的“当前”“本版”指各节对应的试验版本。各项实验的取舍以本页上方的计算路径和最新发布记录为准。
 
 ### 表面法线与人脸解析的缩放
 

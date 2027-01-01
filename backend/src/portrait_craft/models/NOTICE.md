@@ -1,6 +1,6 @@
-# Bundled MediaPipe model notices
+# Model notices for Portrait Craft Personal
 
-The complete Apache License 2.0 text is included in `Apache-2.0.txt`. The files below are unmodified upstream model assets, not models trained by Portrait Craft.
+The [Apache License 2.0 text](Apache-2.0.txt) accompanies the five Google MediaPipe foundation assets below. [Desktop packaging](../../../../scripts/build_offline_installer.ps1) and the [macOS build](../../../../scripts/build_offline_installer_macos.sh) fetch them separately. The source tree tracks the Portrait Craft ONNX and NPZ files listed after the MediaPipe notices. See the [asset inventory](README.md) and [third-party terms](../../../../THIRD_PARTY_LICENSES.md).
 
 ## MediaPipe Selfie Multiclass segmentation model
 
@@ -11,10 +11,10 @@ The unmodified `selfie_multiclass_256x256.tflite` model is supplied by Google's 
 - Model date: May 10, 2023
 - File size: 16,371,837 bytes
 - Upstream download: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite
-- SHA-256 of the bundled file: `c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0`
+- Expected SHA-256: `c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0`
 - Documentation: https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter
 - Model card: https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Multiclass%20Segmentation.pdf
-- A verbatim copy of the model card is included as `multiclass-segmentation-model-card.pdf`.
+- For the optional local model-card test, save the upstream PDF as `multiclass-segmentation-model-card.pdf`. The desktop build scripts fetch the weights only.
 - License stated by the model card: Apache License, Version 2.0
 - Upstream license: https://www.apache.org/licenses/LICENSE-2.0
 
@@ -27,8 +27,9 @@ The model supports prominent people in selfies and full-body frames, but it is n
 The unmodified `pose_landmarker_full.task` bundle is supplied by Google's MediaPipe project.
 
 - Model: MediaPipe Pose Landmarker (full), float16
+- File size: 9,398,198 bytes
 - Upstream download: https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
-- SHA-256 of the bundled file: `4eaa5eb7a98365221087693fcc286334cf0858e2eb6e15b506aa4a7ecdcec4ad`
+- Expected SHA-256: `4eaa5eb7a98365221087693fcc286334cf0858e2eb6e15b506aa4a7ecdcec4ad`
 - Documentation: https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker/python
 - Model card: https://storage.googleapis.com/mediapipe-assets/Model%20Card%20BlazePose%20GHUM%203D.pdf
 - License stated by the model card: Apache License 2.0
@@ -43,7 +44,7 @@ The unmodified `face_landmarker.task` bundle is supplied by Google's MediaPipe p
 - Model: MediaPipe Face Landmarker (with 52 Blendshapes & 3D Facial Transformation Matrix), float16
 - File size: 3,758,596 bytes
 - Upstream download: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
-- SHA-256 of the bundled file: `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`
+- Expected SHA-256: `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`
 - Documentation: https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker
 - License stated by the model card: Apache License 2.0
 - Upstream license: https://www.apache.org/licenses/LICENSE-2.0
@@ -55,7 +56,7 @@ The unmodified `hand_landmarker.task` bundle is supplied by Google's MediaPipe p
 - Model: MediaPipe Hand Landmarker (21 3D hand keypoints + handedness), float16
 - File size: 7,819,105 bytes
 - Upstream download: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
-- SHA-256 of the bundled file: `fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1`
+- Expected SHA-256: `fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1`
 - Documentation: https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker
 - License stated by the model card: Apache License 2.0
 - Upstream license: https://www.apache.org/licenses/LICENSE-2.0
@@ -64,17 +65,17 @@ The unmodified `hand_landmarker.task` bundle is supplied by Google's MediaPipe p
 
 The unmodified `hair_segmenter.tflite` model is supplied by Google's MediaPipe project.
 
-- Model: MediaPipe Hair Segmenter, 512 × 512 / 256 × 256 float32
+- Model: MediaPipe Hair Segmenter, float32
 - File size: 781,618 bytes
 - Upstream download: https://storage.googleapis.com/mediapipe-models/image_segmenter/hair_segmenter/float32/latest/hair_segmenter.tflite
-- SHA-256 of the bundled file: `2628cf3ce5f695f604cbea2841e00befcaa3624bf80caf3664bef2656d59bf84`
+- Expected SHA-256: `2628cf3ce5f695f604cbea2841e00befcaa3624bf80caf3664bef2656d59bf84`
 - Documentation: https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter
 - License stated by the model card: Apache License 2.0
 - Upstream license: https://www.apache.org/licenses/LICENSE-2.0
 
-## Portrait Craft Self-Owned Micro-Models (Apache-2.0)
+## Portrait Craft synthetic micro-models
 
-The lightweight ONNX micro-models below are trained from scratch by Portrait Craft exclusively on procedural synthetic degradations (`scripts/train_and_export_builtin_onnx.py`, zero third-party image datasets) and released under the Apache License 2.0:
+The [training and export script](../../../../scripts/train_and_export_builtin_onnx.py) describes synthetic training for these five ONNX operators. The project code is licensed under Apache-2.0.
 
 - `pc_skin_unet_v2.onnx` (749,393 bytes, SHA-256 `5f2c52348d96e9a79b9aee251985101184653ed5e7cdabc21ec98b55faa5f8b8`) — Dual-head blemish probability & skin retouch residual UNet
 - `pc_neural_color_lut_v1.onnx` (1,467,566 bytes, SHA-256 `fbdc79ed371632728c6704fc0a45d50c2144491d46fd68940bb3e5f4b82390f6`) — 17×17×17 Neural 3D Color LUT predictor
@@ -82,20 +83,20 @@ The lightweight ONNX micro-models below are trained from scratch by Portrait Cra
 - `pc_portrait_iqa_v1.onnx` (156,741 bytes, SHA-256 `f95c7083f51866ea3580659bd1ee4094d1fb092282297a78eced1d3ac13a831f`) — Multi-head portrait aesthetics, sharpness, exposure & scene-lighting classifier
 - `pc_face_restore_unet_v1.onnx` (749,941 bytes, SHA-256 `98a5585cbc0bf53838e096813a71e3d206befe3b73b74145d1a3c98e8165a406`) — Fidelity-conditioned 512px aligned face clarity residual UNet
 
-## Tier-2 Bundled Real-Photographer & Real-RAW-Portrait Neural Micro-Models (Apache-2.0 / MIT)
+## Tier 2 operators and SigLIP 2 quality head
 
-Built and exported reproducibly by `scripts/train_tier2_nafnet_real_portraits.py`:
+See the [Tier 2 script](../../../../scripts/train_tier2_nafnet_real_portraits.py). Three models in this group and four in Tier 3 have FiveK-related provenance. Check dataset and upstream weight terms separately from the software licenses.
 
 - `pc_fivek_adaptive_3dlut_v1.onnx` (2,380,385 bytes, SHA-256 `bbd5c7dc6e909d5936475747108d1eae782d2458737c6a627498b332e464929e`) — Exported from official `HuiZeng/Image-Adaptive-3DLUT` (`pretrained_models/sRGB/classifier.pth` + `LUTs.pth`, pre-trained on 5,000 real MIT-Adobe FiveK Expert-C photographer retouched images). Upstream license: Apache License 2.0 (Copyright Hui Zeng et al., TPAMI 2020).
-- `pc_nafnet_face_sculpt_v1.onnx` (688,337 bytes, SHA-256 `225ae7ff8b5ddb46653518dedffad26ae53b3d7c05dbea0a9e35bc57df00f4a9`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License, Copyright 2022 Megvii Research) trained on real 16-bit MIT-Adobe FiveK DSLR RAW human portraits (`NemanTeam/mit-adobe-5k`, MIT License) with 3D surface normals (`(RGB, Normal_XYZ, Skin_Mask) -> (neutral_gray_layer, fold_residual)`).
+- `pc_nafnet_face_sculpt_v1.onnx` (688,337 bytes, SHA-256 `225ae7ff8b5ddb46653518dedffad26ae53b3d7c05dbea0a9e35bc57df00f4a9`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License, Copyright 2022 Megvii Research) trained on real 16-bit MIT-Adobe FiveK DSLR RAW human portraits (`NemanTeam/mit-adobe-5k`) with 3D surface normals (`(RGB, Normal_XYZ, Skin_Mask) -> (neutral_gray_layer, fold_residual)`).
 - `pc_nafnet_dewrinkle_v1.onnx` (567,733 bytes, SHA-256 `28dd47e29671eda4fc7cbc04b9d390b75e576757d477c7eebb26ad84bdda666b`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License) trained on real 16-bit MIT-Adobe FiveK DSLR RAW garment crops (`(RGB, Cloth_Mask, Print_Guard) -> wrinkle_residual`).
-- `siglip2_iqa_head.npz` — Linear Ridge aesthetic/culling projection calibrated on real Google `SigLIP 2` (`Apache-2.0`) portrait embeddings.
+- `siglip2_iqa_head.npz` (11,852 bytes, SHA-256 `6f7667cec11600d296d12a2123dd22a1d64f0864126ae7b1d5f06cd81ab51aa0`) — [Ridge regression head](../../../../scripts/calibrate_siglip2_iqa_head.py) calibrated using SigLIP 2 embeddings of synthesized scenes.
 
-## Tier-3 Bundled Real-RAW-Portrait & Bilingual Intent Neural Micro-Models (Apache-2.0 / MIT)
+## Tier 3 operators and bilingual intent router
 
-Built and exported reproducibly by `scripts/train_tier3_neural_operators.py`:
+See the [Tier 3 script](../../../../scripts/train_tier3_neural_operators.py). The first four models use FiveK-related data. The text router has a separate training path.
 
-- `pc_skin_lesion_seg_v1.onnx` (567,518 bytes, SHA-256 `de2b1e3a89a736afdb29b6605e4bfbd9ca6fe29a3f1d862efc2fbfaa7b792611`) — Megvii `NAFNet` (`MIT`) 5-class semantic skin lesion & decal segmenter (`acne_redness`, `freckle_pigment`, `mole_nevus`, `decal_sequin`, `oil_shine`) trained on real 16-bit MIT-Adobe FiveK DSLR RAW human portraits (`NemanTeam/mit-adobe-5k`, `MIT`).
+- `pc_skin_lesion_seg_v1.onnx` (567,518 bytes, SHA-256 `de2b1e3a89a736afdb29b6605e4bfbd9ca6fe29a3f1d862efc2fbfaa7b792611`) — Megvii `NAFNet` (`MIT`) 5-class semantic skin lesion & decal segmenter (`acne_redness`, `freckle_pigment`, `mole_nevus`, `decal_sequin`, `oil_shine`) trained on real 16-bit MIT-Adobe FiveK DSLR RAW human portraits (`NemanTeam/mit-adobe-5k`).
 - `pc_pair_param_regressor_v1.onnx` (1,400,033 bytes, SHA-256 `0baf10dc528948d9a72614094cdee42fb636596ad32a81ff628c4ae1e308c959`) — Siamese `NAFNet` (`MIT`) Before/After white-box darkroom & portrait parameter regressor trained on real 16-bit MIT-Adobe FiveK DSLR RAW renders.
 - `pc_neural_dehaze_v1.onnx` (575,745 bytes, SHA-256 `3ca02c3dd918ddcec766f172a3188e093eaaf2923183fe807612e9989e00c89b`) — Megvii `NAFNet` (`MIT`) depth-coupled white-garment-safe atmospheric transmission & airlight predictor trained on real 16-bit MIT-Adobe FiveK DSLR scenes.
 - `pc_horizon_upright_v1.onnx` (1,486,796 bytes, SHA-256 `3344e643232e3fe186520649c6b1d0a4da0cfa9f0786cb95ca1a1f88084461e6`) — `NAFNet` (`MIT`) camera gravity horizon roll & vertical perspective keystone estimator trained on real MIT-Adobe FiveK DSLR scenes.
@@ -103,9 +104,9 @@ Built and exported reproducibly by `scripts/train_tier3_neural_operators.py`:
 
 ---
 
-# Optional Downloadable Commercial-Safe AI Models (`models_manifest.json` v2)
+## Optional downloads and attribution
 
-All optional weights registered in `backend/src/portrait_craft/ai_runtime/models_manifest.json` are strictly verified under permissive commercial open-source licenses (`MIT`, `Apache-2.0`, or `BSD-2-Clause`) with SHA-256 integrity checks enforced on download. They are NOT bundled inside the Git repository and are downloaded on user request to a controlled local directory.
+The [base catalog](../ai_runtime/models_manifest.json) v2 lists 35 records. The table groups variants by family and summarizes the project's recorded attributions. See each entry for its upstream identifiers and license metadata.
 
 | Slot | Model Family | Upstream Repository | License | Attribution / Copyright Notice |
 | :--- | :--- | :--- | :--- | :--- |
@@ -126,23 +127,12 @@ All optional weights registered in `backend/src/portrait_craft/ai_runtime/models
 | `culling_iq` | SigLIP 2 (`Base`, `Large`, `SO400M`) | `google/siglip2-base-patch16-224`, `google/siglip2-large-patch16-384`, `google/siglip2-so400m-patch14-384` | Apache-2.0 | Copyright Google LLC (SigLIP 2) |
 | `body_pose` | ViTPose (`Base` COCO 17-pt) | `usyd-community/vitpose-base-simple` | Apache-2.0 | Yufei Xu et al., University of Sydney (ViTPose) |
 | `face_embed` | DINOv2 (`ViT-S/14` visual identity) | `facebook/dinov2-small` | Apache-2.0 | Copyright Meta Platforms, Inc. (DINOv2) |
-| `ocr` (on-demand) | PaddleOCR `PP-OCRv4` (`det` + `rec`) | `PaddlePaddle/PaddleOCR`, `SWHL/RapidOCR` | Apache-2.0 | Copyright PaddlePaddle Authors (PP-OCRv4) |
 | `generative_edit` | Qwen-Image-Edit-2511 (20B GGUF) | `Qwen/Qwen-Image-Edit-2511` | Apache-2.0 | Alibaba Qwen Team (Qwen-Image-Edit-2511) |
 | `vlm_agent` | Gemma 4 (`E4B`, `26B-A4B`, `31B` GGUF) | `google/gemma-4-E4B-it`, `google/gemma-4-26B-A4B-it`, `google/gemma-4-31B-it` | Apache-2.0 | Copyright Google DeepMind (Gemma 4) |
 | `vlm_agent` | Qwen3-VL (`8B` + `mmproj` GGUF) | `Qwen/Qwen3-VL-8B-Instruct` | Apache-2.0 | Alibaba Qwen Team (Qwen3-VL) |
 
-## Compliance Exclusions (Not Included in Default Commercial Manifest)
+The [on-demand OCR adapter](../migration/ppocr_onnx.py) uses PP-OCRv4 assets separately (PaddlePaddle Authors, PaddleOCR and SWHL/RapidOCR, Apache-2.0). These assets are outside the 35 base records.
 
-The following models were explicitly audited and excluded from `models_manifest.json` due to non-commercial, research-only, copyleft, or gated/conditional upstream licenses:
-- `microsoft/moge-2-*` / `microsoft/moge-3-*` (weights licensed under CC-BY-NC-SA 4.0)
-- `iitolstykh/mivolo_v2` (weights licensed under CC-BY-NC 4.0)
-- `facebook/sapiens-*` (Meta Sapiens / Sapiens2 License with biometric/surveillance restrictions; non-commercial research weights for v1)
-- `InsightFace` pretrained weights (`SCRFD`, `AntelopeV2`, `glintr100` — non-commercial research use only)
-- `CodeFormer` (`NTU S-Lab License 1.0`, non-commercial only)
-- `SegFormer-B5` / `BiSeNet` CelebAMask-HQ checkpoints (NVIDIA Source Code License-NC / CelebAMask-HQ non-commercial dataset)
-- `Real-ESRGAN` (`BSD-3-Clause` code with `DF2K`/`OST` research-only or non-commercial training dependencies)
-- `Depth Anything V2 Base/Large` and `DA3-LARGE-1.1`/`GIANT-1.1` (`CC-BY-NC-4.0`)
-- `Qwen-Image-2.1` (`Qwen Research License Agreement`, non-commercial only)
-- `mahmoudnafifi/Deep_White_Balance` (`CC-BY-NC-SA-4.0`, non-commercial only)
-- `pixend82/portrait-retouching-compositing-samples` (evaluation-only license prohibiting AI training and commercial use)
+### Personal and extended catalogs
 
+The [personal catalog](../ai_runtime/personal_models_manifest.json) has 28 entries, including cloud targets and conditional community licenses. The [extended ONNX catalog](../ai_runtime/extended_onnx_manifest.json) has 14 entries tagged `personal_non_commercial`. Restricted examples include InsightFace weights, CodeFormer, CelebAMask-HQ face parsing and Depth Anything V2 Base. Check upstream terms for each weight, including the associated dataset and adapters. The [license table](../../../../THIRD_PARTY_LICENSES.md) gives the complete breakdown by policy label.
