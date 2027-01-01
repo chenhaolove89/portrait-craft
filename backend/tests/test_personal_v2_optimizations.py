@@ -1536,6 +1536,23 @@ def test_cloud_preview_colorizes_human_parsing_and_surfaces_psd_error_honestly(
         assert psd_body["format"] == "png_fallback"
         assert "disk full during psd write" in psd_body["message"]
         assert "未检测到 photocraft-cli" not in psd_body["message"]
+        assert psd_body["code"] == "export.psd_disk_full"
+
+        async def _no_space(**_kwargs: Any) -> None:
+            import errno
+
+            raise OSError(errno.ENOSPC, "private diagnostic", "/private/NOT_PUBLIC.psd")
+
+        app.state.container.photocraft.assemble_layered_psd = _no_space
+        for language, hint in [("ja", "ディスク容量"), ("zh-CN", "磁盘空间")]:
+            result = client.post(
+                endpoint + "export-psd",
+                json={"source_path": str(photo), "result_id": candidate["result_id"], "output_dir": str(tmp_path)},
+                headers={"Accept-Language": language},
+            )
+            assert result.headers["Content-Language"] == language
+            assert result.json()["code"] == "export.psd_disk_full"
+            assert hint in result.json()["message"] and "NOT_PUBLIC" not in result.text
 
 
 def test_cloud_slot_bridge_fast_failover_on_host_outage_and_corrupted_headers() -> None:

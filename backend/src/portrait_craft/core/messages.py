@@ -65,6 +65,7 @@ MESSAGES = {
     "export.psd_saved": ("Saved a layered PSD with the original and cleanup layer.", "已导出无损分层 PSD（原片与 AI 消除图层）。", "元画像と AI 消去レイヤーを含む PSD を保存しました。"),
     "export.psd_missing": ("photocraft-cli is unavailable. Saved a lossless PNG layer instead.", "未找到 photocraft-cli，已保存无损 PNG 图层。", "photocraft-cli が見つからないため、レイヤーをロスレス PNG で保存しました。"),
     "export.psd_fallback": ("Could not create the PSD. Saved a lossless PNG layer instead.", "PSD 合成失败，已保存无损 PNG 图层。", "PSD を作成できなかったため、レイヤーをロスレス PNG で保存しました。"),
+    "export.psd_disk_full": ("Saved a lossless PNG layer (disk full during psd write).", "写入 PSD 时磁盘空间不足，已保存无损 PNG 图层。", "PSD の書き込み中にディスク容量が不足したため、レイヤーをロスレス PNG で保存しました。"),
     "preset.failed": ("Could not process this preset.", "无法处理此预设。", "プリセットを処理できません。"),
     "preset.local_color": ("A masked color match cannot be exported as a global LUT.", "局部追色无法导出为全局 LUT。", "部分的な色合わせは全体の LUT として書き出せません。"),
     "review.not_found": ("Review link or photo not found.", "找不到审片链接或照片。", "レビューリンクまたは写真が見つかりません。"),

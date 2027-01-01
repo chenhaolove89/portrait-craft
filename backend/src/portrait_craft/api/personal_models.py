@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -1039,6 +1040,7 @@ def register_personal_model_routes(
             raise HTTPException(422, "图层与原片尺寸不一致，请重新预览消除后再导出 PSD。")
 
         cli_path = deps.photocraft.discover_cli()
+        fallback_code = "export.psd_missing" if cli_path is None else "export.psd_fallback"
         if cli_path is not None:
             try:
                 psd_path = _allocate_unique_path(
@@ -1077,10 +1079,13 @@ def register_personal_model_routes(
                         size_bytes=psd_path.stat().st_size,
                         **message_fields(request, "export.psd_saved", response),
                     )
-            except (AdapterExecutionError, OSError):
-                # The adapter may include local filenames and subprocess output.
-                # Both an exception and an absent output file use the PNG fallback.
-                pass
+            except (AdapterExecutionError, OSError) as exc:
+                # The CLI wraps filesystem errors in its own diagnostic. Classify
+                # the cause without copying filenames or subprocess output.
+                if (isinstance(exc, OSError) and exc.errno == errno.ENOSPC) or re.search(
+                    r"\b(?:disk full|no space left on device|not enough space on the disk)\b", str(exc), re.I,
+                ):
+                    fallback_code = "export.psd_disk_full"
 
         try:
             fallback_png = _allocate_unique_path(
@@ -1102,9 +1107,7 @@ def register_personal_model_routes(
             layer_png_path=str(fallback_png),
             placed_layers=1,
             size_bytes=size_bytes,
-            **message_fields(
-                request, "export.psd_missing" if cli_path is None else "export.psd_fallback", response,
-            ),
+            **message_fields(request, fallback_code, response),
         )
 
     @api.get(
