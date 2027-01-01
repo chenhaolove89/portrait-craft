@@ -458,7 +458,7 @@ def test_personal_cloud_slot_preview_rejects_whole_image_generation(tmp_path: Pa
         assert "局部消除" in res.json()["detail"]
 
 
-@pytest.mark.parametrize("token", ["", "short", "x" * 48, "0123456789abcdef" * 3, "change-me-" + "abcdefghijklmnopqrstuvwxyz"])
+@pytest.mark.parametrize("token", ["", "short", "replace-with-32-byte-ingest-token", "x" * 48, "0123456789abcdef" * 3, "change-me-" + "abcdefghijklmnopqrstuvwxyz"])
 def test_workers_reject_unconfigured_or_weak_credentials_before_parsing(token, monkeypatch):
     from portrait_craft.api.cloud_worker import create_cloud_worker_app
 

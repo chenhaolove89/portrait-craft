@@ -12,7 +12,7 @@ def strong_token(value: str) -> bool:
     return (
         re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", value) is not None
         and len(set(value)) >= 12
-        and not re.search(r"change[-_]?me|replace[-_]?me|password|your[-_]?token", value, re.I)
+        and not re.search(r"change[-_]?me|replace[-_]?(?:me|with)|password|your[-_]?token|placeholder", value, re.I)
         and not re.fullmatch(r"(.{1,16})\1+", value)
     )
 
