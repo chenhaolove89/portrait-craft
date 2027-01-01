@@ -13,7 +13,7 @@ export const ja = {
   navHighlights: "機能",
   navDownload: "ダウンロード",
   navFeedback: "フィードバック",
-  heroTitle: "ポートレートを\n手元の端末で仕上げる",
+  heroTitle: "ポートレートを\n手元で仕上げる",
   heroSubtitle: "RAW 現像から肌のレタッチ、一括書き出しまで。標準設定では端末内で処理します。",
   watchDemo: "デモを見る（中国語）",
   videoPlay: "再生",
