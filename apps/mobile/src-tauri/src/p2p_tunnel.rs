@@ -137,12 +137,12 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
             b'-' | b'+' => 62,
             b'_' | b'/' => 63,
             b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return Err("Base64URL 中包含非法字符".to_string()),
+            _ => return Err("Invalid Base64URL character".to_string()),
         };
         vals.push(v);
     }
     if vals.len() % 4 == 1 {
-        return Err("Base64URL 长度无效".to_string());
+        return Err("Invalid Base64URL length".to_string());
     }
     let mut out = Vec::with_capacity((vals.len() * 3) / 4);
     for chunk in vals.chunks(4) {
@@ -164,13 +164,13 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
 
 pub fn encode_pcm2_pairing_code(ticket: &P2pPairingTicket) -> Result<String, String> {
     if ticket.v != 2 {
-        return Err("PCM2 配对票据版本号必须为 2".to_string());
+        return Err("PCM2 pairing requires version 2".to_string());
     }
     let trimmed_id = ticket.endpoint_id.trim();
-    EndpointId::from_str(trimmed_id).map_err(|e| format!("无效的电脑节点公钥 EndpointId：{e}"))?;
+    EndpointId::from_str(trimmed_id).map_err(|e| format!("Invalid computer EndpointId: {e}"))?;
     let trimmed_token = ticket.token.trim();
     if trimmed_token.len() < MIN_TOKEN_LEN || trimmed_token.len() > MAX_TOKEN_LEN {
-        return Err("配对访问密钥长度必须在 8~512 字符之间".to_string());
+        return Err("Access token must contain 8 to 512 characters".to_string());
     }
     let clean = P2pPairingTicket {
         v: 2,
@@ -201,7 +201,7 @@ pub fn encode_pcm2_pairing_code(ticket: &P2pPairingTicket) -> Result<String, Str
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
     };
-    let json = serde_json::to_vec(&clean).map_err(|e| format!("序列化 PCM2 票据失败：{e}"))?;
+    let json = serde_json::to_vec(&clean).map_err(|e| format!("Failed to serialize PCM2 ticket: {e}"))?;
     Ok(format!("{PCM2_PAIRING_PREFIX}{}", base64url_encode(&json)))
 }
 
@@ -209,18 +209,18 @@ pub fn decode_pcm2_pairing_code(raw: &str) -> Result<P2pPairingTicket, String> {
     let text = raw.trim();
     let encoded = text
         .strip_prefix(PCM2_PAIRING_PREFIX)
-        .ok_or_else(|| "配对码必须以 PCM2: 开头".to_string())?;
+        .ok_or_else(|| "A pairing code must start with PCM2:".to_string())?;
     let bytes = base64url_decode(encoded)?;
     let ticket: P2pPairingTicket =
-        serde_json::from_slice(&bytes).map_err(|e| format!("解析 PCM2 配对码失败：{e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse PCM2 code: {e}"))?;
     if ticket.v != 2 {
-        return Err(format!("不支持的 PCM2 版本号：{}", ticket.v));
+        return Err(format!("Unsupported PCM2 version: {}", ticket.v));
     }
     EndpointId::from_str(ticket.endpoint_id.trim())
-        .map_err(|e| format!("配对码中的节点公钥无效：{e}"))?;
+        .map_err(|e| format!("Invalid public key in pairing code: {e}"))?;
     let token_len = ticket.token.trim().len();
     if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token_len) {
-        return Err("配对码缺少有效的访问密钥 Token".to_string());
+        return Err("Missing or invalid pairing token".to_string());
     }
     Ok(ticket)
 }
@@ -229,7 +229,7 @@ fn parse_optional_relay_url(raw: Option<&str>) -> Result<Option<RelayUrl>, Strin
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(url) => RelayUrl::from_str(url)
             .map(Some)
-            .map_err(|e| format!("无效的中继服务器地址 ({url})：{e}")),
+            .map_err(|e| format!("Invalid relay address: {e}")),
         None => Ok(None),
     }
 }
@@ -285,17 +285,17 @@ async fn write_stream_auth_preamble(
 ) -> Result<(), String> {
     let token_bytes = token.as_bytes();
     if token_bytes.len() < MIN_TOKEN_LEN || token_bytes.len() > MAX_TOKEN_LEN {
-        return Err("隧道访问密钥长度无效".to_string());
+        return Err("Invalid tunnel access token length".to_string());
     }
     let mut header = [0u8; 6];
     header[0..4].copy_from_slice(STREAM_AUTH_MAGIC);
     header[4..6].copy_from_slice(&(token_bytes.len() as u16).to_be_bytes());
     send.write_all(&header)
         .await
-        .map_err(|e| format!("写入 P2P 鉴权帧头失败：{e}"))?;
+        .map_err(|e| format!("Failed to write P2P authentication header: {e}"))?;
     send.write_all(token_bytes)
         .await
-        .map_err(|e| format!("写入 P2P 鉴权密钥失败：{e}"))?;
+        .map_err(|e| format!("Failed to write P2P credentials: {e}"))?;
     Ok(())
 }
 
@@ -308,8 +308,8 @@ async fn dial_remote_connection(
         endpoint.connect(target_addr.clone(), P2P_HTTP_TUNNEL_ALPN),
     )
     .await
-    .map_err(|_| "P2P 打洞连接超时（12秒），请确认家里电脑已开机且桥接服务运行中".to_string())?
-    .map_err(|e| format!("P2P QUIC 连接失败：{e}"))
+    .map_err(|_| "P2P timed out after 12 seconds. Check that the computer and bridge are running.".to_string())?
+    .map_err(|e| format!("P2P QUIC connection failed: {e}"))
 }
 
 #[derive(Default)]
@@ -385,7 +385,7 @@ async fn open_authenticated_stream(
     let (mut send, recv) = fresh
         .open_bi()
         .await
-        .map_err(|e| format!("打开 QUIC 双向流失败：{e}"))?;
+        .map_err(|e| format!("Could not open bidirectional QUIC stream: {e}"))?;
     write_stream_auth_preamble(&mut send, token).await?;
     Ok((send, recv))
 }
@@ -468,10 +468,10 @@ impl P2pTunnelManager {
     pub async fn connect(&self, config: P2pConnectConfig) -> Result<P2pTunnelStatus, String> {
         let target_id_text = config.endpoint_id.trim().to_string();
         let target_id = EndpointId::from_str(&target_id_text)
-            .map_err(|e| format!("无效的家庭电脑节点公钥 EndpointId：{e}"))?;
+            .map_err(|e| format!("Invalid computer EndpointId: {e}"))?;
         let token = config.token.trim().to_string();
         if token.len() < MIN_TOKEN_LEN || token.len() > MAX_TOKEN_LEN {
-            return Err("访问密钥 Token 长度无效（需 8~512 字符）".to_string());
+            return Err("Access token must contain 8 to 512 characters".to_string());
         }
 
         let relay_hint = parse_optional_relay_url(config.relay_url.as_deref())?;
@@ -488,18 +488,18 @@ impl P2pTunnelManager {
                 .relay_mode(RelayMode::Disabled)
                 .bind()
                 .await
-                .map_err(|e| format!("初始化本地 P2P 端点失败：{e}"))?
+                .map_err(|e| format!("Could not start local P2P endpoint: {e}"))?
         } else if let Some(ref custom) = custom_relay {
             Endpoint::builder(presets::N0)
                 .relay_mode(RelayMode::custom([custom.clone()]))
                 .bind()
                 .await
-                .map_err(|e| format!("初始化自定义中继 P2P 端点失败：{e}"))?
+                .map_err(|e| format!("Could not start custom relay endpoint: {e}"))?
         } else {
             Endpoint::builder(presets::N0)
                 .bind()
                 .await
-                .map_err(|e| format!("初始化 P2P 打洞端点失败：{e}"))?
+                .map_err(|e| format!("Could not start P2P endpoint: {e}"))?
         };
 
         if !disable_relay {
@@ -531,7 +531,7 @@ impl P2pTunnelManager {
             Err(e) => {
                 initial_conn.close(0u32.into(), b"proxy_bind_failed");
                 endpoint.close().await;
-                return Err(format!("绑定手机本地回环隧道端口失败：{e}"));
+                return Err(format!("Could not bind local tunnel port: {e}"));
             }
         };
         let local_port = match listener.local_addr() {
@@ -539,7 +539,7 @@ impl P2pTunnelManager {
             Err(e) => {
                 initial_conn.close(0u32.into(), b"proxy_bind_failed");
                 endpoint.close().await;
-                return Err(format!("读取本地回环端口失败：{e}"));
+                return Err(format!("Could not read local tunnel port: {e}"));
             }
         };
 
@@ -674,7 +674,7 @@ impl P2pHostBridge {
     pub async fn start(config: P2pHostConfig) -> Result<P2pHostHandle, String> {
         let token = config.access_token.trim().to_string();
         if token.len() < MIN_TOKEN_LEN || token.len() > MAX_TOKEN_LEN {
-            return Err("宿主隧道访问密钥长度必须在 8~512 字符之间".to_string());
+            return Err("Host token must contain 8 to 512 characters".to_string());
         }
         let custom_relay = parse_optional_relay_url(config.custom_relay_url.as_deref())?;
         let secret_key = SecretKey::from_bytes(&config.secret_key_bytes);
@@ -686,7 +686,7 @@ impl P2pHostBridge {
                 .alpns(vec![P2P_HTTP_TUNNEL_ALPN.to_vec()])
                 .bind()
                 .await
-                .map_err(|e| format!("启动本地测试 P2P 宿主失败：{e}"))?
+                .map_err(|e| format!("Could not start local P2P test host: {e}"))?
         } else if let Some(ref custom) = custom_relay {
             Endpoint::builder(presets::N0)
                 .secret_key(secret_key)
@@ -694,14 +694,14 @@ impl P2pHostBridge {
                 .alpns(vec![P2P_HTTP_TUNNEL_ALPN.to_vec()])
                 .bind()
                 .await
-                .map_err(|e| format!("启动自定义中继 P2P 宿主失败：{e}"))?
+                .map_err(|e| format!("Could not start custom relay host: {e}"))?
         } else {
             Endpoint::builder(presets::N0)
                 .secret_key(secret_key)
                 .alpns(vec![P2P_HTTP_TUNNEL_ALPN.to_vec()])
                 .bind()
                 .await
-                .map_err(|e| format!("启动 P2P 打洞宿主失败：{e}"))?
+                .map_err(|e| format!("Could not start P2P host: {e}"))?
         };
 
         if !config.disable_relay {

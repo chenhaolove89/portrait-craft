@@ -124,7 +124,7 @@ func ValidateTarget(targetHost string, targetPort int) (string, int, error) {
 	cleaned = strings.TrimPrefix(cleaned, "https://")
 	cleaned = strings.TrimSuffix(cleaned, "/")
 	if cleaned == "" {
-		return "", 0, errors.New("目标电脑 Tailscale 地址不能为空")
+		return "", 0, errors.New("a destination Tailscale address is required")
 	}
 	if h, p, err := net.SplitHostPort(cleaned); err == nil {
 		cleaned = h
@@ -155,7 +155,7 @@ func (c *ClientNode) Start(ctx context.Context, cfg StartConfig) (ClientStatus, 
 	}
 	token := strings.TrimSpace(cfg.Token)
 	if len(token) < policy.MinTokenLen || len(token) > policy.MaxTokenLen {
-		return ClientStatus{}, errors.New("访问密钥 Token 长度无效（需 8~512 字符）")
+		return ClientStatus{}, errors.New("access token must contain 8 to 512 characters")
 	}
 
 	stateDir := strings.TrimSpace(cfg.StateDir)
@@ -188,13 +188,13 @@ func (c *ClientNode) Start(ctx context.Context, cfg StartConfig) (ClientStatus, 
 		UserLogf:   func(string, ...any) {},
 	}
 	if err := srv.Start(); err != nil {
-		c.setError(fmt.Sprintf("启动手机内嵌 Tailscale 失败: %v", err))
+		c.setError("Could not start built-in Tailscale")
 		return c.Status(ctx), err
 	}
 	lc, err := srv.LocalClient()
 	if err != nil {
 		_ = srv.Close()
-		c.setError(fmt.Sprintf("获取手机 Tailscale LocalClient 失败: %v", err))
+		c.setError("Could not get Tailscale LocalClient")
 		return c.Status(ctx), err
 	}
 
@@ -251,7 +251,7 @@ func (c *ClientNode) Start(ctx context.Context, cfg StartConfig) (ClientStatus, 
 
 	go func() {
 		if err := proxySrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-			c.setError(fmt.Sprintf("手机本地回环代理异常退出: %v", err))
+			c.setError("Local proxy stopped unexpectedly")
 		}
 	}()
 
@@ -751,7 +751,7 @@ func NewLoopbackProxyHandler(targetAddr, token string, dialFn DialFunc) (http.Ha
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			w.WriteHeader(http.StatusBadGateway)
-			_, _ = fmt.Fprintf(w, `{"detail":"Tailscale 隧道连接家庭电脑失败: %s"}`, strings.ReplaceAll(err.Error(), `"`, `'`))
+			_, _ = fmt.Fprint(w, `{"detail":"Could not connect to the computer via Tailscale","code":"tsnetFailed","params":{}}`)
 		},
 	}
 

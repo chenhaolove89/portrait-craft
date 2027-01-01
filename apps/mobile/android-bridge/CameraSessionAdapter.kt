@@ -52,8 +52,8 @@ interface CameraAdapterHost {
         hintMessage: String,
         menuSetupTip: String = "",
     )
-    fun updateHint(hintMessage: String)
-    fun setLastError(error: String)
+    fun updateHint(hintMessage: String, hintCode: String)
+    fun setLastError(error: String, errorCode: String)
     fun setNeedsMenu(hintMessage: String, menuSetupTip: String = "")
     fun recordDiagnostic(event: String)
 }
@@ -180,4 +180,22 @@ object PtpObjectHelpers {
         targetFile.delete()
         return rc != PtpConstants.RC_DEVICE_BUSY
     }
+}
+
+// Publish each code and its legacy string as a single snapshot, even across USB worker threads.
+internal data class BridgeNotice(val code: String = "", val text: String = "")
+
+internal fun menuTipCodeForBrand(brand: String): String = when (brand) {
+    "sony" -> "menuSony"
+    "canon" -> "menuCanon"
+    "nikon" -> "menuNikon"
+    "fujifilm" -> "menuFujifilm"
+    "panasonic" -> "menuPanasonic"
+    else -> "menuGeneric"
+}
+
+// Device model is the only interpolated value. Never forward exception text as parameters.
+internal fun cameraHintParams(model: String): Map<String, String> {
+    val safe = model.trim().take(64).filter { it.isLetterOrDigit() || it in " -+_()." }
+    return if (safe.isBlank()) emptyMap() else mapOf("model" to safe)
 }

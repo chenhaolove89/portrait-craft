@@ -70,7 +70,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     @Volatile private var updateTotalBytes: Long = 0L
     @Volatile private var updatePercent: Int = 0
     @Volatile private var updateFilePath: String = ""
-    @Volatile private var updateError: String = ""
+    @Volatile private var updateError = BridgeNotice()
     private val updateBusy = AtomicBoolean(false)
 
     init {
@@ -118,6 +118,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
                 put("backendState", "Error")
                 put("routeMode", "disconnected")
                 put("lastError", msg)
+                put("errorCode", "tsnetFailed")
             }.toString()
         }
     }
@@ -467,6 +468,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
                 put("active", false)
                 put("routeMode", "disconnected")
                 put("lastError", ex.message ?: "启动内嵌 Tailscale 配置解析失败")
+                put("errorCode", "tsnetFailed")
             }.toString()
         }
     }
@@ -487,6 +489,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
                 put("backendState", "Error")
                 put("routeMode", "disconnected")
                 put("lastError", ex.message ?: "后台线程调度启动内嵌 Tailscale 失败")
+                put("errorCode", "tsnetFailed")
             }.toString()
             dispatchTsnetAsyncResult(safeId, errJson)
         }
@@ -518,6 +521,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
                 put("backendState", "Error")
                 put("routeMode", "disconnected")
                 put("lastError", ex.message ?: "后台线程调度退出 Tailscale 失败")
+                put("errorCode", "tsnetFailed")
             }.toString()
             dispatchTsnetAsyncResult(safeId, errJson)
         }
@@ -582,6 +586,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
         } catch (ex: Exception) {
             out.put("ok", false)
             out.put("error", ex.message ?: "设置屏幕常亮失败")
+            out.put("errorCode", "screenFailed")
             out.toString()
         }
     }
@@ -612,6 +617,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
             put("receivedCount", st.receivedCount)
             put("lastFilename", st.lastFilename)
             put("lastError", st.lastError)
+            if (st.lastError.isNotBlank()) put("errorCode", "ftpFailed")
         }.toString()
     }
 
@@ -657,7 +663,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
         val cleaned = apkUrl.trim()
         if (!isAllowedApkDownloadUrl(cleaned)) {
             updateState = "error"
-            updateError = "拒绝非官方 GitHub HTTPS 下载源：$cleaned"
+            updateError = BridgeNotice("downloadSource", "拒绝非官方 GitHub HTTPS 下载源")
             return getApkUpdateStatus()
         }
         if (!updateBusy.compareAndSet(false, true)) {
@@ -669,7 +675,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
         updateTotalBytes = 0L
         updatePercent = 0
         updateFilePath = ""
-        updateError = ""
+        updateError = BridgeNotice()
 
         Thread(
             {
@@ -723,7 +729,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
                     } catch (_: Exception) {
                     }
                     updateState = "error"
-                    updateError = ex.message ?: "下载更新包失败，请改用浏览器下载"
+                    updateError = BridgeNotice("downloadFailed", "下载更新包失败，请改用浏览器下载")
                 } finally {
                     updateBusy.set(false)
                 }
@@ -775,7 +781,9 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
             put("totalBytes", updateTotalBytes)
             put("percent", updatePercent)
             put("filePath", updateFilePath)
-            put("error", updateError)
+            val notice = updateError
+            put("error", notice.text)
+            put("errorCode", notice.code)
             put("canInstallPackages", canInstallPackages())
         }.toString()
     }
@@ -787,12 +795,14 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
         if (path.isBlank()) {
             out.put("status", "missing_file")
             out.put("error", "尚未下载更新包。")
+            out.put("errorCode", "installMissing")
             return out.toString()
         }
         val apkFile = File(path)
         if (!apkFile.exists() || apkFile.length() <= 0L) {
             out.put("status", "missing_file")
             out.put("error", "更新安装包文件不存在，请重新下载。")
+            out.put("errorCode", "installMissing")
             return out.toString()
         }
 
@@ -811,6 +821,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
             }
             out.put("status", "need_install_permission")
             out.put("message", "请在系统设置中允许 Portrait Craft 安装更新应用，授权后返回点击「立即安装」。")
+            out.put("hintCode", "installPermission")
             return out.toString()
         }
 
@@ -833,6 +844,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
         } catch (ex: Exception) {
             out.put("status", "error")
             out.put("error", "唤起系统安装器失败：${ex.message}")
+            out.put("errorCode", "installFailed")
             out.toString()
         }
     }
@@ -857,6 +869,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
         } catch (ex: Exception) {
             out.put("ok", false)
             out.put("error", ex.message ?: "无法打开外部浏览器")
+            out.put("errorCode", "browserFailed")
             out.toString()
         }
     }

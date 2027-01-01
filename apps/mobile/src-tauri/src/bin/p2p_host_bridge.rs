@@ -36,16 +36,16 @@ fn encode_hex(bytes: &[u8]) -> String {
 fn decode_hex_32(hex: &str) -> Result<[u8; 32], String> {
     let trimmed = hex.trim();
     if trimmed.len() != 64 {
-        return Err("私钥 Hex 长度必须为 64 字符".to_string());
+        return Err("Private key must contain 64 hexadecimal characters".to_string());
     }
     let mut out = [0u8; 32];
     for (idx, chunk) in trimmed.as_bytes().chunks(2).enumerate() {
         let hi = (chunk[0] as char)
             .to_digit(16)
-            .ok_or_else(|| "私钥包含非法十六进制字符".to_string())?;
+            .ok_or_else(|| "Invalid hexadecimal digit in private key".to_string())?;
         let lo = (chunk[1] as char)
             .to_digit(16)
-            .ok_or_else(|| "私钥包含非法十六进制字符".to_string())?;
+            .ok_or_else(|| "Invalid hexadecimal digit in private key".to_string())?;
         out[idx] = ((hi << 4) | lo) as u8;
     }
     Ok(out)
@@ -71,9 +71,9 @@ fn default_state_path() -> PathBuf {
 
 fn load_or_create_state(path: &Path) -> Result<([u8; 32], String), String> {
     if path.is_file() {
-        let content = fs::read_to_string(path).map_err(|e| format!("读取持久化密钥失败：{e}"))?;
+        let content = fs::read_to_string(path).map_err(|e| format!("Failed to read saved key: {e}"))?;
         let state: PersistedHostState =
-            serde_json::from_str(&content).map_err(|e| format!("解析持久化密钥失败：{e}"))?;
+            serde_json::from_str(&content).map_err(|e| format!("Failed to parse saved key: {e}"))?;
         let key = decode_hex_32(&state.secret_key_hex)?;
         return Ok((key, state.token));
     }
@@ -91,8 +91,8 @@ fn load_or_create_state(path: &Path) -> Result<([u8; 32], String), String> {
         }
     }
     let json =
-        serde_json::to_string_pretty(&state).map_err(|e| format!("序列化持久化密钥失败：{e}"))?;
-    fs::write(path, json).map_err(|e| format!("写入持久化密钥失败：{e}"))?;
+        serde_json::to_string_pretty(&state).map_err(|e| format!("Failed to serialize key: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("Failed to save key: {e}"))?;
     Ok((secret_bytes, token))
 }
 
@@ -124,12 +124,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Portrait Craft P2P Host Bridge\n\n用法:\n  p2p-host-bridge [--backend 127.0.0.1:8765] [--token <密钥>] [--relay <自定义中继URL>] [--state-file <路径>]"
+                    "Portrait Craft P2P Host Bridge\n\nUsage:\n  p2p-host-bridge [--backend 127.0.0.1:8765] [--token <token>] [--relay <relay-url>] [--state-file <path>]"
                 );
                 return Ok(());
             }
             other => {
-                eprintln!("未知参数：{other}（使用 --help 查看说明）");
+                eprintln!("Unknown option {other}. See --help for usage.");
                 std::process::exit(2);
             }
         }
@@ -137,7 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let backend_addr: SocketAddr = backend_str
         .parse()
-        .map_err(|e| format!("无效的 --backend 地址 ({backend_str})：{e}"))?;
+        .map_err(|e| format!("Invalid --backend address: {e}"))?;
 
     let (secret_bytes, persisted_token) = load_or_create_state(&state_file)?;
     let env_token = env::var("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN")
@@ -166,21 +166,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     println!("============================================================");
-    println!("Portrait Craft P2P 异地打洞桥接已就绪（无需公网 IP / 端口映射）");
-    println!("转发目标后端 : http://{backend_addr}");
-    println!("电脑节点公钥 : {}", handle.endpoint_id());
+    println!("Portrait Craft P2P bridge ready (no public IP or port forwarding required)");
+    println!("Target backend: http://{backend_addr}");
+    println!("Computer public key: {}", handle.endpoint_id());
     if let Some(relay) = handle.ticket().relay_url.as_deref() {
-        println!("协助打洞中继 : {relay}");
+        println!("Relay: {relay}");
     }
-    println!("密钥持久化文件 : {}", state_file.display());
+    println!("Key file: {}", state_file.display());
     println!("------------------------------------------------------------");
-    println!("复制下方 PCM2 配对码到手机端 Portrait Craft Mobile：");
+    println!("Copy this PCM2 pairing code to Portrait Craft Mobile:");
     println!("{}", handle.pairing_code());
     println!("============================================================");
-    println!("按 Ctrl+C 停止桥接服务...");
+    println!("Press Ctrl+C to stop the bridge...");
 
     tokio::signal::ctrl_c().await?;
-    println!("\n正在关闭 P2P 异地打洞桥接...");
+    println!("\nStopping the P2P bridge...");
     handle.shutdown().await;
     Ok(())
 }

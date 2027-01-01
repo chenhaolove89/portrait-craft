@@ -111,7 +111,7 @@ class CanonEosAdapter : CameraSessionAdapter {
                         triggerCanonShutter(transport, supportsNewShutter, supportsLegacyShutter)
                         fastPollUntilMs = System.currentTimeMillis() + 7000L
                     } catch (ex: Exception) {
-                        host.setLastError("佳能遥控快门失败：${ex.message}")
+                        host.setLastError("佳能遥控快门失败：${ex.message}", "shutterFailed")
                     }
                 }
 
@@ -162,7 +162,7 @@ class CanonEosAdapter : CameraSessionAdapter {
                         } else if (evRes.responseCode != PtpConstants.RC_DEVICE_BUSY) {
                             consecutiveErrors += 1
                             if (consecutiveErrors >= 6) {
-                                host.setLastError("佳能事件通道响应异常（0x${evRes.responseCode.toString(16)}）")
+                                host.setLastError("佳能事件通道响应异常（0x${evRes.responseCode.toString(16)}）", "usbTransfer")
                                 return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                             }
                         }
@@ -171,7 +171,7 @@ class CanonEosAdapter : CameraSessionAdapter {
                     } catch (ex: Exception) {
                         consecutiveErrors += 1
                         if (!host.isRunning()) return SessionOutcome.STOPPED
-                        host.setLastError("佳能 USB 通信波动：${ex.message}")
+                        host.setLastError("佳能 USB 通信波动：${ex.message}", "usbTransfer")
                         if (consecutiveErrors >= 3) {
                             return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                         }
@@ -217,7 +217,7 @@ class CanonEosAdapter : CameraSessionAdapter {
                     consecutiveErrors += 1
                     if (!host.isRunning()) return SessionOutcome.STOPPED
                     if (consecutiveErrors >= 3) {
-                        host.setLastError("佳能实时取景波动：${ex.message}")
+                        host.setLastError("佳能实时取景波动：${ex.message}", "liveUnavailable")
                         return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                     }
                     Thread.sleep(40)

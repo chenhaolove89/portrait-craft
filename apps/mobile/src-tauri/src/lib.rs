@@ -120,7 +120,7 @@ fn mobile_runtime_info() -> MobileRuntimeInfo {
 fn scan_camera_watch_dir(dir: String) -> Result<Vec<WatchedCameraFile>, String> {
     let root = PathBuf::from(dir.trim());
     if !root.is_dir() {
-        return Err(format!("监听目录不存在或不可读取：{}", root.display()));
+        return Err("Watch folder is missing or unreadable".to_string());
     }
 
     let mut found: Vec<WatchedCameraFile> = Vec::new();
@@ -163,16 +163,16 @@ fn read_watched_photo_b64(path: String) -> Result<String, String> {
     let file_path = PathBuf::from(path.trim());
     let (supported, _) = classify_photo_ext(&file_path);
     if !supported {
-        return Err("不支持的文件格式，仅允许读取人像照片或相机 RAW 文件。".to_string());
+        return Err("Only photo and camera RAW files can be read.".to_string());
     }
-    let meta = fs::metadata(&file_path).map_err(|e| format!("无法读取文件信息：{e}"))?;
+    let meta = fs::metadata(&file_path).map_err(|e| format!("Could not read file information: {e}"))?;
     if !meta.is_file() {
-        return Err("目标路径不是普通文件。".to_string());
+        return Err("The selected path is not a regular file.".to_string());
     }
     if meta.len() == 0 || meta.len() > MAX_WATCHED_PHOTO_BYTES {
-        return Err("文件为空或超过 80MB 单张限制。".to_string());
+        return Err("The file is empty or exceeds 80 MB.".to_string());
     }
-    let bytes = fs::read(&file_path).map_err(|e| format!("读取相机文件失败：{e}"))?;
+    let bytes = fs::read(&file_path).map_err(|e| format!("Could not read the camera file: {e}"))?;
     Ok(encode_base64(&bytes))
 }
 

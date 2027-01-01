@@ -95,6 +95,11 @@ export function patchAndroidManifestXml(xmlText) {
     out = out.replace(/<application(\s)/, '<application android:usesCleartextTraffic="true"$1');
   }
 
+  out = out.replace(/<application\b[^>]*>/, (tag) => {
+    const clean = tag.replace(/\s+android:(?:localeConfig|label)\s*=\s*["'][^"']*["']/g, "");
+    return clean.replace("<application", '<application android:localeConfig="@xml/locales_config" android:label="@string/app_name"');
+  });
+
   // Ensure MainActivity uses singleTask so USB_DEVICE_ATTACHED intents reuse the live WebView
   // instead of spawning a duplicate Activity that fights over the same USB camera interface.
   if (/<activity\b[^>]*>/.test(out)) {
@@ -345,6 +350,28 @@ function findFileRecursive(rootDir, targetFilename) {
   return null;
 }
 
+// Keep generated Tauri identifiers and unrelated Gradle resources intact.
+export function syncAndroidResources(bridgeSrcDir, mainDir) {
+  for (const folder of ["values", "values-zh-rCN", "values-ja", "xml"]) {
+    const name = folder === "xml" ? "locales_config.xml" : "strings.xml";
+    const source = fs.readFileSync(path.join(bridgeSrcDir, "res", folder, name), "utf8");
+    const target = path.join(mainDir, "res", folder, name);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const previous = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
+    let next = source;
+    if (previous && folder !== "xml") {
+      next = previous;
+      for (const [entry, key] of source.matchAll(/<string name="(\w+)">[^<]*<\/string>/g)) {
+        const existing = new RegExp(`<string\\b[^>]*\\bname=["']${key}["'][^>]*>[\\s\\S]*?<\\/string>`);
+        next = existing.test(next)
+          ? next.replace(existing, entry)
+          : next.replace("</resources>", `    ${entry}\n</resources>`);
+      }
+    }
+    if (next !== previous) fs.writeFileSync(target, next, "utf8");
+  }
+}
+
 function runCli() {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const bridgeSrcDir = path.resolve(scriptDir, "../android-bridge");
@@ -415,6 +442,7 @@ function runCli() {
   }
 
   // 3. Install res/xml/usb_device_filter.xml & ensure res/xml/file_paths.xml
+  syncAndroidResources(bridgeSrcDir, mainDir);
   const resXmlDir = path.join(mainDir, "res/xml");
   fs.mkdirSync(resXmlDir, { recursive: true });
   const usbFilterSrc = path.join(bridgeSrcDir, "usb_device_filter.xml");
