@@ -100,13 +100,13 @@ class NikonMtpAdapter : CameraSessionAdapter {
                             rc = transport.commandNoData(PtpConstants.OP_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = 3000)
                         }
                         if (rc != PtpConstants.RC_OK && rc != PtpConstants.RC_DEVICE_BUSY) {
-                            host.setLastError("尼康遥控快门被拒（0x${rc.toString(16)}），可直接按机身快门拍摄。")
+                            host.setLastError("尼康遥控快门被拒（0x${rc.toString(16)}），可直接按机身快门拍摄。", "shutterFailed")
                         } else {
                             fastPollUntilMs = System.currentTimeMillis() + 7000L
                             if (supportsDeviceReady) waitNikonDeviceReady(transport, host, maxWaitMs = 1500)
                         }
                     } catch (ex: Exception) {
-                        host.setLastError("尼康遥控快门失败：${ex.message}")
+                        host.setLastError("尼康遥控快门失败：${ex.message}", "shutterFailed")
                     }
                 }
 
@@ -206,7 +206,7 @@ class NikonMtpAdapter : CameraSessionAdapter {
                     } catch (ex: Exception) {
                         consecutiveErrors += 1
                         if (!host.isRunning()) return SessionOutcome.STOPPED
-                        host.setLastError("尼康事件通信波动：${ex.message}")
+                        host.setLastError("尼康事件通信波动：${ex.message}", "usbTransfer")
                         if (consecutiveErrors >= 3) {
                             return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                         }
@@ -256,7 +256,7 @@ class NikonMtpAdapter : CameraSessionAdapter {
                     consecutiveErrors += 1
                     if (!host.isRunning()) return SessionOutcome.STOPPED
                     if (consecutiveErrors >= 3) {
-                        host.setLastError("尼康实时取景波动：${ex.message}")
+                        host.setLastError("尼康实时取景波动：${ex.message}", "liveUnavailable")
                         return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                     }
                     Thread.sleep(40)

@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import React, { useEffect, useRef, useState } from "react";
 import { Camera, ImagePlus, Loader2, X } from "lucide-react";
 
@@ -35,7 +36,7 @@ export const QrPairingScanner: React.FC<QrPairingScannerProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [statusText, setStatusText] = useState("正在启动后置摄像头扫码…");
+  const [statusText, setStatusText] = useState(t("qr.start"));
   const [errorText, setErrorText] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
 
@@ -43,12 +44,12 @@ export const QrPairingScanner: React.FC<QrPairingScannerProps> = ({
 
   useEffect(() => {
     if (!detectorCtor) {
-      setErrorText("当前 WebView/浏览器未内置 BarcodeDetector，请直接复制粘贴电脑端 PCM2 配对码。");
-      setStatusText("不支持实时摄像头扫码");
+      setErrorText(t("qr.noDetector"));
+      setStatusText(t("qr.disabled"));
       return;
     }
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      setErrorText("无法访问手机摄像头权限，请检查系统相机授权或直接粘贴配对码。");
+      setErrorText(t("qr.permission"));
       return;
     }
 
@@ -87,7 +88,7 @@ export const QrPairingScanner: React.FC<QrPairingScannerProps> = ({
         await video.play();
         if (cancelled) return;
         setCameraReady(true);
-        setStatusText("请对准家庭电脑上的 PCM2 / PCM1 二维码");
+        setStatusText(t("qr.aim"));
 
         timerId = window.setInterval(async () => {
           if (cancelled || !videoRef.current || videoRef.current.readyState < 2) return;
@@ -111,7 +112,7 @@ export const QrPairingScanner: React.FC<QrPairingScannerProps> = ({
       .catch((err) => {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : String(err);
-        setErrorText(`启动摄像头失败：${msg}`);
+        setErrorText(t("qr.startFailed", { reason: msg }));
       });
 
     return () => {
@@ -125,11 +126,11 @@ export const QrPairingScanner: React.FC<QrPairingScannerProps> = ({
     e.target.value = "";
     if (!file) return;
     if (!detectorCtor) {
-      setErrorText("当前运行环境不支持图像二维码识别，请直接粘贴 PCM2 配对码。");
+      setErrorText(t("qr.noImage"));
       return;
     }
     setErrorText(null);
-    setStatusText("正在识别截图中的配对二维码…");
+    setStatusText(t("qr.reading"));
     try {
       const detector = new detectorCtor({ formats: ["qr_code"] });
       const bitmap = await createImageBitmap(file);
@@ -143,12 +144,12 @@ export const QrPairingScanner: React.FC<QrPairingScannerProps> = ({
             return;
           }
         }
-        setErrorText("图片中未识别到有效的 PCM2 / PCM1 配对二维码。");
+        setErrorText(t("qr.noCode"));
       } finally {
         bitmap.close();
       }
     } catch (err) {
-      setErrorText(`识别图片二维码失败：${err instanceof Error ? err.message : String(err)}`);
+      setErrorText(t("qr.readFailed", { reason: err instanceof Error ? err.message : String(err) }));
     }
   };
 
@@ -159,7 +160,7 @@ export const QrPairingScanner: React.FC<QrPairingScannerProps> = ({
           <Camera size={14} />
           <span>{statusText}</span>
         </span>
-        <button type="button" className="pc-icon-btn pc-icon-btn-sm" onClick={onCancel} aria-label="取消扫码">
+        <button type="button" className="pc-icon-btn pc-icon-btn-sm" onClick={onCancel} aria-label={t("qr.cancel")}>
           <X size={15} />
         </button>
       </div>
@@ -171,7 +172,7 @@ export const QrPairingScanner: React.FC<QrPairingScannerProps> = ({
           {!cameraReady && (
             <div className="pc-qr-loading">
               <Loader2 size={18} className="pc-spin" />
-              <span>唤醒摄像头中…</span>
+              <span>{t("qr.wake")}</span>
             </div>
           )}
         </div>
@@ -187,7 +188,7 @@ export const QrPairingScanner: React.FC<QrPairingScannerProps> = ({
           disabled={!detectorCtor}
         >
           <ImagePlus size={14} />
-          <span>从相册选二维码图</span>
+          <span>{t("qr.album")}</span>
         </button>
         <input
           ref={fileInputRef}

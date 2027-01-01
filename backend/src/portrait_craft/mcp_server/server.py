@@ -47,7 +47,7 @@ def create_mcp_server(
 
     @mcp.tool()
     async def list_presets() -> dict[str, Any]:
-        """List all built-in child-safe portrait retouching presets."""
+        """List built-in portrait retouching presets. Check each preset’s child_safe flag before use."""
         return await tools.list_presets()
 
     @mcp.tool()

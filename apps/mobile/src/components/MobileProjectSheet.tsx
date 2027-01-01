@@ -1,3 +1,5 @@
+import { LanguageSelect } from "./LanguageSelect";
+import { t, useLocale } from "../i18n";
 import React, { useState } from "react";
 import {
   CheckCircle2,
@@ -57,6 +59,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
   onCheckUpdateNow,
   onOpenUpdateModal,
 }) => {
+  useLocale();
   const [newName, setNewName] = useState("");
   const [newAutoPreset, setNewAutoPreset] = useState<string>("");
   const [busy, setBusy] = useState(false);
@@ -80,15 +83,16 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
   };
 
   return (
-    <div className="pc-sheet-backdrop" role="dialog" aria-modal="true" aria-label="拍摄项目管理与软件更新">
+    <div className="pc-sheet-backdrop" role="dialog" aria-modal="true" aria-label={t("project.manage")}>
       <div className="pc-sheet">
         <div className="pc-sheet-grabber" aria-hidden="true" />
         <header className="pc-sheet-header">
           <div className="pc-sheet-title">
             <FolderOpen size={18} />
-            <h2>拍摄项目</h2>
+            <h2>{t("project.shoots")}</h2>
+            <LanguageSelect />
           </div>
-          <button type="button" className="pc-icon-btn" onClick={onClose} aria-label="关闭">
+          <button type="button" className="pc-icon-btn" onClick={onClose} aria-label={t("common.close")}>
             <X size={18} />
           </button>
         </header>
@@ -98,14 +102,14 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
           <div className="pc-workflow-card">
             <div className="pc-workflow-head">
               <FolderPlus size={16} />
-              <strong>新建拍摄项目</strong>
+              <strong>{t("project.new")}</strong>
             </div>
-            <p>连上相机后按快门拍的照片会默认自动导入当前项目，并自动套用所选预设。</p>
+            <p>{t("project.autoImport")}</p>
             <form className="pc-form" onSubmit={handleCreate}>
               <div className="pc-inline-form">
                 <input
                   type="text"
-                  placeholder="例如：周末外景写真 / ZV-E10 客片"
+                  placeholder={t("project.example")}
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   maxLength={40}
@@ -115,19 +119,18 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
                   className="pc-btn pc-btn-primary"
                   disabled={busy || !newName.trim()}
                 >
-                  新建
-                </button>
+                  {t("project.createShort")}</button>
               </div>
               <select
-                aria-label="新项目默认预设"
+                aria-label={t("project.newPreset")}
                 className="pc-monitor-select"
                 value={newAutoPreset}
                 onChange={(e) => setNewAutoPreset(e.target.value)}
               >
-                <option value="">新项目默认预设：跟随当前屏幕调色</option>
+                <option value="">{t("project.newFollow")}</option>
                 {presets.map((p) => (
                   <option key={p.id} value={p.id}>
-                    进图自动套用：{p.name}
+                    {t("project.autoApply", { name: p.name })}
                   </option>
                 ))}
               </select>
@@ -135,13 +138,13 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
 
             {activeProject && (
               <label className="pc-field">
-                <span>当前项目拍照进图自动预设</span>
+                <span>{t("project.autoPreset")}</span>
                 <select
                   className="pc-monitor-select"
                   value={activeProject.autoPresetId ?? ""}
                   onChange={(e) => onUpdateAutoPreset(e.target.value || null)}
                 >
-                  <option value="">跟随当前屏幕调色配方</option>
+                  <option value="">{t("project.follow")}</option>
                   {presets.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}（{p.badge}）
@@ -155,7 +158,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
           {/* Block 2: Project List & Batch Recipe Sync */}
           <div className="pc-workflow-card">
             <div className="pc-node-head">
-              <strong>项目列表 ({projects.length})</strong>
+              <strong>{t("project.list", { count: projects.length })}</strong>
               <div className="pc-inline-actions">
                 <button
                   type="button"
@@ -167,7 +170,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
                   disabled={!activeProject || activeProject.photoCount <= 1}
                 >
                   <CopyCheck size={13} />
-                  <span>同步全项目</span>
+                  <span>{t("project.sync")}</span>
                 </button>
                 <button
                   type="button"
@@ -180,7 +183,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
                   ) : (
                     <Download size={13} />
                   )}
-                  <span>{batchExportProgress || "批量导出"}</span>
+                  <span>{batchExportProgress || t("project.batch")}</span>
                 </button>
               </div>
             </div>
@@ -208,7 +211,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
                       <div className="pc-project-info">
                         <strong>{proj.name}</strong>
                         <span>
-                          {proj.photoCount} 张照片{isCurrent ? " · 当前项目" : ""}
+                          {t("project.count", { count: proj.photoCount })}{isCurrent ? t("project.current") : ""}
                         </span>
                       </div>
                     </button>
@@ -217,8 +220,8 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
                       <button
                         type="button"
                         className="pc-icon-btn pc-icon-sm"
-                        title="删除项目"
-                        aria-label={`删除项目 ${proj.name}`}
+                        title={t("project.delete")}
+                        aria-label={t("project.deleteNamed", { name: proj.name })}
                         onClick={() => onDeleteProject(proj.id)}
                       >
                         <Trash2 size={14} />
@@ -235,7 +238,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
             <div className="pc-node-head">
               <div className="pc-workflow-head">
                 <Sparkles size={15} />
-                <strong>软件版本与自动更新（v{appVersion}）</strong>
+                <strong>{t("update.autoTitle", { version: appVersion })}</strong>
               </div>
               <button
                 type="button"
@@ -244,7 +247,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
                 onClick={onCheckUpdateNow}
               >
                 <RefreshCw size={13} className={checkingUpdate ? "pc-spin" : ""} />
-                <span>{checkingUpdate ? "检查中…" : "检查更新"}</span>
+                <span>{checkingUpdate ? t("update.checking") : t("update.check")}</span>
               </button>
             </div>
 
@@ -254,7 +257,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
                 checked={autoUpdateEnabled}
                 onChange={(e) => onToggleAutoUpdate(e.target.checked)}
               />
-              <span>启动时自动检查 GitHub 新版本（支持应用内一键覆盖升级）</span>
+              <span>{t("update.auto")}</span>
             </label>
 
             {updateResult?.updateAvailable && updateResult.latestVersion ? (
@@ -267,14 +270,14 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
                 }}
               >
                 <Download size={14} />
-                <span>发现新版本 v{updateResult.latestVersion} · 查看并一键升级</span>
+                <span>{t("update.view", { version: updateResult.latestVersion })}</span>
               </button>
             ) : updateResult?.error ? (
               <span className="pc-usb-inline-hint">{updateResult.error}</span>
             ) : updateResult?.checked ? (
               <span className="pc-status-online">
                 <CheckCircle2 size={13} />
-                <span>当前已是最新版本（v{appVersion}）</span>
+                <span>{t("update.upToDate", { version: appVersion })}</span>
               </span>
             ) : null}
           </div>

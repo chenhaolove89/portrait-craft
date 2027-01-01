@@ -80,10 +80,10 @@ class PanasonicLumixAdapter : CameraSessionAdapter {
                         else -> PtpConstants.RC_OPERATION_NOT_SUPPORTED
                     }
                     if (rc != PtpConstants.RC_OK && rc != PtpConstants.RC_DEVICE_BUSY) {
-                        host.setLastError("松下远程快门被拒（0x${rc.toString(16)}），请按相机机身快门拍摄。")
+                        host.setLastError("松下远程快门被拒（0x${rc.toString(16)}），请按相机机身快门拍摄。", "shutterFailed")
                     }
                 } catch (ex: Exception) {
-                    host.setLastError("松下遥控快门失败：${ex.message}")
+                    host.setLastError("松下遥控快门失败：${ex.message}", "shutterFailed")
                 }
             }
 
@@ -149,7 +149,7 @@ class PanasonicLumixAdapter : CameraSessionAdapter {
                 } catch (ex: Exception) {
                     consecutiveErrors += 1
                     if (!host.isRunning()) return SessionOutcome.STOPPED
-                    host.setLastError("松下 USB 通信波动：${ex.message}")
+                    host.setLastError("松下 USB 通信波动：${ex.message}", "usbTransfer")
                     if (consecutiveErrors >= 3) return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                 }
             }

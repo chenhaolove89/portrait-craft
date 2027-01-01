@@ -41,6 +41,13 @@ from portrait_craft.ai_runtime.manager import (
 )
 from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.api.face_swap_routes import register_face_swap_routes
+from portrait_craft.api.messages import (
+    cloud_error,
+    error_response,
+    http_error,
+    message_fields,
+    register_error_handlers,
+)
 from portrait_craft.api.remote_mobile import register_remote_mobile_routes
 from portrait_craft.api.telemetry_routes import register_telemetry_routes
 from portrait_craft.compute.cloud_provider import (
@@ -80,6 +87,7 @@ from portrait_craft.core.id_photo import (
 )
 from portrait_craft.core.jobs import JobNotFoundError
 from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, CubeLUT, LutAsset
+from portrait_craft.core.messages import accept_language
 from portrait_craft.core.models import (
     AgentEditContext,
     AgentEvent,
@@ -735,6 +743,8 @@ def create_app(
         lifespan=lifespan,
     )
 
+    register_error_handlers(api)
+
     @api.middleware("http")
     async def protect_private_api(request: Request, call_next):
         if request.method == "OPTIONS":
@@ -759,7 +769,7 @@ def create_app(
         try:
             authorize_review_admin(request)
         except HTTPException as exc:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            return await http_error(request, exc)
         if deps.license_enforcer.enforced and path not in {
             "/health",
             "/api/health",
@@ -772,12 +782,10 @@ def create_app(
         }:
             lic_check = deps.license_enforcer.check()
             if not lic_check.valid:
-                return JSONResponse(
-                    {
-                        "detail": f"Commercial license validation failed: {lic_check.reason}",
-                        "license_reason": lic_check.reason,
-                    },
-                    status_code=402,
+                return error_response(
+                    request, 402, f"Commercial license validation failed: {lic_check.reason}",
+                    "license.expired" if lic_check.reason == "license_expired" else "license.invalid",
+                    license_reason=lic_check.reason,
                 )
         return await call_next(request)
 
@@ -1332,7 +1340,7 @@ def create_app(
                 vram_mb = remote.get("vram_total_mb")
                 if isinstance(vram_mb, int) and vram_mb > 0:
                     deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=vram_mb)
-            return result
+            return {**result, **cloud_error(request, response)} if result.get("error") else result
         except CloudEndpointValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1350,7 +1358,7 @@ def create_app(
             vram_mb = gpu_info.get("vram_total_mb")
             if isinstance(vram_mb, int) and vram_mb > 0:
                 deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=vram_mb)
-        return result
+        return {**result, **cloud_error(request, response)} if result.get("error") else result
 
     @api.get("/system/compliance")
     @api.get("/api/system/compliance")
@@ -1385,12 +1393,17 @@ def create_app(
     @api.get("/system/update-check", response_model=UpdateCheckResult)
     @api.get("/api/system/update-check", response_model=UpdateCheckResult)
     async def system_update_check(
+        request: Request,
+        response: Response,
         force: bool = Query(default=False),
         # Omitted by the desktop client. Let UpdateChecker follow the installed
         # version's channel while still honoring an explicit stable-only check.
         include_prerelease: bool | None = Query(default=None),
     ) -> UpdateCheckResult:
-        return await checker.check(force=force, include_prerelease=include_prerelease)
+        locale = accept_language(request.headers.get("accept-language"))
+        response.headers["Content-Language"] = locale
+        response.headers.add_vary_header("Accept-Language")
+        return await checker.check(force=force, include_prerelease=include_prerelease, locale=locale)
 
     @api.get("/models/foundation")
     @api.get("/api/models/foundation")
@@ -2595,6 +2608,7 @@ def create_app(
                 art_frame=request.art_frame,
                 export_before_after=request.export_before_after,
                 before_after_layout=request.before_after_layout,
+                locale=request.locale,
             )
             deps.pipeline.validate_export_preset(preset)
             validated_color_match = request.color_match
@@ -2730,6 +2744,7 @@ def create_app(
                 art_frame=payload.art_frame,
                 export_before_after=payload.export_before_after,
                 before_after_layout=payload.before_after_layout,
+                locale=payload.locale,
             )
             deps.pipeline.validate_export_preset(preset)
             source = deps.path_guard.validate_readable_path(
@@ -2762,6 +2777,7 @@ def create_app(
                     before_working,
                     after_working,
                     layout=preset.before_after_layout,
+                    locale=preset.locale,
                     exif_summary=exif_summary,
                     signature=preset.art_frame.signature,
                 )
@@ -3261,13 +3277,14 @@ def create_app(
                 try:
                     context = parsed.get("context") if isinstance(parsed, dict) else None
                     edit_context = AgentEditContext.model_validate(context) if context else None
-                except ValueError as exc:
+                except ValueError:
+                    fields = message_fields(websocket, "edit.invalid_context")
                     error = AgentEvent(
                         event_type="error",
-                        content=f"Invalid current-edit context: {exc}",
+                        content=fields["message"],
                         session_id=session_id,
                     )
-                    await websocket.send_json(error.model_dump(mode="json"))
+                    await websocket.send_json({**error.model_dump(mode="json"), **fields})
                     continue
                 async for event in deps.agent_runner.run(
                     message,

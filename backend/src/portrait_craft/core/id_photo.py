@@ -47,6 +47,7 @@ class IdPhotoSpec(BaseModel):
 
     id: str
     name: str
+    display_names: dict[str, str] = Field(default_factory=dict)
     category: IdPhotoCategory
     width_mm: float
     height_mm: float
@@ -67,6 +68,7 @@ class PrintSheetSpec(BaseModel):
 
     id: str
     name: str
+    display_names: dict[str, str] = Field(default_factory=dict)
     width_mm: float
     height_mm: float
     width_px: int
@@ -83,6 +85,7 @@ class IdBackdropPreset(BaseModel):
 
     id: str
     name: str
+    display_names: dict[str, str] = Field(default_factory=dict)
     hex: str
 
 
@@ -142,6 +145,7 @@ ID_PHOTO_SPECS: tuple[IdPhotoSpec, ...] = (
     IdPhotoSpec(
         id="one_inch",
         name="标准一寸",
+        display_names={"en": "Standard one-inch", "zh-CN": "标准一寸", "ja": "標準 1 インチ"},
         category="id_card",
         width_mm=25.0,
         height_mm=35.0,
@@ -157,6 +161,7 @@ ID_PHOTO_SPECS: tuple[IdPhotoSpec, ...] = (
     IdPhotoSpec(
         id="small_one_inch",
         name="小一寸 / 驾驶证",
+        display_names={"en": "Small one-inch / driver’s license", "zh-CN": "小一寸 / 驾驶证", "ja": "小 1 インチ・運転免許証"},
         category="id_card",
         width_mm=22.0,
         height_mm=32.0,
@@ -172,6 +177,7 @@ ID_PHOTO_SPECS: tuple[IdPhotoSpec, ...] = (
     IdPhotoSpec(
         id="large_one_inch",
         name="大一寸 / 中国护照签证",
+        display_names={"en": "Large one-inch / Chinese passport or visa", "zh-CN": "大一寸 / 中国护照签证", "ja": "大 1 インチ・中国旅券 / ビザ"},
         category="visa_passport",
         width_mm=33.0,
         height_mm=48.0,
@@ -187,6 +193,7 @@ ID_PHOTO_SPECS: tuple[IdPhotoSpec, ...] = (
     IdPhotoSpec(
         id="two_inch",
         name="标准二寸",
+        display_names={"en": "Standard two-inch", "zh-CN": "标准二寸", "ja": "標準 2 インチ"},
         category="id_card",
         width_mm=35.0,
         height_mm=49.0,
@@ -202,6 +209,7 @@ ID_PHOTO_SPECS: tuple[IdPhotoSpec, ...] = (
     IdPhotoSpec(
         id="small_two_inch",
         name="小二寸 / 通用签证",
+        display_names={"en": "Small two-inch / visa", "zh-CN": "小二寸 / 通用签证", "ja": "小 2 インチ・ビザ"},
         category="visa_passport",
         width_mm=35.0,
         height_mm=45.0,
@@ -217,6 +225,7 @@ ID_PHOTO_SPECS: tuple[IdPhotoSpec, ...] = (
     IdPhotoSpec(
         id="cn_resident_id",
         name="居民身份证 / 社保卡",
+        display_names={"en": "Chinese ID / social security card", "zh-CN": "居民身份证 / 社保卡", "ja": "中国身分証・社会保障カード"},
         category="id_card",
         width_mm=26.0,
         height_mm=32.0,
@@ -232,6 +241,7 @@ ID_PHOTO_SPECS: tuple[IdPhotoSpec, ...] = (
     IdPhotoSpec(
         id="us_visa",
         name="美国签证 / 方形证件",
+        display_names={"en": "US visa / square ID", "zh-CN": "美国签证 / 方形证件", "ja": "米国ビザ・正方形証明写真"},
         category="visa_passport",
         width_mm=51.0,
         height_mm=51.0,
@@ -247,6 +257,7 @@ ID_PHOTO_SPECS: tuple[IdPhotoSpec, ...] = (
     IdPhotoSpec(
         id="corporate_profile",
         name="职场形象照 / 领英简历",
+        display_names={"en": "Professional profile / résumé", "zh-CN": "职场形象照 / 领英简历", "ja": "ビジネス・履歴書"},
         category="portrait_profile",
         width_mm=102.0,
         height_mm=127.0,
@@ -265,6 +276,7 @@ PRINT_SHEET_SPECS: tuple[PrintSheetSpec, ...] = (
     PrintSheetSpec(
         id="6_inch",
         name="六寸冲印相纸 (4R)",
+        display_names={"en": "6-inch photo paper (4R)", "zh-CN": "六寸冲印相纸 (4R)", "ja": "6 インチ印画紙（4R）"},
         width_mm=152.4,
         height_mm=101.6,
         width_px=1800,
@@ -276,6 +288,7 @@ PRINT_SHEET_SPECS: tuple[PrintSheetSpec, ...] = (
     PrintSheetSpec(
         id="5_inch",
         name="五寸冲印相纸 (3R)",
+        display_names={"en": "5-inch photo paper (3R)", "zh-CN": "五寸冲印相纸 (3R)", "ja": "5 インチ印画紙（3R）"},
         width_mm=127.0,
         height_mm=88.9,
         width_px=1500,
@@ -294,12 +307,12 @@ ID_BACKDROP_PRESETS: dict[str, str] = {
     "gray": "#E6E9EE",
 }
 
-_BACKDROP_LABELS: dict[str, str] = {
-    "white": "证件纯白",
-    "blue": "政务浅蓝",
-    "deep_blue": "毕业深蓝",
-    "red": "证件正红",
-    "gray": "形象高级灰",
+_BACKDROP_LABELS: dict[str, dict[str, str]] = {
+    "white": {"zh-CN": "证件纯白", "en": "White", "ja": "白"},
+    "blue": {"zh-CN": "政务浅蓝", "en": "Light blue", "ja": "ライトブルー"},
+    "deep_blue": {"zh-CN": "毕业深蓝", "en": "Deep blue", "ja": "濃い青"},
+    "red": {"zh-CN": "证件正红", "en": "Red", "ja": "赤"},
+    "gray": {"zh-CN": "形象高级灰", "en": "Gray", "ja": "グレー"},
 }
 
 _SPEC_BY_ID: dict[str, IdPhotoSpec] = {item.id: item for item in ID_PHOTO_SPECS}
@@ -327,7 +340,7 @@ def get_id_photo_specs_catalog() -> IdPhotoSpecsCatalog:
         specs=list(ID_PHOTO_SPECS),
         sheets=list(PRINT_SHEET_SPECS),
         backdrops=[
-            IdBackdropPreset(id=key, name=_BACKDROP_LABELS[key], hex=value)
+            IdBackdropPreset(id=key, name=_BACKDROP_LABELS[key]["zh-CN"], display_names=_BACKDROP_LABELS[key], hex=value)
             for key, value in ID_BACKDROP_PRESETS.items()
         ],
     )

@@ -16,6 +16,7 @@ from portrait_craft.core.edit_settings import (
     HueBand,
     RelightSettings,
 )
+from portrait_craft.core.messages import Locale
 from portrait_craft.core.models import (
     ArtFrameSettings,
     ComputeMode,
@@ -857,6 +858,7 @@ def resolve_preset(
     art_frame: ArtFrameSettings | None = None,
     export_before_after: bool | None = None,
     before_after_layout: str | None = None,
+    locale: Locale | None = None,
 ) -> PresetConfig:
     """Resolve a preset with validated overrides while enforcing child-safe invariants."""
     preset = get_preset(name)
@@ -964,5 +966,7 @@ def resolve_preset(
         updates["export_before_after"] = export_before_after
     if before_after_layout is not None:
         updates["before_after_layout"] = before_after_layout
+    if locale is not None:
+        updates["locale"] = locale
 
     return preset.model_copy(update=updates)

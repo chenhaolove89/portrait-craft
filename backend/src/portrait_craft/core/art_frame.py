@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from portrait_craft.core.exif_meta import PhotoExifSummary
+from portrait_craft.core.messages import Locale
 from portrait_craft.core.models import ArtFrameSettings, BeforeAfterLayout
 from portrait_craft.core.precision import WorkingImage
 
@@ -362,6 +363,49 @@ def _draw_pill_badge_rgba(
     return Image.alpha_composite(overlay, layer)
 
 
+_PROMO_COPY = {
+    "en": ("Before", "After", "Portrait Craft · Before and after", "16-bit non-destructive retouching"),
+    "zh-CN": ("修前", "精修", "Portrait Craft · 人像精修对比", "16 位无损人像精修"),
+    "ja": ("補正前", "補正後", "Portrait Craft · ポートレート比較", "16 ビット非破壊レタッチ"),
+}
+
+
+def _covers_text(font: ImageFont.FreeTypeFont | ImageFont.ImageFont, text: str) -> bool:
+    """Compare rasterized glyphs against .notdef. A nonzero advance alone includes tofu."""
+    try:
+        missing = bytes(font.getmask("\U0010ffff", mode="L"))
+        for char in set(text):
+            if char.isspace():
+                continue
+            glyph = bytes(font.getmask(char, mode="L"))
+            if not any(glyph) or glyph == missing:
+                return False
+    except (UnicodeError, OSError, ValueError):
+        return False
+    return True
+
+
+def _promo_font(
+    size: int, text: str, *, bold: bool, locale: Locale
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont | None:
+    japanese = ("C:/Windows/Fonts/YuGothB.ttc", "C:/Windows/Fonts/meiryo.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc")
+    candidates = _BOLD_FONT_CANDIDATES if bold else _REGULAR_FONT_CANDIDATES
+    if locale == "ja":
+        candidates = japanese + candidates
+    for candidate in candidates:
+        if not Path(candidate).is_file():
+            continue
+        try:
+            font = ImageFont.truetype(candidate, size=size)
+        except OSError:
+            continue
+        if _covers_text(font, text):
+            return font
+    default = ImageFont.load_default()
+    return default if _covers_text(default, text) else None
+
+
 def build_before_after_promo(
     before: WorkingImage,
     after: WorkingImage,
@@ -369,6 +413,7 @@ def build_before_after_promo(
     layout: BeforeAfterLayout = "split_vertical",
     exif_summary: PhotoExifSummary | None = None,
     signature: str = "",
+    locale: Locale | None = None,
 ) -> WorkingImage:
     """Build a social-ready Before/After comparison promo image while preserving float32/16-bit precision."""
     if before.size != after.size:
@@ -383,9 +428,35 @@ def build_before_after_promo(
 
     w, h = after.size
     short_side = max(160, min(w, h))
-    badge_font = _load_font(max(14, int(round(short_side * 0.028))), bold=True)
-    footer_font_bold = _load_font(max(14, int(round(short_side * 0.025))), bold=True)
-    footer_font_reg = _load_font(max(12, int(round(short_side * 0.020))), bold=False)
+    badge_size = max(14, int(round(short_side * 0.028)))
+    title_size = max(14, int(round(short_side * 0.025)))
+    subtitle_size = max(12, int(round(short_side * 0.020)))
+    left_label = signature.strip() or _format_camera_title(exif_summary)
+    right_label = _format_exposure_params(exif_summary)
+    if locale is None:
+        # Preserve the original mixed-language artwork for previously saved recipes.
+        before_label, after_label = "修前 BEFORE", "精修 AFTER"
+        left_label = left_label or "PortraitCraft 商业人像前后对比"
+        right_label = right_label or "16-bit 非破坏性光学精修 · PortraitCraft Studio"
+        badge_font = _load_font(badge_size, bold=True)
+        footer_font_bold = _load_font(title_size, bold=True)
+        footer_font_reg = _load_font(subtitle_size)
+    else:
+        before_label, after_label, title, subtitle = _PROMO_COPY.get(locale, _PROMO_COPY["en"])
+        badge_font = _promo_font(badge_size, before_label + after_label, bold=True, locale=locale)
+        if badge_font is None:
+            before_label, after_label = _PROMO_COPY["en"][:2]
+            badge_font = _load_font(badge_size, bold=True)
+        left_label = left_label or title
+        right_label = right_label or subtitle
+        footer_font_bold = _promo_font(title_size, left_label, bold=True, locale=locale)
+        footer_font_reg = _promo_font(subtitle_size, right_label, bold=False, locale=locale)
+        if footer_font_bold is None:
+            left_label = _PROMO_COPY["en"][2]
+            footer_font_bold = _load_font(title_size, bold=True)
+        if footer_font_reg is None:
+            right_label = _PROMO_COPY["en"][3]
+            footer_font_reg = _load_font(subtitle_size)
 
     bg_color = np.array([18.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0], dtype=np.float32)
 
@@ -405,7 +476,7 @@ def build_before_after_promo(
         margin = max(12, int(round(short_side * 0.024)))
         overlay = _draw_pill_badge_rgba(
             overlay,
-            "修前 BEFORE",
+            before_label,
             x=pad + margin,
             y=pad + margin,
             align="left",
@@ -415,7 +486,7 @@ def build_before_after_promo(
         )
         overlay = _draw_pill_badge_rgba(
             overlay,
-            "精修 AFTER",
+            after_label,
             x=pad + w + gap + w - margin,
             y=pad + margin,
             align="right",
@@ -459,7 +530,7 @@ def build_before_after_promo(
         margin = max(14, int(round(short_side * 0.026)))
         overlay = _draw_pill_badge_rgba(
             overlay,
-            "修前 BEFORE",
+            before_label,
             x=margin,
             y=margin,
             align="left",
@@ -469,7 +540,7 @@ def build_before_after_promo(
         )
         overlay = _draw_pill_badge_rgba(
             overlay,
-            "精修 AFTER",
+            after_label,
             x=w - margin,
             y=margin,
             align="right",
@@ -482,9 +553,6 @@ def build_before_after_promo(
     footer_top = canvas_h - footer_h
     footer_mid_y = footer_top + footer_h // 2
     text_margin = max(18, int(round(canvas_w * 0.032)))
-    left_label = signature.strip() or _format_camera_title(exif_summary) or "PortraitCraft 商业人像前后对比"
-    right_label = _format_exposure_params(exif_summary) or "16-bit 非破坏性光学精修 · PortraitCraft Studio"
-
     left_label = _truncate_text(draw, left_label, footer_font_bold, int(canvas_w * 0.48))
     right_label = _truncate_text(draw, right_label, footer_font_reg, int(canvas_w * 0.44))
     _, lh = _text_size(draw, left_label, footer_font_bold)

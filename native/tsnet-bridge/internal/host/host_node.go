@@ -213,13 +213,13 @@ func ValidateControlURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("无效的控制面 URL (%s): %w", trimmed, err)
+		return "", errors.New("invalid control URL")
 	}
 	if u.Scheme != "https" && u.Scheme != "http" {
 		return "", errors.New("控制面 URL 必须以 https:// 或 http:// 开头")
 	}
 	if u.Host == "" {
-		return "", errors.New("控制面 URL 缺少有效主机名")
+		return "", errors.New("control URL requires a valid host")
 	}
 	return strings.TrimRight(u.String(), "/"), nil
 }
@@ -404,14 +404,14 @@ func (h *HostNode) Start(ctx context.Context, req StartRequest) (HostStatus, err
 	}
 
 	if err := srv.Start(); err != nil {
-		h.setError(fmt.Sprintf("启动内嵌 Tailscale 节点失败: %v", err))
+		h.setError("Failed to start built-in Tailscale")
 		return h.Status(ctx), err
 	}
 
 	lc, err := srv.LocalClient()
 	if err != nil {
 		_ = srv.Close()
-		h.setError(fmt.Sprintf("获取 Tailscale LocalClient 失败: %v", err))
+		h.setError("Could not get Tailscale LocalClient")
 		return h.Status(ctx), err
 	}
 
@@ -431,7 +431,7 @@ func (h *HostNode) Start(ctx context.Context, req StartRequest) (HostStatus, err
 	ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", cfgSnapshot.ListenPort))
 	if err != nil {
 		_ = srv.Close()
-		h.setError(fmt.Sprintf("绑定 Tailscale 监听端口 :%d 失败: %v", cfgSnapshot.ListenPort, err))
+		h.setError(fmt.Sprintf("Could not bind Tailscale port %d", cfgSnapshot.ListenPort))
 		return h.Status(ctx), err
 	}
 
@@ -460,7 +460,7 @@ func (h *HostNode) Start(ctx context.Context, req StartRequest) (HostStatus, err
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			h.mu.Lock()
 			if h.httpServer == httpSrv && h.running {
-				h.lastError = fmt.Sprintf("Tailscale 网关服务异常退出: %v", err)
+				h.lastError = "Tailscale gateway stopped unexpectedly"
 			}
 			h.mu.Unlock()
 		}

@@ -658,7 +658,7 @@ def test_round9_cloud_probe_syncs_model_manager_tier_and_blocks_local_cloud_slot
 
         # 4. Unreachable probe resets model_manager back to local tier (pro / T2) AND clears cached capabilities
         async def _fail_caps(*, force: bool = False):  # noqa: ARG001
-            raise CloudProviderError("tunnel offline")
+            raise CloudProviderError("tunnel offline?token=NOT_PUBLIC")
 
         monkeypatch.setattr(cloud, "fetch_slot_capabilities", _fail_caps)
         fail_res = client.get("/api/models/personal/cloud?probe=true")
@@ -713,9 +713,14 @@ def test_round9_cloud_probe_syncs_model_manager_tier_and_blocks_local_cloud_slot
         assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "cloud_flagship"
 
         monkeypatch.setattr(cloud, "fetch_slot_capabilities", _fail_caps)
-        doc_fail = client.get("/api/models/personal/doctor?probe_cloud=true")
+        doc_fail = client.get("/api/models/personal/doctor?probe_cloud=true", headers={"Accept-Language": "ja"})
         assert doc_fail.status_code == 200, doc_fail.text
         assert doc_fail.json()["cloud_status"] == "unreachable"
+        assert "NOT_PUBLIC" not in doc_fail.text
+        assert doc_fail.headers["Content-Language"] == "ja"
+        assert doc_fail.json()["code"] == "model.cloud"
+        assert doc_fail.json()["message"] == doc_fail.json()["cloud_error"]
+        assert "クラウド" in doc_fail.json()["message"]
         assert cloud.cached_capabilities is None
         assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "pro"
 

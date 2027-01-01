@@ -96,13 +96,13 @@ class FujifilmPtpAdapter : CameraSessionAdapter {
                     try {
                         val rc = transport.commandNoData(PtpConstants.OP_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = 3000)
                         if (rc != PtpConstants.RC_OK && rc != PtpConstants.RC_DEVICE_BUSY) {
-                            host.setLastError("富士远程快门被拒（0x${rc.toString(16)}），请直接按相机机身快门拍摄。")
+                            host.setLastError("富士远程快门被拒（0x${rc.toString(16)}），请直接按相机机身快门拍摄。", "shutterFailed")
                         }
                     } catch (ex: Exception) {
-                        host.setLastError("富士遥控快门失败：${ex.message}")
+                        host.setLastError("富士遥控快门失败：${ex.message}", "shutterFailed")
                     }
                 } else {
-                    host.setLastError("$displayName 当前固件仅支持机身快门拍摄（拍完会自动回传）。")
+                    host.setLastError("$displayName 当前固件仅支持机身快门拍摄（拍完会自动回传）。", "shutterFailed")
                 }
             }
 
@@ -197,7 +197,7 @@ class FujifilmPtpAdapter : CameraSessionAdapter {
                 } catch (ex: Exception) {
                     consecutiveErrors += 1
                     if (!host.isRunning()) return SessionOutcome.STOPPED
-                    host.setLastError("富士 USB 通信波动：${ex.message}")
+                    host.setLastError("富士 USB 通信波动：${ex.message}", "usbTransfer")
                     if (consecutiveErrors >= 3) return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                 }
             }

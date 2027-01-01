@@ -50,13 +50,13 @@ class GenericPtpAdapter : CameraSessionAdapter {
                     try {
                         val rc = transport.commandNoData(PtpConstants.OP_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = 3000)
                         if (rc != PtpConstants.RC_OK) {
-                            host.setLastError("相机拒绝远程快门（0x${rc.toString(16)}），请直接按相机机身快门拍摄。")
+                            host.setLastError("相机拒绝远程快门（0x${rc.toString(16)}），请直接按相机机身快门拍摄。", "shutterFailed")
                         }
                     } catch (ex: Exception) {
-                        host.setLastError("触发快门失败：${ex.message}")
+                        host.setLastError("触发快门失败：${ex.message}", "shutterFailed")
                     }
                 } else {
-                    host.setLastError("$displayName 当前模式不支持手机软快门，请直接按机身快门拍摄（会自动回传）。")
+                    host.setLastError("$displayName 当前模式不支持手机软快门，请直接按机身快门拍摄（会自动回传）。", "shutterFailed")
                 }
             }
 
@@ -113,7 +113,7 @@ class GenericPtpAdapter : CameraSessionAdapter {
             } catch (ex: Exception) {
                 consecutiveErrors += 1
                 if (!host.isRunning()) return SessionOutcome.STOPPED
-                host.setLastError("PTP 监听波动：${ex.message}")
+                host.setLastError("PTP 监听波动：${ex.message}", "usbTransfer")
                 if (consecutiveErrors >= 3) {
                     return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                 }

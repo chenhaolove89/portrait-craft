@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
@@ -281,17 +282,17 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
   }, [useDirectRemoteImage, holdingBefore, zoom, photo]);
 
   return (
-    <section className="pc-stage pc-stage-immersive" aria-label="照片预览">
+    <section className="pc-stage pc-stage-immersive" aria-label={t("canvas.preview")}>
       {!effectivePreviewUrl ? (
         <div className="pc-canvas-empty">
           <div className="pc-canvas-empty-actions">
             <button type="button" className="pc-btn pc-btn-yellow pc-btn-sm" onClick={onConnectCamera}>
               <Camera size={14} />
-              <span>连接相机</span>
+              <span>{t("camera.connect")}</span>
             </button>
             <button type="button" className="pc-btn pc-btn-secondary pc-btn-sm" onClick={onPickLocalPhoto}>
               <ImagePlus size={14} />
-              <span>导入照片</span>
+              <span>{t("photo.import")}</span>
             </button>
           </div>
         </div>
@@ -345,7 +346,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
 
           {holdingBefore && (
             <div className="pc-before-badge">
-              <span>原图</span>
+              <span>{t("photo.original")}</span>
             </div>
           )}
 
@@ -353,7 +354,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
             <div className="pc-stage-loading-mask" role="status" aria-live="polite">
               <div className="pc-stage-loading-card">
                 <Loader2 size={18} className="pc-spin" />
-                <span>{isRenderingRoi ? "正在精修高清细节…" : "正在精修中…"}</span>
+                <span>{isRenderingRoi ? t("canvas.hd") : t("canvas.processing")}</span>
               </div>
             </div>
           )}
@@ -375,17 +376,17 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
           onClick={onSyncToOthers}
         >
           <CopyCheck size={14} />
-          <span>同步到其他</span>
+          <span>{t("canvas.sync")}</span>
         </button>
 
-        {isSampleMode && <span className="pc-sample-hint">示例样片</span>}
+        {isSampleMode && <span className="pc-sample-hint">{t("canvas.sample")}</span>}
 
         <button
           type="button"
           className={`pc-compare-icon-btn ${holdingBefore ? "is-holding" : ""}`}
           disabled={!effectivePreviewUrl}
-          aria-label="按住对比原图"
-          title="按住对比原图"
+          aria-label={t("canvas.compare")}
+          title={t("canvas.compare")}
           onPointerDown={(ev) => {
             ev.stopPropagation();
             setHoldingBefore(true);

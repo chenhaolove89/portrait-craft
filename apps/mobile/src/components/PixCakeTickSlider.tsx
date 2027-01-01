@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import React from "react";
 import { RotateCcw } from "lucide-react";
 
@@ -86,7 +87,7 @@ export const PixCakeTickSlider: React.FC<PixCakeTickSliderProps> = ({
           <span
             className="pc-tick-label"
             onDoubleClick={() => onChange(defaultValue)}
-            title="双击恢复当前参数默认值"
+            title={t("slider.default")}
           >
             {label}
           </span>
@@ -101,11 +102,11 @@ export const PixCakeTickSlider: React.FC<PixCakeTickSliderProps> = ({
             className="pc-tick-reset-btn"
             disabled={!geom.isModified}
             onClick={() => onChange(defaultValue)}
-            title={`重置${label}`}
-            aria-label={`重置${label}`}
+            title={t("slider.resetLabel", { label })}
+            aria-label={t("slider.resetLabel", { label })}
           >
             <RotateCcw size={12} />
-            <span>归零</span>
+            <span>{t("slider.reset")}</span>
           </button>
           {onResetSection && sectionResetLabel && (
             <button

@@ -576,23 +576,23 @@ def _score_faces(
             face_score = min(face_score, 49.0)
         face_score = _clamp100(face_score)
 
-        issues: list[str] = []
+        issues: list[tuple[str, str]] = []
         if eye_status == "closed":
-            issues.append("闭眼")
+            issues.append(("eyes_closed", "闭眼"))
         elif eye_status == "squint":
-            issues.append("微笑眯眼")
+            issues.append(("smile_squint", "微笑眯眼"))
         if focus_status == "blurry":
-            issues.append("眼部跑焦")
+            issues.append(("eyes_blurry", "眼部跑焦"))
         elif focus_status == "soft":
-            issues.append("轻微柔焦")
+            issues.append(("soft_focus", "轻微柔焦"))
         if awkward_mouth:
-            issues.append("张嘴抓拍")
+            issues.append(("awkward_mouth", "张嘴抓拍"))
         if over_ratio > 0.12:
-            issues.append("面部过曝")
+            issues.append(("face_overexposed", "面部过曝"))
         if under_ratio > 0.25:
-            issues.append("面部欠曝")
+            issues.append(("face_underexposed", "面部欠曝"))
         if edge_clipped:
-            issues.append("构图截断")
+            issues.append(("edge_clipped", "构图截断"))
 
         fx0, fy0, fx1, fy1 = face_bounds
         face_box = [
@@ -626,7 +626,8 @@ def _score_faces(
                 yaw_deg=yaw_deg,
                 pitch_deg=pitch_deg,
                 face_score=face_score,
-                issues=issues,
+                issues=[label for _, label in issues],
+                reason_codes=[code for code, _ in issues],
             )
         )
 
@@ -779,32 +780,32 @@ def analyze_photo_array(
     has_blurry = len(blurry_faces) > 0 or (not face_metrics and focus_score < 36.0)
     has_awkward = len(awkward_faces) > 0
 
-    tags: list[str] = []
+    tags: list[tuple[str, str]] = []
     if closed_faces:
-        tags.extend(f"人物{i + 1}闭眼" for i in closed_faces[:2])
+        tags.extend(("eyes_closed", f"人物{i + 1}闭眼") for i in closed_faces[:2])
     if blurry_faces:
-        tags.extend(f"人物{i + 1}跑焦" for i in blurry_faces[:2])
+        tags.extend(("eyes_blurry", f"人物{i + 1}跑焦") for i in blurry_faces[:2])
     elif not face_metrics and focus_score < 36.0:
-        tags.append("主体跑焦")
+        tags.append(("subject_blurry", "主体跑焦"))
     if awkward_faces:
-        tags.append("张嘴抓拍")
+        tags.append(("awkward_mouth", "张嘴抓拍"))
     if not has_closed and face_metrics:
         if any(fm.eye_status == "squint" for fm in primary_faces):
-            tags.append("微笑眯眼")
+            tags.append(("smile_squint", "微笑眯眼"))
         else:
-            tags.append("全员睁眼" if len(primary_faces) > 1 else "眼部睁开")
+            tags.append(("all_eyes_open", "全员睁眼") if len(primary_faces) > 1 else ("eyes_open", "眼部睁开"))
     if not has_blurry and focus_score >= 68.0:
-        tags.append("眼部锐利" if face_metrics else "主体清晰")
+        tags.append(("eyes_sharp", "眼部锐利") if face_metrics else ("subject_sharp", "主体清晰"))
     if face_metrics and max(fm.smile_score for fm in primary_faces) >= 62.0 and not has_awkward:
-        tags.append("自然微笑")
+        tags.append(("natural_smile", "自然微笑"))
     if iqa_pred is not None and aesthetic_score >= 76.0 and not has_closed and not has_blurry:
-        tags.append("高审美光影")
+        tags.append(("good_lighting", "高审美光影"))
     if face_metrics and any(fm.overexposed_ratio > 0.12 for fm in primary_faces):
-        tags.append("面部过曝")
+        tags.append(("face_overexposed", "面部过曝"))
     if face_metrics and any(fm.edge_clipped for fm in primary_faces):
-        tags.append("边缘截断")
+        tags.append(("edge_clipped", "边缘截断"))
     if not face_metrics:
-        tags.append("无人脸回退")
+        tags.append(("no_face", "无人脸回退"))
 
     sig = _build_visual_signature(
         rgb,
@@ -838,7 +839,8 @@ def analyze_photo_array(
         has_closed_eye=has_closed,
         has_blurry_eye=has_blurry,
         has_awkward_mouth=has_awkward,
-        tags=tags[:5],
+        tags=[label for _, label in tags[:5]],
+        reason_codes=[code for code, _ in tags[:5]],
         faces=face_metrics,
         cached=cached,
         duration_ms=elapsed_ms,

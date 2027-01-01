@@ -233,15 +233,20 @@ def group_and_rank_photos(
 
         if is_burst:
             if not best.has_closed_eye and closed_peers == len(members) - 1 and best.face_count > 0:
+                best_code = "only_eyes_open"
                 best_reason = f"组内 {len(members)} 张中唯一全员睁眼且眼部合焦最锐（锐度 {best.focus_score:.0f}）"
             elif not best.has_closed_eye and not best.has_blurry_eye:
+                best_code = "best_overall"
                 best_reason = f"连拍 {len(members)} 张中综合最佳（眼部锐度 {best.focus_score:.0f} · 总分 {best.overall_score:.0f}）"
             else:
+                best_code = "best_with_issues"
                 best_reason = f"组内 {len(members)} 张中相对最优，但仍存在 {', '.join(best.tags[:2])}"
         else:
             if not best.has_closed_eye and not best.has_blurry_eye:
+                best_code = "single_sharp"
                 best_reason = f"单拍人像 · 全员睁眼且合焦清晰（总分 {best.overall_score:.0f}）"
             else:
+                best_code = "single_review"
                 best_reason = f"单拍存在缺陷：{', '.join(best.tags[:2]) or '需人工复核'}"
 
         backup_paths: list[str] = []
@@ -251,6 +256,7 @@ def group_and_rank_photos(
             if rank_idx == 1 and not item.has_closed_eye and not item.has_blurry_eye:
                 role: BurstRole = "recommended_best"
                 rec_flag: Literal["keep", "reject", "none"] = "keep"
+                reason_code = best_code
                 reason = best_reason
             elif item.has_closed_eye or item.has_blurry_eye or item.overall_score < 52.0:
                 role = "reject_candidate"
@@ -258,20 +264,25 @@ def group_and_rank_photos(
                 reject_paths.append(item.path)
                 if item.has_closed_eye:
                     names = "、".join(f"人物{i + 1}" for i in item.closed_eye_faces)
+                    reason_code = "reject_closed_eyes"
                     reason = f"检测到闭眼（{names}），建议弃片"
                 elif item.has_blurry_eye:
+                    reason_code = "reject_focus"
                     reason = f"眼部跑焦失焦（锐度 {item.focus_score:.0f}），建议弃片"
                 else:
+                    reason_code = "reject_score"
                     reason = f"综合表现较弱（{item.overall_score:.0f} 分），建议弃片"
             elif item.has_awkward_mouth or (best.overall_score - item.overall_score > 16.0 and is_burst):
                 role = "reject_candidate"
                 rec_flag = "reject"
                 reject_paths.append(item.path)
+                reason_code = "reject_mouth" if item.has_awkward_mouth else "reject_rank"
                 reason = "非自然张嘴抓拍，综合低于组内冠军" if item.has_awkward_mouth else f"组内第 {rank_idx} 名，明显逊于同组冠军"
             else:
                 role = "backup"
                 rec_flag = "none"
                 backup_paths.append(item.path)
+                reason_code = "backup"
                 reason = f"组内优质备选（第 {rank_idx} 名 · 总分 {item.overall_score:.0f}）"
 
             rec_rating = _rating_for_score(item.overall_score, role=role)
@@ -283,16 +294,20 @@ def group_and_rank_photos(
                     "recommended_flag": rec_flag,
                     "recommended_rating": rec_rating,
                     "recommendation_reason": reason,
+                    "recommendation_code": reason_code,
                 }
             )
 
         avg_group_score = round(sum(p.overall_score for p in members) / len(members), 1)
         group_reason = best_reason
+        group_codes = [best_code]
         if is_burst and (closed_peers or blurry_peers):
             parts = []
             if closed_peers:
+                group_codes.append("closed_eyes_present")
                 parts.append(f"{closed_peers} 张闭眼")
             if blurry_peers:
+                group_codes.append("blur_present")
                 parts.append(f"{blurry_peers} 张跑焦")
             group_reason = f"{best_reason}；组内检出 {'、'.join(parts)}"
 
@@ -305,6 +320,9 @@ def group_and_rank_photos(
                 backup_paths=backup_paths,
                 reject_paths=reject_paths,
                 reason=group_reason,
+                reason_codes=group_codes,
+                closed_eye_count=closed_peers,
+                blurry_count=blurry_peers,
                 avg_score=avg_group_score,
                 is_burst=is_burst,
             )

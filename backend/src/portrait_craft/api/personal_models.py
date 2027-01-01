@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -40,6 +41,7 @@ from portrait_craft.ai_runtime.sdcpp_runner import (
     inspect_recipe_readiness,
     resolve_sdcpp_binary,
 )
+from portrait_craft.api.messages import cloud_error, message_fields
 from portrait_craft.compute.cloud_provider import (
     CloudCapabilities,
     CloudProviderError,
@@ -105,6 +107,9 @@ class PersonalCloudStatus(BaseModel):
     status: Literal["unconfigured", "ready", "unreachable"]
     capabilities: CloudCapabilities | None = None
     error: str | None = None
+    code: str | None = None
+    params: dict[str, str] = Field(default_factory=dict)
+    message: str | None = None
 
 
 class PersonalCloudUnloadRequest(BaseModel):
@@ -210,6 +215,16 @@ class PersonalExportPsdResult(BaseModel):
     placed_layers: int = 1
     size_bytes: int = 0
     message: str | None = None
+    code: str | None = None
+    params: dict[str, str] = Field(default_factory=dict)
+
+
+class PersonalDoctorResponse(PersonalDoctorReport):
+    """Keep additional API feedback separate from the doctor's CLI JSON."""
+
+    code: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    params: dict[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    message: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def _encode_comparison_image(working: WorkingImage) -> str:
@@ -578,6 +593,8 @@ def register_personal_model_routes(
         dependencies=[Depends(require_local_desktop)],
     )
     async def get_personal_cloud_status(
+        request: Request,
+        response: Response,
         probe: Annotated[bool, Query()] = True,
     ) -> PersonalCloudStatus:
         cloud = deps.cloud_compute
@@ -609,7 +626,7 @@ def register_personal_model_routes(
                 status="ready",
                 capabilities=caps,
             )
-        except CloudProviderError as exc:
+        except CloudProviderError:
             cloud.clear_cached_capabilities()
             deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return PersonalCloudStatus(
@@ -617,7 +634,7 @@ def register_personal_model_routes(
                 base_url=cloud.base_url,
                 has_token=bool(cloud._token),
                 status="unreachable",
-                error=str(exc),
+                **cloud_error(request, response),
             )
 
     @api.put(
@@ -626,6 +643,8 @@ def register_personal_model_routes(
         dependencies=[Depends(require_local_desktop)],
     )
     async def configure_personal_cloud(
+        request: Request,
+        response: Response,
         payload: PersonalCloudConfigRequest,
     ) -> PersonalCloudStatus:
         cloud = deps.cloud_compute
@@ -667,7 +686,7 @@ def register_personal_model_routes(
                 status="ready",
                 capabilities=caps,
             )
-        except CloudProviderError as exc:
+        except CloudProviderError:
             cloud.clear_cached_capabilities()
             deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return PersonalCloudStatus(
@@ -675,7 +694,7 @@ def register_personal_model_routes(
                 base_url=cloud.base_url,
                 has_token=bool(cloud._token),
                 status="unreachable",
-                error=str(exc),
+                **cloud_error(request, response),
             )
 
     @api.post(
@@ -996,6 +1015,8 @@ def register_personal_model_routes(
         dependencies=[Depends(require_local_desktop)],
     )
     async def export_personal_generative_psd(
+        request: Request,
+        response: Response,
         payload: PersonalExportPsdRequest,
     ) -> PersonalExportPsdResult:
         """Assemble a non-destructive layered PSD (full-res base photo + AI layer), falling back gracefully to PNG."""
@@ -1019,7 +1040,7 @@ def register_personal_model_routes(
             raise HTTPException(422, "图层与原片尺寸不一致，请重新预览消除后再导出 PSD。")
 
         cli_path = deps.photocraft.discover_cli()
-        psd_error: str | None = None
+        fallback_code = "export.psd_missing" if cli_path is None else "export.psd_fallback"
         if cli_path is not None:
             try:
                 psd_path = _allocate_unique_path(
@@ -1056,11 +1077,15 @@ def register_personal_model_routes(
                         path=str(psd_path),
                         placed_layers=2,
                         size_bytes=psd_path.stat().st_size,
-                        message="已导出无损分层 PSD（原片与 AI 消除图层）。",
+                        **message_fields(request, "export.psd_saved", response),
                     )
-                psd_error = "photocraft-cli 未生成目标 PSD 文件"
             except (AdapterExecutionError, OSError) as exc:
-                psd_error = str(exc)
+                # The CLI wraps filesystem errors in its own diagnostic. Classify
+                # the cause without copying filenames or subprocess output.
+                if (isinstance(exc, OSError) and exc.errno == errno.ENOSPC) or re.search(
+                    r"\b(?:disk full|no space left on device|not enough space on the disk)\b", str(exc), re.I,
+                ):
+                    fallback_code = "export.psd_disk_full"
 
         try:
             fallback_png = _allocate_unique_path(
@@ -1082,29 +1107,27 @@ def register_personal_model_routes(
             layer_png_path=str(fallback_png),
             placed_layers=1,
             size_bytes=size_bytes,
-            message=(
-                f"photocraft-cli 装配 PSD 失败（{psd_error}），已自动回退保存无损 PNG 图层。"
-                if psd_error
-                else "本机未检测到 photocraft-cli，已自动回退保存无损 PNG 图层，可直接拖入 Photoshop / PhotoCraft 叠层。"
-            ),
+            **message_fields(request, fallback_code, response),
         )
 
     @api.get(
         "/api/models/personal/doctor",
-        response_model=PersonalDoctorReport,
+        response_model=PersonalDoctorResponse,
         dependencies=[Depends(require_local_desktop)],
     )
     async def get_personal_doctor(
+        request: Request,
+        response: Response,
         verify_sha256: Annotated[bool, Query()] = False,
         probe_cloud: Annotated[bool, Query()] = False,
-    ) -> PersonalDoctorReport:
+    ) -> PersonalDoctorResponse:
         """Run full local RTX 2080 / sd-cli weights / ArcFace / Cloud diagnostics."""
         runtime_dir, weights_dir = _load_sdcpp_dirs()
         cloud = deps.cloud_compute
         cloud_status: Literal["unconfigured", "ready", "unreachable"] = "unconfigured"
         cloud_tier_code: str | None = None
         cloud_gpu_name: str | None = None
-        cloud_error: str | None = None
+        fields: dict[str, Any] = {}
 
         if cloud.is_configured:
             caps = cloud.cached_capabilities
@@ -1115,18 +1138,18 @@ def register_personal_model_routes(
                         deps.local_compute.model_manager.refresh_hardware(
                             cloud_vram_total_mb=caps.vram_total_mb
                         )
-                except CloudProviderError as exc:
+                except CloudProviderError:
                     cloud.clear_cached_capabilities()
                     deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
                     caps = None
                     cloud_status = "unreachable"
-                    cloud_error = str(exc)
-            if caps is not None and cloud_error is None:
+                    fields = message_fields(request, "model.cloud", response)
+            if caps is not None:
                 cloud_status = "ready"
                 cloud_tier_code = caps.tier_code
                 cloud_gpu_name = caps.gpu_name
 
-        return await asyncio.to_thread(
+        report = await asyncio.to_thread(
             run_personal_doctor,
             models_dir=models_dir,
             runtime_dir=runtime_dir,
@@ -1138,8 +1161,13 @@ def register_personal_model_routes(
             cloud_status=cloud_status,
             cloud_tier_code=cloud_tier_code,
             cloud_gpu_name=cloud_gpu_name,
-            cloud_error=cloud_error,
+            cloud_error=fields.get("message"),
             commercial_only=deps.local_compute.model_manager.config.commercial_only,
         )
+        if report.runtime_error:
+            runtime = message_fields(request, "model.runtime_invalid", None if fields else response)
+            report.runtime_error = runtime["message"]
+            fields = fields or runtime
+        return PersonalDoctorResponse(**report.model_dump(), **fields)
 
     return status

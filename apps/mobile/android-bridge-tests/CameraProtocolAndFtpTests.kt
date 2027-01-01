@@ -266,8 +266,8 @@ object CameraProtocolAndFtpTests {
             activeLiveSupport = supportsLiveView
             activeShutterSupport = supportsRemoteShutter
         }
-        override fun updateHint(hintMessage: String) {}
-        override fun setLastError(error: String) {}
+        override fun updateHint(hintMessage: String, hintCode: String) {}
+        override fun setLastError(error: String, errorCode: String) {}
         override fun setNeedsMenu(hintMessage: String, menuSetupTip: String) { needsMenu = true }
         override fun recordDiagnostic(event: String) {}
     }
@@ -773,6 +773,13 @@ object CameraProtocolAndFtpTests {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        check(menuTipCodeForBrand("sony") == "menuSony")
+        check(menuTipCodeForBrand("fujifilm") == "menuFujifilm")
+        check(menuTipCodeForBrand("unknown") == "menuGeneric")
+        check(PtpConstants.menuSetupTipForBrand("sony").isNotBlank())
+        check(cameraHintParams("EOS R6") == mapOf("model" to "EOS R6"))
+        check(cameraHintParams("A".repeat(200)).getValue("model").length == 64)
+        check(BridgeNotice("usbDenied", "denied").text == "denied")
         val tmpDir = Files.createTempDirectory("pc-camera-bridge-test").toFile()
         try {
             testTransportAndBinaryHelpers()

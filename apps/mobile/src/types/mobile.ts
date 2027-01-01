@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 /** Core TypeScript domain types for Portrait Craft Mobile. */
 
 export type MobileComputeSource = "offline_local" | "home_rig";
@@ -94,14 +95,14 @@ export const HUE_BAND_ORDER: readonly HueKey[] = [
 ] as const;
 
 export const HUE_BAND_LABELS: Record<HueKey, { label: string; swatch: string }> = {
-  red: { label: "红", swatch: "#d46a6a" },
-  orange: { label: "橙", swatch: "#d8925a" },
-  yellow: { label: "黄", swatch: "#d4b55c" },
-  green: { label: "绿", swatch: "#68b684" },
-  aqua: { label: "青", swatch: "#5aa8b4" },
-  blue: { label: "蓝", swatch: "#638cc9" },
-  purple: { label: "紫", swatch: "#997cc2" },
-  magenta: { label: "品红", swatch: "#c67298" },
+  red: { get label() { return t("hue.red"); }, swatch: "#d46a6a" },
+  orange: { get label() { return t("hue.orange"); }, swatch: "#d8925a" },
+  yellow: { get label() { return t("hue.yellow"); }, swatch: "#d4b55c" },
+  green: { get label() { return t("hue.green"); }, swatch: "#68b684" },
+  aqua: { get label() { return t("hue.aqua"); }, swatch: "#5aa8b4" },
+  blue: { get label() { return t("hue.blue"); }, swatch: "#638cc9" },
+  purple: { get label() { return t("hue.purple"); }, swatch: "#997cc2" },
+  magenta: { get label() { return t("hue.magenta"); }, swatch: "#c67298" },
 };
 
 export interface MobileHslBand {
@@ -346,6 +347,8 @@ export interface RemoteWorkstationPresetV2 {
   >;
 }
 
+export type OfflineCategory = "all" | "film" | "wedding" | "portrait" | "outdoor" | "vintage" | "night";
+
 export interface MobilePreset {
   id: string;
   name: string;
@@ -355,7 +358,7 @@ export interface MobilePreset {
   backendPreset: string;
   color: Partial<MobileColorRecipe>;
   portrait?: Partial<MobilePortraitStrengths>;
-  category?: string;
+  category?: Exclude<OfflineCategory, "all">;
 }
 
 export interface RawExifSummary {

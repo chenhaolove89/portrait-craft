@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 /** Native QUIC P2P hole-punching IPC client & PCM2 pairing codec for Portrait Craft Mobile. */
 
 import type { P2pPairingPayload, P2pRouteMode, P2pTunnelStatus } from "../types/mobile";
@@ -43,10 +44,10 @@ function normalizeOptionalRelayUrl(raw?: string | null): string | undefined {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`无效的中继服务器地址：${trimmed}`);
+    throw new Error(t("p2p.relay", { address: trimmed }));
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error("中继服务器地址必须以 https:// 或 http:// 开头。");
+    throw new Error(t("p2p.protocol"));
   }
   return parsed.toString();
 }
@@ -68,15 +69,15 @@ export function formatEndpointFingerprint(endpointId?: string | null): string {
 /** Encode a P2P hole-punching pairing payload into compact `PCM2:` format. */
 export function encodeP2pPairingCode(payload: P2pPairingPayload): string {
   if (payload.v !== 2) {
-    throw new Error("PCM2 配对码版本必须为 2。");
+    throw new Error(t("p2p.version"));
   }
   const endpointId = payload.endpointId.trim().toLowerCase();
   if (!isValidEndpointId(endpointId)) {
-    throw new Error("电脑节点公钥 EndpointId 无效（需为 64 位十六进制公钥）。");
+    throw new Error(t("p2p.key"));
   }
   const token = payload.token.trim();
   if (token.length < 8) {
-    throw new Error("配对码缺少有效的访问密钥 Token（至少 8 位）。");
+    throw new Error(t("p2p.token"));
   }
   const relayUrl = normalizeOptionalRelayUrl(payload.relayUrl);
   const directAddrs = Array.isArray(payload.directAddrs)
@@ -97,29 +98,29 @@ export function encodeP2pPairingCode(payload: P2pPairingPayload): string {
 export function parseP2pPairingCode(raw: string): P2pPairingPayload {
   const text = raw.trim();
   if (!text.startsWith(PAIRING_V2_PREFIX)) {
-    throw new Error("异地打洞配对码必须以 PCM2: 开头。");
+    throw new Error(t("p2p.prefix"));
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(base64UrlDecode(text.slice(PAIRING_V2_PREFIX.length)));
   } catch {
-    throw new Error("PCM2 配对码解码失败，请确认已复制完整配对码或重新扫码。");
+    throw new Error(t("p2p.decode"));
   }
   if (typeof parsed !== "object" || parsed === null) {
-    throw new Error("PCM2 配对码结构损坏。");
+    throw new Error(t("p2p.corrupt"));
   }
   const record = parsed as Record<string, unknown>;
   if (record.v !== 2) {
-    throw new Error(`不支持的 PCM2 配对码版本：${String(record.v)}`);
+    throw new Error(t("p2p.unsupported", { version: String(record.v) }));
   }
   const endpointId =
     typeof record.endpointId === "string" ? record.endpointId.trim().toLowerCase() : "";
   if (!isValidEndpointId(endpointId)) {
-    throw new Error("PCM2 配对码中的家庭电脑节点公钥 EndpointId 格式无效。");
+    throw new Error(t("p2p.endpoint"));
   }
   const token = typeof record.token === "string" ? record.token.trim() : "";
   if (token.length < 8) {
-    throw new Error("PCM2 配对码缺少有效的访问密钥 Token。");
+    throw new Error(t("p2p.invalidToken"));
   }
   const relayUrl =
     typeof record.relayUrl === "string" ? normalizeOptionalRelayUrl(record.relayUrl) : undefined;
@@ -149,7 +150,7 @@ async function resolveInvoke(invokeImpl?: TauriInvokeFn): Promise<TauriInvokeFn>
   if (invokeImpl) return invokeImpl;
   if (!isTauriP2pRuntime()) {
     throw new Error(
-      "P2P 异地 UDP 打洞需要运行在 Portrait Craft Mobile 原生客户端（Android APK 或 Tauri 桌面调试壳）中，普通浏览器网页沙盒不支持原生 QUIC 打洞。",
+      t("p2p.native"),
     );
   }
   const mod = await import("@tauri-apps/api/core");
@@ -187,11 +188,11 @@ export async function openP2pTunnel(
 ): Promise<P2pTunnelStatus> {
   const endpointId = config.endpointId.trim().toLowerCase();
   if (!isValidEndpointId(endpointId)) {
-    throw new Error("请输入有效的 64 位电脑节点公钥 EndpointId。");
+    throw new Error(t("p2p.enterKey"));
   }
   const token = config.token.trim();
   if (token.length < 8) {
-    throw new Error("访问密钥 Token 至少需要 8 位字符。");
+    throw new Error(t("p2p.tokenLength"));
   }
   const customRelayUrl = normalizeOptionalRelayUrl(config.customRelayUrl);
   const relayUrl = normalizeOptionalRelayUrl(config.relayUrl);

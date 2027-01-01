@@ -2472,3 +2472,54 @@ body,
     color: HighlightText;
   }
 }
+
+:root:lang(en) { --font-sans: system-ui, "Segoe UI", Roboto, sans-serif; }
+:root:lang(ja) { --font-sans: "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", system-ui, sans-serif; }
+:root:lang(zh-CN) { --font-sans: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+
+.pc-language {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--bg-row);
+}
+.pc-language:focus-within { outline: 2px solid var(--yellow); }
+.pc-language select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.pc-home-brand, .pc-sheet-title, .pc-setting-val, .pc-ws-back { min-width: 0; }
+.pc-home-brand span, .pc-ws-route-pill {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pc-sheet-body, .pc-usb-steps, .pc-usb-setup-status { overflow-wrap: anywhere; }
+.pc-sheet-body select, .pc-sheet-body input { max-width: 100%; min-width: 0; }
+@media (max-width: 400px) {
+  .pc-home-header, .pc-home-header-actions, .pc-ws-top-right { gap: 4px; }
+  .pc-home-brand { font-size: 14px; gap: 4px; }
+  .pc-home-logo { width: 20px; height: 20px; }
+  .pc-ver-pill { max-width: 94px; overflow: hidden; text-overflow: ellipsis; }
+  .pc-hero-white-card strong, .pc-hero-dark-card strong, .pc-setting-key, .pc-setting-val span {
+    white-space: normal;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+  .pc-setting-row { height: auto; min-height: 38px; }
+  .pc-setting-key { flex: 0 1 auto; }
+  .pc-camera-identity { flex-direction: column; align-items: flex-start; gap: 3px; }
+  .pc-camera-name, .pc-conn-tag { max-width: 100%; }
+  .pc-conn-tag { white-space: normal; height: auto; min-height: 19px; }
+  .pc-ws-route-pill { max-width: 76px; }
+  .pc-sheet-header, .pc-sheet-title { gap: 6px; }
+  .pc-sheet-header h2 { font-size: 15px; }
+}

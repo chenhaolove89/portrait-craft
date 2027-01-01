@@ -32,6 +32,7 @@ from portrait_craft.ai_runtime.hardware import (
     recommend_cloud_tier,
 )
 from portrait_craft.ai_runtime.manager import ModelManager
+from portrait_craft.api.messages import register_error_handlers
 from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.models import FaceDetectionSummary, PresetConfig, SessionToneTarget
 from portrait_craft.core.service_auth import protect_worker
@@ -189,6 +190,7 @@ def create_cloud_worker_app(
         openapi_url=None,
     )
 
+    register_error_handlers(worker)
     protect_worker(worker, resolved_token)
 
     def _capabilities_payload() -> dict[str, Any]:

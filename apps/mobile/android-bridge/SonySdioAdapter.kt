@@ -96,7 +96,7 @@ class SonySdioAdapter : CameraSessionAdapter {
                     fastCapturePollUntilMs = System.currentTimeMillis() + 7000L
                     checkCaptureNow = true
                 } catch (ex: Exception) {
-                    host.setLastError("遥控快门执行失败：${ex.message}")
+                    host.setLastError("遥控快门执行失败：${ex.message}", "shutterFailed")
                 }
             }
 
@@ -118,12 +118,12 @@ class SonySdioAdapter : CameraSessionAdapter {
                         fastCapturePollUntilMs = System.currentTimeMillis() + 3000L
                     }
                     if (wantLive && !streamedAnyFrame && result.liveViewStatus == 0) {
-                        host.updateHint("相机实时取景暂未开启，请将相机切至拍照档并退出菜单/回放画面。")
+                        host.updateHint("相机实时取景暂未开启，请将相机切至拍照档并退出菜单/回放画面。", "liveUnavailable")
                     }
                 } catch (_: InterruptedException) {
                     return SessionOutcome.STOPPED
                 } catch (ex: Exception) {
-                    host.setLastError("同步相机状态波动：${ex.message}")
+                    host.setLastError("同步相机状态波动：${ex.message}", "usbTransfer")
                     return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                 }
             }
@@ -159,7 +159,7 @@ class SonySdioAdapter : CameraSessionAdapter {
                                 fpsWindowStart = System.currentTimeMillis()
                             }
                             host.publishLiveFrame(jpeg, currentFps)
-                            host.updateHint("已连接 $displayName（拍照自动导原片）")
+                            host.updateHint("已连接 $displayName（拍照自动导原片）", "usbReady")
                         }
                     }
                     PtpConstants.RC_ACCESS_DENIED, PtpConstants.RC_DEVICE_BUSY -> {
@@ -182,14 +182,14 @@ class SonySdioAdapter : CameraSessionAdapter {
                             }
                         }
                         if (invalidLvCount >= 12 && !streamedAnyFrame) {
-                            host.updateHint("相机暂未输出实时取景，请退出相机菜单或确认处于拍照档（按快门仍可自动传原片）。")
+                            host.updateHint("相机暂未输出实时取景，请退出相机菜单或确认处于拍照档（按快门仍可自动传原片）。", "shutterFailed")
                         }
                         Thread.sleep(45)
                     }
                     else -> {
                         consecutiveIoErrors += 1
                         if (consecutiveIoErrors >= 10) {
-                            host.setLastError("实时取景响应异常（0x${lv.responseCode.toString(16)}）")
+                            host.setLastError("实时取景响应异常（0x${lv.responseCode.toString(16)}）", "liveUnavailable")
                             return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                         }
                         Thread.sleep(30)
@@ -200,7 +200,7 @@ class SonySdioAdapter : CameraSessionAdapter {
             } catch (ex: Exception) {
                 consecutiveIoErrors += 1
                 if (!host.isRunning()) return SessionOutcome.STOPPED
-                host.setLastError("USB 传输波动：${ex.message ?: "正在自动恢复"}")
+                host.setLastError("USB 传输波动：${ex.message ?: "正在自动恢复"}", "usbTransfer")
                 if (consecutiveIoErrors >= 2) {
                     return SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
                 }

@@ -84,9 +84,9 @@ class SonyPtpUsbDriver(private val activity: Activity) {
     @Volatile private var pcRemoteActive: Boolean = false
     @Volatile private var liveViewReady: Boolean = false
     @Volatile private var currentFps: Int = 0
-    @Volatile private var hintMessage: String = ""
+    @Volatile private var hint = BridgeNotice()
     @Volatile private var menuSetupTip: String = ""
-    @Volatile private var lastError: String = ""
+    @Volatile private var failure = BridgeNotice()
     @Volatile private var captureCounter: Int = 1
 
     // Latest parsed DeviceInfo & endpoints for one-click PTP diagnostics export
@@ -103,12 +103,12 @@ class SonyPtpUsbDriver(private val activity: Activity) {
                     lastPermissionRequestMs = 0L
                     if (dev != null && granted && usbManager?.hasPermission(dev) == true) {
                         hasPermission = true
-                        lastError = ""
+                        failure = BridgeNotice()
                         startWorkerForDevice(dev, forceReset = false)
                     } else {
                         hasPermission = false
                         state = "permission_denied"
-                        hintMessage = "未授予 USB 相机访问权限，请点击「连接相机」并在弹窗中允许。"
+                        hint = BridgeNotice("usbDenied", "未授予 USB 相机访问权限，请点击「连接相机」并在弹窗中允许。")
                     }
                 }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
@@ -122,7 +122,7 @@ class SonyPtpUsbDriver(private val activity: Activity) {
                     if (dev == null || dev.deviceId == activeDeviceId || dev.vendorId == vendorId || findCandidateDevice() == null) {
                         activeDeviceId = -1
                         lastPermissionRequestMs = 0L
-                        stopWorker("idle", "相机 USB 连接已断开")
+                        stopWorker("idle", "相机 USB 连接已断开", "usbDetached")
                     }
                 }
             }
@@ -149,7 +149,7 @@ class SonyPtpUsbDriver(private val activity: Activity) {
             }
             receiverRegistered = true
         } catch (ex: Exception) {
-            lastError = "注册 USB 监听失败：${ex.message}"
+            failure = BridgeNotice("usbRegister", "注册 USB 监听失败：${ex.message}")
         }
     }
 
@@ -208,13 +208,13 @@ class SonyPtpUsbDriver(private val activity: Activity) {
         val mgr = usbManager
         if (mgr == null) {
             state = "unsupported"
-            lastError = "当前设备不支持 Android USB Host (OTG)。"
+            failure = BridgeNotice("usbUnsupported", "当前设备不支持 Android USB Host (OTG)。")
             return buildStatusJson()
         }
         val dev = findCandidateDevice()
         if (dev == null) {
             activeDeviceId = -1
-            stopWorker("no_device", "未检测到外接 USB 相机。请开启手机 OTG 并使用支持数据传输的 Type-C 线连接相机。")
+            stopWorker("no_device", "未检测到外接 USB 相机。请开启手机 OTG 并使用支持数据传输的 Type-C 线连接相机。", "usbMissing")
             return buildStatusJson()
         }
         connectDevice(dev, forceRestart = forceReconnect)
@@ -255,8 +255,8 @@ class SonyPtpUsbDriver(private val activity: Activity) {
         if (!mgr.hasPermission(device)) {
             hasPermission = false
             state = "awaiting_permission"
-            hintMessage = "请在系统弹窗中点击「允许」授予 Portrait Craft 访问 $deviceModel 的 USB 权限。"
-            lastError = ""
+            hint = BridgeNotice("usbAllow", "请在系统弹窗中点击「允许」授予 Portrait Craft 访问 $deviceModel 的 USB 权限。")
+            failure = BridgeNotice()
             lastPermissionRequestMs = now
             val permIntent = Intent(actionUsbPermission).apply {
                 setPackage(activity.packageName)
@@ -276,7 +276,7 @@ class SonyPtpUsbDriver(private val activity: Activity) {
     fun disconnectUsbCamera(): JSONObject {
         activeDeviceId = -1
         lastPermissionRequestMs = 0L
-        stopWorker("idle", "已主动断开 USB 相机连接")
+        stopWorker("idle", "已主动断开 USB 相机连接", "usbStopped")
         return buildStatusJson()
     }
 
@@ -314,6 +314,7 @@ class SonyPtpUsbDriver(private val activity: Activity) {
         val out = JSONObject()
         if (!workerRunning.get() || !pcRemoteActive) {
             out.put("ok", false)
+            out.put("errorCode", "shutterOffline")
             out.put("error", "相机尚未进入联机状态，无法触发远程快门。")
             return out
         }
@@ -395,9 +396,17 @@ class SonyPtpUsbDriver(private val activity: Activity) {
             put("liveViewReady", liveViewReady)
             put("fps", currentFps)
             put("frameSeq", frameSeq.get())
-            put("hintMessage", hintMessage)
+            val notice = hint
+            put("hintMessage", notice.text)
+            put("hintCode", notice.code)
+            if (notice.code in setOf("usbAllow", "usbConnecting", "usbReady")) {
+                put("hintParams", JSONObject(cameraHintParams(deviceModel)))
+            }
             put("menuSetupTip", menuSetupTip)
-            put("lastError", lastError)
+            if (menuSetupTip.isNotBlank()) put("menuTipCode", menuTipCodeForBrand(brand))
+            val error = failure
+            put("lastError", error.text)
+            put("errorCode", error.code)
             put("pendingCaptures", captures)
         }
     }
@@ -429,7 +438,9 @@ class SonyPtpUsbDriver(private val activity: Activity) {
             put("events", hexArray(info?.events ?: emptySet()))
             put("deviceProperties", hexArray(info?.deviceProperties ?: emptySet()))
             put("recentEvents", JSONArray(diagEvents.toList()))
-            put("lastError", lastError)
+            val error = failure
+            put("lastError", error.text)
+            put("errorCode", error.code)
         }
     }
 
@@ -446,7 +457,7 @@ class SonyPtpUsbDriver(private val activity: Activity) {
     }
 
     @Synchronized
-    private fun stopWorker(nextState: String, nextHint: String) {
+    private fun stopWorker(nextState: String, nextHint: String, hintCode: String = "") {
         workerRunning.set(false)
         shutterRequested.set(false)
         val t = workerThread
@@ -466,12 +477,13 @@ class SonyPtpUsbDriver(private val activity: Activity) {
         currentFps = 0
         latestLiveJpeg.set(null)
         state = nextState
-        hintMessage = nextHint
+        hint = BridgeNotice(hintCode, nextHint)
+        failure = BridgeNotice()
     }
 
     @Synchronized
     private fun startWorkerForDevice(device: UsbDevice, forceReset: Boolean) {
-        stopWorker("connecting", "正在握手连接 $deviceModel…")
+        stopWorker("connecting", "正在握手连接 $deviceModel…", "usbConnecting")
         workerRunning.set(true)
         val t = Thread(
             { runAutoHealingSupervisor(device, initialForceReset = forceReset) },
@@ -491,13 +503,13 @@ class SonyPtpUsbDriver(private val activity: Activity) {
             if (dev == null) {
                 activeDeviceId = -1
                 state = "no_device"
-                hintMessage = "相机 USB 连接已断开，请重新插好数据线。"
+                hint = BridgeNotice("usbDetached", "相机 USB 连接已断开，请重新插好数据线。")
                 break
             }
             if (usbManager?.hasPermission(dev) != true) {
                 hasPermission = false
                 state = "permission_denied"
-                hintMessage = "USB 相机权限已失效，请点击重新连接。"
+                hint = BridgeNotice("usbDenied", "USB 相机权限已失效，请点击重新连接。")
                 break
             }
 
@@ -512,13 +524,13 @@ class SonyPtpUsbDriver(private val activity: Activity) {
                     forceResetNextAttempt = true
                     if (consecutiveFailures >= MAX_AUTO_RECONNECTS) {
                         state = "error"
-                        if (lastError.isBlank()) {
-                            lastError = "USB 通信连续中断，请检查数据线后点击重连。"
+                        if (failure.text.isBlank()) {
+                            failure = BridgeNotice("usbTransfer", "USB 通信连续中断，请检查数据线后点击重连。")
                         }
                         break
                     }
                     state = "connecting"
-                    hintMessage = "连接短暂波动，正在自动复位重连（第 $consecutiveFailures/$MAX_AUTO_RECONNECTS 次）…"
+                    hint = BridgeNotice("usbRetry", "连接短暂波动，正在自动复位重连（第 $consecutiveFailures/$MAX_AUTO_RECONNECTS 次）…")
                     try {
                         Thread.sleep(450)
                     } catch (_: InterruptedException) {
@@ -530,7 +542,7 @@ class SonyPtpUsbDriver(private val activity: Activity) {
                     consecutiveFailures = 0
                     forceResetNextAttempt = true
                     state = "connecting"
-                    hintMessage = "正在自动恢复相机 OTG 连接…"
+                    hint = BridgeNotice("usbRetry", "正在自动恢复相机 OTG 连接…")
                     try {
                         Thread.sleep(350)
                     } catch (_: InterruptedException) {
@@ -579,8 +591,8 @@ class SonyPtpUsbDriver(private val activity: Activity) {
                 state = "need_pc_remote_menu"
                 brand = detectedBrand
                 menuSetupTip = tip
-                hintMessage = "已检测到相机处于大容量存储（读卡器）模式。$tip"
-                lastError = ""
+                hint = BridgeNotice("usbStorage", "已检测到相机处于大容量存储（读卡器）模式。$tip")
+                failure = BridgeNotice()
                 recordDiagnostic("mass_storage_only vid=0x${device.vendorId.toString(16)}")
                 return SessionOutcome.NEED_PC_REMOTE_MENU
             }
@@ -603,7 +615,7 @@ class SonyPtpUsbDriver(private val activity: Activity) {
                 }
             }
             if (ptpIntf == null) {
-                lastError = "未在 USB 设备上找到 PTP 相机通信接口。"
+                failure = BridgeNotice("usbInterface", "未在 USB 设备上找到 PTP 相机通信接口。")
                 return SessionOutcome.RECOVERABLE_ERROR
             }
 
@@ -622,17 +634,17 @@ class SonyPtpUsbDriver(private val activity: Activity) {
             }
             lastEndpointsDesc = epDesc
             if (epOut == null || epIn == null) {
-                lastError = "USB 相机端点不完整（缺少 Bulk IN/OUT）。"
+                failure = BridgeNotice("usbEndpoints", "USB 相机端点不完整（缺少 Bulk IN/OUT）。")
                 return SessionOutcome.RECOVERABLE_ERROR
             }
 
             connection = mgr.openDevice(device)
             if (connection == null) {
-                lastError = "无法打开 USB 相机连接，请检查数据线或重新授予权限。"
+                failure = BridgeNotice("usbOpen", "无法打开 USB 相机连接，请检查数据线或重新授予权限。")
                 return SessionOutcome.RECOVERABLE_ERROR
             }
             if (!connection.claimInterface(ptpIntf, true)) {
-                lastError = "无法独占相机 USB 接口（可能被系统相册或其他 App 占用）。"
+                failure = BridgeNotice("usbBusy", "无法独占相机 USB 接口（可能被系统相册或其他 App 占用）。")
                 return SessionOutcome.RECOVERABLE_ERROR
             }
             claimedInterface = ptpIntf
@@ -668,7 +680,7 @@ class SonyPtpUsbDriver(private val activity: Activity) {
                 openRc = transport.commandNoData(PtpConstants.OP_OPEN_SESSION, intArrayOf(1), timeoutMs = 2000)
             }
             if (openRc != PtpConstants.RC_OK && openRc != PtpConstants.RC_SESSION_ALREADY_OPEN) {
-                lastError = "相机 OpenSession 失败（0x${openRc.toString(16)}）"
+                failure = BridgeNotice("usbSession", "相机 OpenSession 失败（0x${openRc.toString(16)}）")
                 return SessionOutcome.RECOVERABLE_ERROR
             }
 
@@ -687,8 +699,8 @@ class SonyPtpUsbDriver(private val activity: Activity) {
                 !parsedInfo.operations.contains(PtpConstants.OP_SONY_SDIO_CONNECT)
             ) {
                 state = "need_pc_remote_menu"
-                hintMessage = "已识别到 ${deviceModel.ifEmpty { "索尼相机" }}（当前为普通文件传输/MTP模式）。${PtpConstants.menuSetupTipForBrand("sony")}"
-                lastError = ""
+                hint = BridgeNotice("usbMode", "已识别到 ${deviceModel.ifEmpty { "索尼相机" }}（当前为普通文件传输/MTP模式）。${PtpConstants.menuSetupTipForBrand("sony")}")
+                failure = BridgeNotice()
                 return SessionOutcome.NEED_PC_REMOTE_MENU
             }
 
@@ -733,21 +745,21 @@ class SonyPtpUsbDriver(private val activity: Activity) {
                     this@SonyPtpUsbDriver.supportsRemoteShutter = supportsRemoteShutter
                     this@SonyPtpUsbDriver.pcRemoteActive = true
                     this@SonyPtpUsbDriver.state = "connected"
-                    this@SonyPtpUsbDriver.hintMessage = hintMessage
+                    this@SonyPtpUsbDriver.hint = BridgeNotice("usbReady", hintMessage)
                     if (menuSetupTip.isNotEmpty()) this@SonyPtpUsbDriver.menuSetupTip = menuSetupTip
-                    this@SonyPtpUsbDriver.lastError = ""
+                    this@SonyPtpUsbDriver.failure = BridgeNotice()
                 }
-                override fun updateHint(hintMessage: String) {
-                    this@SonyPtpUsbDriver.hintMessage = hintMessage
+                override fun updateHint(hintMessage: String, hintCode: String) {
+                    this@SonyPtpUsbDriver.hint = BridgeNotice(hintCode, hintMessage)
                 }
-                override fun setLastError(error: String) {
-                    this@SonyPtpUsbDriver.lastError = error
+                override fun setLastError(error: String, errorCode: String) {
+                    this@SonyPtpUsbDriver.failure = BridgeNotice(errorCode, error)
                 }
                 override fun setNeedsMenu(hintMessage: String, menuSetupTip: String) {
                     this@SonyPtpUsbDriver.state = "need_pc_remote_menu"
-                    this@SonyPtpUsbDriver.hintMessage = hintMessage
+                    this@SonyPtpUsbDriver.hint = BridgeNotice("usbMode", hintMessage)
                     if (menuSetupTip.isNotEmpty()) this@SonyPtpUsbDriver.menuSetupTip = menuSetupTip
-                    this@SonyPtpUsbDriver.lastError = ""
+                    this@SonyPtpUsbDriver.failure = BridgeNotice()
                 }
                 override fun recordDiagnostic(event: String) = this@SonyPtpUsbDriver.recordDiagnostic(event)
             }
@@ -758,15 +770,15 @@ class SonyPtpUsbDriver(private val activity: Activity) {
             }
 
             state = "need_pc_remote_menu"
-            hintMessage = "已识别到 ${deviceModel.ifEmpty { "USB 相机" }}，但当前 USB 模式不支持 PTP 联机读取。$menuSetupTip"
-            lastError = ""
+            hint = BridgeNotice("usbMode", "已识别到 ${deviceModel.ifEmpty { "USB 相机" }}，但当前 USB 模式不支持 PTP 联机读取。$menuSetupTip")
+            failure = BridgeNotice()
             return SessionOutcome.NEED_PC_REMOTE_MENU
         } catch (_: InterruptedException) {
             return SessionOutcome.STOPPED
         } catch (ex: Exception) {
             if (!workerRunning.get()) return SessionOutcome.STOPPED
-            lastError = ex.message ?: "USB PTP 会话发生异常"
-            recordDiagnostic("session_error ${lastError}")
+            failure = BridgeNotice("usbSession", ex.message ?: "USB PTP 会话发生异常")
+            recordDiagnostic("session_error ${failure.text}")
             return if (hadStableActivity) {
                 SessionOutcome.HAD_ACTIVITY_THEN_DROPPED
             } else {

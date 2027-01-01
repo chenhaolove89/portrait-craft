@@ -302,6 +302,12 @@ async def test_fastmcp_tool_registration_and_invocation(tmp_path: Path) -> None:
         "smart_cull",
     }
 
+    description = next(tool.description for tool in tools if tool.name == "list_presets")
+    assert "child_safe flag" in description and "all built-in child-safe" not in description
+    catalog = (await mcp.call_tool("list_presets", {}))[1]
+    assert catalog["count"] == 16
+    assert sum(preset["child_safe"] for preset in catalog["presets"]) == 1
+
     # Invoke inspect_folder and retouch_single through FastMCP directly
     inspect_res = await mcp.call_tool("inspect_folder", {"folder": str(in_dir)})
     inspect_payload = json.loads(inspect_res[0][0].text)

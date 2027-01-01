@@ -1,3 +1,5 @@
+import { LanguageSelect } from "./LanguageSelect";
+import { t, useLocale } from "../i18n";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Camera,
@@ -52,6 +54,7 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
   onCheckUpdateNow,
   onOpenUpdateModal,
 }) => {
+  useLocale();
   const existingNames = useMemo(() => projects.map((p) => p.name), [projects]);
   const defaultDateName = useMemo(
     () => formatDateProjectName(new Date(), existingNames),
@@ -116,16 +119,17 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
             height={24}
             className="pc-home-logo"
           />
-          <span>{homeTab === "home" ? "Portrait Craft" : "全部项目"}</span>
+          <span>{homeTab === "home" ? "Portrait Craft" : t("home.all")}</span>
         </div>
 
         <div className="pc-home-header-actions">
+          <LanguageSelect />
           <button
             type="button"
             className={`pc-circle-btn ${homeRigConnected ? "is-online" : ""}`}
             onClick={onOpenHomeRigSheet}
-            aria-label="连接电脑"
-            title="连接电脑"
+            aria-label={t("rig.connect")}
+            title={t("rig.connect")}
           >
             <Server size={15} />
             {homeRigConnected && <span className="pc-mini-dot" />}
@@ -147,7 +151,7 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
         {homeTab === "home" ? (
           <>
             {/* High-Contrast Dual Hero Cards (Reference Image 2: White Primary + Dark Spotlight Secondary) */}
-            <section className="pc-hero-duo" aria-label="快捷入口">
+            <section className="pc-hero-duo" aria-label={t("home.actions")}>
               <button
                 type="button"
                 className="pc-hero-white-card"
@@ -156,7 +160,7 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
                 <span className="pc-hero-plus-circle" aria-hidden="true">
                   <Plus size={18} strokeWidth={2.6} />
                 </span>
-                <strong>创建项目</strong>
+                <strong>{t("home.create")}</strong>
               </button>
 
               <button
@@ -167,19 +171,19 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
                 <span className="pc-hero-cam-icon" aria-hidden="true">
                   <Camera size={22} />
                 </span>
-                <strong>联机拍摄</strong>
+                <strong>{t("home.tether")}</strong>
               </button>
             </section>
 
             {/* Recent Projects Strip (Reference Image 2: "最近项目 >" horizontal square strip) */}
             <section className="pc-home-section">
               <div className="pc-section-head">
-                <h2>最近项目</h2>
+                <h2>{t("home.recent")}</h2>
                 <button
                   type="button"
                   className="pc-section-more"
                   onClick={() => setHomeTab("projects")}
-                  aria-label="查看全部项目"
+                  aria-label={t("home.showAll")}
                 >
                   <ChevronRight size={18} />
                 </button>
@@ -221,7 +225,7 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
             {/* Recommended Preset Cards (Reference Image 2: 2-Column Vertical Portrait Cards) */}
             <section className="pc-home-section">
               <div className="pc-section-head">
-                <h2>风格预设</h2>
+                <h2>{t("home.styles")}</h2>
               </div>
 
               <div className="pc-preset-masonry">
@@ -264,11 +268,11 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
                   onClick={() => openCreateSheet(null, "tether")}
                 >
                   <Plus size={16} />
-                  <span>创建今日项目 ({defaultDateName})</span>
+                  <span>{t("home.today", { date: defaultDateName })}</span>
                 </button>
               </div>
             ) : (
-              <div className="pc-album-grid" aria-label="全部项目">
+              <div className="pc-album-grid" aria-label={t("home.all")}>
                 {projects.map((proj) => (
                   <article key={proj.id} className="pc-album-card">
                     <button
@@ -287,15 +291,15 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
                       </div>
                       <div className="pc-album-meta">
                         <strong>{proj.name}</strong>
-                        <span>{proj.photoCount} 张</span>
+                        <span>{proj.photoCount === 1 ? t("home.single") : t("home.count", { count: proj.photoCount })}</span>
                       </div>
                     </button>
 
                     <button
                       type="button"
                       className="pc-album-del"
-                      aria-label={`删除项目 ${proj.name}`}
-                      title="删除项目"
+                      aria-label={t("project.deleteNamed", { name: proj.name })}
+                      title={t("project.delete")}
                       onClick={(e) => {
                         e.stopPropagation();
                         void onDeleteProject(proj.id);
@@ -313,14 +317,14 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
 
       {/* Reference Image 2 Bottom Floating Capsule Nav + Detached Yellow "+" FAB */}
       <div className="pc-home-dock-wrap">
-        <nav className="pc-home-pill-dock" aria-label="首页导航">
+        <nav className="pc-home-pill-dock" aria-label={t("home.nav")}>
           <button
             type="button"
             className={`pc-dock-item ${homeTab === "home" ? "is-active" : ""}`}
             onClick={() => setHomeTab("home")}
           >
             <Home size={19} />
-            <span>首页</span>
+            <span>{t("home.home")}</span>
           </button>
 
           <button
@@ -329,7 +333,7 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
             onClick={() => setHomeTab("projects")}
           >
             <FolderOpen size={19} />
-            <span>项目</span>
+            <span>{t("home.projects")}</span>
           </button>
 
           <button
@@ -338,7 +342,7 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
             onClick={handleQuickTether}
           >
             <Camera size={19} />
-            <span>联机</span>
+            <span>{t("workspace.tether")}</span>
           </button>
         </nav>
 
@@ -346,8 +350,8 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
           type="button"
           className="pc-home-fab"
           onClick={() => openCreateSheet(null, "tether")}
-          aria-label="创建项目"
-          title="创建项目"
+          aria-label={t("home.create")}
+          title={t("home.create")}
         >
           <Plus size={25} strokeWidth={2.2} />
         </button>
@@ -359,19 +363,19 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
           className="pc-sheet-backdrop pc-modal-center"
           role="dialog"
           aria-modal="true"
-          aria-label="创建项目"
+          aria-label={t("home.create")}
           onClick={() => setCreateSheetOpen(false)}
         >
           <div className="pc-sheet pc-modal-card" onClick={(e) => e.stopPropagation()}>
             <header className="pc-sheet-header">
               <div className="pc-sheet-title">
-                <h2>创建项目</h2>
+                <h2>{t("home.create")}</h2>
               </div>
               <button
                 type="button"
                 className="pc-icon-btn"
                 onClick={() => setCreateSheetOpen(false)}
-                aria-label="关闭"
+                aria-label={t("common.close")}
               >
                 <X size={17} />
               </button>
@@ -379,7 +383,7 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
 
             <form className="pc-sheet-body" onSubmit={handleCreateSubmit}>
               <label className="pc-field">
-                <span>项目名称</span>
+                <span>{t("home.name")}</span>
                 <input
                   type="text"
                   value={nameInput}
@@ -390,8 +394,8 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
               </label>
 
               <div className="pc-create-preset-block">
-                <span className="pc-field-label">默认预设</span>
-                <div className="pc-pill-scroller" role="radiogroup" aria-label="默认预设">
+                <span className="pc-field-label">{t("home.default")}</span>
+                <div className="pc-pill-scroller" role="radiogroup" aria-label={t("home.default")}>
                   <button
                     type="button"
                     role="radio"
@@ -399,8 +403,7 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
                     className={`pc-choice-pill ${selectedPresetId === null ? "is-active" : ""}`}
                     onClick={() => setSelectedPresetId(null)}
                   >
-                    原图
-                  </button>
+                    {t("photo.original")}</button>
                   {presets.map((preset) => (
                     <button
                       key={preset.id}
@@ -421,7 +424,7 @@ export const MobileProjectsHome: React.FC<MobileProjectsHomeProps> = ({
                 className="pc-btn pc-btn-yellow"
                 disabled={busy}
               >
-                <span>进入项目</span>
+                <span>{t("home.enter")}</span>
               </button>
             </form>
           </div>

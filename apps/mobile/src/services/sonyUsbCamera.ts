@@ -1,3 +1,5 @@
+import { bridgeText, type CodedNotice } from "../i18n/bridge";
+import { t } from "../i18n";
 /**
  * TypeScript client for the native Android USB OTG PTP camera bridge
  * (`window.__PORTRAIT_CRAFT_ANDROID__`) & its Keep-Alive localhost binary frame/capture proxy.
@@ -41,7 +43,7 @@ export type UsbCameraProtocolMode =
   | "generic_ptp";
 export type UsbCaptureFormatFilter = "raw_and_jpeg" | "jpeg_only" | "raw_only";
 
-export interface SonyUsbStatus {
+export interface SonyUsbStatus extends CodedNotice {
   state: SonyUsbConnectionState;
   brand: string;
   protocolMode: UsbCameraProtocolMode;
@@ -64,7 +66,7 @@ export interface SonyUsbStatus {
   pendingCaptures: SonyPendingCaptureItem[];
 }
 
-export interface WirelessFtpStatus {
+export interface WirelessFtpStatus extends CodedNotice {
   running: boolean;
   port: number;
   hostIps: string[];
@@ -75,7 +77,7 @@ export interface WirelessFtpStatus {
   lastError: string;
 }
 
-export interface NativeApkUpdateStatus {
+export interface NativeApkUpdateStatus extends CodedNotice {
   state: "idle" | "downloading" | "ready" | "error";
   downloadedBytes: number;
   totalBytes: number;
@@ -85,7 +87,7 @@ export interface NativeApkUpdateStatus {
   canInstallPackages: boolean;
 }
 
-export interface NativeApkInstallResult {
+export interface NativeApkInstallResult extends CodedNotice {
   status: "installer_launched" | "need_install_permission" | "missing_file" | "error";
   message?: string;
   error?: string;
@@ -212,7 +214,9 @@ export function normalizeUsbStatus(raw: string | null | undefined): SonyUsbStatu
     protocolMode,
     supportsLiveView,
     supportsRemoteShutter,
-    menuSetupTip: typeof parsed.menuSetupTip === "string" ? parsed.menuSetupTip : "",
+    get hintMessage() { return bridgeText(parsed.hintCode, parsed.hintMessage, parsed.hintParams); },
+    get menuSetupTip() { return bridgeText(parsed.menuTipCode, parsed.menuSetupTip); },
+    get lastError() { return bridgeText(parsed.errorCode, parsed.lastError); },
     pendingCaptures: Array.isArray(parsed.pendingCaptures) ? parsed.pendingCaptures : [],
   };
 }
@@ -220,7 +224,7 @@ export function normalizeUsbStatus(raw: string | null | undefined): SonyUsbStatu
 export function formatCameraProtocolLabel(status: SonyUsbStatus): string {
   switch (status.protocolMode) {
     case "sony_pc_remote":
-      return "Sony 有线";
+      return t("usb.sony");
     case "canon_eos":
       return "Canon EOS";
     case "nikon_mtp":
@@ -230,9 +234,9 @@ export function formatCameraProtocolLabel(status: SonyUsbStatus): string {
     case "panasonic_tether":
       return "Lumix";
     case "generic_ptp":
-      return "PTP 有线";
+      return t("usb.ptp");
     default:
-      return "有线";
+      return t("usb.wired");
   }
 }
 
@@ -250,7 +254,8 @@ export function normalizeWirelessFtpStatus(raw: string | null | undefined): Wire
     password: typeof parsed.password === "string" ? parsed.password : "",
     receivedCount: typeof parsed.receivedCount === "number" ? parsed.receivedCount : 0,
     lastFilename: typeof parsed.lastFilename === "string" ? parsed.lastFilename : "",
-    lastError: typeof parsed.lastError === "string" ? parsed.lastError : "",
+    errorCode: parsed.errorCode,
+    get lastError() { return bridgeText(parsed.errorCode, parsed.lastError); },
   };
 }
 
@@ -276,7 +281,7 @@ export function startWirelessFtpReceiver(config?: {
   if (!bridge || typeof bridge.startFtpReceiver !== "function") {
     return {
       ...DEFAULT_WIRELESS_FTP_STATUS,
-      lastError: "当前环境不支持 Android 原生无线 FTP 接收服务，请使用新版手机 APK。",
+      lastError: t("usb.ftpUnavailable"),
     };
   }
   return normalizeWirelessFtpStatus(bridge.startFtpReceiver(JSON.stringify(config ?? {})));
@@ -340,7 +345,7 @@ export function connectSonyUsbCamera(forceReconnect = false): SonyUsbStatus {
     return {
       ...DEFAULT_SONY_USB_STATUS,
       state: "unsupported",
-      hintMessage: "请在 Android 手机安装包中使用原生 OTG 联机拍摄功能。",
+      hintMessage: t("usb.native"),
     };
   }
   const raw =
@@ -377,11 +382,12 @@ export function setAndroidKeepScreenOn(enabled: boolean): boolean {
 
 export function triggerSonyRemoteShutter(): { ok: boolean; error?: string } {
   const bridge = getAndroidNativeBridge();
-  if (!bridge) return { ok: false, error: "当前环境不支持 Android 原生 USB 遥控快门。" };
-  return safeParseJson<{ ok: boolean; error?: string }>(bridge.triggerCameraShutter(), {
+  if (!bridge) return { ok: false, error: t("usb.noShutter") };
+  const result = safeParseJson<{ ok: boolean; error?: string } & CodedNotice>(bridge.triggerCameraShutter(), {
     ok: false,
-    error: "无法解析快门响应",
+    error: t("usb.response"),
   });
+  return result.ok ? result : { ...result, error: bridgeText(result.errorCode, result.error) };
 }
 
 export function ackSonyCapture(captureId: string): boolean {
@@ -419,12 +425,12 @@ export async function fetchPendingSonyCapture(
   fetchImpl: typeof fetch = fetch,
 ): Promise<File> {
   if (!localHttpPort || localHttpPort <= 0) {
-    throw new Error("Android 本地相机回环通道未就绪。");
+    throw new Error(t("usb.loopback"));
   }
   const url = buildSonyCaptureFileUrl(localHttpPort, item.captureId);
   const res = await fetchImpl(url, { cache: "no-store" });
   if (!res.ok) {
-    const err = new Error(`读取相机原片失败（HTTP ${res.status}）`) as Error & {
+    const err = new Error(t("usb.read", { status: res.status })) as Error & {
       httpStatus?: number;
     };
     err.httpStatus = res.status;
@@ -432,7 +438,7 @@ export async function fetchPendingSonyCapture(
   }
   const blob = await res.blob();
   if (blob.size <= 0) {
-    throw new Error(`相机原片数据为空：${item.filename}`);
+    throw new Error(t("usb.empty", { name: item.filename }));
   }
   const mime = item.isRaw ? "application/octet-stream" : blob.type || "image/jpeg";
   return new File([blob], item.filename, {
@@ -535,7 +541,7 @@ export async function drainPendingSonyCapturesInOrder(
       retryCounts.set(cap.captureId, attempts);
       result.failedCount += 1;
 
-      const msg = err instanceof Error ? err.message : "原片导入失败";
+      const msg = err instanceof Error ? err.message : t("usb.import");
       onError?.(msg, cap);
 
       // Only acknowledge permanent 404 (cache file already gone). Never delete an unpersisted

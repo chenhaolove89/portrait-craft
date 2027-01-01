@@ -102,6 +102,7 @@ class FaceCullMetrics(BaseModel):
     pitch_deg: float
     face_score: float
     issues: list[str] = Field(default_factory=list)
+    reason_codes: list[str] = Field(default_factory=list)
 
 
 class PhotoCullAnalysis(BaseModel):
@@ -135,6 +136,8 @@ class PhotoCullAnalysis(BaseModel):
     recommended_flag: Literal["keep", "reject", "none"] = "keep"
     recommended_rating: int = Field(default=4, ge=0, le=5)
     recommendation_reason: str = ""
+    recommendation_code: str = ""
+    reason_codes: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     faces: list[FaceCullMetrics] = Field(default_factory=list)
     cached: bool = False
@@ -151,6 +154,9 @@ class BurstGroup(BaseModel):
     backup_paths: list[str] = Field(default_factory=list)
     reject_paths: list[str] = Field(default_factory=list)
     reason: str
+    reason_codes: list[str] = Field(default_factory=list)
+    closed_eye_count: int = 0
+    blurry_count: int = 0
     avg_score: float
     is_burst: bool
 
