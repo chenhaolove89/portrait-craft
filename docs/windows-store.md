@@ -1,6 +1,8 @@
 # Microsoft Store 桌面版
 
-适用于 Windows x64 个人版。现有 GitHub 发布流程保持独立。通过 Microsoft Store 分发的 MSIX 由商店签名，店外 EXE 和 MSI 仍需独立的代码签名。
+截至 2027-01-01，[PR #51](https://github.com/chenhaolove89/portrait-craft/pull/51) 已合入 Windows x64 个人版的 [Tauri 配置](../apps/desktop/src-tauri/tauri.store.conf.json)与 [MSIX 打包脚本](../scripts/package_windows_store.py)。**尚未绑定 Partner Center 产品身份、运行 Windows App Certification Kit（WACK）或上架**。本地预览包只供检查。公开下载仍使用 [GitHub Releases](../README.md)。
+
+商店分发和 [Windows EXE / MSI 发布流程](../.github/workflows/release.yml)保持独立。通过 Microsoft Store 分发的 MSIX 由商店签名，店外 EXE 和 MSI 仍需独立的代码签名。
 
 ## 构建
 
@@ -33,7 +35,7 @@ if ($LASTEXITCODE) { throw '打包测试失败' }
 & $python scripts/package_windows_store.py --preview --version 1.0.0.0 --out .runtime/store-check
 ```
 
-商店配置同时设置 Vite 构建模式、Rust 功能和独立的 Tauri 标识。它关闭独立安装包的更新入口，优先使用本机 8766 端口，端口占用时自动协商。商店与独立版使用各自的应用数据目录。商店程序只从同目录启动随包程序，退出时清理自己启动的进程树。
+商店配置同时设置 Vite 构建模式、Rust 功能和独立的 Tauri 标识。它关闭独立安装包的更新入口，优先使用本机 8766 端口，端口占用时自动协商。如果同时运行 MCP HTTP 服务，可为后者指定其他端口。商店与独立版使用各自的应用数据目录。商店程序只从同目录启动随包程序，退出时清理自己启动的进程树。
 
 ## 核对包身份
 
@@ -48,7 +50,7 @@ if ($LASTEXITCODE) { throw '打包测试失败' }
 | PublisherDisplayName | Package/Properties/PublisherDisplayName |
 | DisplayName | 已预留且与商店条目一致的产品显示名称 |
 
-设置 `$identityFile` 和 `$storeVersion` 后执行。版本取四段整数，首段大于零，各段不超过 65535，末段由商店保留，填 0。保持后续提交的版本递增。应用内部仍沿用项目版本。
+设置 `$identityFile` 和 `$storeVersion` 后执行。版本取四段整数，首段大于零，各段不超过 65535，末段由商店保留，填 0。保持后续提交的版本递增。示例中的 `1.0.0.0` 仅供预览，应用内部在 `9dbab24` 仍使用 `0.4.2-beta.2`。
 
 ```powershell
 & $python scripts/package_windows_store.py --identity-file $identityFile --version $storeVersion --out .runtime/store-submission
