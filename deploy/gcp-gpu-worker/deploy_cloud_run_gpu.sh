@@ -1,22 +1,48 @@
 #!/usr/bin/env bash
+set +x
 set -euo pipefail
 
-# One-command deployment of your private Portrait Craft GPU Worker to Google Cloud Run (NVIDIA L4).
-# Scales to zero when idle ($0 compute when not retouching).
-#
-# Usage:
-#   PROJECT_ID=my-gcp-project REGION=us-central1 ./deploy/gcp-gpu-worker/deploy_cloud_run_gpu.sh
+# Run from the repository root. Requires a pinned Secret Manager version.
+# Cloud Run IAM is private by default. PUBLIC_INGRESS=1 opts into public routing
+# for direct desktop use, still protected by the application's own Bearer token.
 
 PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null || true)}"
 REGION="${REGION:-us-central1}"
 SERVICE_NAME="${SERVICE_NAME:-portrait-craft-gpu}"
 REPO_NAME="${REPO_NAME:-portrait-craft}"
-WORKER_TOKEN="${PORTRAIT_CRAFT_WORKER_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')}"
+SECRET="${WORKER_TOKEN_SECRET:?Set WORKER_TOKEN_SECRET to a Secret Manager secret name}"
+VERSION="${WORKER_TOKEN_VERSION:?Pin WORKER_TOKEN_VERSION to a numeric version}"
+COMMERCIAL_ONLY="${PORTRAIT_CRAFT_COMMERCIAL_ONLY:-1}"
 
-if [[ -z "${PROJECT_ID}" ]]; then
-  echo "Error: Set PROJECT_ID or run 'gcloud config set project <PROJECT_ID>' first." >&2
+if [[ ! "$SECRET" =~ ^[a-zA-Z0-9_-]+$ || ! "$VERSION" =~ ^[1-9][0-9]*$ ||
+      ! "$COMMERCIAL_ONLY" =~ ^[01]$ || ! "$PROJECT_ID" =~ ^[a-z0-9-]+$ ||
+      ! "$SERVICE_NAME" =~ ^[a-z0-9-]+$ || ! "$REGION" =~ ^[a-z0-9-]+$ ||
+      ! "$REPO_NAME" =~ ^[a-z0-9_-]+$ ]]; then
+  echo "Invalid deployment identifiers, secret version or license flag." >&2
+  exit 2
+fi
+case "${PUBLIC_INGRESS:-0}" in
+  0) access=--no-allow-unauthenticated ;;
+  1) access=--allow-unauthenticated
+     echo "Warning: public routing can incur GPU charges. Enforce edge quotas." >&2 ;;
+  *) echo "PUBLIC_INGRESS must be 0 or 1." >&2; exit 2 ;;
+esac
+
+# Validate the exact bytes Cloud Run will mount. No token in argv, stdout or build context.
+if ! gcloud secrets versions access "$VERSION" --secret="$SECRET" --project="$PROJECT_ID" \
+    --format='get(payload.data)' | python3 -c '
+import base64, sys
+from backend.src.portrait_craft.core.service_auth import strong_token
+try:
+    value = base64.urlsafe_b64decode(sys.stdin.buffer.read(256).strip()).decode("ascii")
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if strong_token(value) else 1)
+'; then
+  echo "Cannot read a strong Worker token from the requested Secret Manager version." >&2
   exit 1
 fi
+unset PORTRAIT_CRAFT_WORKER_TOKEN
 
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/${SERVICE_NAME}:latest"
 
@@ -34,6 +60,7 @@ echo "==> Building GPU container image via Cloud Build: ${IMAGE_URI}"
 gcloud builds submit \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
+  --ignore-file=deploy/gcp-gpu-worker/gcloudignore \
   --config=- . <<EOF
 steps:
   - name: 'gcr.io/cloud-builders/docker'
@@ -56,23 +83,17 @@ gcloud run deploy "${SERVICE_NAME}" \
   --concurrency=2 \
   --timeout=300 \
   --no-cpu-throttling \
-  --allow-unauthenticated \
-  --set-env-vars="PORTRAIT_CRAFT_WORKER_TOKEN=${WORKER_TOKEN},PORTRAIT_CRAFT_COMMERCIAL_ONLY=${PORTRAIT_CRAFT_COMMERCIAL_ONLY:-1}"
+  --invoker-iam-check "$access" \
+  --set-secrets="PORTRAIT_CRAFT_WORKER_TOKEN=${SECRET}:${VERSION}" \
+  --set-env-vars="PORTRAIT_CRAFT_COMMERCIAL_ONLY=${COMMERCIAL_ONLY}"
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
   --format='value(status.url)')"
 
-echo ""
-echo "================================================================="
-echo " Portrait Craft 私有 Google Cloud L4 GPU 节点部署成功！"
-echo "-----------------------------------------------------------------"
-echo " 服务地址 (Endpoint URL): ${SERVICE_URL}"
-echo " 访问密钥 (Bearer Token): ${WORKER_TOKEN}"
-echo "-----------------------------------------------------------------"
-echo " 打开 Portrait Craft 桌面端 -> AI 模型中心 -> 可选自带云算力："
-echo "   1. 选择「Google Cloud Run L4」"
-echo "   2. 粘贴上方 URL 与 Bearer Token"
-echo "   3. 点击「测试连通性」并按需开启（不用时随时关闭回到纯本地模式）"
-echo "================================================================="
+echo "Cloud Run endpoint: ${SERVICE_URL}"
+echo "Worker credential: Secret Manager ${SECRET} version ${VERSION}."
+if [[ "$access" == --no-allow-unauthenticated ]]; then
+  echo "Private IAM routing. Verify invoker bindings and supply a Google identity token via X-Serverless-Authorization."
+fi

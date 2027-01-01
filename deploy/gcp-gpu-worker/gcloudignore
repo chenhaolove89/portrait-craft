@@ -1,0 +1,16 @@
+# Cloud Build needs only this Dockerfile, the backend lock and sources.
+*
+!deploy/
+!deploy/gcp-gpu-worker/
+!deploy/gcp-gpu-worker/Dockerfile
+!backend/
+!backend/pyproject.toml
+!backend/uv.lock
+!backend/src/
+!backend/src/**
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/telemetry_defaults.json*
+**/*.pem
+**/*.key
