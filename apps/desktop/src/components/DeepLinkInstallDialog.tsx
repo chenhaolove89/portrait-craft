@@ -1,16 +1,17 @@
+import { tr } from "../i18n";
 import { useEffect, useRef } from "react";
 import { AlertTriangle, Check, Layers, Palette, ShieldCheck, Sparkles, User, X } from "lucide-react";
 import { PRESET_SCOPE_META } from "../services/presetStack";
 import type { CommunityInstallPreview, PresetKind } from "../types/api";
 
 const KIND_META: Record<PresetKind, { label: string; slotHint: string; Icon: typeof User }> = {
-  portrait: { label: "人物预设", slotHint: "将装入「人物预设」槽位（不改场景色彩）", Icon: User },
-  scene: { label: "场景色彩", slotHint: "将装入「场景色彩」槽位（不改人像精修）", Icon: Palette },
-  combo: { label: "组合预设", slotHint: "将展开至「人物 + 场景」双槽位", Icon: Layers },
-  modifier: { label: "专项微调", slotHint: "将作为局部补丁叠加", Icon: Sparkles },
+  portrait: { get label() { return tr("deepLinkInstallDialog.portraitPreset"); }, get slotHint() { return tr("deepLinkInstallDialog.appliesToPortraitsOnlySceneColors"); }, Icon: User },
+  scene: { get label() { return tr("deepLinkInstallDialog.sceneColor"); }, get slotHint() { return tr("deepLinkInstallDialog.appliesToSceneColorOnlyRetouching"); }, Icon: Palette },
+  combo: { get label() { return tr("deepLinkInstallDialog.comboPreset"); }, get slotHint() { return tr("deepLinkInstallDialog.fillsBothPortraitAndSceneSlots"); }, Icon: Layers },
+  modifier: { get label() { return tr("deepLinkInstallDialog.targetedAdjustment"); }, get slotHint() { return tr("deepLinkInstallDialog.layersATargetedChange"); }, Icon: Sparkles },
 };
 
-const SCOPE_LABELS = new Map(PRESET_SCOPE_META.map((item) => [item.scope, item.label]));
+const scopeById = new Map(PRESET_SCOPE_META.map((item) => [item.scope, item]));
 
 interface DeepLinkInstallDialogProps {
   preview: CommunityInstallPreview | null;
@@ -55,7 +56,7 @@ export function DeepLinkInstallDialog({
       className="modal-backdrop deep-link-install-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="安全确认安装社区开放预设"
+      aria-label={tr("deepLinkInstallDialog.reviewCommunityPresetInstallation")}
       onKeyDown={(event) => event.stopPropagation()}
       onPointerDown={(event) => {
         pressedBackdropRef.current = event.target === event.currentTarget;
@@ -71,13 +72,13 @@ export function DeepLinkInstallDialog({
         <div className="deep-link-install-head">
           <div className="deep-link-install-title">
             <KindIcon size={16} aria-hidden="true" />
-            <h3>确认安装开放预设</h3>
+            <h3>{tr("deepLinkInstallDialog.confirmInstallation")}</h3>
             <span className="deep-link-kind-chip">{meta.label}</span>
           </div>
           <button
             type="button"
             className="preset-slot-icon-btn"
-            aria-label="关闭安装确认框"
+            aria-label={tr("deepLinkInstallDialog.closeConfirmation")}
             disabled={installing}
             onClick={onCancel}
           >
@@ -93,36 +94,36 @@ export function DeepLinkInstallDialog({
 
           <dl className="deep-link-meta-grid">
             <div>
-              <dt>来源渠道</dt>
+              <dt>{tr("deepLinkInstallDialog.source")}</dt>
               <dd title={preview.source_url || preview.source_label}>{preview.source_label}</dd>
             </div>
             <div>
-              <dt>作者署名</dt>
-              <dd>{preset.author?.name || "Community Creator"}</dd>
+              <dt>{tr("deepLinkInstallDialog.author")}</dt>
+              <dd>{preset.author?.name || tr("deepLinkInstallDialog.communityCreator")}</dd>
             </div>
             <div>
-              <dt>入库槽位</dt>
+              <dt>{tr("deepLinkInstallDialog.destinationSlot")}</dt>
               <dd>{meta.slotHint}</dd>
             </div>
             <div>
-              <dt>外部 3D LUT</dt>
-              <dd>{preview.has_external_lut ? "包含 LUT 引用（请确认伴生 LUT 已安装）" : "无（100% 纯白盒真实滑块）"}</dd>
+              <dt>{tr("deepLinkInstallDialog.external3dLut")}</dt>
+              <dd>{preview.has_external_lut ? tr("deepLinkInstallDialog.referencesALutCheckThatIt") : tr("deepLinkInstallDialog.noneEditableSlidersOnly")}</dd>
             </div>
           </dl>
 
           <div className="deep-link-scopes-block">
             <div className="deep-link-scopes-label">
-              将影响的参数板块（共 {preset.scopes.length} 项，入库后右侧滑块均可继续微调）：
+              {tr("deepLinkInstallDialog.affectedSections")} {preset.scopes.length} {tr("deepLinkInstallDialog.itemsEditableAfterInstallation")}
             </div>
             <div className="deep-link-scopes-chips">
               {preset.scopes.map((scope) => (
                 <span key={scope} className="deep-link-scope-chip">
-                  {SCOPE_LABELS.get(scope) || scope}
+                  {scopeById.get(scope)?.label || scope}
                 </span>
               ))}
               {preset.child_safe && (
                 <span className="deep-link-scope-chip is-safe">
-                  <ShieldCheck size={11} aria-hidden="true" /> 护童锁已启用
+                  <ShieldCheck size={11} aria-hidden="true" /> {tr("deepLinkInstallDialog.childSafeguardsOn")}
                 </span>
               )}
             </div>
@@ -148,10 +149,10 @@ export function DeepLinkInstallDialog({
 
         <div className="deep-link-install-foot">
           <button type="button" className="btn btn-glass btn-sm" disabled={installing} onClick={onCancel}>
-            取消
+            {tr("aiModelCenterDialog.cancel")}
           </button>
           <button type="button" className="btn btn-primary btn-sm" disabled={installing} onClick={onConfirm}>
-            <Check size={13} aria-hidden="true" /> {installing ? "正在校验入库…" : "确认安装并叠加"}
+            <Check size={13} aria-hidden="true" /> {installing ? tr("deepLinkInstallDialog.verifyingAndSaving") : tr("deepLinkInstallDialog.installAndApply")}
           </button>
         </div>
       </div>

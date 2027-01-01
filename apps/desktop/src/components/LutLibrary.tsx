@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { deleteLutAsset, importLutAsset, listLutAssets } from "../services/client";
 import { readCubeFile, resolveLutSelection } from "../services/lutAssets";
@@ -66,7 +67,7 @@ export function LutLibrary({
         setError("");
       }).catch((problem: unknown) => {
         if (active && isMountedRef.current && loadSeqRef.current === seq) {
-          setError(problem instanceof Error ? problem.message : "无法加载 3D LUT 资产库。");
+          setError(problem instanceof Error ? problem.message : tr("lutLibrary.couldNotLoadLutLibrary"));
         }
       });
     };
@@ -103,14 +104,14 @@ export function LutLibrary({
           asset_id: imported.id,
           strength: latest.settings?.asset_id === imported.id ? latest.settings.strength : 1,
         }, `LUT: ${imported.name}`);
-        setStatus(`已导入 “${imported.name}” (${imported.size}³)。`);
+        setStatus(tr("lutLibrary.imported", { name: imported.name, count: imported.size }));
       } else {
-        setStatus(`已导入 “${imported.name}” (${imported.size}³) 至本地 LUT 库（因已切换照片/副本，未自动套用）。`);
+        setStatus(tr("lutLibrary.importedButNotAppliedBecauseThe", { name: imported.name, count: imported.size }));
       }
     } catch (problem) {
       if (!isMountedRef.current) return;
       if (latestRef.current.inputPath === reqPath) {
-        setError(problem instanceof Error ? problem.message : "无法导入此 3D LUT 文件。");
+        setError(problem instanceof Error ? problem.message : tr("lutLibrary.couldNotImport3dLut"));
       }
     } finally {
       if (isMountedRef.current) {
@@ -133,12 +134,12 @@ export function LutLibrary({
       setAssets((prev) => prev.filter((candidate) => candidate.id !== item.id));
       setDeleteId("");
       if (latestRef.current.inputPath === reqPath) {
-        setStatus(`已从本地库移除 “${item.name}”。已有配方保留原哈希引用，可重新导入或切换为“不使用 LUT”。`);
+        setStatus(tr("lutLibrary.removedRecipesRetainTheHashReimport", { name: item.name }));
       }
     } catch (problem) {
       if (!isMountedRef.current) return;
       if (latestRef.current.inputPath === reqPath) {
-        setError(problem instanceof Error ? problem.message : "无法移除此 LUT 资产。");
+        setError(problem instanceof Error ? problem.message : tr("lutLibrary.couldNotRemoveLut"));
       }
     } finally {
       if (isMountedRef.current) {
@@ -149,25 +150,25 @@ export function LutLibrary({
 
   return (
     <details className="edit-details lut-library" open>
-      <summary>3D LUT 调色表 <span className="tnum">{assets.length}</span></summary>
+      <summary>{tr("lutLibrary.3dLuts")} <span className="tnum">{assets.length}</span></summary>
       <div className="lut-controls">
         <div className="lut-actions">
           <button type="button" className="link-btn" disabled={busy} onClick={() => fileInput.current?.click()}>
-            {busy ? "处理中…" : "导入 .cube"}
+            {busy ? tr("communityPlazaView.processing") : tr("lutLibrary.importCube")}
           </button>
           {selection.asset && deleteId !== selection.asset.id && (
             <button type="button" className="link-btn" disabled={busy}
               onClick={() => { setDeleteId(selection.asset!.id); setError(""); }}>
-              删除当前 LUT
+              {tr("lutLibrary.deleteCurrentLut")}
             </button>
           )}
         </div>
-        <input ref={fileInput} type="file" accept=".cube" hidden aria-label="选择 .cube 3D LUT 文件"
+        <input ref={fileInput} type="file" accept=".cube" hidden aria-label={tr("lutLibrary.chooseCubeFile")}
           onChange={(event) => {
             const file = event.target.files?.[0];
             if (file) void importFile(file);
           }} />
-        <label className="field"><span>已安装风格 LUT</span>
+        <label className="field"><span>{tr("lutLibrary.installedLuts")}</span>
           <select aria-label="3D LUT" value={settings?.asset_id ?? ""} disabled={busy}
             onChange={(event) => {
               setStatus("");
@@ -175,17 +176,17 @@ export function LutLibrary({
               setDeleteId("");
               const asset = assets.find((candidate) => candidate.id === event.target.value);
               onChange(asset ? { asset_id: asset.id, strength: settings?.strength ?? 1 } : null,
-                asset ? `LUT: ${asset.name}` : "清除 LUT");
+                asset ? `LUT: ${asset.name}` : tr("lutLibrary.clearLut"));
             }}>
-            <option value="">不使用 LUT</option>
-            {selectedMissing && <option value={settings!.asset_id}>缺失 LUT 文件 ({settings!.asset_id.slice(0, 8)}…)</option>}
+            <option value="">{tr("lutLibrary.noLut")}</option>
+            {selectedMissing && <option value={settings!.asset_id}>{tr("lutLibrary.missingLut")}{settings!.asset_id.slice(0, 8)}…)</option>}
             {assets.map((asset) => <option key={asset.id} value={asset.id}>{asset.name} · {asset.size}³</option>)}
           </select>
         </label>
         {settings && (
           <OpticalSlider
-            label="LUT 强度"
-            ariaLabel="LUT strength"
+            label={tr("lutLibrary.lutStrength")}
+            ariaLabel={tr("lutLibrary.lutStrength2")}
             min={0}
             max={1}
             step={0.01}
@@ -193,25 +194,25 @@ export function LutLibrary({
             suffix="%"
             disabled={busy}
             value={settings.strength}
-            onChange={(val) => onChange({ ...settings, strength: val }, "LUT strength")}
+            onChange={(val) => onChange({ ...settings, strength: val }, tr("lutLibrary.lutStrength2"))}
           />
         )}
         {selectedMissing && (
           <div className="person-hint text-warn" role="alert">
-            当前配方引用的 .cube 风格文件未安装。请重新导入原 .cube 文件以恢复哈希匹配，或选择“不使用 LUT”。预览与导出不会静默替换为其他风格。
+            {tr("lutLibrary.theReferencedLutIsMissingImport")}
           </div>
         )}
         {pendingDeleteAsset && (
-          <div className="lut-delete-confirm" role="group" aria-label="确认删除 LUT">
-            <span>确认从所有配方中移除 “{pendingDeleteAsset.name}”？</span>
+          <div className="lut-delete-confirm" role="group" aria-label={tr("lutLibrary.confirmLutDeletion")}>
+            <span>{tr("lutLibrary.removeQuestion", { name: pendingDeleteAsset.name })}</span>
             <button type="button" className="link-btn text-warn" disabled={busy} onClick={() => void removeAsset()}>
-              确认删除
+              {tr("aiModelCenterDialog.confirmDeletion")}
             </button>
-            <button type="button" className="link-btn" disabled={busy} onClick={() => setDeleteId("")}>取消</button>
+            <button type="button" className="link-btn" disabled={busy} onClick={() => setDeleteId("")}>{tr("aiModelCenterDialog.cancel")}</button>
           </div>
         )}
         <div className="person-hint">
-          仅支持标准 sRGB 3D .cube 文件（≤ 8 MB），配方仅保存内容哈希与强度，跨设备可精准溯源。
+          {tr("lutLibrary.standardSrgb3dCubeOnly8")}
         </div>
         {status && <div className="preset-status" role="status">{status}</div>}
         {error && <div className="text-warn" role="alert">{error}</div>}

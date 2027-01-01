@@ -1,3 +1,6 @@
+import { presetDefaults } from "../i18n/protocol";
+import { tr, locale } from "../i18n";
+import { classicDescription, presetText, slotName } from "../services/presetText";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -87,7 +90,7 @@ type PresetPanelTab = "classic" | PresetKind | "community";
 
 function normalizeOfflineLegacyRecipe(raw: unknown, baseRecipe: WorkbenchRecipe): WorkbenchRecipe {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("无效的旧版配方结构。");
+    throw new Error(tr("presetStackPanel.invalidLegacyRecipe"));
   }
   const neutral = createNeutralRecipe(baseRecipe);
   const obj = raw as Partial<WorkbenchRecipe>;
@@ -109,13 +112,13 @@ function normalizeOfflineLegacyRecipe(raw: unknown, baseRecipe: WorkbenchRecipe)
   return enforceChildSafeOnRecipe(normalized, normalized.preset === "child_safe");
 }
 
-const CLASSIC_TIER_ORDER = [
-  "商业婚纱",
-  "影棚韩系",
-  "外景清新",
-  "胶片氛围",
-  "真实自然",
-  "护童",
+const classicTierOrder = () => [
+  tr("editWorkbench.bridal"),
+  tr("editWorkbench.koreanStudio"),
+  tr("editWorkbench.freshOutdoors"),
+  tr("editWorkbench.filmMood"),
+  tr("editWorkbench.natural"),
+  tr("communityPlazaView.childSafe"),
 ] as const;
 
 const MAX_IMPORT_BYTES = 64_000_000;
@@ -166,11 +169,11 @@ const ORIGIN_BADGES: Partial<Record<PresetV2["origin"]["source"], string>> = {
   photoshop_acv: "PS",
   davinci_lut: "LUT",
   davinci_drx: "DRX",
-  hald_clut: "色卡",
-  image_pair_infer: "反推",
-  screenshot_ocr: "参数映射",
-  legacy_v1: "旧版",
-  community: "社区",
+  get hald_clut() { return tr("presetStackPanel.chart"); },
+  get image_pair_infer() { return tr("presetStackPanel.infer"); },
+  get screenshot_ocr() { return tr("presetStackPanel.mapSettings"); },
+  get legacy_v1() { return tr("presetStackPanel.legacy"); },
+  get community() { return tr("presetStackPanel.community"); },
 };
 
 function SlotStatusCard({
@@ -203,16 +206,16 @@ function SlotStatusCard({
           <Icon size={13} aria-hidden="true" />
           <span className="preset-slot-role">{label}</span>
           <strong className="preset-slot-name">
-            {slot ? slot.name : "未叠加"}
+            {slot ? slotName(slot) : tr("presetStackPanel.empty")}
           </strong>
           {slot?.modified && (
-            <span className="preset-slot-badge is-modified" title="真实参数已手工微调，继续调节强度将保留您的手工增量">
-              已微调
+            <span className="preset-slot-badge is-modified" title={tr("presetStackPanel.adjustingStrengthPreservesManualEdits")}>
+              {tr("presetStackPanel.modified")}
             </span>
           )}
           {slot?.childSafe && (
-            <span className="preset-slot-badge is-child-safe" title="已启用护童锁：禁用美型液化并限制磨皮美白上限">
-              护童锁
+            <span className="preset-slot-badge is-child-safe" title={tr("presetStackPanel.childProtectionBlocksReshapingAndLiquify")}>
+              {tr("presetMigrationDialog.childProtection")}
             </span>
           )}
         </span>
@@ -221,8 +224,8 @@ function SlotStatusCard({
             <button
               type="button"
               className="preset-slot-icon-btn"
-              title={slot.enabled ? "临时关闭该槽位效果" : "重新启用该槽位效果"}
-              aria-label={`${slot.enabled ? "关闭" : "启用"}${label}`}
+              title={slot.enabled ? tr("presetStackPanel.suspendThisSlot") : tr("presetStackPanel.enableThisSlotAgain")}
+              aria-label={`${slot.enabled ? tr("firstRunModelSetupDialog.close") : tr("presetStackPanel.enable")}${label}`}
               aria-pressed={slot.enabled}
               onClick={() => onToggleEnabled(!slot.enabled)}
             >
@@ -232,8 +235,8 @@ function SlotStatusCard({
               <button
                 type="button"
                 className="preset-slot-icon-btn"
-                title="清除手工微调，还原至预设当前强度"
-                aria-label={`复位${label}`}
+                title={tr("presetStackPanel.clearManualChangesAndRestorePreset")}
+                aria-label={tr("presetStackPanel.reset", { label })}
                 onClick={onReset}
               >
                 <RotateCcw size={13} />
@@ -242,8 +245,8 @@ function SlotStatusCard({
             <button
               type="button"
               className="preset-slot-icon-btn"
-              title={`清空${label}（仅还原该域参数，不影响另一槽位）`}
-              aria-label={`清空${label}`}
+              title={tr("presetStackPanel.clearWithoutChangingTheOtherSlot", { label })}
+              aria-label={tr("presetStackPanel.clear", { label })}
               onClick={onClear}
             >
               <X size={13} />
@@ -254,11 +257,11 @@ function SlotStatusCard({
 
       {slot && (
         <div className="preset-slot-strength-row">
-          <span className="preset-slot-strength-label">强度</span>
+          <span className="preset-slot-strength-label">{tr("manualRepairControls.strength")}</span>
           <input
             type="range"
             className="preset-slot-range"
-            aria-label={`${label}强度`}
+            aria-label={tr("presetStackPanel.strength", { label })}
             min={0}
             max={150}
             step={5}
@@ -304,7 +307,7 @@ export function PresetStackPanel({
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveKind, setSaveKind] = useState<PresetKind>("portrait");
   const [saveName, setSaveName] = useState("");
-  const [saveCategory, setSaveCategory] = useState("自定义");
+  const [saveCategory, setSaveCategory] = useState(tr("presetStackPanel.custom"));
   const [saveTagsText, setSaveTagsText] = useState("");
   const [saveScopes, setSaveScopes] = useState<PresetScope[]>(["portrait.skin"]);
   const [saving, setSaving] = useState(false);
@@ -360,21 +363,22 @@ export function PresetStackPanel({
     return tabItems.filter((item) => {
       if (favoritesOnly && !item.favorite) return false;
       if (!q) return true;
-      const hay = `${item.name} ${item.category} ${item.description} ${item.tags.join(" ")}`.toLocaleLowerCase();
+      const display = presetText(item);
+      const hay = `${display.name} ${display.category} ${display.description} ${display.tags.join(" ")} ${item.name} ${item.category} ${item.description} ${item.tags.join(" ")}`.toLocaleLowerCase();
       return hay.includes(q);
     });
-  }, [tabItems, favoritesOnly, query]);
+  }, [locale(), tabItems, favoritesOnly, query]);
 
   const groupedV2Items = useMemo(() => {
     const map = new Map<string, PresetV2[]>();
     for (const item of visibleItems) {
-      const group = item.category?.trim() || "未分组";
+      const group = presetText(item).category?.trim() || tr("presetStackPanel.ungrouped");
       const list = map.get(group);
       if (list) list.push(item);
       else map.set(group, [item]);
     }
     return [...map.entries()];
-  }, [visibleItems]);
+  }, [locale(), visibleItems]);
 
   const groupedClassicPresets = useMemo(() => {
     if (!classicPresets?.length) return [];
@@ -384,7 +388,7 @@ export function PresetStackPanel({
       const title = localizePresetName(preset.name, preset.display_name);
       const tier = classifyPresetTier(preset);
       if (q) {
-        const hay = `${title} ${preset.name} ${tier.label} ${preset.description || ""}`.toLocaleLowerCase();
+        const hay = `${title} ${preset.name} ${tier.label} ${classicDescription(preset) || ""}`.toLocaleLowerCase();
         if (!hay.includes(q)) continue;
       }
       const list = map.get(tier.label);
@@ -392,7 +396,7 @@ export function PresetStackPanel({
       else map.set(tier.label, [preset]);
     }
     const ordered: Array<[string, PresetConfig[]]> = [];
-    for (const label of CLASSIC_TIER_ORDER) {
+    for (const label of classicTierOrder()) {
       const list = map.get(label);
       if (list?.length) {
         ordered.push([label, list]);
@@ -403,7 +407,7 @@ export function PresetStackPanel({
       ordered.push(entry);
     }
     return ordered;
-  }, [classicPresets, query]);
+  }, [locale(), classicPresets, query]);
 
   const userPresets = useMemo(
     () => presetsV2.filter((item) => !item.builtin),
@@ -454,12 +458,12 @@ export function PresetStackPanel({
     setSaveName("");
     setSaveCategory(
       preferredKind === "portrait"
-        ? "我的人物预设"
+        ? tr("presetStackPanel.myPortrait")
         : preferredKind === "scene"
-          ? "我的场景色彩"
+          ? tr("presetStackPanel.myScene")
           : preferredKind === "combo"
-            ? "我的组合预设"
-            : "专项微调",
+            ? tr("presetStackPanel.myCombo")
+            : tr("deepLinkInstallDialog.targetedAdjustment"),
     );
     setSaveTagsText("");
     setSaveOpen(true);
@@ -534,12 +538,12 @@ export function PresetStackPanel({
       const requestBody: PresetV2CreatePayload = {
         kind: saveKind,
         name: title,
-        category: saveCategory.trim() || "自定义",
+        category: saveCategory.trim() || tr("presetStackPanel.custom"),
         tags,
-        description: `包含 ${saveScopes.length} 个白盒可微调板块。`,
+        description: tr("presetStackPanel.editableSections", { count: saveScopes.length }),
         origin: {
           source: "native",
-          fidelity_note: "100% 白盒参数，支持自由叠加与微调",
+          fidelity_note: tr("presetStackPanel.allSettingsCanBeLayeredAnd"),
         },
         scopes: saveScopes,
         child_safe: saveScopes.some((sc) => sc.startsWith("portrait.")) && recipe.preset === "child_safe",
@@ -573,7 +577,7 @@ export function PresetStackPanel({
           id: `user:${saveKind}:${Date.now().toString(36)}`,
           kind: saveKind,
           name: title,
-          category: requestBody.category || "自定义",
+          category: requestBody.category || tr("presetStackPanel.custom"),
           tags,
           description: requestBody.description || "",
           builtin: false,
@@ -594,9 +598,9 @@ export function PresetStackPanel({
       onPresetsChanged([...presetsV2Ref.current, created]);
       setSaveOpen(false);
       switchTab(created.kind);
-      setStatus(`已保存开放预设「${created.name}」（共 ${created.scopes.length} 个板块），可随时叠加使用。`);
+      setStatus(tr("presetStackPanel.savedWithEditableSectionsReadyTo", { name: created.name, count: created.scopes.length }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "保存开放预设失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetStackPanel.couldNotSaveOpenPreset"));
     } finally {
       releaseBusy(setSaving);
     }
@@ -617,14 +621,14 @@ export function PresetStackPanel({
 
     if (totalTruncated > 0) {
       preErrors.push({
-        filename: `超出单次导入上限 (${totalTruncated} 个文件未导入)`,
-        error: `单次最多导入 ${MAX_DROPPED_PRESET_FILES} 个文件，已跳过其余 ${totalTruncated} 个文件，请分批导入。`,
+        filename: tr("presetStackPanel.importLimitExceededFilesOmitted", { totalTruncated }),
+        error: tr("presetStackPanel.upToFilesPerImportImport", { MAX_DROPPED_PRESET_FILES, totalTruncated }),
       });
     }
 
     for (const file of trimmedFiles) {
       if (file.size > MAX_IMPORT_BYTES) {
-        preErrors.push({ filename: file.name, error: "文件超出 64 MB 体积安全限制。" });
+        preErrors.push({ filename: file.name, error: tr("presetStackPanel.fileExceeds64MbLimit") });
       } else {
         validFiles.push(file);
       }
@@ -665,7 +669,7 @@ export function PresetStackPanel({
               if (isBackendOnly) {
                 offlineErrors.push({
                   filename: file.name,
-                  error: "本地引擎当前离线，请等待引擎启动后再导入该商业格式预设。",
+                  error: tr("presetStackPanel.waitForTheLocalEngineBefore"),
                 });
                 continue;
               }
@@ -693,8 +697,8 @@ export function PresetStackPanel({
                   mapped_fields: [...offlineItem.scopes],
                   approximate_fields: [],
                   skipped_fields: [],
-                  warnings: ["当前处于离线模式，预设暂存于内存。"],
-                  fidelity_summary: `原生预设离线解析（${offlineItem.scopes.length} 个板块）`,
+                  warnings: [tr("presetStackPanel.offlinePresetHeldInMemoryOnly")],
+                  fidelity_summary: tr("presetStackPanel.nativePresetReadOfflineSections", { count: offlineItem.scopes.length }),
                   diagnostics: [],
                 });
               } else if (isLikelyXmpPreset(rawText, file.name)) {
@@ -706,7 +710,7 @@ export function PresetStackPanel({
                   id: `user:scene:${Date.now().toString(36)}_${offlinePresets.length}`,
                   kind: "scene",
                   name: parsedXmp.payload.name,
-                  category: parsedXmp.payload.category || "Lightroom 导入",
+                  category: parsedXmp.payload.category || presetDefaults.lightroom,
                   tags: parsedXmp.payload.tags || ["Lightroom", "XMP"],
                   description: parsedXmp.payload.description || "",
                   builtin: false,
@@ -733,8 +737,8 @@ export function PresetStackPanel({
                   mapped_fields: parsedXmp.mappedFields,
                   approximate_fields: [],
                   skipped_fields: [],
-                  warnings: ["当前处于离线模式，预设暂存于内存。"],
-                  fidelity_summary: `已映射 ${parsedXmp.mappedFields.length} 项真实滑块参数`,
+                  warnings: [tr("presetStackPanel.offlinePresetHeldInMemoryOnly")],
+                  fidelity_summary: tr("presetStackPanel.mappedSliders", { count: parsedXmp.mappedFields.length }),
                   diagnostics: [],
                 });
               } else {
@@ -750,9 +754,9 @@ export function PresetStackPanel({
                     id: `user:combo:${Date.now().toString(36)}_${offlinePresets.length}`,
                     kind: inferPresetKindFromScopes(finalScopes),
                     name: entry.name,
-                    category: entry.category || "旧版导入",
-                    tags: ["旧版导入"],
-                    description: "离线解析的旧版 v1 配方。",
+                    category: entry.category || presetDefaults.legacy,
+                    tags: [presetDefaults.legacy],
+                    description: tr("presetStackPanel.offlineV1Recipe"),
                     builtin: false,
                     favorite: false,
                     author: { name: "Local Studio", license: "CC0-1.0" },
@@ -779,7 +783,7 @@ export function PresetStackPanel({
                     approximate_fields: [],
                     skipped_fields: [],
                     warnings: [],
-                    fidelity_summary: `旧版 v1 配方离线解析（${finalScopes.length} 个板块）`,
+                    fidelity_summary: tr("presetStackPanel.offlineV1RecipeSections", { count: finalScopes.length }),
                     diagnostics: [],
                   });
                 }
@@ -787,7 +791,7 @@ export function PresetStackPanel({
             } catch (localErr) {
               offlineErrors.push({
                 filename: file.name,
-                error: localErr instanceof Error ? localErr.message : "格式无效",
+                error: localErr instanceof Error ? localErr.message : tr("presetStackPanel.invalidFormat"),
               });
             }
           }
@@ -828,25 +832,23 @@ export function PresetStackPanel({
         }
         const truncationNote =
           totalTruncated > 0
-            ? `（单次最多导入 ${MAX_DROPPED_PRESET_FILES} 个文件，已跳过其余 ${totalTruncated} 个，请分批导入）`
+            ? tr("presetStackPanel.limitFilesImportTheRemainingSeparately", { MAX_DROPPED_PRESET_FILES, totalTruncated })
             : "";
         setStatus(
-          `已导入 ${finalResult.presets.length} 个开放预设${
-            finalResult.imported_luts > 0 ? `（含 ${finalResult.imported_luts} 个 3D LUT）` : ""
-          }${truncationNote}。` +
+          tr("presetStackPanel.importedPresets", { count: finalResult.presets.length, value: finalResult.imported_luts > 0 ? tr("presetStackPanel.includingLuts", { imported_luts: finalResult.imported_luts }) : "", truncationNote }) +
             (finalResult.presets.length === 1
-              ? `已叠加应用「${finalResult.presets[0].name}」，右侧真实滑块可直接手工微调。`
-              : "点击下方诊断报告可查看逐项映射详情或一键套用。"),
+              ? tr("presetStackPanel.appliedAdjustSlidersOnTheRight", { name: finalResult.presets[0].name })
+              : tr("presetStackPanel.openTheReportBelowToInspect")),
         );
       }
 
       if (finalResult.errors.length > 0 && finalResult.presets.length === 0) {
-        setError(`导入未成功（${finalResult.errors.length} 项失败）：${finalResult.errors[0].error}`);
+        setError(tr("presetStackPanel.importFailedItems", { count: finalResult.errors.length, error: finalResult.errors[0].error }));
       } else if (finalResult.presets.length === 0 && finalResult.reports.length === 0) {
-        setError("未识别到可导入的预设文件。");
+        setError(tr("presetStackPanel.noSupportedPresetsFound"));
       }
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "商业预设导入失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetStackPanel.studioPresetImportFailed"));
     } finally {
       releaseBusy(setImporting);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -861,9 +863,9 @@ export function PresetStackPanel({
     try {
       const res = await rescanPresetsV2();
       onPresetsChanged(res.presets, res.library_root);
-      setStatus(`已重新扫描本地开放预设目录，共加载 ${res.count} 个预设。`);
+      setStatus(tr("presetStackPanel.rescannedLocalLibraryPresetsLoaded", { count: res.count }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "扫描本地预设目录失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetStackPanel.couldNotScanPresetFolder"));
     } finally {
       releaseBusy(setRescanning);
     }
@@ -877,7 +879,7 @@ export function PresetStackPanel({
     link.download = `${item.name.replace(/[<>:"/\\|?*]/g, "_").slice(0, 64)}.pcpreset`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setStatus(`已导出开放预设文件「${item.name}.pcpreset」。`);
+    setStatus(tr("presetStackPanel.exportedPcpreset", { name: item.name }));
   }
 
   async function downloadPack(ids: string[], packTitle: string) {
@@ -891,9 +893,9 @@ export function PresetStackPanel({
       link.download = `${packTitle.replace(/[<>:"/\\|?*]/g, "_").slice(0, 64)}.pcpack.zip`;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setStatus(`已导出便携预设包（共 ${ids.length} 个预设，含伴生 LUT）。`);
+      setStatus(tr("presetStackPanel.exportedPresetsWithLinkedLuts", { count: ids.length }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "打包导出失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetStackPanel.packExportFailed"));
     } finally {
       releaseBusy(setMutating);
     }
@@ -905,7 +907,7 @@ export function PresetStackPanel({
       const updated = await updatePresetV2(item.id, { favorite: !item.favorite });
       onPresetsChanged(presetsV2Ref.current.map((entry) => (entry.id === item.id ? updated : entry)));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "更新收藏状态失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetStackPanel.couldNotUpdateFavorite"));
     } finally {
       releaseBusy(setMutating);
     }
@@ -920,9 +922,9 @@ export function PresetStackPanel({
       onPresetsChanged(presetsV2Ref.current.map((entry) => (entry.id === item.id ? updated : entry)));
       setRenameId("");
       setRenameText("");
-      setStatus(`已重命名为「${updated.name}」。`);
+      setStatus(tr("presetStackPanel.renamedTo", { name: updated.name }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "重命名失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetStackPanel.renameFailed"));
     } finally {
       releaseBusy(setMutating);
     }
@@ -933,16 +935,16 @@ export function PresetStackPanel({
     setError("");
     setStatus("");
     try {
-      const copyName = `${item.name.slice(0, 54)} 副本`;
+      const copyName = tr("presetLibrary.copy", { name: item.name.slice(0, 54) });
       const created = await createPresetV2({
         kind: item.kind,
         name: copyName,
-        category: item.builtin ? "自定义副本" : item.category,
+        category: item.builtin ? tr("presetStackPanel.customCopy") : item.category,
         tags: item.tags,
         description: item.description,
         origin: {
           source: "native",
-          fidelity_note: `复制自「${item.name}」`,
+          fidelity_note: tr("presetStackPanel.copiedFrom", { name: item.name }),
         },
         scopes: item.scopes,
         default_strength: item.default_strength,
@@ -953,9 +955,9 @@ export function PresetStackPanel({
         thumbnail: item.thumbnail ?? null,
       });
       onPresetsChanged([...presetsV2Ref.current, created]);
-      setStatus(`已复制预设为可编辑副本「${created.name}」。`);
+      setStatus(tr("presetStackPanel.createdEditableCopy", { name: created.name }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "复制预设失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetStackPanel.couldNotCopyPreset"));
     } finally {
       releaseBusy(setMutating);
     }
@@ -967,9 +969,9 @@ export function PresetStackPanel({
       await deletePresetV2(item.id);
       onPresetsChanged(presetsV2Ref.current.filter((entry) => entry.id !== item.id));
       setDeleteId("");
-      setStatus(`已删除本地预设「${item.name}」，原图不受影响。`);
+      setStatus(tr("presetStackPanel.deletedLocallyOriginalImagesUntouched", { name: item.name }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "删除预设失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetStackPanel.presetDeletionFailed"));
     } finally {
       releaseBusy(setMutating);
     }
@@ -1002,10 +1004,10 @@ export function PresetStackPanel({
         window.open(submitUrl, "_blank", "noopener,noreferrer");
       }
       setStatus(
-        `已脱敏生成「${item.name}」的 PC2 分享码（${code.length} 字符，已剥离本机路径与画笔），${copied ? "已复制并打开社区投稿页" : "已打开社区投稿页（剪贴板不可用，请从投稿页复制）"}。`,
+        tr("presetStackPanel.pc2CodeForCharactersPathsAnd", { name: presetText(item).name, count: code.length, value: copied ? tr("presetStackPanel.copiedAndOpenedSubmissionPage") : tr("presetStackPanel.submissionPageOpenedCopyThereAs") }),
       );
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "生成社区脱敏分享码失败。");
+      setError(problem instanceof Error ? problem.message : tr("presetStackPanel.couldNotCreatePrivateDataFree"));
     } finally {
       releaseBusy(setMutating);
     }
@@ -1029,12 +1031,12 @@ export function PresetStackPanel({
           isDeepLink ? { deep_link: raw } : hasShareCode ? { code: raw } : { url: raw },
         );
         if (opened === false) {
-          setError("无法解析该分享码或安装链接，请核对内容是否完整。");
+          setError(tr("presetStackPanel.checkThatTheCodeOrInstall"));
           return;
         }
         setShareCodeText("");
         setShareCodeOpen(false);
-        setStatus("已打开安全安装预览确认框，请核对将改动的板块后确认入库。");
+        setStatus(tr("presetStackPanel.reviewTheAffectedSectionsBeforeConfirming"));
         return;
       }
 
@@ -1045,7 +1047,7 @@ export function PresetStackPanel({
         onApplyPresetV2(created);
         setShareCodeText("");
         setShareCodeOpen(false);
-        setStatus(`已解析 PC2 分享码并叠加应用「${created.name}」。`);
+        setStatus(tr("presetStackPanel.appliedFromPc2Code", { name: created.name }));
         return;
       }
 
@@ -1056,8 +1058,8 @@ export function PresetStackPanel({
       const created = await createPresetV2({
         kind: inferPresetKindFromScopes(finalScopes),
         name: entry.name,
-        category: entry.category || "社区分享",
-        tags: ["分享码"],
+        category: entry.category || presetDefaults.community,
+        tags: [presetDefaults.code],
         origin: { source: "community", imported_at: new Date().toISOString() },
         scopes: finalScopes,
         child_safe: validated.preset === "child_safe",
@@ -1067,7 +1069,7 @@ export function PresetStackPanel({
       onApplyPresetV2(created);
       setShareCodeText("");
       setShareCodeOpen(false);
-      setStatus(`已解析分享码并叠加应用「${created.name}」。`);
+      setStatus(tr("presetStackPanel.appliedFromCode", { name: created.name }));
     } catch (problem) {
       // Fallback: apply directly when local backend is offline
       if (problem instanceof ApiHttpError) {
@@ -1077,12 +1079,12 @@ export function PresetStackPanel({
       try {
         const entry = parsePresetShareCode(raw);
         const validated = normalizeOfflineLegacyRecipe(entry.recipe, recipe);
-        onApplyLegacyRecipe(validated, `分享码：${entry.name}`);
+        onApplyLegacyRecipe(validated, tr("presetStackPanel.shareCode", { name: entry.name }));
         setShareCodeText("");
         setShareCodeOpen(false);
-        setStatus(`当前离线，已直接应用分享码「${entry.name}」。`);
+        setStatus(tr("presetStackPanel.appliedOffline", { name: entry.name }));
       } catch {
-        setError(problem instanceof Error ? problem.message : "分享码无效或校验失败。");
+        setError(problem instanceof Error ? problem.message : tr("presetStackPanel.invalidOrUnverifiedCode"));
       }
     } finally {
       releaseBusy(setImporting);
@@ -1093,7 +1095,7 @@ export function PresetStackPanel({
     setError("");
     try {
       if (!navigator.clipboard?.writeText) {
-        setError("当前环境不支持自动写入剪贴板，请导出 .pcpreset 文件分享。");
+        setError(tr("presetStackPanel.clipboardUnavailableExportAPcpresetFile"));
         return;
       }
       const activeName = [stack.portrait?.name, stack.scene?.name].filter(Boolean).join(" + ") || recipe.preset;
@@ -1107,9 +1109,9 @@ export function PresetStackPanel({
         code = await encodePc2ShareCode({
           kind: inferredKind,
           name: activeName,
-          category: "社区分享",
-          description: `包含 ${finalScopes.length} 个白盒板块`,
-          tags: ["社区分享"],
+          category: presetDefaults.community,
+          description: presetDefaults.pc2Sections(finalScopes.length),
+          tags: [presetDefaults.community],
           author: { name: "Local Studio", license: "CC0-1.0" },
           scopes: finalScopes,
           default_strength: 1.0,
@@ -1119,12 +1121,12 @@ export function PresetStackPanel({
           payload: extractPresetPayloadFromRecipe(recipe, finalScopes),
         });
       } catch {
-        code = encodePresetShareCode({ name: activeName, category: "商业精修", recipe });
+        code = encodePresetShareCode({ name: activeName, category: presetDefaults.retouch, recipe });
       }
       await navigator.clipboard.writeText(code);
-      setStatus(`已复制当前叠层配方「${activeName}」的 ${code.slice(0, 3)} 压缩分享码（${code.length} 字符）。`);
+      setStatus(tr("presetStackPanel.copiedAsACompressedCodeCharacters", { activeName, value: code.slice(0, 3), count: code.length }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "无法复制分享码。");
+      setError(problem instanceof Error ? problem.message : tr("presetLibrary.couldNotCopyCode"));
     }
   }
 
@@ -1137,21 +1139,21 @@ export function PresetStackPanel({
   const navTabs = useMemo<Array<{ key: PresetPanelTab; label: string }>>(() => {
     const list: Array<{ key: PresetPanelTab; label: string }> = [];
     if (hasClassicPresets) {
-      list.push({ key: "classic", label: "经典" });
+      list.push({ key: "classic", label: tr("presetStackPanel.classic") });
     }
     list.push(
-      { key: "portrait", label: "人物" },
-      { key: "scene", label: "场景" },
-      { key: "combo", label: "组合" },
+      { key: "portrait", label: tr("communityPlazaView.portrait") },
+      { key: "scene", label: tr("communityPlazaView.scene") },
+      { key: "combo", label: tr("communityPlazaView.combo") },
     );
     if (countsByKind.modifier > 0) {
-      list.push({ key: "modifier", label: "微调" });
+      list.push({ key: "modifier", label: tr("communityPlazaView.modifier") });
     }
     if (community) {
-      list.push({ key: "community", label: "社区" });
+      list.push({ key: "community", label: tr("presetStackPanel.community") });
     }
     return list;
-  }, [hasClassicPresets, countsByKind.modifier, community]);
+  }, [locale(), hasClassicPresets, countsByKind.modifier, community]);
 
   useEffect(() => {
     if (navTabs.length > 0 && !navTabs.some((tab) => tab.key === activeTab)) {
@@ -1184,7 +1186,7 @@ export function PresetStackPanel({
       }}
     >
       {/* 统一精简顶部 Tab 栏（参考像素蛋糕：单行切换，无多层嵌套） */}
-      <div className="preset-tabs-bar" role="tablist" aria-label="风格预设分类">
+      <div className="preset-tabs-bar" role="tablist" aria-label={tr("presetStackPanel.styleCategories")}>
         {navTabs.map((tab) => (
           <button
             key={tab.key}
@@ -1201,11 +1203,11 @@ export function PresetStackPanel({
 
       {/* 仅在已叠加槽位时展示紧凑强度控制条，未叠加时不占空间 */}
       {hasAnyActiveSlot && (
-        <div className="preset-slot-stack" role="region" aria-label="可叠加预设槽位">
+        <div className="preset-slot-stack" role="region" aria-label={tr("presetStackPanel.presetSlots")}>
           {stack.portrait && (
             <SlotStatusCard
               slotKind="portrait"
-              label="人物预设"
+              label={tr("deepLinkInstallDialog.portraitPreset")}
               slot={stack.portrait}
               onSetStrength={(val) => onSetSlotStrength("portrait", val)}
               onToggleEnabled={(en) => onToggleSlotEnabled("portrait", en)}
@@ -1216,7 +1218,7 @@ export function PresetStackPanel({
           {stack.scene && (
             <SlotStatusCard
               slotKind="scene"
-              label="场景色彩"
+              label={tr("deepLinkInstallDialog.sceneColor")}
               slot={stack.scene}
               onSetStrength={(val) => onSetSlotStrength("scene", val)}
               onToggleEnabled={(en) => onToggleSlotEnabled("scene", en)}
@@ -1231,14 +1233,14 @@ export function PresetStackPanel({
       {community?.activeTrialId && (
         <div className="community-trial-banner" role="status">
           <span>
-            <Eye size={12} aria-hidden="true" /> 正在试看「{community.activeTrialName}」（未入库）
+            <Eye size={12} aria-hidden="true" /> {tr("presetStackPanel.trying")}{community.activeTrialName}{tr("presetStackPanel.unsaved")}
           </span>
           <button
             type="button"
             className="link-btn"
             onClick={() => community.onCancelTrial()}
           >
-            退出试看
+            {tr("communityPlazaView.endTrial")}
           </button>
         </div>
       )}
@@ -1261,8 +1263,8 @@ export function PresetStackPanel({
           <Search size={12} className="preset-search-icon" aria-hidden="true" />
           <input
             type="search"
-            aria-label="搜索预设"
-            placeholder="搜索预设名称…"
+            aria-label={tr("presetLibrary.searchPresets")}
+            placeholder={tr("presetStackPanel.searchByName")}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
@@ -1271,8 +1273,8 @@ export function PresetStackPanel({
           <button
             type="button"
             className={`preset-v2-fav-filter ${favoritesOnly ? "active" : ""}`}
-            title="仅显示已收藏"
-            aria-label="仅显示已收藏"
+            title={tr("presetStackPanel.showFavoritesOnly")}
+            aria-label={tr("presetStackPanel.showFavoritesOnly")}
             aria-pressed={favoritesOnly}
             onClick={() => setFavoritesOnly((prev) => !prev)}
           >
@@ -1283,7 +1285,7 @@ export function PresetStackPanel({
 
       {/* 单列文字列表（像素蛋糕式分组目录，无图片卡片噪音） */}
       {activeTab === "classic" && hasClassicPresets ? (
-        <div className="preset-text-list" role="group" aria-label="经典人像预设列表">
+        <div className="preset-text-list" role="group" aria-label={tr("presetStackPanel.classicPortraits")}>
           {groupedClassicPresets.map(([groupName, groupItems]) => {
             const groupKey = `classic:${groupName}`;
             const isCollapsed = !isSearching && Boolean(collapsedGroups[groupKey]);
@@ -1317,7 +1319,7 @@ export function PresetStackPanel({
                             type="button"
                             className="preset-list-trigger"
                             aria-pressed={isCurrent}
-                            title={`${title} · ${preset.description}`}
+                            title={`${title} · ${classicDescription(preset)}`}
                             onClick={() => onSelectClassicPreset?.(preset.name)}
                           >
                             <span className="preset-list-check" aria-hidden="true">
@@ -1334,11 +1336,11 @@ export function PresetStackPanel({
             );
           })}
           {!groupedClassicPresets.length && (
-            <div className="empty-muted preset-v2-empty">未找到匹配的经典预设。</div>
+            <div className="empty-muted preset-v2-empty">{tr("presetStackPanel.noMatchingClassicPresets")}</div>
           )}
         </div>
       ) : (
-        <div className="preset-text-list" role="group" aria-label="开放预设列表">
+        <div className="preset-text-list" role="group" aria-label={tr("presetStackPanel.openPresets")}>
           {groupedV2Items.map(([groupName, groupItems]) => {
             const groupKey = `${activeTab}:${groupName}`;
             const isCollapsed = !isSearching && Boolean(collapsedGroups[groupKey]);
@@ -1392,23 +1394,23 @@ export function PresetStackPanel({
                               }}
                             >
                               <input
-                                aria-label="重命名预设"
+                                aria-label={tr("presetStackPanel.renamePreset")}
                                 value={renameText}
                                 maxLength={60}
                                 disabled={busy}
                                 onChange={(event) => setRenameText(event.target.value)}
                               />
-                              <button type="submit" className="link-btn" disabled={busy || !renameText.trim()}>存</button>
+                              <button type="submit" className="link-btn" disabled={busy || !renameText.trim()}>{tr("presetStackPanel.save")}</button>
                               <button type="button" className="link-btn" disabled={busy} onClick={() => setRenameId("")}>×</button>
                             </form>
                           ) : !item.builtin && deleteId === item.id ? (
                             <div className="preset-list-confirm">
-                              <span className="preset-list-name">删除「{item.name}」？</span>
+                              <span className="preset-list-name">{tr("presetStackPanel.delete", { name: item.name })}</span>
                               <button type="button" className="link-btn text-warn" disabled={busy} onClick={() => void handleDelete(item)}>
-                                确认删
+                                {tr("presetStackPanel.delete2")}
                               </button>
                               <button type="button" className="link-btn" disabled={busy} onClick={() => setDeleteId("")}>
-                                取消
+                                {tr("aiModelCenterDialog.cancel")}
                               </button>
                             </div>
                           ) : (
@@ -1417,15 +1419,15 @@ export function PresetStackPanel({
                                 type="button"
                                 className="preset-list-trigger"
                                 aria-pressed={isCurrent}
-                                title={`${item.name} · ${item.description || item.category}`}
+                                title={`${presetText(item).name} · ${presetText(item).description || presetText(item).category}`}
                                 onClick={() => onApplyPresetV2(item)}
                               >
                                 <span className="preset-list-check" aria-hidden="true">
                                   {isCurrent ? <Check size={12} /> : null}
                                 </span>
-                                <span className="preset-list-name">{item.name}</span>
+                                <span className="preset-list-name">{presetText(item).name}</span>
                                 {(originBadge || !item.builtin) && (
-                                  <span className="preset-list-tag">{originBadge || "自定义"}</span>
+                                  <span className="preset-list-tag">{originBadge || tr("presetStackPanel.custom")}</span>
                                 )}
                               </button>
                               {!isInlineEditing && (
@@ -1434,7 +1436,7 @@ export function PresetStackPanel({
                                     <button
                                       type="button"
                                       className={`preset-v2-mini-btn ${item.favorite ? "active is-pinned" : ""}`}
-                                      title={item.favorite ? "取消收藏" : "收藏"}
+                                      title={item.favorite ? tr("presetLibrary.unfavorite") : tr("presetLibrary.favorite")}
                                       disabled={busy}
                                       onClick={() => void handleToggleFavorite(item)}
                                     >
@@ -1445,7 +1447,7 @@ export function PresetStackPanel({
                                     <button
                                       type="button"
                                       className="preset-v2-mini-btn"
-                                      title="重命名预设"
+                                      title={tr("presetStackPanel.renamePreset")}
                                       disabled={busy}
                                       onClick={() => {
                                         setDeleteId("");
@@ -1459,7 +1461,7 @@ export function PresetStackPanel({
                                   <button
                                     type="button"
                                     className="preset-v2-mini-btn"
-                                    title={item.builtin ? "复制内置预设为可编辑副本" : "复制预设"}
+                                    title={item.builtin ? tr("presetStackPanel.makeAnEditableCopyOfThis") : tr("presetStackPanel.duplicatePreset")}
                                     disabled={busy}
                                     onClick={() => void handleDuplicate(item)}
                                   >
@@ -1468,7 +1470,7 @@ export function PresetStackPanel({
                                   <button
                                     type="button"
                                     className="preset-v2-mini-btn"
-                                    title="导出为 .pcpreset 文件"
+                                    title={tr("presetStackPanel.exportPcpreset")}
                                     onClick={() => downloadSinglePreset(item)}
                                   >
                                     <Download size={11} />
@@ -1477,7 +1479,7 @@ export function PresetStackPanel({
                                     <button
                                       type="button"
                                       className="preset-v2-mini-btn"
-                                      title="一键脱敏分享到社区广场"
+                                      title={tr("presetStackPanel.shareToCommunityWithoutLocalData")}
                                       disabled={busy}
                                       onClick={() => void handleShareToCommunity(item)}
                                     >
@@ -1488,7 +1490,7 @@ export function PresetStackPanel({
                                     <button
                                       type="button"
                                       className="preset-v2-mini-btn"
-                                      title="删除本地预设"
+                                      title={tr("presetStackPanel.deleteLocalPreset")}
                                       disabled={busy}
                                       onClick={() => {
                                         setRenameId("");
@@ -1513,8 +1515,8 @@ export function PresetStackPanel({
           {!groupedV2Items.length && (
             <div className="empty-muted preset-v2-empty">
               {activeTab === "modifier"
-                ? "暂无专项微调预设，点击下方「保存预设」即可创建。"
-                : "暂无匹配预设，可点击下方导入或直接拖入预设文件 / ZIP。"}
+                ? tr("presetStackPanel.noModifiersUseSavePresetTo")
+                : tr("presetStackPanel.noMatchesImportOrDropA")}
             </div>
           )}
         </div>
@@ -1528,26 +1530,26 @@ export function PresetStackPanel({
           disabled={busy}
           onClick={openSaveDrawer}
         >
-          <Plus size={12} aria-hidden="true" /> 保存预设
+          <Plus size={12} aria-hidden="true" /> {tr("presetLibrary.savePreset")}
         </button>
         <button
           type="button"
           className="preset-footer-btn"
           disabled={busy}
-          title="支持 Lightroom、Photoshop、达芬奇、Capture One、.pcpreset 与 .zip 压缩包"
+          title={tr("presetStackPanel.lightroomPhotoshopResolveCaptureOnePcpreset")}
           onClick={() => fileInputRef.current?.click()}
         >
-          <Upload size={12} aria-hidden="true" /> {importing ? "导入中…" : "导入预设 / ZIP"}
+          <Upload size={12} aria-hidden="true" /> {importing ? tr("presetStackPanel.importing") : tr("presetStackPanel.importPresetsZip")}
         </button>
         <button
           type="button"
           className="preset-footer-btn"
           disabled={busy}
-          title="批量导入整个商业预设文件夹（支持直接拖拽到列表）"
-          aria-label="导入预设文件夹"
+          title={tr("presetStackPanel.importAPresetFolderOrDrop")}
+          aria-label={tr("presetStackPanel.importFolder")}
           onClick={() => folderInputRef.current?.click()}
         >
-          <FolderUp size={12} aria-hidden="true" /> 文件夹
+          <FolderUp size={12} aria-hidden="true" /> {tr("presetStackPanel.folder")}
         </button>
       </div>
 
@@ -1591,15 +1593,15 @@ export function PresetStackPanel({
           }}
         >
           <div className="preset-v2-save-head">
-            <strong>保存预设（勾选要写入的板块）</strong>
-            <button type="button" className="link-btn" onClick={() => setSaveOpen(false)}>取消</button>
+            <strong>{tr("presetStackPanel.savePresetChooseSections")}</strong>
+            <button type="button" className="link-btn" onClick={() => setSaveOpen(false)}>{tr("aiModelCenterDialog.cancel")}</button>
           </div>
-          <div className="preset-v2-save-kind-row" role="group" aria-label="预设保存类型">
+          <div className="preset-v2-save-kind-row" role="group" aria-label={tr("presetStackPanel.presetType")}>
             {([
-              ["portrait", "人物预设"],
-              ["scene", "场景色彩"],
-              ["combo", "组合预设"],
-              ["modifier", "专项微调"],
+              ["portrait", tr("deepLinkInstallDialog.portraitPreset")],
+              ["scene", tr("deepLinkInstallDialog.sceneColor")],
+              ["combo", tr("deepLinkInstallDialog.comboPreset")],
+              ["modifier", tr("deepLinkInstallDialog.targetedAdjustment")],
             ] as const).map(([kind, label]) => (
               <button
                 key={kind}
@@ -1614,8 +1616,8 @@ export function PresetStackPanel({
           </div>
           <div className="input-row">
             <input
-              aria-label="新预设名称"
-              placeholder="预设名称（如：新娘冷白肌 / 胶片绿调）"
+              aria-label={tr("presetStackPanel.newPresetName")}
+              placeholder={tr("presetStackPanel.nameEGBridalCoolOr")}
               value={saveName}
               maxLength={60}
               disabled={saving}
@@ -1626,28 +1628,28 @@ export function PresetStackPanel({
               className="btn btn-secondary"
               disabled={!saveName.trim() || !saveScopes.length || saving}
             >
-              {saving ? "保存中…" : "保存"}
+              {saving ? tr("presetLibrary.saving") : tr("presetLibrary.save")}
             </button>
           </div>
           <div className="preset-v2-save-meta">
             <input
-              aria-label="预设分组"
-              placeholder="分组名称"
+              aria-label={tr("presetLibrary.presetGroup")}
+              placeholder={tr("presetStackPanel.groupName")}
               value={saveCategory}
               maxLength={40}
               disabled={saving}
               onChange={(event) => setSaveCategory(event.target.value)}
             />
             <input
-              aria-label="预设标签"
-              placeholder="标签（空格或逗号分隔）"
+              aria-label={tr("presetStackPanel.presetTags")}
+              placeholder={tr("presetStackPanel.tagsSeparatedBySpacesOrCommas")}
               value={saveTagsText}
               maxLength={80}
               disabled={saving}
               onChange={(event) => setSaveTagsText(event.target.value)}
             />
           </div>
-          <div className="preset-scope-checklist" role="group" aria-label="勾选保存的参数板块">
+          <div className="preset-scope-checklist" role="group" aria-label={tr("presetStackPanel.selectSectionsToSave")}>
             {availableScopesForSave.map((item) => {
               const checked = saveScopes.includes(item.scope);
               return (
@@ -1667,26 +1669,26 @@ export function PresetStackPanel({
 
       {/* 收纳次要管理操作：迁移像素蛋糕 / 分享码 / 目录 / 导出 */}
       <details className="preset-transfer-drawer preset-manage-drawer">
-        <summary>更多管理 · 迁移像素蛋糕 / 分享码 / 导出</summary>
+        <summary>{tr("presetStackPanel.moreMigrationCodesAndExport")}</summary>
         <div className="preset-transfer-body">
           <button
             type="button"
             className="btn btn-glass btn-xs preset-migration-entry-btn"
             disabled={busy}
-            title="合法零逆向迁移像素蛋糕、美图云修、醒图、达芬奇等封闭预设：色卡 1:1 克隆 + LUT 白盒拆解 + 双图反推 + 参数映射"
+            title={tr("presetStackPanel.migratePixcakeMeituXingtuAndResolve")}
             onClick={() => setMigrationOpen(true)}
           >
             <Wand2 size={12} aria-hidden="true" />
-            <span>迁移像素蛋糕 / 其他软件预设</span>
+            <span>{tr("presetStackPanel.migratePresetsFromOtherEditors")}</span>
           </button>
           {libraryRoot && (
             <div className="preset-root-hint" title={libraryRoot}>
-              本地开放库：{libraryRoot}
+              {tr("presetStackPanel.localLibrary")} {libraryRoot}
             </div>
           )}
           <div className="preset-actions">
             <button type="button" className="link-btn" disabled={busy} onClick={() => void handleRescan()}>
-              <FolderSync size={11} aria-hidden="true" /> {rescanning ? "扫描中…" : "重新扫描目录"}
+              <FolderSync size={11} aria-hidden="true" /> {rescanning ? tr("personalMaxQualityPanel.scanning") : tr("presetStackPanel.rescan")}
             </button>
             <button
               type="button"
@@ -1694,7 +1696,7 @@ export function PresetStackPanel({
               disabled={busy || !userPresets.length}
               onClick={() => void downloadPack(userPresets.map((p) => p.id), "portrait-craft-user-pack")}
             >
-              导出全部预设包 (.zip)
+              {tr("presetStackPanel.exportAllZip")}
             </button>
             <button
               type="button"
@@ -1705,10 +1707,10 @@ export function PresetStackPanel({
                 setError("");
               }}
             >
-              分享码导入
+              {tr("presetLibrary.importCode")}
             </button>
             <button type="button" className="link-btn" disabled={busy} onClick={() => void handleCopyShareCode()}>
-              复制当前分享码
+              {tr("presetStackPanel.copyCurrentCode")}
             </button>
           </div>
           {shareCodeOpen && (
@@ -1721,14 +1723,14 @@ export function PresetStackPanel({
             >
               <div className="input-row">
                 <input
-                  aria-label="预设分享码"
-                  placeholder="粘贴 PC2-/PC1- 分享码、官网链接或 portraitcraft:// 深度链接"
+                  aria-label={tr("presetLibrary.presetCode")}
+                  placeholder={tr("presetStackPanel.pastePc2Pc1OfficialLinkOr")}
                   value={shareCodeText}
                   disabled={importing}
                   onChange={(event) => setShareCodeText(event.target.value)}
                 />
                 <button type="submit" className="btn btn-secondary" disabled={!shareCodeText.trim() || importing}>
-                  解析导入
+                  {tr("presetLibrary.import")}
                 </button>
               </div>
             </form>
@@ -1767,7 +1769,7 @@ export function PresetStackPanel({
             }
           }
           setStatus(
-            `已迁移入库 ${created.length} 个白盒预设（${created.map((p) => p.name).join(" + ")}）${applyImmediately ? "并立即叠加套用" : ""}。`,
+            tr("presetStackPanel.migratedEditablePresets", { count: created.length, value: created.map((p) => p.name).join(" + "), value3: applyImmediately ? tr("presetMigrationDialog.andApplied") : "" }),
           );
         }}
       />

@@ -1,0 +1,94 @@
+/* Use the operating system's local glyphs even when the editor is offline. */
+:root:lang(en) {
+  --pc-font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+:root:lang(zh-CN) {
+  --pc-font-sans: "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif;
+}
+:root:lang(ja) {
+  --pc-font-sans: "Segoe UI Variable Text", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", Meiryo, "Noto Sans CJK JP", system-ui, sans-serif;
+  line-break: strict;
+}
+:root, .public-review, .review-state-page {
+  font-family: var(--pc-font-sans);
+}
+.language-select {
+  min-width: 0;
+  max-width: 100%;
+  width: fit-content;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  color: inherit;
+  background: var(--pc-surface, #22242a);
+  border: 1px solid rgb(170 180 194 / 36%);
+  font: inherit;
+  font-size: 13px;
+  color-scheme: dark;
+}
+.language-select option { background: #22242a; color: #f2f3f4; }
+.language-select:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.review-state-page > .language-select {
+  position: absolute;
+  inset-block-start: max(16px, env(safe-area-inset-top));
+  inset-inline-end: max(16px, env(safe-area-inset-right));
+}
+.public-review .review-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  height: auto;
+  align-items: center;
+}
+.review-header .review-deadline { margin-inline-start: auto; }
+.review-header .language-select { flex: 0 1 auto; }
+.public-review .review-status-strip { flex-wrap: wrap; height: auto; }
+.public-review :is(.review-intro, .review-controls, .review-choice-group, .review-status-strip) > *,
+.pc-settings-layout > *, .inspector-heading-group, .ai-model-desc, .hub-feature-title,
+.hub-hero-card-title, .preset-list-name, .range-label-wrap { min-width: 0; }
+:is(.pc-settings-nav-item, .ai-model-desc, .review-status-strip, .review-deadline, .review-controls,
+    .hub-feature-title, .hub-hero-card-title, .inspector-heading-group, th, .delivery-error) {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+:is(.pc-settings-nav-item, .pc-settings-dialog button, .review-controls button, .public-review .review-primary,
+    .ai-model-center button, .hub-tab-btn, .hub-control-btn, .edit-tabs button) {
+  height: auto;
+  white-space: normal;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.pc-settings-nav-item { min-height: 34px; }
+:is(.pc-settings-nav-item, .hub-tab-btn, .hub-control-btn, .edit-tabs button) svg { flex-shrink: 0; }
+.edit-workbench .edit-tabs { flex-wrap: wrap; height: auto; }
+.edit-workbench .edit-tabs button { min-width: 0; min-height: 28px; }
+:root:is(:lang(en), :lang(ja)) .edit-workbench .range-label-wrap {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.2;
+}
+@media (max-width: 650px) {
+  .review-header .language-select { margin-inline-start: auto; }
+  .review-header .review-deadline { order: 3; flex-basis: 100%; text-align: start; }
+  .public-review .review-wordmark { letter-spacing: .06em; }
+}
+
+/* Allocate scope tabs by text width, especially the longer English "Background". */
+.edit-workbench .btn.btn-xs:not(.btn-icon),
+.edit-workbench .atelier-subtab-btn {
+  min-width: 0;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+}
+.edit-workbench .edit-tabs.edit-scopes {
+  display: flex;
+  gap: 2px;
+}
+.edit-workbench .edit-scopes button {
+  flex: 1 0 auto;
+  padding-inline: 4px;
+  overflow-wrap: normal;
+  white-space: nowrap;
+}

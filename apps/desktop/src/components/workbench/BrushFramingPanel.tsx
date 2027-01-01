@@ -1,3 +1,5 @@
+import type { HistoryLabel } from "../../i18n/history";
+import { tr } from "../../i18n";
 import { useEffect, useRef, useState } from "react";
 import { Crop, Sparkles } from "lucide-react";
 import { analyzeAutoUpright } from "../../services/client";
@@ -41,7 +43,7 @@ export interface BrushFramingPanelProps {
   faceCount: number;
   localEditorState: LocalEditorState;
   onLocalEditorState: (patch: Partial<LocalEditorState>) => void;
-  onLocalSettings: (settings: EditSettings, label?: string) => void;
+  onLocalSettings: (settings: EditSettings, label?: HistoryLabel) => void;
   manualRepair: ManualRepairActions;
   cropMode: boolean;
   draftFraming?: Framing | null;
@@ -156,7 +158,7 @@ export function BrushFramingPanel({
           />
           {onLiquifyState && (
             <>
-              <div className="edit-subdivider">手工液化推拉与冻结保护</div>
+              <div className="edit-subdivider">{tr("brushFramingPanel.liquifyAndFreeze")}</div>
               <ManualLiquifyControls
                 settings={settings}
                 state={liquifyState}
@@ -171,7 +173,7 @@ export function BrushFramingPanel({
           )}
           {onFreqSepState && (
             <>
-              <div className="edit-subdivider">高低频分离双层画笔 (Frequency Separation)</div>
+              <div className="edit-subdivider">{tr("brushFramingPanel.frequencySeparationBrushes")}</div>
               <FrequencySeparationControls
                 settings={settings}
                 state={freqSepState}
@@ -186,7 +188,7 @@ export function BrushFramingPanel({
           )}
           {onDodgeBurnState && (
             <>
-              <div className="edit-subdivider">中性灰加深 / 减淡画笔 (Dodge & Burn)</div>
+              <div className="edit-subdivider">{tr("brushFramingPanel.dodgeAndBurn")}</div>
               <ManualDodgeBurnControls
                 settings={settings}
                 state={dodgeBurnState}
@@ -197,7 +199,7 @@ export function BrushFramingPanel({
               />
             </>
           )}
-          <div className="edit-subdivider">保护画笔 / 手动修复 / 克隆 / 蒙版修正</div>
+          <div className="edit-subdivider">{tr("brushFramingPanel.protectHealCloneAndRefineMasks")}</div>
           <ManualRepairControls
             {...manualRepair}
             settings={settings}
@@ -210,7 +212,7 @@ export function BrushFramingPanel({
       {showCrop && (
         <>
           <div className="edit-subdivider framing-header-row">
-            <span>构图裁切、拉直与透视校正</span>
+            <span>{tr("brushFramingPanel.cropStraightenAndPerspective")}</span>
             {onToggleCropMode && (
               <button
                 type="button"
@@ -219,15 +221,15 @@ export function BrushFramingPanel({
                 disabled={!previewReady}
                 onClick={onToggleCropMode}
               >
-                <Crop size={13} aria-hidden="true" /> {cropMode ? "完成裁切" : "画布裁切"}
+                <Crop size={13} aria-hidden="true" /> {cropMode ? tr("brushFramingPanel.finishCrop") : tr("brushFramingPanel.cropOnCanvas")}
               </button>
             )}
           </div>
           <div className="edit-fields">
             <label className="field">
-              <span>裁剪比例</span>
+              <span>{tr("brushFramingPanel.cropRatio")}</span>
               <select
-                aria-label="裁剪比例"
+                aria-label={tr("brushFramingPanel.cropRatio")}
                 value={activeFraming.aspect_ratio}
                 onChange={(event) => {
                   const nextRatio = event.target.value as Framing["aspect_ratio"];
@@ -236,21 +238,21 @@ export function BrushFramingPanel({
                       aspect_ratio: nextRatio,
                       ...(nextRatio !== "free" ? { crop_box: null } : {}),
                     },
-                    "调整裁剪比例",
+                    tr("brushFramingPanel.adjustAspectRatio"),
                   );
                 }}
               >
                 {ASPECT_RATIOS.map((ratio) => (
                   <option key={ratio} value={ratio}>
-                    {ratio === "original" ? "原始比例" : ratio === "free" ? "自由比例" : ratio}
+                    {ratio === "original" ? tr("cropStraightenOverlay.originalRatio") : ratio === "free" ? tr("cropStraightenOverlay.free") : ratio}
                   </option>
                 ))}
               </select>
             </label>
             <label className="field">
-              <span>旋转</span>
+              <span>{tr("brushFramingPanel.rotate")}</span>
               <select
-                aria-label="旋转"
+                aria-label={tr("brushFramingPanel.rotate")}
                 value={activeFraming.rotation}
                 onChange={(event) => {
                   const nextRot = Number(event.target.value) as Framing["rotation"];
@@ -259,7 +261,7 @@ export function BrushFramingPanel({
                       rotation: nextRot,
                       ...(activeFraming.aspect_ratio !== "free" ? { crop_box: null } : {}),
                     },
-                    "旋转画面",
+                    tr("brushFramingPanel.rotateImage"),
                   );
                 }}
               >
@@ -269,19 +271,19 @@ export function BrushFramingPanel({
           </div>
           <div className="edit-checks framing-flips-row">
             <label className="atelier-switch-row">
-              <span>水平镜像</span>
+              <span>{tr("brushFramingPanel.mirrorHorizontally")}</span>
               <input
                 type="checkbox"
                 checked={activeFraming.flip_horizontal}
-                onChange={(event) => updateFraming({ flip_horizontal: event.target.checked }, "水平镜像翻转")}
+                onChange={(event) => updateFraming({ flip_horizontal: event.target.checked }, tr("brushFramingPanel.flipImageHorizontally"))}
               />
             </label>
             <label className="atelier-switch-row">
-              <span>垂直镜像</span>
+              <span>{tr("brushFramingPanel.mirrorVertically")}</span>
               <input
                 type="checkbox"
                 checked={activeFraming.flip_vertical === true}
-                onChange={(event) => updateFraming({ flip_vertical: event.target.checked }, "垂直镜像翻转")}
+                onChange={(event) => updateFraming({ flip_vertical: event.target.checked }, tr("brushFramingPanel.flipImageVertically"))}
               />
             </label>
             <button
@@ -313,14 +315,14 @@ export function BrushFramingPanel({
                       straighten_angle: Math.round(res.straighten_angle * 10) / 10,
                       perspective_vertical: Math.round(res.perspective_vertical),
                     },
-                    "AI 自动水平与透视扶正",
+                    tr("brushFramingPanel.aiLevelAndPerspective"),
                   );
                   current.onNotice?.(
-                    `AI 自动扶正：水平 ${res.straighten_angle >= 0 ? "+" : ""}${res.straighten_angle.toFixed(1)}°，垂直透视 ${res.perspective_vertical >= 0 ? "+" : ""}${Math.round(res.perspective_vertical)}`,
+                    tr("brushFramingPanel.aiStraightenLevelVertical", { value: res.straighten_angle >= 0 ? "+" : "", value2: res.straighten_angle.toFixed(1), value3: res.perspective_vertical >= 0 ? "+" : "", value4: Math.round(res.perspective_vertical) }),
                   );
                 } catch (err) {
                   if (controller.signal.aborted) return;
-                  latestRef.current.onNotice?.(`AI 自动扶正失败：${err instanceof Error ? err.message : String(err)}`);
+                  latestRef.current.onNotice?.(tr("brushFramingPanel.autoStraightenFailed", { value: err instanceof Error ? err.message : String(err) }));
                 } finally {
                   if (uprightAbortRef.current === controller) {
                     uprightAbortRef.current = null;
@@ -330,7 +332,7 @@ export function BrushFramingPanel({
               }}
             >
               <Sparkles size={12} />
-              {uprightBusy ? "分析中…" : "AI 自动扶正"}
+              {uprightBusy ? tr("editWorkbench.analyzing") : tr("brushFramingPanel.aiStraighten")}
             </button>
             <button
               type="button"
@@ -349,43 +351,43 @@ export function BrushFramingPanel({
                 onChange({
                   ...recipe,
                   adjustments: { ...settings, framing: resetFraming },
-                }, "重置构图裁切");
+                }, tr("brushFramingPanel.resetCrop"));
               }}
             >
-              重置构图
+              {tr("brushFramingPanel.resetFraming")}
             </button>
           </div>
           <OpticalSlider
-            label="精细拉直 (°)"
+            label={tr("brushFramingPanel.straighten")}
             min={-45}
             max={45}
             step={0.1}
             scale={1}
             defaultValue={defaultSettings.framing.straighten_angle ?? 0}
             value={activeFraming.straighten_angle ?? 0}
-            onChange={(value) => updateFraming({ straighten_angle: Math.round(value * 10) / 10 }, "精细拉直")}
+            onChange={(value) => updateFraming({ straighten_angle: Math.round(value * 10) / 10 }, tr("brushFramingPanel.fineStraighten"))}
           />
           <OpticalSlider
-            label="水平梯形透视"
+            label={tr("brushFramingPanel.horizontalKeystone")}
             min={-100}
             max={100}
             step={1}
             scale={1}
             defaultValue={defaultSettings.framing.perspective_horizontal ?? 0}
             value={activeFraming.perspective_horizontal ?? 0}
-            onChange={(value) => updateFraming({ perspective_horizontal: Math.round(value) }, "水平透视校正")}
+            onChange={(value) => updateFraming({ perspective_horizontal: Math.round(value) }, tr("brushFramingPanel.horizontalPerspectiveCorrection"))}
           />
           <OpticalSlider
-            label="垂直梯形透视"
+            label={tr("brushFramingPanel.verticalKeystone")}
             min={-100}
             max={100}
             step={1}
             scale={1}
             defaultValue={defaultSettings.framing.perspective_vertical ?? 0}
             value={activeFraming.perspective_vertical ?? 0}
-            onChange={(value) => updateFraming({ perspective_vertical: Math.round(value) }, "垂直透视校正")}
+            onChange={(value) => updateFraming({ perspective_vertical: Math.round(value) }, tr("brushFramingPanel.verticalPerspectiveCorrection"))}
           />
-          <div className="edit-subdivider">专业证件照 / 形象照智能构图与 300DPI 冲印排版</div>
+          <div className="edit-subdivider">{tr("brushFramingPanel.idAndBusinessPortraitFramingWith")}</div>
           <IdPhotoPanel
             recipe={recipe}
             inputPath={inputPath}

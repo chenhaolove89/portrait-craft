@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, CheckSquare, Sparkles, Upload, Users } from "lucide-react";
 import { SYNC_CATEGORIES } from "../services/recipeSync";
@@ -100,25 +101,25 @@ export function RecipeSyncDialog({
     >
       <form onSubmit={(event) => { event.preventDefault(); if (canSubmit) onSync(fields, false, runOptions); }}>
         <div className="sync-dialog-header">
-          <h1 id="sync-title">批量同步参数</h1>
+          <h1 id="sync-title">{tr("recipeSyncDialog.batchSync")}</h1>
           <button
             type="button"
             className="link-btn"
             disabled={busy}
             onClick={() => setFields(allSelected ? [] : SYNC_CATEGORIES.map(([key]) => key))}
           >
-            <CheckSquare size={13} /> {allSelected ? "全部取消" : "全选类别"}
+            <CheckSquare size={13} /> {allSelected ? tr("recipeSyncDialog.clearSelection") : tr("recipeSyncDialog.allCategories")}
           </button>
         </div>
 
         <div className="sync-destination">
           <strong title={sourceName}>{sourceName}</strong>
           <ArrowRight size={15} aria-hidden="true" />
-          <span>应用到 {targetCount} 张选中照片</span>
+          <span>{tr("recipeSyncDialog.applyTo")} {targetCount} {tr("recipeSyncDialog.selectedPhotos")}</span>
         </div>
 
-        <div className="sync-fields sync-category-list" role="group" aria-label="要同步的参数类别">
-          {SYNC_CATEGORIES.map(([key, label, hint]) => {
+        <div className="sync-fields sync-category-list" role="group" aria-label={tr("recipeSyncDialog.settingsToSync")}>
+          {SYNC_CATEGORIES.map(([key, labelKey, hintKey]) => {
             const checked = fields.includes(key);
             return (
               <label key={key} className="sync-category-item">
@@ -132,15 +133,15 @@ export function RecipeSyncDialog({
                   }}
                 />
                 <span className="sync-category-copy">
-                  <strong>{label}</strong>
-                  <small>{hint}</small>
+                  <strong>{tr(labelKey)}</strong>
+                  <small>{tr(hintKey)}</small>
                 </span>
               </label>
             );
           })}
         </div>
 
-        <div className="sync-identity-options" role="group" aria-label="跨图身份与肤色一致性">
+        <div className="sync-identity-options" role="group" aria-label={tr("recipeSyncDialog.identityAndSkinToneAcrossPhotos")}>
           <label className="sync-category-item sync-identity-item">
             <input
               type="checkbox"
@@ -149,11 +150,11 @@ export function RecipeSyncDialog({
               onChange={(event) => setMatchFaceByIdentity(event.target.checked)}
             />
             <span className="sync-category-copy">
-              <strong><Users size={13} aria-hidden="true" /> 按人物身份匹配单人参数</strong>
+              <strong><Users size={13} aria-hidden="true" /> {tr("recipeSyncDialog.matchPerPersonSettingsByIdentity")}</strong>
               <small>
                 {hasFaceEdits
-                  ? "按脸部身份向量聚类匹配（多人站位互换也不错位套用单人参数）。"
-                  : "当前照片未设单人覆盖；开启后将在存在单人微调时自动按身份匹配。"}
+                  ? tr("recipeSyncDialog.matchesFaceEmbeddingsEvenWhenPeople")
+                  : tr("recipeSyncDialog.noIndividualOverridesYetMatchingStarts")}
               </small>
             </span>
           </label>
@@ -165,16 +166,16 @@ export function RecipeSyncDialog({
               onChange={(event) => setSessionToneConsistency(event.target.checked)}
             />
             <span className="sync-category-copy">
-              <strong><Sparkles size={13} aria-hidden="true" /> 同场次肤色一致</strong>
-              <small>批量导出时统计整组同人目标 L* / ITA°，温和拉齐逆光或闪光肤色偏差。</small>
+              <strong><Sparkles size={13} aria-hidden="true" /> {tr("recipeSyncDialog.consistentSkinAcrossSession")}</strong>
+              <small>{tr("recipeSyncDialog.batchExportUsesEachPersonS")}</small>
             </span>
           </label>
         </div>
 
         <div className="sync-dialog-actions">
-          <button type="button" className="btn btn-glass" disabled={busy} onClick={onClose}>取消</button>
+          <button type="button" className="btn btn-glass" disabled={busy} onClick={onClose}>{tr("aiModelCenterDialog.cancel")}</button>
           <button type="submit" className="btn btn-glass" disabled={!canSubmit}>
-            {busy ? "正在匹配人物…" : `同步到 ${targetCount} 张`}
+            {busy ? tr("recipeSyncDialog.matchingFaces") : tr("recipeSyncDialog.syncToPhotos", { targetCount })}
           </button>
           <button
             type="button"
@@ -182,7 +183,7 @@ export function RecipeSyncDialog({
             disabled={!canSubmit}
             onClick={() => { if (canSubmit) onSync(fields, true, runOptions); }}
           >
-            <Upload size={14} aria-hidden="true" /> {busy ? "正在处理…" : "同步并送入批量导出"}
+            <Upload size={14} aria-hidden="true" /> {busy ? tr("recipeSyncDialog.processing") : tr("recipeSyncDialog.syncAndExportBatch")}
           </button>
         </div>
       </form>

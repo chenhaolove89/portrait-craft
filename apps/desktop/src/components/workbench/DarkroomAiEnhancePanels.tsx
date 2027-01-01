@@ -1,3 +1,4 @@
+import { tr } from "../../i18n";
 import { useState } from "react";
 import { Sun, Sparkles } from "lucide-react";
 import {
@@ -134,23 +135,23 @@ export function DarkroomAiEnhancePanels({
       <CollapsibleDetails
         className="edit-subdetails ai-v42-panel"
         autoOpen={relight.preset !== "none"}
-        summary="3D 立体补光（保留原生肤质）"
+        summary={tr("darkroomAiEnhancePanels.3dFillKeepSkinTexture")}
       >
         <div className="ai-v42-box">
           <div className="ai-v42-head">
-            <span>物理棚拍 / 闪光灯 3D 虚拟布光</span>
+            <span>{tr("darkroomAiEnhancePanels.virtualStudioAndFlash")}</span>
             <button
               type="button"
               className={`ai-mini-badge ${relightSlot?.installed ? "ready" : "fallback"}`}
               onClick={onOpenModelCenter}
-              title="点击打开 AI 模型中心管理 3D 法线/重打光模型"
+              title={tr("darkroomAiEnhancePanels.manage3dNormalsAndRelightingModels")}
             >
               {relightSlot?.installed
-                ? `${relightSlot.active_model_name ?? "3D 法线 ONNX"} 就绪`
-                : "深度物理法线引擎"}
+                ? tr("darkroomAiEnhancePanels.ready", { value: relightSlot.active_model_name ?? tr("darkroomAiEnhancePanels.3dNormalsOnnx") })
+                : tr("darkroomAiEnhancePanels.depthNormalsEngine")}
             </button>
           </div>
-          <div className="ai-relight-pills" role="group" aria-label="AI 重打光光位预设">
+          <div className="ai-relight-pills" role="group" aria-label={tr("darkroomAiEnhancePanels.aiLightPositions")}>
             {RELIGHT_PRESETS.map((item) => {
               const active = relight.preset === item.id;
               return (
@@ -171,7 +172,7 @@ export function DarkroomAiEnhancePanels({
                           key_light: null,
                           rim_light: null,
                         },
-                        "关闭 AI 3D 重打光",
+                        tr("darkroomAiEnhancePanels.disable3dRelighting"),
                       );
                     } else if (item.id === "custom") {
                       const initLights = presetVirtualLights(
@@ -185,7 +186,7 @@ export function DarkroomAiEnhancePanels({
                           key_light: relight.key_light ?? initLights.key,
                           rim_light: relight.rim_light ?? initLights.rim,
                         },
-                        "开启 3D 自由双光源追光",
+                        tr("darkroomAiEnhancePanels.enableTwoMovable3dLights"),
                         true,
                       );
                     } else {
@@ -200,7 +201,7 @@ export function DarkroomAiEnhancePanels({
                           key_light: null,
                           rim_light: null,
                         },
-                        `物理棚拍重打光：${item.label}`,
+                        tr("darkroomAiEnhancePanels.studioRelight", { label: item.label }),
                       );
                     }
                   }}
@@ -220,15 +221,15 @@ export function DarkroomAiEnhancePanels({
                 onClick={() => onToggleRelightGizmo(!relightGizmoVisible)}
               >
                 <Sun size={12} aria-hidden="true" />
-                {relightGizmoVisible ? "隐藏画布 3D 追光手柄" : "画布拖拽 3D 光源定位"}
+                {relightGizmoVisible ? tr("darkroomAiEnhancePanels.hideLightHandles") : tr("darkroomAiEnhancePanels.drag3dLightsOnCanvas")}
               </button>
-              <span className="relight-gizmo-tip">拖拽定位 · 滚轮调深度 Z</span>
+              <span className="relight-gizmo-tip">{tr("darkroomAiEnhancePanels.dragToPositionScrollForZ")}</span>
             </div>
           )}
 
           <div className="slider-stack">
             <OpticalSlider
-              label="总光效强度"
+              label={tr("darkroomAiEnhancePanels.overallIntensity")}
               min={0}
               max={100}
               step={1}
@@ -237,11 +238,11 @@ export function DarkroomAiEnhancePanels({
               disabled={relight.preset === "none"}
               value={relight.strength}
               onChange={(value) =>
-                updateRelight({ strength: Math.round(value) }, "AI 重打光强度")
+                updateRelight({ strength: Math.round(value) }, tr("darkroomAiEnhancePanels.aiRelightStrength"))
               }
             />
             <OpticalSlider
-              label="全局冷暖色温"
+              label={tr("darkroomAiEnhancePanels.globalWarmth")}
               min={-100}
               max={100}
               step={1}
@@ -250,11 +251,11 @@ export function DarkroomAiEnhancePanels({
               disabled={relight.preset === "none"}
               value={relight.warmth}
               onChange={(value) =>
-                updateRelight({ warmth: Math.round(value) }, "AI 重打光色温")
+                updateRelight({ warmth: Math.round(value) }, tr("darkroomAiEnhancePanels.aiRelightTemperature"))
               }
             />
             <OpticalSlider
-              label="暗部柔和补光"
+              label={tr("darkroomAiEnhancePanels.softShadowFill")}
               min={0}
               max={100}
               step={1}
@@ -263,11 +264,11 @@ export function DarkroomAiEnhancePanels({
               disabled={relight.preset === "none"}
               value={relight.shadow_lift}
               onChange={(value) =>
-                updateRelight({ shadow_lift: Math.round(value) }, "AI 重打光暗部补光")
+                updateRelight({ shadow_lift: Math.round(value) }, tr("darkroomAiEnhancePanels.aiShadowFill"))
               }
             />
             <OpticalSlider
-              label="背景隔离保护"
+              label={tr("darkroomAiEnhancePanels.isolateBackground")}
               min={0}
               max={100}
               step={1}
@@ -275,16 +276,16 @@ export function DarkroomAiEnhancePanels({
               defaultValue={defaultRelight.preserve_background}
               disabled={relight.preset === "none"}
               value={relight.preserve_background}
-              hint="复用发丝主体抠图与 3D 深度保护背景不偏光"
+              hint={tr("darkroomAiEnhancePanels.protectBackgroundLightingUsingTheHair")}
               onChange={(value) =>
                 updateRelight(
                   { preserve_background: Math.round(value) },
-                  "AI 重打光背景隔离",
+                  tr("darkroomAiEnhancePanels.aiBackgroundIsolation"),
                 )
               }
             />
             <OpticalSlider
-              label="环境压暗（闪光压背景）"
+              label={tr("darkroomAiEnhancePanels.dimAmbientLight")}
               min={0}
               max={100}
               step={1}
@@ -292,30 +293,30 @@ export function DarkroomAiEnhancePanels({
               defaultValue={defaultRelight.ambient_dim ?? 0}
               disabled={relight.preset === "none"}
               value={relight.ambient_dim ?? 0}
-              hint="模拟机顶闪光灯高速快门压暗远景环境光，突出主体立体感"
+              hint={tr("darkroomAiEnhancePanels.simulateFastShutterFlashToDarken")}
               onChange={(value) =>
                 updateRelight(
                   { ambient_dim: Math.round(value) },
-                  "物理重打光环境压暗",
+                  tr("darkroomAiEnhancePanels.ambientReduction"),
                 )
               }
             />
             <OpticalSlider
-              label="深度微阴影反差"
+              label={tr("darkroomAiEnhancePanels.microshadowContrast")}
               min={0}
               max={100}
               step={1}
               scale={1}
               defaultValue={defaultRelight.shadow_contrast ?? 35}
               disabled={!isRelightDual3DMode(relight) || (acceleration !== null && !acceleration.slots?.depth?.installed)}
-              capLabel={acceleration !== null && !acceleration.slots?.depth?.installed ? "需安装 Depth V2" : undefined}
-              capTitle={acceleration !== null && !acceleration.slots?.depth?.installed ? "需先在 AI 模型中心安装 Depth V2 3D 深度模型后启用" : undefined}
+              capLabel={acceleration !== null && !acceleration.slots?.depth?.installed ? tr("darkroomAiEnhancePanels.requiresDepthV2") : undefined}
+              capTitle={acceleration !== null && !acceleration.slots?.depth?.installed ? tr("darkroomAiEnhancePanels.installDepthV2InAiModel") : undefined}
               value={relight.shadow_contrast ?? 35}
-              hint="仅 3D 物理灯/双灯追光模式生效：基于 3D 深度射线步进计算面颊与背景方向性微阴影"
+              hint={tr("darkroomAiEnhancePanels.3dOrDualLightsOnlyRay")}
               onChange={(value) =>
                 updateRelight(
                   { shadow_contrast: Math.round(value) },
-                  "物理重打光深度阴影反差",
+                  tr("darkroomAiEnhancePanels.depthShadowContrast"),
                 )
               }
             />
@@ -323,20 +324,20 @@ export function DarkroomAiEnhancePanels({
 
           {relight.preset !== "none" && (
             <div className="relight-dual-box">
-              <div className="edit-tabs relight-slot-tabs" role="group" aria-label="选择编辑的 3D 虚拟光源">
+              <div className="edit-tabs relight-slot-tabs" role="group" aria-label={tr("darkroomAiEnhancePanels.selectA3dLight")}>
                 <button
                   type="button"
                   aria-pressed={activeLightTab === "key"}
                   onClick={() => setActiveLightTab("key")}
                 >
-                  <Sun size={12} aria-hidden="true" /> 主光 ({keyLight.enabled ? `${Math.round(keyLight.intensity)}%` : "关"})
+                  <Sun size={12} aria-hidden="true" /> {tr("darkroomAiEnhancePanels.key")}{keyLight.enabled ? `${Math.round(keyLight.intensity)}%` : tr("relightGizmoOverlay.off")})
                 </button>
                 <button
                   type="button"
                   aria-pressed={activeLightTab === "rim"}
                   onClick={() => setActiveLightTab("rim")}
                 >
-                  <Sparkles size={12} aria-hidden="true" /> 轮廓/辅光 ({rimLight.enabled ? `${Math.round(rimLight.intensity)}%` : "关"})
+                  <Sparkles size={12} aria-hidden="true" /> {tr("darkroomAiEnhancePanels.rimFill")}{rimLight.enabled ? `${Math.round(rimLight.intensity)}%` : tr("relightGizmoOverlay.off")})
                 </button>
               </div>
 
@@ -349,18 +350,18 @@ export function DarkroomAiEnhancePanels({
                       updateLight(
                         activeLightTab,
                         { enabled: event.target.checked },
-                        `${event.target.checked ? "开启" : "关闭"} 3D ${activeLightTab === "key" ? "主光" : "轮廓/辅光"}`,
+                        `${event.target.checked ? tr("darkroomAiEnhancePanels.on") : tr("firstRunModelSetupDialog.close")} 3D ${activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("relightGizmoOverlay.rimFill")}`,
                       )
                     }
                   />
-                  <span>启用{activeLightTab === "key" ? "主光" : "轮廓 / 辅光"}</span>
+                  <span>{tr("presetStackPanel.enable")}{activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rimFill2")}</span>
                 </label>
                 <span className="relight-coord-chip tnum">
-                  方位 X {Math.round(currentLight.x * 100)}% · Y {Math.round(currentLight.y * 100)}%
+                  {tr("darkroomAiEnhancePanels.positionX")} {Math.round(currentLight.x * 100)}% · Y {Math.round(currentLight.y * 100)}%
                 </span>
               </div>
 
-              <div className="ai-relight-pills" role="group" aria-label="灯具塑光罩形状">
+              <div className="ai-relight-pills" role="group" aria-label={tr("darkroomAiEnhancePanels.lightModifier")}>
                 {RELIGHT_MODIFIERS.map((mod) => {
                   const activeMod = (currentLight.modifier ?? currentLightDefault.modifier ?? "softbox") === mod.id;
                   return (
@@ -375,7 +376,7 @@ export function DarkroomAiEnhancePanels({
                         updateLight(
                           activeLightTab,
                           { modifier: mod.id },
-                          `切换灯具塑光罩：${mod.label}`,
+                          tr("darkroomAiEnhancePanels.modifier", { label: mod.label }),
                         )
                       }
                     >
@@ -387,7 +388,7 @@ export function DarkroomAiEnhancePanels({
 
               <div className="slider-stack">
                 <OpticalSlider
-                  label={activeLightTab === "key" ? "主光强度" : "轮廓/辅光强度"}
+                  label={activeLightTab === "key" ? tr("darkroomAiEnhancePanels.keyStrength") : tr("darkroomAiEnhancePanels.rimFillStrength")}
                   min={0}
                   max={100}
                   step={1}
@@ -399,12 +400,12 @@ export function DarkroomAiEnhancePanels({
                     updateLight(
                       activeLightTab,
                       { intensity: Math.round(value) },
-                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}强度`,
+                      tr("darkroomAiEnhancePanels.intensity", { value: activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rim") }),
                     )
                   }
                 />
                 <OpticalSlider
-                  label="光线柔硬度"
+                  label={tr("darkroomAiEnhancePanels.softness")}
                   min={0}
                   max={100}
                   step={1}
@@ -412,17 +413,17 @@ export function DarkroomAiEnhancePanels({
                   defaultValue={currentLightDefault.softness ?? 55}
                   disabled={!currentLight.enabled}
                   value={currentLight.softness ?? currentLightDefault.softness ?? 55}
-                  hint="低值偏机顶氙气硬光（反差强），高值偏大型八角柔光箱（明暗柔和包裹）"
+                  hint={tr("darkroomAiEnhancePanels.lowForHardFlashHighFor")}
                   onChange={(value) =>
                     updateLight(
                       activeLightTab,
                       { softness: Math.round(value) },
-                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}柔硬度`,
+                      tr("darkroomAiEnhancePanels.softness2", { value: activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rim") }),
                     )
                   }
                 />
                 <OpticalSlider
-                  label="肌肤高光光泽"
+                  label={tr("darkroomAiEnhancePanels.skinSheen")}
                   min={0}
                   max={100}
                   step={1}
@@ -430,17 +431,17 @@ export function DarkroomAiEnhancePanels({
                   defaultValue={currentLightDefault.specular ?? 28}
                   disabled={!currentLight.enabled}
                   value={currentLight.specular ?? currentLightDefault.specular ?? 28}
-                  hint="低频物理微表面高光，提升鼻梁与颧骨立体水光质感（不破坏原生毛孔）"
+                  hint={tr("darkroomAiEnhancePanels.addSheenToTheNoseAnd")}
                   onChange={(value) =>
                     updateLight(
                       activeLightTab,
                       { specular: Math.round(value) },
-                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}高光光泽`,
+                      tr("darkroomAiEnhancePanels.sheen", { value: activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rim") }),
                     )
                   }
                 />
                 <OpticalSlider
-                  label="3D 深度 / 仰角 (Z)"
+                  label={tr("darkroomAiEnhancePanels.depthElevationZ")}
                   min={0.05}
                   max={1.5}
                   step={0.01}
@@ -448,17 +449,17 @@ export function DarkroomAiEnhancePanels({
                   defaultValue={currentLightDefault.z}
                   disabled={!currentLight.enabled}
                   value={currentLight.z}
-                  hint="越小越贴近侧逆轮廓光，越大越偏正前方柔光"
+                  hint={tr("darkroomAiEnhancePanels.lowerForSideAndRimLighting")}
                   onChange={(value) =>
                     updateLight(
                       activeLightTab,
                       { z: Math.round(value * 100) / 100 },
-                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}深度`,
+                      tr("darkroomAiEnhancePanels.depth", { value: activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rim") }),
                     )
                   }
                 />
                 <OpticalSlider
-                  label="聚光锥角 (°)"
+                  label={tr("darkroomAiEnhancePanels.beamAngle")}
                   min={15}
                   max={120}
                   step={1}
@@ -466,17 +467,17 @@ export function DarkroomAiEnhancePanels({
                   defaultValue={currentLightDefault.cone_angle}
                   disabled={!currentLight.enabled}
                   value={currentLight.cone_angle}
-                  hint="小锥角如束光筒聚光，大锥角如影棚八角柔光箱"
+                  hint={tr("darkroomAiEnhancePanels.smallForANarrowSpotLarge")}
                   onChange={(value) =>
                     updateLight(
                       activeLightTab,
                       { cone_angle: Math.round(value) },
-                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}锥角`,
+                      tr("darkroomAiEnhancePanels.beamAngle2", { value: activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rim") }),
                     )
                   }
                 />
                 <OpticalSlider
-                  label="空间衰减范围"
+                  label={tr("darkroomAiEnhancePanels.falloffRange")}
                   min={0}
                   max={100}
                   step={1}
@@ -488,12 +489,12 @@ export function DarkroomAiEnhancePanels({
                     updateLight(
                       activeLightTab,
                       { falloff: Math.round(value) },
-                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}空间衰减`,
+                      tr("darkroomAiEnhancePanels.falloff", { value: activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rim") }),
                     )
                   }
                 />
                 <OpticalSlider
-                  label="单灯冷暖色温"
+                  label={tr("darkroomAiEnhancePanels.lightTemperature")}
                   min={-100}
                   max={100}
                   step={1}
@@ -505,12 +506,12 @@ export function DarkroomAiEnhancePanels({
                     updateLight(
                       activeLightTab,
                       { warmth: Math.round(value) },
-                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}色温`,
+                      tr("darkroomAiEnhancePanels.temperature", { value: activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rim") }),
                     )
                   }
                 />
                 <OpticalSlider
-                  label="单灯青 / 洋红色偏"
+                  label={tr("darkroomAiEnhancePanels.cyanMagentaTint")}
                   min={-100}
                   max={100}
                   step={1}
@@ -522,14 +523,14 @@ export function DarkroomAiEnhancePanels({
                     updateLight(
                       activeLightTab,
                       { tint: Math.round(value) },
-                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}色调`,
+                      tr("darkroomAiEnhancePanels.tint", { value: activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rim") }),
                     )
                   }
                 />
               </div>
 
-              <div className="relight-gel-row" role="group" aria-label="棚拍色光片快捷预设">
-                <span className="relight-gel-label">色光片</span>
+              <div className="relight-gel-row" role="group" aria-label={tr("darkroomAiEnhancePanels.studioGelPresets")}>
+                <span className="relight-gel-label">{tr("darkroomAiEnhancePanels.gel")}</span>
                 <div className="relight-gel-swatches">
                   {RELIGHT_GEL_SWATCHES.map((swatch) => {
                     const active =
@@ -541,7 +542,7 @@ export function DarkroomAiEnhancePanels({
                         key={swatch.label}
                         type="button"
                         className={`relight-gel-dot ${active ? "active" : ""}`}
-                        aria-label={`色光片：${swatch.label}`}
+                        aria-label={tr("darkroomAiEnhancePanels.gel2", { label: swatch.label })}
                         aria-pressed={active}
                         disabled={!currentLight.enabled}
                         title={swatch.label}
@@ -550,7 +551,7 @@ export function DarkroomAiEnhancePanels({
                           updateLight(
                             activeLightTab,
                             { color_hex: swatch.color },
-                            `${activeLightTab === "key" ? "主光" : "轮廓光"}色光片：${swatch.label}`,
+                            tr("darkroomAiEnhancePanels.gel3", { value: activeLightTab === "key" ? tr("relightGizmoOverlay.keyLight") : tr("darkroomAiEnhancePanels.rim"), label: swatch.label }),
                           )
                         }
                       />
@@ -566,23 +567,23 @@ export function DarkroomAiEnhancePanels({
       <CollapsibleDetails
         className="edit-subdetails ai-v42-panel"
         autoOpen={restore.mode !== "off" || restore.face_restore_enabled}
-        summary="AI 画质修复（降噪 / 清晰化）"
+        summary={tr("darkroomAiEnhancePanels.aiRestoration")}
       >
         <div className="ai-v42-box">
           <div className="ai-v42-head">
-            <span>智能降噪 / 去模糊</span>
+            <span>{tr("darkroomAiEnhancePanels.denoiseDeblur")}</span>
             <button
               type="button"
               className={`ai-mini-badge ${restoreSlot?.installed ? "ready" : "fallback"}`}
               onClick={onOpenModelCenter}
-              title="点击打开 AI 模型中心管理 SCUNet / NAFNet 分块模型"
+              title={tr("darkroomAiEnhancePanels.manageScunetNafnetTiledModels")}
             >
               {restoreSlot?.installed
-                ? `${restoreSlot.active_model_name ?? "Tiled ONNX"} 就绪`
-                : "引导保真降噪回退"}
+                ? tr("darkroomAiEnhancePanels.ready", { value: restoreSlot.active_model_name ?? tr("darkroomAiEnhancePanels.tiledOnnx") })
+                : tr("darkroomAiEnhancePanels.guidedDenoiseFallback")}
             </button>
           </div>
-          <div className="ai-restore-mode-row" role="group" aria-label="AI 分块画质增强模式">
+          <div className="ai-restore-mode-row" role="group" aria-label={tr("darkroomAiEnhancePanels.tiledEnhancementMode")}>
             {RESTORE_MODES.map((opt) => {
               const active = restore.mode === opt.id;
               return (
@@ -593,14 +594,14 @@ export function DarkroomAiEnhancePanels({
                   aria-pressed={active}
                   onClick={() => {
                     if (opt.id === "off") {
-                      updateRestore({ mode: "off", strength: 0 }, "关闭 AI 分块画质挽救");
+                      updateRestore({ mode: "off", strength: 0 }, tr("darkroomAiEnhancePanels.disableTiledAiRestoration"));
                     } else {
                       updateRestore(
                         {
                           mode: opt.id,
                           strength: restore.strength > 0 ? restore.strength : 60,
                         },
-                        `开启 ${opt.label}`,
+                        tr("darkroomAiEnhancePanels.enable", { label: opt.label }),
                       );
                     }
                   }}
@@ -612,7 +613,7 @@ export function DarkroomAiEnhancePanels({
           </div>
           <div className="slider-stack">
             <OpticalSlider
-              label="去噪 / 去模糊强度"
+              label={tr("darkroomAiEnhancePanels.denoiseDeblurStrength")}
               min={0}
               max={100}
               step={1}
@@ -621,11 +622,11 @@ export function DarkroomAiEnhancePanels({
               disabled={restore.mode === "off"}
               value={restore.strength}
               onChange={(value) =>
-                updateRestore({ strength: Math.round(value) }, "AI 画质挽救强度")
+                updateRestore({ strength: Math.round(value) }, tr("darkroomAiEnhancePanels.aiRestorationStrength"))
               }
             />
             <OpticalSlider
-              label="皮肤微颗粒保护"
+              label={tr("darkroomAiEnhancePanels.preserveSkinTexture")}
               min={0}
               max={100}
               step={1}
@@ -633,9 +634,9 @@ export function DarkroomAiEnhancePanels({
               defaultValue={defaultRestore.detail_preserve}
               disabled={restore.mode !== "denoise"}
               value={restore.detail_preserve}
-              hint="仅 AI 高感降噪模式生效：按比例回注高频微结构，避免降噪涂抹发蜡"
+              hint={tr("darkroomAiEnhancePanels.highIsoModeOnlyBlendFine")}
               onChange={(value) =>
-                updateRestore({ detail_preserve: Math.round(value) }, "AI 细节保护比例")
+                updateRestore({ detail_preserve: Math.round(value) }, tr("darkroomAiEnhancePanels.detailRetention"))
               }
             />
           </div>
@@ -643,8 +644,8 @@ export function DarkroomAiEnhancePanels({
           <div className="ai-v42-divider" />
 
           <div className="ai-v42-head">
-            <span>模糊人脸清晰化</span>
-            <span className="ai-mini-badge ready">原图细节增强</span>
+            <span>{tr("darkroomAiEnhancePanels.restoreBlurryFaces")}</span>
+            <span className="ai-mini-badge ready">{tr("darkroomAiEnhancePanels.enhanceOriginalDetail")}</span>
           </div>
           <label className="ai-depth-check">
             <input
@@ -659,19 +660,19 @@ export function DarkroomAiEnhancePanels({
                       : {}),
                   },
                   event.target.checked
-                    ? "开启 人脸清晰化"
-                    : "关闭 人脸清晰化",
+                    ? tr("darkroomAiEnhancePanels.enableFaceRecovery")
+                    : tr("darkroomAiEnhancePanels.disableFaceRecovery"),
                 )
               }
             />
-            <span>增强面部细节</span>
+            <span>{tr("darkroomAiEnhancePanels.enhanceFacialDetail")}</span>
           </label>
           <p className="ai-v42-hint">
-            仅推荐模糊、轻度跑焦或微信低清压缩图开启；清晰原片建议关闭以保持 100% 原生像素。
+            {tr("darkroomAiEnhancePanels.useForBlurryOutOfFocus")}
           </p>
           <div className="slider-stack">
             <OpticalSlider
-              label="原貌保真度"
+              label={tr("darkroomAiEnhancePanels.fidelity")}
               min={0.65}
               max={0.95}
               step={0.01}
@@ -679,16 +680,16 @@ export function DarkroomAiEnhancePanels({
               defaultValue={defaultRestore.face_restore_fidelity}
               disabled={!restore.face_restore_enabled}
               value={restore.face_restore_fidelity}
-              hint="数值越高越贴近本人真实五官特征"
+              hint={tr("darkroomAiEnhancePanels.higherValuesRetainMoreOriginalFacial")}
               onChange={(value) =>
                 updateRestore(
                   { face_restore_fidelity: Math.round(value * 100) / 100 },
-                  "调整原貌保真度",
+                  tr("darkroomAiEnhancePanels.adjustFidelity"),
                 )
               }
             />
             <OpticalSlider
-              label="人脸挽救混合强度"
+              label={tr("darkroomAiEnhancePanels.faceRecoveryBlend")}
               min={0}
               max={100}
               step={1}
@@ -699,7 +700,7 @@ export function DarkroomAiEnhancePanels({
               onChange={(value) =>
                 updateRestore(
                   { face_restore_strength: Math.round(value) },
-                  "调整糊片人脸挽救强度",
+                  tr("darkroomAiEnhancePanels.adjustFaceRecovery"),
                 )
               }
             />

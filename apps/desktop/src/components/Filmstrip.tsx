@@ -1,3 +1,4 @@
+import { tr, photoUnit } from "../i18n";
 import { useEffect, useRef } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Plus, Sparkles, Star, UserMinus, X } from "lucide-react";
 import { getCulling } from "../services/culling";
@@ -90,32 +91,32 @@ export function Filmstrip({
     <section
       ref={dockRef}
       className={`workbench-filmstrip pc-glass-l1 ${collapsed ? "is-collapsed" : ""}`}
-      aria-label="底部胶片缩略带"
+      aria-label={tr("filmstrip.filmstrip")}
     >
       <div className="filmstrip-bar">
         <div className="filmstrip-controls">
           <button
             type="button"
             className="btn btn-glass btn-icon"
-            title="上一张 (←)"
-            aria-label="上一张"
+            title={tr("filmstrip.previous")}
+            aria-label={tr("publicReviewApp.previous")}
             disabled={images.length <= 1}
             onClick={() => previous && onNavigate(previous.path)}
           >
             <ChevronLeft size={15} aria-hidden="true" />
           </button>
           <span className="filmstrip-counter tnum" aria-live="polite">
-            <span className="filmstrip-pool-tag">精修池</span>
-            {index < 0 ? `${images.length} 张` : `${index + 1} / ${images.length}`}
+            <span className="filmstrip-pool-tag">{tr("deliveryPanel.retouchQueue")}</span>
+            {index < 0 ? tr("filmstrip.photos", { count: images.length }) : `${index + 1} / ${images.length}`}
             {typeof totalLibraryCount === "number" && totalLibraryCount > images.length && (
-              <span className="filmstrip-total-hint">（图库 {totalLibraryCount}）</span>
+              <span className="filmstrip-total-hint">{tr("filmstrip.libraryCount", { count: totalLibraryCount })}</span>
             )}
           </span>
           <button
             type="button"
             className="btn btn-glass btn-icon"
-            title="下一张 (→)"
-            aria-label="下一张"
+            title={tr("filmstrip.next")}
+            aria-label={tr("publicReviewApp.next")}
             disabled={images.length <= 1}
             onClick={() => next && onNavigate(next.path)}
           >
@@ -125,17 +126,17 @@ export function Filmstrip({
 
         <div className="filmstrip-meta-actions">
           {selectedPaths.size > 1 && (
-            <span className="filmstrip-sel-badge tnum">已选 {selectedPaths.size} 张</span>
+            <span className="filmstrip-sel-badge tnum">{tr("app.selected")} {selectedPaths.size} {photoUnit(selectedPaths.size)}</span>
           )}
           {onRemoveFromPool && currentPath && (
             <button
               type="button"
               className="btn btn-glass btn-xs"
               onClick={() => onRemoveFromPool(currentPath)}
-              title="将当前照片移出精修池（不删除原片，仍保留在图库中）"
+              title={tr("filmstrip.removeFromRetouchQueueOriginalStays")}
             >
               <UserMinus size={12} aria-hidden="true" />
-              <span>移出精修</span>
+              <span>{tr("filmstrip.removeFromQueue")}</span>
             </button>
           )}
           {onBackToLibrary && (
@@ -143,24 +144,24 @@ export function Filmstrip({
               type="button"
               className="btn btn-glass btn-xs"
               onClick={onBackToLibrary}
-              title="返回图库继续精选更多照片加入精修池"
+              title={tr("filmstrip.returnToLibraryToPickMore")}
             >
               <Plus size={12} aria-hidden="true" />
-              <span>图库补选</span>
+              <span>{tr("filmstrip.addPicks")}</span>
             </button>
           )}
-          <button type="button" className="btn btn-glass btn-xs" onClick={onSelectAll} title="全选精修池照片 (Ctrl+A)">
-            全选 ({images.length})
+          <button type="button" className="btn btn-glass btn-xs" onClick={onSelectAll} title={tr("filmstrip.selectAllQueuedPhotosCtrlA")}>
+            {tr("filmstrip.selectAll")}{images.length})
           </button>
           <button
             type="button"
             className="btn btn-glass btn-xs filmstrip-collapse-btn"
             aria-expanded={!collapsed}
             onClick={onToggleCollapse}
-            title={collapsed ? "展开胶片带" : "收起胶片带以最大化画布"}
+            title={collapsed ? tr("filmstrip.expandFilmstrip") : tr("filmstrip.collapseFilmstripForMoreCanvasSpace")}
           >
             {collapsed ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-            <span>{collapsed ? "展开胶片" : "收起"}</span>
+            <span>{collapsed ? tr("filmstrip.showStrip") : tr("cloudGpuCard.collapse")}</span>
           </button>
         </div>
       </div>
@@ -181,18 +182,18 @@ export function Filmstrip({
                 aria-current={current ? "true" : undefined}
                 aria-pressed={selected}
                 aria-label={photo.filename}
-                title={`${photo.filename}${isEdited ? " · 已精修" : ""} · Ctrl 多选 · Shift 连选`}
+                title={tr("filmstrip.ctrlMultipleShiftRange", { filename: photo.filename, value: isEdited ? " " + tr("filmstrip.edited") : "" })}
                 onClick={(event) => onSelect(photo.path, event)}
               >
                 <div className="strip-thumbnail">
                   <PhotoThumbnail path={photo.path} edge={160} />
                   {isEdited && (
-                    <span className="edited-badge" title="已调整参数" aria-label="已精修">
+                    <span className="edited-badge" title={tr("filmstrip.adjusted")} aria-label={tr("deliveryPanel.retouched")}>
                       <Sparkles size={10} aria-hidden="true" />
                     </span>
                   )}
                   {rating > 0 && (
-                    <span className="strip-rating-badge tnum" aria-label={`${rating} 星`}>
+                    <span className="strip-rating-badge tnum" aria-label={tr("publicReviewApp.stars2", { rating })}>
                       <Star size={9} fill="currentColor" aria-hidden="true" />{rating}
                     </span>
                   )}

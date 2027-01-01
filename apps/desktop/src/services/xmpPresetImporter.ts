@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type {
   CameraCalibrationSettings,
   ColorAdjustments,
@@ -178,9 +179,9 @@ export function isLikelyXmpPreset(text: string, filename = ""): boolean {
 }
 
 function cleanFallbackName(filename?: string): string {
-  if (!filename) return "Lightroom 预设";
+  if (!filename) return tr("xmpPresetImporter.lightroomPreset");
   const base = filename.split(/[\\/]/).pop() || filename;
-  return base.replace(/\.xmp$/i, "").trim() || "Lightroom 预设";
+  return base.replace(/\.xmp$/i, "").trim() || tr("xmpPresetImporter.lightroomPreset");
 }
 
 /**
@@ -193,7 +194,7 @@ export function parseXmpPresetToRecipe(
   fallbackFilename?: string,
 ): ParsedXmpPreset {
   if (!xmlText || !xmlText.trim()) {
-    throw new Error("XMP 预设文件内容为空。");
+    throw new Error(tr("xmpPresetImporter.theXmpPresetFileIsEmpty"));
   }
 
   const topLevelXml = stripNestedCrsBlocks(xmlText);
@@ -437,7 +438,7 @@ export function parseXmpPresetToRecipe(
   }
 
   if (mappedFields.length === 0) {
-    throw new Error("未在该 XMP 文件中识别到 Lightroom / Camera Raw 调色参数。");
+    throw new Error(tr("xmpPresetImporter.noLightroomOrCameraRawColor"));
   }
 
   const resolvedName =
@@ -447,7 +448,7 @@ export function parseXmpPresetToRecipe(
   const resolvedCategory =
     extractLocalizedContainerValue(topLevelXml, "Group") ||
     scalars.Group ||
-    "Lightroom 导入";
+    tr("presetStackPanel.lightroomImport");
 
   const recipe = normalizeRecipe({
     ...baseRecipe,
@@ -595,13 +596,13 @@ export function parseXmpToPresetV2(
     payload: {
       kind: "scene",
       name: parsed.name,
-      category: parsed.category || "Lightroom 导入",
-      tags: ["Lightroom", "XMP", "白盒调色"],
-      description: `导入自 Lightroom / Camera Raw (.xmp)，已映射 ${parsed.mappedFields.length} 项真实可微调参数。`,
+      category: parsed.category || tr("presetStackPanel.lightroomImport"),
+      tags: ["Lightroom", "XMP", tr("xmpPresetImporter.editableColor")],
+      description: tr("xmpPresetImporter.importedFromLightroomCameraRawXmp", { count: parsed.mappedFields.length }),
       origin: {
         source: "lightroom_xmp",
         imported_at: new Date().toISOString(),
-        fidelity_note: `已映射 ${parsed.mappedFields.length} 项真实滑块参数，不覆盖人像精修`,
+        fidelity_note: tr("xmpPresetImporter.mappedSlidersWithoutReplacingPortraitEdits", { count: parsed.mappedFields.length }),
         source_filename: fallbackFilename?.slice(0, 160) ?? null,
       },
       scopes,

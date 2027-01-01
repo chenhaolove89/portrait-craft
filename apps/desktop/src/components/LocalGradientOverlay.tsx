@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import {
@@ -160,7 +161,7 @@ export function LocalGradientOverlay({
         onUpdateLayerRef.current(
           activeDrag.origLayer,
           false,
-          "start" in activeDrag.draft ? "调整线性渐变蒙版" : "调整径向渐变蒙版",
+          "start" in activeDrag.draft ? tr("localGradientOverlay.editLinearMask") : tr("localGradientOverlay.editRadialMask"),
         );
       }
     };
@@ -188,7 +189,7 @@ export function LocalGradientOverlay({
     onUpdateLayer(
       { ...layer, mask_type: "linear_gradient", linear_gradient: next },
       commit,
-      "调整线性渐变蒙版",
+      tr("localGradientOverlay.editLinearMask"),
     );
   }
 
@@ -196,7 +197,7 @@ export function LocalGradientOverlay({
     onUpdateLayer(
       { ...layer, mask_type: "radial_gradient", radial_gradient: next },
       commit,
-      "调整径向渐变蒙版",
+      tr("localGradientOverlay.editRadialMask"),
     );
   }
 
@@ -349,7 +350,7 @@ export function LocalGradientOverlay({
       onUpdateLayer(
         activeDrag.origLayer,
         false,
-        "start" in activeDrag.draft ? "调整线性渐变蒙版" : "调整径向渐变蒙版",
+        "start" in activeDrag.draft ? tr("localGradientOverlay.editLinearMask") : tr("localGradientOverlay.editRadialMask"),
       );
     }
   }
@@ -379,7 +380,7 @@ export function LocalGradientOverlay({
     <div
       ref={stageRef}
       className={`local-gradient-overlay ${suspended ? "is-suspended" : ""}`}
-      aria-label={maskType === "linear_gradient" ? "线性渐变手柄与蒙版预览" : "径向渐变手柄与蒙版预览"}
+      aria-label={maskType === "linear_gradient" ? tr("localGradientOverlay.linearControlsAndPreview") : tr("localGradientOverlay.radialControlsAndPreview")}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handleCancelDrag}
@@ -499,7 +500,7 @@ export function LocalGradientOverlay({
             type="button"
             className="gradient-handle-pin is-center"
             style={{ left: `${linearFramed.mid[0] * 100}%`, top: `${linearFramed.mid[1] * 100}%` }}
-            aria-label="整体平移线性渐变"
+            aria-label={tr("localGradientOverlay.moveLinearGradient")}
             onPointerDown={(event) => startTargetDrag({
               kind: "linear_move",
               startClient: clientToNorm(event.clientX, event.clientY),
@@ -511,14 +512,14 @@ export function LocalGradientOverlay({
             type="button"
             className="gradient-handle-pin"
             style={{ left: `${linearFramed.start[0] * 100}%`, top: `${linearFramed.start[1] * 100}%` }}
-            aria-label="线性渐变起点"
+            aria-label={tr("localGradientOverlay.linearStart")}
             onPointerDown={(event) => startTargetDrag({ kind: "linear_start", draft: activeLinear }, event)}
           />
           <button
             type="button"
             className="gradient-handle-pin is-accent"
             style={{ left: `${linearFramed.end[0] * 100}%`, top: `${linearFramed.end[1] * 100}%` }}
-            aria-label="线性渐变终点"
+            aria-label={tr("localGradientOverlay.linearEnd")}
             onPointerDown={(event) => startTargetDrag({ kind: "linear_end", draft: activeLinear }, event)}
           />
         </>
@@ -530,28 +531,28 @@ export function LocalGradientOverlay({
             type="button"
             className="gradient-handle-pin is-center"
             style={{ left: `${radialFramed.center[0] * 100}%`, top: `${radialFramed.center[1] * 100}%` }}
-            aria-label="径向渐变中心点"
+            aria-label={tr("localGradientOverlay.radialCenter")}
             onPointerDown={(event) => startTargetDrag({ kind: "radial_center", draft: activeRadial }, event)}
           />
           <button
             type="button"
             className="gradient-handle-pin"
             style={{ left: `${radialFramed.rxPt[0] * 100}%`, top: `${radialFramed.rxPt[1] * 100}%` }}
-            aria-label="径向渐变宽度手柄"
+            aria-label={tr("localGradientOverlay.radialWidthHandle")}
             onPointerDown={(event) => startTargetDrag({ kind: "radial_rx", draft: activeRadial }, event)}
           />
           <button
             type="button"
             className="gradient-handle-pin"
             style={{ left: `${radialFramed.ryPt[0] * 100}%`, top: `${radialFramed.ryPt[1] * 100}%` }}
-            aria-label="径向渐变高度手柄"
+            aria-label={tr("localGradientOverlay.radialHeightHandle")}
             onPointerDown={(event) => startTargetDrag({ kind: "radial_ry", draft: activeRadial }, event)}
           />
           <button
             type="button"
             className="gradient-handle-pin is-accent"
             style={{ left: `${radialFramed.rotPt[0] * 100}%`, top: `${radialFramed.rotPt[1] * 100}%` }}
-            aria-label="径向渐变旋转手柄"
+            aria-label={tr("localGradientOverlay.radialRotationHandle")}
             onPointerDown={(event) => startTargetDrag({ kind: "radial_rotate", draft: activeRadial }, event)}
           />
         </>

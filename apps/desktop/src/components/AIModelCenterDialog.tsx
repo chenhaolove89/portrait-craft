@@ -1,3 +1,5 @@
+import { locale, tr } from "../i18n";
+import { appleTierNames, modelName, modelText } from "../services/modelText";
 import { isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -101,14 +103,14 @@ const TIER_OPTIONS: ReadonlyArray<{
   label: string;
   hint: string;
 }> = [
-  { value: "auto", code: "AUTO", label: "自动推荐", hint: "按硬件自动匹配" },
-  { value: "lite", code: "T0", label: "轻量兼容", hint: "<4GB 核显/CPU" },
-  { value: "standard", code: "T1", label: "均衡标准", hint: "4~6GB 显存" },
-  { value: "pro", code: "T2", label: "专业 8GB", hint: "8GB 独显 (RTX 2080/4060)" },
-  { value: "pro_max", code: "T3", label: "专业进阶 12GB", hint: "12GB 独显 (RTX 3060/4070)" },
-  { value: "ultra", code: "T4", label: "旗舰 16-24GB", hint: "16~24GB 本地或云端 L4" },
-  { value: "cloud_studio", code: "T5", label: "云端工作室", hint: "40~48GB 云卡 (A100 40G/L40S)" },
-  { value: "cloud_flagship", code: "T6", label: "云端旗舰", hint: "80~96GB+ 云卡 (Colab G4/A100/H100)" },
+  { value: "auto", code: "AUTO", get label() { return tr("aiModelCenterDialog.auto"); }, get hint() { return tr("aiModelCenterDialog.matchHardware"); } },
+  { value: "lite", code: "T0", get label() { return tr("aiModelCenterDialog.light"); }, get hint() { return tr("aiModelCenterDialog.4GbIntegratedGpuCpu"); } },
+  { value: "standard", code: "T1", get label() { return tr("aiModelCenterDialog.standard"); }, get hint() { return tr("aiModelCenterDialog.46GbVram"); } },
+  { value: "pro", code: "T2", get label() { return tr("aiModelCenterDialog.pro8Gb"); }, get hint() { return tr("aiModelCenterDialog.8GbGpuRtx20804060"); } },
+  { value: "pro_max", code: "T3", get label() { return tr("aiModelCenterDialog.proPlus12Gb"); }, get hint() { return tr("aiModelCenterDialog.12GbGpuRtx30604070"); } },
+  { value: "ultra", code: "T4", get label() { return tr("aiModelCenterDialog.ultra1624Gb"); }, get hint() { return tr("aiModelCenterDialog.1624GbLocalOrCloud"); } },
+  { value: "cloud_studio", code: "T5", get label() { return tr("aiModelCenterDialog.cloudStudio"); }, get hint() { return tr("aiModelCenterDialog.4048GbGpuA10040g"); } },
+  { value: "cloud_flagship", code: "T6", get label() { return tr("aiModelCenterDialog.cloudUltra"); }, get hint() { return tr("aiModelCenterDialog.8096GbGpuColabG4"); } },
 ];
 
 const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
@@ -117,14 +119,14 @@ const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
   label: string;
   hint: string;
 }> = [
-  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅运行一个重模型" },
-  { value: "auto", code: "AUTO", label: "智能均衡", hint: "按档位预算自动释放模型" },
-  { value: "resident", code: "RESIDENT", label: "多模型常驻", hint: "保留模型以减少重复加载" },
+  { value: "serial", code: "SERIAL", get label() { return tr("aiModelCenterDialog.sequential"); }, get hint() { return tr("aiModelCenterDialog.defaultOneHeavyModelAtA"); } },
+  { value: "auto", code: "AUTO", get label() { return tr("aiModelCenterDialog.adaptive"); }, get hint() { return tr("aiModelCenterDialog.unloadToStayWithinTierLimits"); } },
+  { value: "resident", code: "RESIDENT", get label() { return tr("aiModelCenterDialog.keepLoaded"); }, get hint() { return tr("aiModelCenterDialog.reduceRepeatedLoading"); } },
 ];
 
 const MODEL_PREFERENCES: ReadonlyArray<{ value: ModelPreference; label: string }> = [
-  { value: "quality", label: "质量优先" },
-  { value: "efficiency", label: "效率优先" },
+  { value: "quality", get label() { return tr("aiModelCenterDialog.qualityFirst"); } },
+  { value: "efficiency", get label() { return tr("aiModelCenterDialog.speedFirst"); } },
 ];
 
 const MIRROR_OPTIONS: ReadonlyArray<{
@@ -133,9 +135,9 @@ const MIRROR_OPTIONS: ReadonlyArray<{
   label: string;
   hint: string;
 }> = [
-  { value: "auto", code: "AUTO", label: "智能回退", hint: "直连异常或过慢自动切 hf-mirror.com，多线程分片加速" },
-  { value: "hf_mirror", code: "CN", label: "国内镜像优先", hint: "hf-mirror.com 多线程分片高速直连" },
-  { value: "official", code: "HF", label: "HuggingFace 官方", hint: "仅官方源直连" },
+  { value: "auto", code: "AUTO", get label() { return tr("aiModelCenterDialog.autoFallback"); }, get hint() { return tr("aiModelCenterDialog.useParallelChunksAndSwitchTo"); } },
+  { value: "hf_mirror", code: "CN", get label() { return tr("aiModelCenterDialog.chinaMirrorFirst"); }, get hint() { return tr("aiModelCenterDialog.parallelDownloadsViaHfMirrorCom"); } },
+  { value: "official", code: "HF", get label() { return tr("aiModelCenterDialog.huggingFace"); }, get hint() { return tr("aiModelCenterDialog.officialSourceOnly"); } },
 ];
 
 const SLOT_ORDER = EDITOR_CAPABILITY_SLOTS;
@@ -143,115 +145,115 @@ const availableInEditor = isModelAvailableInEditor;
 
 const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallback: string }> = {
   matte: {
-    title: "BiRefNet 发丝抠图",
-    subtitle: "高精度前景 Alpha Matte 与发丝分离",
+    get title() { return tr("aiModelCenterDialog.birefnetHairMatting"); },
+    get subtitle() { return tr("aiModelCenterDialog.detailedAlphaMattesAndHairSeparation"); },
     fallback: "MediaPipe v3",
   },
   face_parsing: {
-    title: "精密五官与发际线解析",
-    subtitle: "皮肤/发际线/眼镜框/唇妆/耳饰/颈部 19 类分离（商用模式走 SCHP ATR-18 + FaceMesh，扩展模式解锁 SegFormer-B5）",
+    get title() { return tr("aiModelCenterDialog.faceAndHairlineParsing"); },
+    get subtitle() { return tr("aiModelCenterDialog.19RegionsIncludingSkinHairlineGlasses"); },
     fallback: "SCHP ATR-18 / FaceMesh",
   },
   human_parsing: {
-    title: "SCHP ATR-18 全身人体解析",
-    subtitle: "18 类衣服/裙裤/鞋靴/四肢裸露皮肤与头发分离",
-    fallback: "MediaPipe 6 类分割",
+    get title() { return tr("aiModelCenterDialog.schpAtr18BodyParsing"); },
+    get subtitle() { return tr("aiModelCenterDialog.separateClothesShoesLimbsAndHair"); },
+    get fallback() { return tr("aiModelCenterDialog.mediapipe6ClassSegmentation"); },
   },
   face_detector: {
-    title: "YuNet 多尺度人脸补检",
-    subtitle: "补检远景小脸与多人合照人脸",
-    fallback: "FaceMesh 全图检测",
+    get title() { return tr("aiModelCenterDialog.yunetMultiScaleDetection"); },
+    get subtitle() { return tr("aiModelCenterDialog.findSmallAndMissedFacesIn"); },
+    get fallback() { return tr("aiModelCenterDialog.fullImageFacemesh"); },
   },
   demographics: {
-    title: "FairFace ViT 年龄与性别保护",
-    subtitle: "儿童、长辈与男女分龄精修保护",
-    fallback: "解剖比例属性估计",
+    get title() { return tr("aiModelCenterDialog.fairfaceVitAgeAndGenderSafeguards"); },
+    get subtitle() { return tr("aiModelCenterDialog.adaptEditsForChildrenSeniorsAnd"); },
+    get fallback() { return tr("aiModelCenterDialog.anatomicalEstimation"); },
   },
   scene_parsing: {
-    title: "UperNet-ConvNeXt ADE20K 场景分割",
-    subtitle: "150 类精准识别真实天空并隔离招牌与建筑",
-    fallback: "景深色彩天空估计",
+    get title() { return tr("aiModelCenterDialog.upernetConvnextAde20kSegmentation"); },
+    get subtitle() { return tr("aiModelCenterDialog.150ClassesSeparateSkyFromSigns"); },
+    get fallback() { return tr("aiModelCenterDialog.skyByDepthAndColor"); },
   },
   depth: {
-    title: "Depth Anything 3 / V2 3D 景深",
-    subtitle: "近实远虚连续弥散圆光学散景与天空抑制",
-    fallback: "2D 前景保护虚化",
+    get title() { return tr("aiModelCenterDialog.depthAnything3V2DepthOf"); },
+    get subtitle() { return tr("aiModelCenterDialog.opticalBokehWithContinuousDepthAnd"); },
+    get fallback() { return tr("aiModelCenterDialog.2dBlurWithForegroundProtection"); },
   },
   inpaint: {
-    title: "LaMa / MI-GAN 结构消除",
-    subtitle: "局部消除路人和杂物",
-    fallback: "需安装消除模型",
+    get title() { return tr("aiModelCenterDialog.lamaMiGanInpainting"); },
+    get subtitle() { return tr("aiModelCenterDialog.removePeopleAndDistractionsLocally"); },
+    get fallback() { return tr("aiModelCenterDialog.installARemovalModel"); },
   },
   relight: {
-    title: "Metric3D v2 3D 表面法线重打光",
-    subtitle: "3D 面部与人体法线重建，保留真实毛孔质感",
-    fallback: "Depth 物理法线重打光",
+    get title() { return tr("aiModelCenterDialog.metric3dV2NormalBasedRelighting"); },
+    get subtitle() { return tr("aiModelCenterDialog.reconstructFaceAndBodyNormalsWhile"); },
+    get fallback() { return tr("aiModelCenterDialog.depthBasedRelighting"); },
   },
   restore: {
-    title: "SCUNet / NAFNet 降噪去模糊",
-    subtitle: "分块处理，保留原片纹理",
-    fallback: "高频保真引导降噪",
+    get title() { return tr("aiModelCenterDialog.scunetNafnetDenoiseAndDeblur"); },
+    get subtitle() { return tr("aiModelCenterDialog.tiledProcessingPreservesTexture"); },
+    get fallback() { return tr("aiModelCenterDialog.guidedDetailPreservingDenoise"); },
   },
   face_restore: {
-    title: "CodeFormer 糊片人脸重建",
-    subtitle: "跑焦/模糊人脸高保真挽救（扩展模式解锁 CodeFormer，商用模式走安全高频清晰化）",
-    fallback: "温和轮廓清晰度恢复",
+    get title() { return tr("aiModelCenterDialog.codeformerFaceRestoration"); },
+    get subtitle() { return tr("aiModelCenterDialog.recoverBlurryFacesExtendedUsesCodeformer"); },
+    get fallback() { return tr("aiModelCenterDialog.gentleEdgeRecovery"); },
   },
   face_embed: {
-    title: "人脸身份一致性门禁",
-    subtitle: "保护五官身份不漂移",
-    fallback: "几何五官一致性校验",
+    get title() { return tr("aiModelCenterDialog.identityCheck"); },
+    get subtitle() { return tr("aiModelCenterDialog.keepFacialFeaturesConsistent"); },
+    get fallback() { return tr("aiModelCenterDialog.facialGeometryCheck"); },
   },
   body_pose: {
-    title: "全身骨骼姿态",
-    subtitle: "内置 MediaPipe Pose 33 点全身骨骼美型",
+    get title() { return tr("aiModelCenterDialog.bodyPose"); },
+    get subtitle() { return tr("aiModelCenterDialog.shapeWith33MediapipePoseLandmarks"); },
     fallback: "MediaPipe Pose Full",
   },
   interactive_seg: {
-    title: "SAM 2.1 交互式选区抠图",
-    subtitle: "点选/框选即时精准分割局部区域",
-    fallback: "边缘引导笔刷选区",
+    get title() { return tr("aiModelCenterDialog.sam21InteractiveSelection"); },
+    get subtitle() { return tr("aiModelCenterDialog.segmentWithAClickOrBox"); },
+    get fallback() { return tr("aiModelCenterDialog.edgeAwareBrushSelection"); },
   },
   generative_retouch: {
-    title: "生成式人像精修",
-    subtitle: "默认使用三频带非破坏性皮肤微结构精修引擎",
-    fallback: "三频带物理精修引擎",
+    get title() { return tr("aiModelCenterDialog.generativeRetouch"); },
+    get subtitle() { return tr("aiModelCenterDialog.defaultsToNondestructiveThreeBandSkin"); },
+    get fallback() { return tr("aiModelCenterDialog.threeBandRetouchEngine"); },
   },
   generative_edit: {
-    title: "Qwen-Image-Edit-2511 指令修图",
-    subtitle: "20B 多图身份一致编辑（本地 16G+ / 云端全 BF16）",
-    fallback: "局部非破坏编辑",
+    get title() { return tr("aiModelCenterDialog.qwenImageEdit2511PromptEditing"); },
+    get subtitle() { return tr("aiModelCenterDialog.20bMultiImageIdentityPreservation16"); },
+    get fallback() { return tr("aiModelCenterDialog.nondestructiveLocalEdits"); },
   },
   generative_relight: {
-    title: "生成式影棚光场重打光",
-    subtitle: "默认使用 Metric3D v2 3D 表面法线物理布光",
-    fallback: "Metric3D v2 3D 物理布光",
+    get title() { return tr("aiModelCenterDialog.generativeStudioRelighting"); },
+    get subtitle() { return tr("aiModelCenterDialog.defaultsToPhysicalLightingWithMetric3d"); },
+    get fallback() { return tr("aiModelCenterDialog.metric3dV2PhysicalLighting"); },
   },
   neural_color_match: {
-    title: "神经 3D-LUT 影调迁移",
-    subtitle: "纯数学色彩直方图与 3D-LUT 影调匹配",
-    fallback: "内置 3D-LUT 影调匹配",
+    get title() { return tr("aiModelCenterDialog.neural3dLutToneTransfer"); },
+    get subtitle() { return tr("aiModelCenterDialog.matchTonesWithHistogramsAnd3d"); },
+    get fallback() { return tr("aiModelCenterDialog.builtIn3dLutMatching"); },
   },
   culling_iq: {
-    title: "SigLIP 2 智能选片与语义聚类",
-    subtitle: "连拍去重、同场景聚类与构图语义检索",
-    fallback: "清晰度/闭眼启发式选片",
+    get title() { return tr("aiModelCenterDialog.siglip2CullingAndClustering"); },
+    get subtitle() { return tr("aiModelCenterDialog.detectDuplicatesGroupScenesAndSearch"); },
+    get fallback() { return tr("aiModelCenterDialog.sharpnessAndBlinkChecks"); },
   },
   vlm_agent: {
-    title: "Gemma 4 / Qwen3-VL 多模态修图大脑",
-    subtitle: "看图诊片、自然语言指令规划修图参数",
-    fallback: "内置规则诊断引擎",
+    get title() { return tr("aiModelCenterDialog.gemma4Qwen3VlEditingAssistant"); },
+    get subtitle() { return tr("aiModelCenterDialog.analyzeImagesAndPlanAdjustmentsFrom"); },
+    get fallback() { return tr("aiModelCenterDialog.builtInDiagnosticRules"); },
   },
 };
 
 const TIER_BADGE_LABELS: Record<HardwareTier, string> = {
-  lite: "T0 轻量",
-  standard: "T1 标准",
-  pro: "T2 专业 8G",
-  pro_max: "T3 进阶 12G",
-  ultra: "T4 旗舰 16-24G",
-  cloud_studio: "T5 云端 40-48G",
-  cloud_flagship: "T6 云端 80-96G+",
+  get lite() { return tr("aiModelCenterDialog.t0Light"); },
+  get standard() { return tr("aiModelCenterDialog.t1Standard"); },
+  get pro() { return tr("aiModelCenterDialog.t2Pro8g"); },
+  get pro_max() { return tr("aiModelCenterDialog.t3Plus12g"); },
+  get ultra() { return tr("aiModelCenterDialog.t4Ultra1624g"); },
+  get cloud_studio() { return tr("aiModelCenterDialog.t5Cloud4048g"); },
+  get cloud_flagship() { return tr("aiModelCenterDialog.t6Cloud8096g"); },
 };
 
 const APPLE_SESSION_LABELS: Record<string, string> = {
@@ -264,13 +266,13 @@ const BACKEND_LABELS: Record<string, string> = {
   cuda: "NVIDIA CUDA",
   directml: "DirectML GPU",
   coreml: "Apple Silicon",
-  cpu: "CPU 推理",
+  get cpu() { return tr("aiModelCenterDialog.cpuInference"); },
 };
 
 const MIRROR_SHORT_LABELS: Record<DownloadMirrorMode, string> = {
-  auto: "智能源",
-  hf_mirror: "国内镜像",
-  official: "官方源",
+  get auto() { return tr("aiModelCenterDialog.autoSource"); },
+  get hf_mirror() { return tr("aiModelCenterDialog.chinaMirror"); },
+  get official() { return tr("aiModelCenterDialog.official"); },
 };
 
 function formatMb(mb: number): string {
@@ -299,37 +301,38 @@ function formatSpeed(bytesPerSec?: number | null): string | null {
 function formatEta(seconds?: number | null): string | null {
   if (!seconds || seconds <= 0 || !Number.isFinite(seconds)) return null;
   const rounded = Math.max(1, Math.round(seconds));
-  if (rounded < 60) return `剩余 ${rounded} 秒`;
+  if (rounded < 60) return tr("aiModelCenterDialog.sLeft", { rounded });
   const mins = Math.floor(rounded / 60);
   const secs = rounded % 60;
   if (mins < 60) {
-    return secs > 0 ? `剩余 ${mins} 分 ${secs} 秒` : `剩余 ${mins} 分钟`;
+    return secs > 0 ? tr("aiModelCenterDialog.minSLeft", { mins, secs }) : tr("aiModelCenterDialog.minLeft", { mins });
   }
   const hrs = Math.floor(mins / 60);
   const remMins = mins % 60;
-  return remMins > 0 ? `剩余 ${hrs} 小时 ${remMins} 分` : `剩余 ${hrs} 小时`;
+  return remMins > 0 ? tr("aiModelCenterDialog.hMinLeft", { hrs, remMins }) : tr("aiModelCenterDialog.hLeft", { hrs });
 }
 
-function formatTierProfileLabel(tierCode: string, label: string): string {
-  const trimmed = label.trim();
-  if (!trimmed) return tierCode;
-  if (trimmed.toUpperCase().startsWith(tierCode.toUpperCase())) {
-    return trimmed;
-  }
-  return `${tierCode} · ${trimmed}`;
+const appleMemory: Partial<Record<HardwareTier, number>> = {
+  lite: 8, standard: 12, pro: 16, pro_max: 24, ultra: 32,
+};
+
+function tierName(tier: HardwareTier, apple: boolean) {
+  const choice = TIER_OPTIONS.find(item => item.value === tier);
+  if (!choice || !apple || !appleMemory[tier]) return TIER_BADGE_LABELS[tier];
+  return tr("aiModelCenterDialog.localTier", { code: choice.code, title: appleTierNames[tier] });
 }
 
 function summarizeDownloadError(raw: string | null | undefined): string {
-  if (!raw) return "网络连接异常";
+  if (!raw) return tr("aiModelCenterDialog.networkError");
   const lower = raw.toLowerCase();
   if (lower.includes("timeout") || lower.includes("timed out")) {
-    return "连接超时（建议切换国内镜像 hf-mirror.com 重试）";
+    return tr("aiModelCenterDialog.timedOutTryHfMirrorCom");
   }
   if (lower.includes("connect") || lower.includes("dns") || lower.includes("reset") || lower.includes("eof")) {
-    return "下载连接中断（支持断点续传，可点击重试或切国内镜像）";
+    return tr("aiModelCenterDialog.downloadInterruptedRetryOrSwitchMirrors");
   }
   if (lower.includes("sha-256")) {
-    return "文件完整性校验未通过，请重试下载";
+    return tr("aiModelCenterDialog.integrityCheckFailedDownloadAgain");
   }
   if (raw.length > 90) {
     return `${raw.slice(0, 88)}…`;
@@ -347,7 +350,7 @@ function formatEngineConnectionError(err: unknown): string {
     lower.includes("load failed") ||
     lower.includes("fetch failed")
   ) {
-    return "本地 AI 引擎尚未就绪，正在自动重试或可稍后点击右上角「刷新」";
+    return tr("aiModelCenterDialog.aiEngineStartingRetryingAutomaticallyYou");
   }
   return raw;
 }
@@ -447,7 +450,7 @@ export function AIModelCenterDialog({
         } else if (prevActive.has(m.id) && m.installed) {
           newlyCompleted.push({
             id: m.id,
-            name: m.name,
+            name: modelName(m),
             slotTitle: SLOT_META[m.slot]?.title ?? m.slot,
           });
         }
@@ -472,13 +475,13 @@ export function AIModelCenterDialog({
         });
         const label =
           newlyCompleted.length === 1
-            ? `「${newlyCompleted[0].slotTitle}」下载完成并已自动应用到修图引擎`
-            : `「${newlyCompleted[0].slotTitle}」等 ${newlyCompleted.length} 个模型已下载并自动生效`;
+            ? tr("aiModelCenterDialog.installedAndActive", { slotTitle: newlyCompleted[0].slotTitle })
+            : tr("aiModelCenterDialog.andOthersInstalledActive", { slotTitle: newlyCompleted[0].slotTitle, count: newlyCompleted.length });
         emitNotice("success", label);
       } else if (newlyFailed.length > 0) {
         emitNotice(
           "warn",
-          `「${newlyFailed[0].name}」下载失败，可点击上方「切换国内镜像并重试」`,
+          tr("aiModelCenterDialog.failedSwitchMirrorsAboveAndRetry", { modelName: modelName(newlyFailed[0]) }),
         );
       }
     },
@@ -507,7 +510,7 @@ export function AIModelCenterDialog({
             if (!openRef.current || refreshSeqRef.current !== seq) return;
             setWaitingForEngine(false);
             if (!ready) {
-              setError("本地 AI 引擎启动超时，请稍候点击右上角「刷新」重试");
+              setError(tr("aiModelCenterDialog.engineStartupTimedOutRefreshAt"));
               return;
             }
           }
@@ -651,7 +654,7 @@ export function AIModelCenterDialog({
   const apple = hw?.gpu.vendor === "apple";
   const appleSerial = apple && hw.ram_total_mb < 24576;
   const tierBadge = (tier: HardwareTier) =>
-    (apple && hw.profiles[tier]?.label) || TIER_BADGE_LABELS[tier];
+    tierName(tier, apple);
   const pool = activeAccel?.pool;
   const slots = activeAccel?.slots;
   const effectiveTier = hw?.effective_tier;
@@ -756,11 +759,11 @@ export function AIModelCenterDialog({
         emitNotice(
           "success",
           tierOverride === "auto"
-            ? `已切换为自动档位（${tierBadge(next.hardware.effective_tier)}）`
-            : `已切换为 ${tierBadge(next.hardware.effective_tier)} 运行档位`,
+            ? tr("aiModelCenterDialog.autoTier", { tierBadge: tierBadge(next.hardware.effective_tier) })
+            : tr("aiModelCenterDialog.switchedToTier", { tierBadge: tierBadge(next.hardware.effective_tier) }),
         );
       },
-      "切换硬件档位失败",
+      tr("aiModelCenterDialog.couldNotChangeTier"),
     );
   };
 
@@ -776,9 +779,9 @@ export function AIModelCenterDialog({
         onAccelerationChange?.(next);
         await refresh(true);
         if (!isCurrent()) return;
-        emitNotice("success", `已切换为「${preference === "quality" ? "质量优先" : "效率优先"}」`);
+        emitNotice("success", tr("aiModelCenterDialog.switchedTo", { value: preference === "quality" ? tr("aiModelCenterDialog.qualityFirst") : tr("aiModelCenterDialog.speedFirst") }));
       },
-      "切换模型偏好失败",
+      tr("aiModelCenterDialog.couldNotChangeModelPreference"),
     );
   };
 
@@ -795,9 +798,9 @@ export function AIModelCenterDialog({
         await refresh(true);
         if (!isCurrent()) return;
         const picked = EXECUTION_MODE_OPTIONS.find((item) => item.value === mode);
-        emitNotice("success", `已切换为${picked?.label ?? mode}`);
+        emitNotice("success", tr("aiModelCenterDialog.nowUsing", { mode: picked?.label ?? mode }));
       },
-      apple ? "切换内存调度模式失败" : "切换显存调度模式失败",
+      apple ? tr("aiModelCenterDialog.couldNotChangeMemoryPolicy") : tr("aiModelCenterDialog.couldNotChangeVramPolicy"),
     );
   };
 
@@ -815,11 +818,11 @@ export function AIModelCenterDialog({
         emitNotice(
           "info",
           nextCommercialOnly
-            ? "已开启仅商用安全权重模式（MIT / Apache-2.0 / BSD-2-Clause）"
-            : "已开放扩展协议权重（个人/非商测试用，已标注协议等级）",
+            ? tr("aiModelCenterDialog.commercialSafeWeightsOnlyMitApache")
+            : tr("aiModelCenterDialog.extendedWeightsEnabledForPersonalNoncommercial"),
         );
       },
-      "切换模型授权策略失败",
+      tr("aiModelCenterDialog.couldNotChangeLicensePolicy"),
     );
   };
 
@@ -836,11 +839,11 @@ export function AIModelCenterDialog({
         emitNotice(
           "success",
           hasActiveDownloads
-            ? `模型下载源已切换为：${picked?.label ?? mirrorMode}（进行中的任务会自动切源续传）`
-            : `模型下载源已切换为：${picked?.label ?? mirrorMode}`,
+            ? tr("aiModelCenterDialog.sourceChangedToActiveDownloadsWill", { mirrorMode: picked?.label ?? mirrorMode })
+            : tr("aiModelCenterDialog.downloadSource", { mirrorMode: picked?.label ?? mirrorMode }),
         );
       },
-      "切换模型下载源失败",
+      tr("aiModelCenterDialog.couldNotChangeDownloadSource"),
     );
   };
 
@@ -858,10 +861,10 @@ export function AIModelCenterDialog({
         await refresh(true);
         if (!isCurrent()) return;
         const slotName = SLOT_META[slot]?.title ?? slot;
-        const pickedModel = modelId ? modelsById.get(modelId)?.name ?? modelId : "随档位自动推荐";
-        emitNotice("success", `「${slotName}」已切换为：${pickedModel}`);
+        const pickedModel = modelId ? modelText(modelId)?.name ?? modelsById.get(modelId)?.name ?? modelId : tr("aiModelCenterDialog.autoByTier");
+        emitNotice("success", tr("aiModelCenterDialog.nowUses", { slotName, pickedModel }));
       },
-      "切换槽位模型失败",
+      tr("aiModelCenterDialog.couldNotSwitchSlotModel"),
     );
   };
 
@@ -875,10 +878,10 @@ export function AIModelCenterDialog({
         if (!isCurrent()) return;
         emitNotice(
           "info",
-          res.unloaded > 0 ? `已卸载 ${res.unloaded} 个模型` : "当前没有已加载的模型",
+          res.unloaded > 0 ? tr("aiModelCenterDialog.unloadedModels", { unloaded: res.unloaded }) : tr("aiModelCenterDialog.noModelsLoaded"),
         );
       },
-      apple ? "释放内存失败" : "释放显存失败",
+      apple ? tr("aiModelCenterDialog.couldNotFreeMemory") : tr("aiModelCenterDialog.couldNotFreeVram"),
     );
   };
 
@@ -894,13 +897,13 @@ export function AIModelCenterDialog({
         if (startedCount > 0) {
           emitNotice(
             "info",
-            `已加入后台下载队列（共 ${startedCount} 项，多线程分片加速完成，完成后自动应用）`,
+            tr("aiModelCenterDialog.queuedParallelDownloadsModelsActivateAutomatically", { startedCount }),
           );
         } else {
-          emitNotice("success", "当前档位推荐模型均已安装并生效");
+          emitNotice("success", tr("aiModelCenterDialog.allRecommendedModelsActive"));
         }
       },
-      "一键下载推荐包失败",
+      tr("aiModelCenterDialog.recommendedPackDownloadFailed"),
     );
   };
 
@@ -912,9 +915,9 @@ export function AIModelCenterDialog({
         if (!isCurrent()) return;
         await refresh(true);
         if (!isCurrent()) return;
-        emitNotice("info", `已开始后台下载「${model.name}」，完成后将自动生效`);
+        emitNotice("info", tr("aiModelCenterDialog.downloadingInTheBackgroundItWill", { modelName: modelName(model) }));
       },
-      `下载 ${model.name} 失败`,
+      tr("aiModelCenterDialog.couldNotDownload", { modelName: modelName(model) }),
     );
   };
 
@@ -946,30 +949,30 @@ export function AIModelCenterDialog({
               ? String(rejected[0].reason)
               : null;
         if (startedCount === 0) {
-          throw new Error(firstReason || "重试下载失败");
+          throw new Error(firstReason || tr("aiModelCenterDialog.retryFailed"));
         }
         if (rejected.length > 0) {
           setError(
             firstReason
-              ? `部分模型重试失败：${firstReason}`
-              : `${rejected.length} 个模型重试失败`,
+              ? tr("aiModelCenterDialog.someRetriesFailed", { firstReason })
+              : tr("aiModelCenterDialog.retriesFailed", { count: rejected.length }),
           );
           emitNotice(
             "warn",
             switchToCnMirror
-              ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${startedCount}/${targets.length} 个失败模型（${rejected.length} 个启动失败）`
-              : `已重新开始下载 ${startedCount}/${targets.length} 个失败模型（${rejected.length} 个启动失败）`,
+              ? tr("aiModelCenterDialog.mirrorHfMirrorComRestartedFailed", { startedCount, count: targets.length, count3: rejected.length })
+              : tr("aiModelCenterDialog.restartedFailedToStart", { startedCount, count: targets.length, count3: rejected.length }),
           );
           return;
         }
         emitNotice(
           "info",
           switchToCnMirror
-            ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${startedCount} 个失败模型`
-            : `已重新开始下载 ${startedCount} 个失败模型`,
+            ? tr("aiModelCenterDialog.restartedDownloadsViaHfMirrorCom", { startedCount })
+            : tr("aiModelCenterDialog.restartedDownloads", { startedCount }),
         );
       },
-      "重试下载失败",
+      tr("aiModelCenterDialog.retryFailed"),
     );
   };
 
@@ -982,10 +985,10 @@ export function AIModelCenterDialog({
         setVerifiedMap((prev) => ({ ...prev, [model.id]: res.verified }));
         emitNotice(
           res.verified ? "success" : "warn",
-          res.verified ? `${model.name} SHA-256 完整性校验通过` : `${model.name} SHA-256 校验不匹配，建议删除后重下`,
+          res.verified ? tr("aiModelCenterDialog.passedSha256Verification", { modelName: modelName(model) }) : tr("aiModelCenterDialog.sha256MismatchDeleteAndDownload", { modelName: modelName(model) }),
         );
       },
-      "校验模型失败",
+      tr("aiModelCenterDialog.modelVerificationFailed"),
     );
   };
 
@@ -1003,9 +1006,9 @@ export function AIModelCenterDialog({
         });
         await refresh(true);
         if (!isCurrent()) return;
-        emitNotice("info", `已移除本地模型「${model.name}」`);
+        emitNotice("info", tr("aiModelCenterDialog.removedLocalModel", { modelName: modelName(model) }));
       },
-      "删除模型失败",
+      tr("aiModelCenterDialog.couldNotDeleteModel"),
     );
   };
 
@@ -1023,7 +1026,7 @@ export function AIModelCenterDialog({
   const isDownloadQueueExpanded =
     downloadDetailsOpen !== null ? downloadDetailsOpen : downloadSummary.activeCount <= 2;
   const activeTierLabel = hw
-    ? formatTierProfileLabel(hw.active_profile.tier_code, hw.active_profile.label)
+    ? tierBadge(hw.effective_tier)
     : "";
 
   if (!open) return null;
@@ -1068,11 +1071,11 @@ export function AIModelCenterDialog({
           <div className="ai-center-title-wrap">
             <Cpu size={17} aria-hidden="true" />
             <div>
-              <h2 id="ai-center-title">模型管理</h2>
+              <h2 id="ai-center-title">{tr("aiModelCenterDialog.modelManager")}</h2>
               <p className="ai-center-subtitle">
                 {hw
-                  ? `${hw.gpu.name} · ${hw.active_profile.label} · 下载完成后自动生效，无需重启`
-                  : "纯本地离线推理 · 按需自动加载 · 模型完整性校验"}
+                  ? tr("aiModelCenterDialog.appliesAfterDownloadWithoutRestarting", { name: hw.gpu.name, tier_code: hw.active_profile.tier_code })
+                  : tr("aiModelCenterDialog.offlineInferenceOnDemandLoadingIntegrity")}
               </p>
             </div>
           </div>
@@ -1082,15 +1085,15 @@ export function AIModelCenterDialog({
               className="btn btn-glass btn-xs"
               onClick={() => void refresh()}
               disabled={loading}
-              title="重新探测硬件与本地模型目录"
+              title={tr("aiModelCenterDialog.rescanHardwareAndLocalModels")}
             >
-              <RefreshCw size={13} className={loading ? "ai-spin" : undefined} aria-hidden="true" /> 刷新
+              <RefreshCw size={13} className={loading ? "ai-spin" : undefined} aria-hidden="true" /> {tr("aiModelCenterDialog.refresh")}
             </button>
             <button
               type="button"
               className="btn btn-glass btn-xs"
               onClick={onClose}
-              aria-label="关闭模型中心"
+              aria-label={tr("aiModelCenterDialog.closeModelCenter")}
             >
               <X size={14} aria-hidden="true" />
             </button>
@@ -1100,7 +1103,7 @@ export function AIModelCenterDialog({
         {(waitingForEngine || (engineStarting && models.length === 0 && !error)) && (
           <div className="ai-center-notice tone-info" role="status">
             <Loader2 size={14} className="ai-spin" aria-hidden="true" />
-            <span>本地 AI 引擎正在启动中，首次加载约需数秒，就绪后将自动刷新…</span>
+            <span>{tr("aiModelCenterDialog.aiEngineStartingThisMayTake")}</span>
           </div>
         )}
 
@@ -1112,7 +1115,7 @@ export function AIModelCenterDialog({
               type="button"
               className="ai-banner-dismiss"
               onClick={() => setError(null)}
-              aria-label="关闭错误提示"
+              aria-label={tr("aiModelCenterDialog.dismissError")}
             >
               <X size={13} aria-hidden="true" />
             </button>
@@ -1133,7 +1136,7 @@ export function AIModelCenterDialog({
               type="button"
               className="ai-banner-dismiss"
               onClick={() => setInlineNotice(null)}
-              aria-label="关闭通知"
+              aria-label={tr("aiModelCenterDialog.dismissNotification")}
             >
               <X size={13} aria-hidden="true" />
             </button>
@@ -1141,25 +1144,25 @@ export function AIModelCenterDialog({
         )}
 
         {hw && pool && (
-          <section className="ai-hardware-card" aria-label={apple ? "硬件加速与统一内存状态" : "硬件加速与显存池状态"}>
+          <section className="ai-hardware-card" aria-label={apple ? tr("aiModelCenterDialog.accelerationAndUnifiedMemory") : tr("aiModelCenterDialog.accelerationAndVram")}>
             <div className="ai-hardware-top">
               <div className="ai-gpu-name-row">
                 <span className="ai-readiness-headline">
                   {apple && missingRecommendedModels.length > 0 ? (
                     <strong>
-                      推荐模型已安装 {downloadableRecommended.length - missingRecommendedModels.length} / {downloadableRecommended.length}
+                      {tr("aiModelCenterDialog.recommendedModelsInstalled")} {downloadableRecommended.length - missingRecommendedModels.length} / {downloadableRecommended.length}
                     </strong>
                   ) : readiness.totalCoreCount > 0 ? (
                     readiness.appliedCount >= readiness.totalCoreCount ? (
                       <>
                         <CheckCircle2 size={15} className="ai-ok-icon" aria-hidden="true" />
                         <strong>
-                          全部 {readiness.appliedCount} 项核心 AI 能力已生效
+                          {tr("aiModelCenterDialog.all")} {readiness.appliedCount} {tr("aiModelCenterDialog.coreAiFeaturesActive")}
                         </strong>
                       </>
                     ) : (
                       <strong>
-                        已生效 {readiness.appliedCount} / {readiness.totalCoreCount} 项核心 AI 能力
+                        {tr("aiModelCenterDialog.active")} {readiness.appliedCount} / {readiness.totalCoreCount} {tr("aiModelCenterDialog.coreAiFeatures")}
                       </strong>
                     )
                   ) : (
@@ -1177,7 +1180,7 @@ export function AIModelCenterDialog({
                     disabled
                   >
                     <Loader2 size={13} className="ai-spin" aria-hidden="true" />
-                    正在下载 ({downloadSummary.activeCount} 项 · {overallDownloadPct}%)
+                    {tr("aiModelCenterDialog.downloading")}{downloadSummary.activeCount} {tr("aiModelCenterDialog.items")} {overallDownloadPct}%)
                   </button>
                 ) : missingNotDownloadingModels.length > 0 ? (
                   <button
@@ -1188,8 +1191,8 @@ export function AIModelCenterDialog({
                   >
                     <Download size={13} aria-hidden="true" />
                     {busyAction === "pack"
-                      ? "正在加入下载队列…"
-                      : `一键下载 ${hw.active_profile.tier_code} 推荐包 (${missingNotDownloadingModels.length}${missingTotalBytes > 0 ? ` · ${formatBytes(missingTotalBytes)}` : ""})`}
+                      ? tr("aiModelCenterDialog.queuing")
+                      : tr("aiModelCenterDialog.downloadPack", { tier_code: hw.active_profile.tier_code, count: missingNotDownloadingModels.length, value: missingTotalBytes > 0 ? ` · ${formatBytes(missingTotalBytes)}` : "" })}
                   </button>
                 ) : (
                   <button
@@ -1198,7 +1201,7 @@ export function AIModelCenterDialog({
                     disabled
                   >
                     <CheckCircle2 size={13} aria-hidden="true" />
-                    {hw.active_profile.tier_code} 推荐包已就绪
+                    {hw.active_profile.tier_code} {tr("aiModelCenterDialog.packReady")}
                   </button>
                 )}
 
@@ -1207,9 +1210,9 @@ export function AIModelCenterDialog({
                   className="btn btn-glass btn-xs"
                   disabled={busyAction !== null || pool.loaded_count === 0}
                   onClick={() => void handleUnloadAll()}
-                  title="卸载已加载的模型"
+                  title={tr("aiModelCenterDialog.unloadModels")}
                 >
-                  {apple ? "释放内存" : "释放显存"} ({pool.loaded_count})
+                  {apple ? tr("aiModelCenterDialog.freeMemory") : tr("aiModelCenterDialog.freeVram")} ({pool.loaded_count})
                 </button>
               </div>
             </div>
@@ -1219,12 +1222,12 @@ export function AIModelCenterDialog({
               <span>{BACKEND_LABELS[hw.gpu.backend] ?? hw.selected_provider}</span>
               <span>
                 {apple
-                  ? `统一内存 ${formatMb(hw.ram_total_mb)}`
-                  : `显存：${hw.gpu.vram_total_mb > 0 ? formatMb(hw.gpu.vram_total_mb) : "共享内存"}`}
+                  ? tr("aiModelCenterDialog.unifiedMemory", { formatMb: formatMb(hw.ram_total_mb) })
+                  : tr("aiModelCenterDialog.vram", { value: hw.gpu.vram_total_mb > 0 ? formatMb(hw.gpu.vram_total_mb) : tr("aiModelCenterDialog.sharedMemory") })}
               </span>
               <span>
-                {apple ? "模型预估" : "已占"} {pool.used_vram_mb} MB /{" "}
-                {pool.vram_budget_mb > 0 ? `${pool.vram_budget_mb} MB 预算上限` : "CPU 模式"}
+                {apple ? tr("aiModelCenterDialog.estimatedUsage") : tr("aiModelCenterDialog.used")} {pool.used_vram_mb} MB /{" "}
+                {pool.vram_budget_mb > 0 ? tr("aiModelCenterDialog.mbBudget", { vram_budget_mb: pool.vram_budget_mb }) : tr("aiModelCenterDialog.cpuMode")}
               </span>
             </div>
 
@@ -1236,21 +1239,21 @@ export function AIModelCenterDialog({
             </div>
             {pool.last_fallback_reason && (
               <p className="ai-fallback-note">
-                {apple ? "上次回退" : `OOM 自愈熔断记录 (${pool.oom_events} 次)`}：{pool.last_fallback_reason}
+                {apple ? tr("aiModelCenterDialog.lastFallback") : tr("aiModelCenterDialog.outOfMemoryRecoveries", { oom_events: pool.oom_events })}：{pool.last_fallback_reason}
               </p>
             )}
           </section>
         )}
 
         {showDownloadTray && (
-          <section className="ai-download-tray" aria-label="模型下载进度与状态">
+          <section className="ai-download-tray" aria-label={tr("aiModelCenterDialog.modelDownloads")}>
             {downloadSummary.activeCount > 0 && (
               <div className="ai-download-tray-block">
                 <div className="ai-download-tray-head">
                   <div className="ai-download-tray-title">
                     <Loader2 size={14} className="ai-spin" aria-hidden="true" />
                     <strong>
-                      正在后台下载 {downloadSummary.activeCount} 个模型 · 总进度 {overallDownloadPct}%
+                      {tr("aiModelCenterDialog.downloading2")} {downloadSummary.activeCount} {tr("aiModelCenterDialog.modelsOverall")} {overallDownloadPct}%
                     </strong>
                     <span className="tnum ai-download-tray-bytes">
                       {formatBytes(downloadSummary.downloadedBytes)} / {formatBytes(downloadSummary.totalBytes)}
@@ -1265,13 +1268,13 @@ export function AIModelCenterDialog({
                         className="btn btn-glass btn-xs ai-tray-toggle-btn"
                         disabled={busyAction !== null}
                         onClick={() => void handleMirrorChange("hf_mirror")}
-                        title="立即切换到国内镜像 hf-mirror.com 并无缝续传当前任务"
+                        title={tr("aiModelCenterDialog.switchToHfMirrorComAnd")}
                       >
-                        切国内镜像加速
+                        {tr("aiModelCenterDialog.useChinaMirror")}
                       </button>
                     )}
                     <span className="ai-section-caption">
-                      关闭窗口也会继续下载，完成后自动生效
+                      {tr("aiModelCenterDialog.downloadsContinueWhenThisDialogCloses")}
                     </span>
                     <button
                       type="button"
@@ -1281,11 +1284,11 @@ export function AIModelCenterDialog({
                     >
                       {isDownloadQueueExpanded ? (
                         <>
-                          <ChevronDown size={12} aria-hidden="true" /> 收起明细
+                          <ChevronDown size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.hideDetails")}
                         </>
                       ) : (
                         <>
-                          <ChevronRight size={12} aria-hidden="true" /> 展开明细 ({downloadSummary.activeCount})
+                          <ChevronRight size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.details")}{downloadSummary.activeCount})
                         </>
                       )}
                     </button>
@@ -1308,16 +1311,16 @@ export function AIModelCenterDialog({
                       const itemHost = dl?.active_source ? ` · ${dl.active_source}` : "";
                       const statusLabel =
                         dl?.status === "verifying"
-                          ? "正在校验 SHA-256…"
+                          ? tr("aiModelCenterDialog.verifyingSha256")
                           : dl?.status === "queued"
-                            ? "排队等待中…"
+                            ? tr("aiModelCenterDialog.queued")
                             : `${pct}% · ${formatBytes(dl?.downloaded_bytes ?? 0)} / ${formatBytes(dl?.total_bytes || modelTotalBytes(model))}${itemSpeed ? ` · ${itemSpeed}` : ""}${itemEta ? ` · ${itemEta}` : ""}${itemHost}`;
                       return (
                         <div key={model.id} className="ai-download-queue-item">
                           <div className="ai-download-queue-row">
                             <span className="ai-download-queue-name">
                               <strong>{slotTitle}</strong>
-                              <small>{model.name}</small>
+                              <small>{modelName(model)}</small>
                             </span>
                             <span className="ai-download-queue-stat tnum">{statusLabel}</span>
                           </div>
@@ -1347,7 +1350,7 @@ export function AIModelCenterDialog({
                 <div className="ai-download-tray-head">
                   <div className="ai-download-tray-title">
                     <AlertCircle size={14} aria-hidden="true" />
-                    <strong>有 {downloadSummary.failedCount} 个模型下载失败</strong>
+                    <strong>{tr("aiModelCenterDialog.failed")} {downloadSummary.failedCount} {tr("aiModelCenterDialog.modelDownloadsFailed")}</strong>
                   </div>
                   <div className="ai-model-actions">
                     {downloadMirror !== "hf_mirror" && (
@@ -1357,7 +1360,7 @@ export function AIModelCenterDialog({
                         disabled={busyAction !== null}
                         onClick={() => void handleRetryFailed(true)}
                       >
-                        <RotateCcw size={12} aria-hidden="true" /> 切国内镜像并重试
+                        <RotateCcw size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.retryViaChinaMirror")}
                       </button>
                     )}
                     <button
@@ -1366,7 +1369,7 @@ export function AIModelCenterDialog({
                       disabled={busyAction !== null}
                       onClick={() => void handleRetryFailed(false)}
                     >
-                      <RotateCcw size={12} aria-hidden="true" /> 重试失败项
+                      <RotateCcw size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.retryFailed2")}
                     </button>
                   </div>
                 </div>
@@ -1374,7 +1377,7 @@ export function AIModelCenterDialog({
                   {downloadSummary.failedModels.map((model) => (
                     <div key={model.id} className="ai-download-failed-row">
                       <span>
-                        <strong>{SLOT_META[model.slot]?.title ?? model.name}</strong>：
+                        <strong>{SLOT_META[model.slot]?.title ?? modelName(model)}</strong>：
                         {summarizeDownloadError(model.download?.error)}
                       </span>
                       <button
@@ -1383,7 +1386,7 @@ export function AIModelCenterDialog({
                         disabled={busyAction !== null}
                         onClick={() => void handleDownloadModel(model)}
                       >
-                        重试
+                        {tr("aiModelCenterDialog.retry")}
                       </button>
                     </div>
                   ))}
@@ -1397,7 +1400,7 @@ export function AIModelCenterDialog({
                   <div className="ai-download-tray-title">
                     <CheckCircle2 size={14} aria-hidden="true" />
                     <span>
-                      刚刚下载完成并自动生效：
+                      {tr("aiModelCenterDialog.downloadedAndActive")}
                       <strong>{recentlyCompleted.map((item) => item.slotTitle).join("、")}</strong>
                     </span>
                   </div>
@@ -1405,7 +1408,7 @@ export function AIModelCenterDialog({
                     type="button"
                     className="ai-banner-dismiss"
                     onClick={() => setRecentlyCompleted([])}
-                    aria-label="关闭已完成提示"
+                    aria-label={tr("aiModelCenterDialog.dismissCompletion")}
                   >
                     <X size={13} aria-hidden="true" />
                   </button>
@@ -1415,7 +1418,7 @@ export function AIModelCenterDialog({
           </section>
         )}
 
-        <nav className="ai-center-tabs" role="tablist" aria-label="模型管理分区">
+        <nav className="ai-center-tabs" role="tablist" aria-label={tr("aiModelCenterDialog.modelSections")}>
           <button
             type="button"
             role="tab"
@@ -1426,7 +1429,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("capabilities")}
           >
             <Layers size={13} aria-hidden="true" />
-            <span>能力模型</span>
+            <span>{tr("aiModelCenterDialog.aiModels")}</span>
             {readiness.totalCoreCount > 0 && (
               <span className="ai-tab-pill tnum">
                 {readiness.appliedCount}/{readiness.totalCoreCount}
@@ -1443,7 +1446,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("settings")}
           >
             <SlidersHorizontal size={13} aria-hidden="true" />
-            <span>性能设置</span>
+            <span>{tr("aiModelCenterDialog.performance")}</span>
             <span className="ai-tab-pill">
               {hw?.active_profile.tier_code ?? "AUTO"} · {MIRROR_SHORT_LABELS[downloadMirror]}
             </span>
@@ -1458,7 +1461,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("generative")}
           >
             <Cloud size={13} aria-hidden="true" />
-            <span>云端算力</span>
+            <span>{tr("aiModelCenterDialog.cloudGpu")}</span>
           </button>
         </nav>
 
@@ -1472,19 +1475,19 @@ export function AIModelCenterDialog({
             hidden={activeTab !== "capabilities"}
           >
             {slots && (
-              <section className="ai-slots-section" aria-label="能力槽位路由矩阵">
+              <section className="ai-slots-section" aria-label={tr("aiModelCenterDialog.modelRoutingByFeature")}>
                 <div className="ai-section-head">
                   <span className="ai-section-title">
-                    <Layers size={13} aria-hidden="true" /> AI 核心能力模型
+                    <Layers size={13} aria-hidden="true" /> {tr("aiModelCenterDialog.coreAiModels")}
                   </span>
-                  <div className="ai-filter-tabs" role="group" aria-label="能力状态筛选">
+                  <div className="ai-filter-tabs" role="group" aria-label={tr("aiModelCenterDialog.filterByStatus")}>
                     <button
                       type="button"
                       className={`ai-filter-tab ${capFilter === "all" ? "active" : ""}`}
                       aria-pressed={capFilter === "all"}
                       onClick={() => setCapFilter("all")}
                     >
-                      全部 ({readiness.totalCoreCount})
+                      {tr("aiModelCenterDialog.all2")}{readiness.totalCoreCount})
                     </button>
                     <button
                       type="button"
@@ -1492,7 +1495,7 @@ export function AIModelCenterDialog({
                       aria-pressed={capFilter === "applied"}
                       onClick={() => setCapFilter("applied")}
                     >
-                      已生效 ({readiness.appliedCount})
+                      {tr("aiModelCenterDialog.active2")}{readiness.appliedCount})
                     </button>
                     {readiness.downloadingCoreCount > 0 && (
                       <button
@@ -1501,7 +1504,7 @@ export function AIModelCenterDialog({
                         aria-pressed={capFilter === "downloading"}
                         onClick={() => setCapFilter("downloading")}
                       >
-                        下载中 ({readiness.downloadingCoreCount})
+                        {tr("aiModelCenterDialog.downloading3")}{readiness.downloadingCoreCount})
                       </button>
                     )}
                     <button
@@ -1510,13 +1513,13 @@ export function AIModelCenterDialog({
                       aria-pressed={capFilter === "missing"}
                       onClick={() => setCapFilter("missing")}
                     >
-                      待下载 ({readiness.missingCoreCount})
+                      {tr("aiModelCenterDialog.missing")}{readiness.missingCoreCount})
                     </button>
                   </div>
                 </div>
 
                 <p className="ai-section-caption">
-                  已安装的模型按需加载，缺少模型时使用内置算法。
+                  {tr("aiModelCenterDialog.installedModelsLoadOnDemandBuilt")}
                 </p>
 
                 <div className="ai-capability-list">
@@ -1579,30 +1582,30 @@ export function AIModelCenterDialog({
                               <strong>{meta.title}</strong>
                               {state.loaded_in_vram ? (
                                 <span className="ai-slot-dot ready">
-                                  {apple ? (APPLE_SESSION_LABELS[provider ?? ""] ?? "已加载") : "显存驻留 · 已生效"}
+                                  {apple ? (APPLE_SESSION_LABELS[provider ?? ""] ?? tr("aiModelCenterDialog.loaded")) : tr("aiModelCenterDialog.residentActive")}
                                 </span>
                               ) : state.installed ? (
-                                <span className="ai-slot-dot ready">已生效</span>
+                                <span className="ai-slot-dot ready">{tr("aiModelCenterDialog.active")}</span>
                               ) : activeDlModel ? (
                                 <span className="ai-slot-dot downloading tnum">
                                   {activeDlModel.download?.status === "queued"
-                                    ? "排队等待"
+                                    ? tr("aiModelCenterDialog.queued2")
                                     : activeDlModel.download?.status === "verifying"
-                                      ? "校验中"
-                                      : `下载中 ${dlPct}%`}
+                                      ? tr("aiModelCenterDialog.verifying")
+                                      : tr("aiModelCenterDialog.downloading4", { dlPct })}
                                 </span>
                               ) : failedDlModel ? (
-                                <span className="ai-slot-dot failed">下载失败</span>
+                                <span className="ai-slot-dot failed">{tr("aiModelCenterDialog.downloadFailed")}</span>
                               ) : (
-                                <span className="ai-slot-dot fallback">回退 v3</span>
+                                <span className="ai-slot-dot fallback">{tr("aiModelCenterDialog.fallbackV3")}</span>
                               )}
                               {isUpgradingSlot && activeDlModel && (
                                 <span className="ai-slot-dot downloading tnum">
                                   {activeDlModel.download?.status === "queued"
-                                    ? "升级排队中"
+                                    ? tr("aiModelCenterDialog.upgradeQueued")
                                     : activeDlModel.download?.status === "verifying"
-                                      ? "升级校验中"
-                                      : `升级下载 ${dlPct}%`}
+                                      ? tr("aiModelCenterDialog.verifyingUpgrade")
+                                      : tr("aiModelCenterDialog.upgrading", { dlPct })}
                                 </span>
                               )}
                             </div>
@@ -1612,25 +1615,25 @@ export function AIModelCenterDialog({
                                 <>
                                   <span className="ai-applied-detail">
                                     <CheckCircle2 size={12} aria-hidden="true" />
-                                    当前生效：{state.active_model_name}（修图时自动调用）
+                                    {tr("aiModelCenterDialog.activeName", { name: locale() !== "zh-CN" && activeModelSpec ? modelName(activeModelSpec) : state.active_model_name })}
                                   </span>
                                   {isUpgradingSlot && activeDlModel && (
                                     <span className="ai-downloading-detail ai-upgrade-detail tnum">
                                       {activeDlModel.download?.status === "queued"
-                                        ? `正在排队下载升级版：${activeDlModel.name}，完成后自动切换`
+                                        ? tr("aiModelCenterDialog.upgradeQueuedSwitchesAutomatically", { modelName: modelName(activeDlModel) })
                                         : activeDlModel.download?.status === "verifying"
-                                          ? `正在校验升级版：${activeDlModel.name}，即将自动切换`
-                                          : `正在下载升级版：${activeDlModel.name}（${activeDlMeta}），完成后自动切换`}
+                                          ? tr("aiModelCenterDialog.verifyingUpgradeBeforeSwitching", { modelName: modelName(activeDlModel) })
+                                          : tr("aiModelCenterDialog.downloadingUpgradeSwitchesAutomatically", { modelName: modelName(activeDlModel), activeDlMeta })}
                                     </span>
                                   )}
                                 </>
                               ) : activeDlModel ? (
                                 <span className="ai-downloading-detail tnum">
                                   {activeDlModel.download?.status === "queued"
-                                    ? `正在排队下载 ${activeDlModel.name}，完成后将自动切换生效`
+                                    ? tr("aiModelCenterDialog.queuedSwitchesAutomatically", { modelName: modelName(activeDlModel) })
                                     : activeDlModel.download?.status === "verifying"
-                                      ? `正在校验 ${activeDlModel.name}，即将自动切换生效`
-                                      : `正在下载 ${activeDlModel.name}（${activeDlMeta}），完成后将自动切换生效`}
+                                      ? tr("aiModelCenterDialog.verifyingBeforeSwitching", { modelName: modelName(activeDlModel) })
+                                      : tr("aiModelCenterDialog.downloadingSwitchesAutomatically", { modelName: modelName(activeDlModel), activeDlMeta })}
                                 </span>
                               ) : failedDlModel ? (
                                 <span className="ai-dl-error">
@@ -1638,9 +1641,9 @@ export function AIModelCenterDialog({
                                 </span>
                               ) : (
                                 <span className="ai-fallback-detail">
-                                  当前使用内置算法（{meta.fallback}）
+                                  {tr("aiModelCenterDialog.builtInFeature", { feature: meta.fallback })}
                                   {suggestedDownload
-                                    ? ` · 可下载 ${suggestedDownload.name} (${formatBytes(modelTotalBytes(suggestedDownload))})`
+                                    ? " " + tr("aiModelCenterDialog.download", { modelName: modelName(suggestedDownload), formatBytes: formatBytes(modelTotalBytes(suggestedDownload)) })
                                     : ""}
                                 </span>
                               )}
@@ -1673,7 +1676,7 @@ export function AIModelCenterDialog({
                                 disabled={busyAction !== null}
                                 onClick={() => void handleDownloadModel(failedDlModel)}
                               >
-                                <RotateCcw size={12} aria-hidden="true" /> 重试
+                                <RotateCcw size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.retry")}
                               </button>
                             ) : !state.installed && !activeDlModel && suggestedDownload ? (
                               <button
@@ -1683,7 +1686,7 @@ export function AIModelCenterDialog({
                                 onClick={() => void handleDownloadModel(suggestedDownload)}
                               >
                                 <Download size={12} aria-hidden="true" />
-                                {busyAction === `dl:${suggestedDownload.id}` ? "启动中…" : "下载"}
+                                {busyAction === `dl:${suggestedDownload.id}` ? tr("aiModelCenterDialog.starting") : tr("aiModelCenterDialog.download2")}
                               </button>
                             ) : null}
 
@@ -1699,7 +1702,7 @@ export function AIModelCenterDialog({
                                 ) : (
                                   <ChevronRight size={12} aria-hidden="true" />
                                 )}
-                                <span>管理</span>
+                                <span>{tr("aiModelCenterDialog.manage")}</span>
                               </button>
                             )}
                           </div>
@@ -1710,7 +1713,7 @@ export function AIModelCenterDialog({
                             <p className="ai-slot-sub">{meta.subtitle}</p>
                             <div className="ai-capability-drawer-controls">
                               <select
-                                aria-label={`${meta.title}模型选择`}
+                                aria-label={tr("aiModelCenterDialog.model", { title: meta.title })}
                                 className="ai-slot-select"
                                 value={selectedOverride}
                                 disabled={busyAction !== null}
@@ -1718,13 +1721,13 @@ export function AIModelCenterDialog({
                                   void handleSlotOverride(slot, e.target.value ? e.target.value : null)
                                 }
                               >
-                                <option value="">随当前档位自动推荐</option>
+                                <option value="">{tr("aiModelCenterDialog.autoByTier2")}</option>
                                 {slotModels.map((m) => {
                                   const blockedByPolicy = commercialOnly && !m.commercial_ok;
                                   return (
                                     <option key={m.id} value={m.id} disabled={blockedByPolicy}>
-                                      {m.name} ({m.installed ? "已安装" : `${formatBytes(modelTotalBytes(m))} 未下载`}
-                                      {!m.commercial_ok ? " · 非商用" : ""})
+                                      {modelName(m)} ({m.installed ? tr("aiModelCenterDialog.installed") : tr("aiModelCenterDialog.toDownload", { formatBytes: formatBytes(modelTotalBytes(m)) })}
+                                      {!m.commercial_ok ? " " + tr("aiModelCenterDialog.noncommercial") : ""})
                                     </option>
                                   );
                                 })}
@@ -1737,7 +1740,7 @@ export function AIModelCenterDialog({
                                     disabled={busyAction !== null}
                                     onClick={() => void handleVerifyModel(activeModelSpec)}
                                   >
-                                    <ShieldCheck size={12} aria-hidden="true" /> 校验
+                                    <ShieldCheck size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.verify")}
                                   </button>
                                   {pendingDeleteKey === `slot:${slot}:${activeModelSpec.id}` ? (
                                     <>
@@ -1745,10 +1748,10 @@ export function AIModelCenterDialog({
                                         type="button"
                                         className="btn btn-danger-soft btn-xs"
                                         disabled={busyAction !== null}
-                                        aria-label={`确认删除 ${activeModelSpec.name}`}
+                                        aria-label={tr("aiModelCenterDialog.confirmDeletionOf", { modelName: modelName(activeModelSpec) })}
                                         onClick={() => void handleDeleteModel(activeModelSpec)}
                                       >
-                                        <Trash2 size={12} aria-hidden="true" /> 确认删除
+                                        <Trash2 size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.confirmDeletion")}
                                       </button>
                                       <button
                                         type="button"
@@ -1756,7 +1759,7 @@ export function AIModelCenterDialog({
                                         disabled={busyAction !== null}
                                         onClick={() => setPendingDeleteKey(null)}
                                       >
-                                        取消
+                                        {tr("aiModelCenterDialog.cancel")}
                                       </button>
                                     </>
                                   ) : (
@@ -1764,10 +1767,10 @@ export function AIModelCenterDialog({
                                       type="button"
                                       className="btn btn-glass btn-xs"
                                       disabled={busyAction !== null}
-                                      aria-label={`删除 ${activeModelSpec.name}`}
+                                      aria-label={tr("aiModelCenterDialog.delete", { modelName: modelName(activeModelSpec) })}
                                       onClick={() => setPendingDeleteKey(`slot:${slot}:${activeModelSpec.id}`)}
                                     >
-                                      <Trash2 size={12} aria-hidden="true" /> 删除
+                                      <Trash2 size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.delete2")}
                                     </button>
                                   )}
                                 </div>
@@ -1780,14 +1783,14 @@ export function AIModelCenterDialog({
                   })}
 
                   {visibleCoreSlots.length === 0 && (
-                    <p className="ai-empty-note">当前筛选条件下没有对应的 AI 能力项。</p>
+                    <p className="ai-empty-note">{tr("aiModelCenterDialog.noMatchingAiFeatures")}</p>
                   )}
                 </div>
 
                 {readiness.builtinSlots.length > 0 && (
                   <details className="ai-disclosure">
                     <summary className="ai-disclosure-summary">
-                      <span>已内置基础能力（无需额外下载，{readiness.builtinSlots.length} 项）</span>
+                      <span>{tr("aiModelCenterDialog.builtInFeaturesNoDownload")} {readiness.builtinSlots.length} {tr("aiModelCenterDialog.items2")}</span>
                     </summary>
                     <div className="ai-builtin-grid">
                       {readiness.builtinSlots.map((slot) => {
@@ -1808,34 +1811,33 @@ export function AIModelCenterDialog({
             <details className="ai-disclosure">
               <summary className="ai-disclosure-summary">
                 <span>
-                  <HardDrive size={13} aria-hidden="true" /> 模型文件仓库（{models.length} 项 ·
-                  选版本 / SHA-256 校验 / 删除）
+                  <HardDrive size={13} aria-hidden="true" /> {tr("aiModelCenterDialog.modelFiles")}{models.length} {tr("aiModelCenterDialog.itemsVersionsSha256Delete")}
                 </span>
               </summary>
-              <section className="ai-catalog-section" aria-label="开源 ONNX 模型清单">
+              <section className="ai-catalog-section" aria-label={tr("aiModelCenterDialog.openOnnxModels")}>
                 <div className="ai-catalog-header">
                   {activeAccel?.models_dir && (
                     <p className="ai-models-path" title={activeAccel.models_dir}>
-                      本地存储位置：{activeAccel.models_dir}
+                      {tr("aiModelCenterDialog.storage")} {activeAccel.models_dir}
                     </p>
                   )}
-                  <div className="ai-filter-tabs" role="group" aria-label="模型槽位筛选">
+                  <div className="ai-filter-tabs" role="group" aria-label={tr("aiModelCenterDialog.filterBySlot")}>
                     {(
                       [
-                        ["all", "全部模型"],
-                        ["matte", "发丝抠图"],
-                        ["face_parsing", "五官发际线"],
-                        ["human_parsing", "人体解析"],
-                        ["face_detector", "多尺度人脸"],
-                        ["demographics", "年龄性别"],
-                        ["scene_parsing", "全景场景"],
-                        ["depth", "3D 景深"],
-                        ["inpaint", "结构消除"],
-                        ["relight", "3D 法线打光"],
-                        ["restore", "降噪去模糊"],
-                        ["interactive_seg", "交互选区"],
-                        ["culling_iq", "智能选片"],
-                        ["vlm_agent", "修图大脑"],
+                        ["all", tr("aiModelCenterDialog.allModels")],
+                        ["matte", tr("aiModelCenterDialog.hairMatting")],
+                        ["face_parsing", tr("aiModelCenterDialog.faceAndHairline")],
+                        ["human_parsing", tr("aiModelCenterDialog.bodyParsing")],
+                        ["face_detector", tr("aiModelCenterDialog.faceDetection")],
+                        ["demographics", tr("aiModelCenterDialog.ageAndGender")],
+                        ["scene_parsing", tr("aiModelCenterDialog.sceneParsing")],
+                        ["depth", tr("aiModelCenterDialog.3dDepth")],
+                        ["inpaint", tr("aiModelCenterDialog.inpainting")],
+                        ["relight", tr("aiModelCenterDialog.3dRelighting")],
+                        ["restore", tr("aiModelCenterDialog.denoiseAndDeblur")],
+                        ["interactive_seg", tr("aiModelCenterDialog.interactiveSelection")],
+                        ["culling_iq", tr("aiModelCenterDialog.aiCulling")],
+                        ["vlm_agent", tr("aiModelCenterDialog.editAssistant")],
                       ] as const
                     ).map(([key, label]) => (
                       <button
@@ -1865,58 +1867,58 @@ export function AIModelCenterDialog({
                       <article key={model.id} className="ai-model-row">
                         <div className="ai-model-info">
                           <div className="ai-model-title-row">
-                            <strong>{model.name}</strong>
+                            <strong>{modelName(model)}</strong>
                             <span className="ai-model-tag">{tierBadge(model.tier)}</span>
                             <span className="ai-model-tag">{model.precision.toUpperCase()}</span>
                             <span className="ai-model-tag">{formatBytes(modelTotalBytes(model))}</span>
                             {model.active_for_slot && (
-                              <span className="ai-model-tag resident">当前已应用</span>
+                              <span className="ai-model-tag resident">{tr("aiModelCenterDialog.inUse")}</span>
                             )}
                             {model.recommended_for_current_tier && !isCloudOnly && (
                               <span className="ai-model-tag recommended">
-                                <Sparkles size={10} aria-hidden="true" /> 当前推荐
+                                <Sparkles size={10} aria-hidden="true" /> {tr("aiModelCenterDialog.recommended")}
                               </span>
                             )}
                             {isCloudOnly && (
-                              <span className="ai-model-tag">仅云端算力档</span>
+                              <span className="ai-model-tag">{tr("aiModelCenterDialog.cloudTiersOnly")}</span>
                             )}
                             {licenseTier === "commercial_safe" ? (
                               <span
                                 className="ai-model-tag commercial-safe"
-                                title={`宽松商用开源协议：${model.license}`}
+                                title={tr("aiModelCenterDialog.permissiveCommercialLicense", { license: model.license })}
                               >
-                                商用合规
+                                {tr("aiModelCenterDialog.commercialUse")}
                               </span>
                             ) : licenseTier === "conditional_community" ? (
                               <span
                                 className="ai-model-tag conditional-community"
-                                title="条件社区协议，商业使用需逐项法务核验"
+                                title={tr("aiModelCenterDialog.conditionalCommunityTermsReviewEachLicense")}
                               >
-                                条件社区
+                                {tr("aiModelCenterDialog.conditional")}
                               </span>
                             ) : (
                               <span
                                 className="ai-model-tag noncommercial"
-                                title="上游原始模型为非商用开源协议，仅供个人学习与研究"
+                                title={tr("aiModelCenterDialog.upstreamLicensePermitsPersonalStudyAnd")}
                               >
-                                非商用协议
+                                {tr("aiModelCenterDialog.noncommercial2")}
                               </span>
                             )}
                           </div>
-                          <p className="ai-model-desc">{model.description}</p>
+                          <p className="ai-model-desc" title={modelText(model.id)?.licenseNotice}>{modelText(model.id)?.description ?? model.description}</p>
                           <div className="ai-model-foot">
-                            <span>协议：{model.license}</span>
+                            <span>{tr("aiModelCenterDialog.license")} {model.license}</span>
                             <span>
                               SHA-256：{model.sha256.slice(0, 12)}…{model.sha256.slice(-6)}
                             </span>
                             {verifiedFlag === true && (
                               <span className="ai-verified-ok">
-                                <CheckCircle2 size={11} aria-hidden="true" /> 完整性已校验
+                                <CheckCircle2 size={11} aria-hidden="true" /> {tr("aiModelCenterDialog.integrityVerified")}
                               </span>
                             )}
                             {dl?.status === "failed" && dl.error && (
                               <span className="ai-dl-error">
-                                下载失败：{summarizeDownloadError(dl.error)}
+                                {tr("aiModelCenterDialog.downloadFailed2")} {summarizeDownloadError(dl.error)}
                               </span>
                             )}
                           </div>
@@ -1937,9 +1939,9 @@ export function AIModelCenterDialog({
                               </div>
                               <span className="tnum">
                                 {dl.status === "verifying"
-                                  ? "正在校验 SHA-256…"
+                                  ? tr("aiModelCenterDialog.verifyingSha256")
                                   : dl.status === "queued"
-                                    ? "排队等待中…"
+                                    ? tr("aiModelCenterDialog.queued")
                                     : [
                                         `${pct}% (${formatBytes(dl.downloaded_bytes)} / ${formatBytes(dl.total_bytes || modelTotalBytes(model))})`,
                                         formatSpeed(dl.speed_bytes_per_sec),
@@ -1961,7 +1963,7 @@ export function AIModelCenterDialog({
                                 disabled={busyAction !== null}
                                 onClick={() => void handleVerifyModel(model)}
                               >
-                                <ShieldCheck size={12} aria-hidden="true" /> 校验
+                                <ShieldCheck size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.verify")}
                               </button>
                               {pendingDeleteKey === `catalog:${model.id}` ? (
                                 <>
@@ -1969,10 +1971,10 @@ export function AIModelCenterDialog({
                                     type="button"
                                     className="btn btn-danger-soft btn-xs"
                                     disabled={busyAction !== null}
-                                    aria-label={`确认删除 ${model.name}`}
+                                    aria-label={tr("aiModelCenterDialog.confirmDeletionOf", { modelName: modelName(model) })}
                                     onClick={() => void handleDeleteModel(model)}
                                   >
-                                    <Trash2 size={12} aria-hidden="true" /> 确认删除
+                                    <Trash2 size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.confirmDeletion")}
                                   </button>
                                   <button
                                     type="button"
@@ -1980,7 +1982,7 @@ export function AIModelCenterDialog({
                                     disabled={busyAction !== null}
                                     onClick={() => setPendingDeleteKey(null)}
                                   >
-                                    取消
+                                    {tr("aiModelCenterDialog.cancel")}
                                   </button>
                                 </>
                               ) : (
@@ -1988,10 +1990,10 @@ export function AIModelCenterDialog({
                                   type="button"
                                   className="btn btn-glass btn-xs"
                                   disabled={busyAction !== null}
-                                  aria-label={`删除 ${model.name}`}
+                                  aria-label={tr("aiModelCenterDialog.delete", { modelName: modelName(model) })}
                                   onClick={() => setPendingDeleteKey(`catalog:${model.id}`)}
                                 >
-                                  <Trash2 size={12} aria-hidden="true" /> 删除
+                                  <Trash2 size={12} aria-hidden="true" /> {tr("aiModelCenterDialog.delete2")}
                                 </button>
                               )}
                             </>
@@ -2004,11 +2006,11 @@ export function AIModelCenterDialog({
                                   : "btn-glass"
                               }`}
                               disabled={busyAction !== null || isDownloading || isCloudOnly}
-                              title={isCloudOnly ? "该模型仅在云端算力档 (T5/T6) 运行，无需下载到本机" : undefined}
+                              title={isCloudOnly ? tr("aiModelCenterDialog.runsOnlyOnCloudTiersT5") : undefined}
                               onClick={() => void handleDownloadModel(model)}
                             >
                               <Download size={12} aria-hidden="true" />
-                              {isDownloading ? `${pct}%` : isCloudOnly ? "仅云端" : "下载"}
+                              {isDownloading ? `${pct}%` : isCloudOnly ? tr("aiModelCenterDialog.cloudOnly") : tr("aiModelCenterDialog.download2")}
                             </button>
                           )}
                         </div>
@@ -2028,10 +2030,10 @@ export function AIModelCenterDialog({
             className="ai-tab-panel"
             hidden={activeTab !== "settings"}
           >
-            <section className="ai-tier-section" aria-label="模型偏好">
+            <section className="ai-tier-section" aria-label={tr("aiModelCenterDialog.modelPreference")}>
               <div className="ai-section-head">
-                <span className="ai-section-title">模型偏好</span>
-                <div className="ai-filter-tabs" role="group" aria-label="质量与效率">
+                <span className="ai-section-title">{tr("aiModelCenterDialog.modelPreference")}</span>
+                <div className="ai-filter-tabs" role="group" aria-label={tr("aiModelCenterDialog.qualityAndSpeed")}>
                   {MODEL_PREFERENCES.map(({ value, label }) => (
                     <button
                       key={value}
@@ -2047,18 +2049,18 @@ export function AIModelCenterDialog({
                 </div>
               </div>
               <p className="ai-section-caption">
-                质量优先使用当前档位的高精度模型，效率优先使用轻量模型。
+                {tr("aiModelCenterDialog.qualityFavorsPrecisionSpeedFavorsLighter")}
               </p>
             </section>
 
-            <section className="ai-tier-section ai-mirror-section" aria-label="模型下载源策略">
+            <section className="ai-tier-section ai-mirror-section" aria-label={tr("aiModelCenterDialog.downloadPolicy")}>
               <div className="ai-section-head">
-                <span className="ai-section-title">模型下载源策略</span>
+                <span className="ai-section-title">{tr("aiModelCenterDialog.downloadPolicy")}</span>
                 <span className="ai-section-caption">
-                  如果下载缓慢或失败，可切换国内镜像 (hf-mirror.com)，下载后均强制执行 SHA-256 校验
+                  {tr("aiModelCenterDialog.forSlowOrFailedDownloadsTry")}
                 </span>
               </div>
-              <div className="ai-tier-pills ai-pills-3" role="group" aria-label="模型下载源切换">
+              <div className="ai-tier-pills ai-pills-3" role="group" aria-label={tr("aiModelCenterDialog.changeDownloadSource")}>
                 {MIRROR_OPTIONS.map((opt) => {
                   const selected = downloadMirror === opt.value;
                   return (
@@ -2079,18 +2081,17 @@ export function AIModelCenterDialog({
               </div>
             </section>
 
-            <section className="ai-tier-section" aria-label="硬件运行档位切换">
+            <section className="ai-tier-section" aria-label={tr("aiModelCenterDialog.changeHardwareTier")}>
               <div className="ai-section-head">
-                <span className="ai-section-title">硬件档位</span>
+                <span className="ai-section-title">{tr("aiModelCenterDialog.hardwareTier")}</span>
                 <span className="ai-section-caption">
-                  缺少权重或{apple ? "统一内存" : "显存"}不足时自动回退
+                  {tr("aiModelCenterDialog.memoryFallback", { memory: apple ? tr("aiModelCenterDialog.unifiedMemory2") : tr("aiModelCenterDialog.vram2") })}
                 </span>
               </div>
-              <div className="ai-tier-pills ai-pills-4" role="group" aria-label="AI 引擎性能档位">
+              <div className="ai-tier-pills ai-pills-4" role="group" aria-label={tr("aiModelCenterDialog.aiPerformanceTier")}>
                 {TIER_OPTIONS.map((opt) => {
                   const selected = (activeAccel?.runtime_config.tier_override ?? "auto") === opt.value;
-                  const profile = apple && opt.value !== "auto" && !opt.value.startsWith("cloud_")
-                    ? hw.profiles[opt.value] : undefined;
+                  const ramGB = apple && opt.value !== "auto" ? appleMemory[opt.value] : undefined;
                   return (
                     <button
                       key={opt.value}
@@ -2101,22 +2102,22 @@ export function AIModelCenterDialog({
                       onClick={() => void handleTierChange(opt.value)}
                     >
                       <span className="ai-tier-pill-code">{opt.code}</span>
-                      <span className="ai-tier-pill-name">{profile?.label.replace(/^T\d+ · /, "") ?? opt.label}</span>
-                      <span className="ai-tier-pill-hint">{profile?.summary ?? opt.hint}</span>
+                      <span className="ai-tier-pill-name">{ramGB ? appleTierNames[opt.value] : opt.label}</span>
+                      <span className="ai-tier-pill-hint">{ramGB ? tr("aiModelCenterDialog.appleMemory", { gb: ramGB }) : opt.hint}</span>
                     </button>
                   );
                 })}
               </div>
             </section>
 
-            <section className="ai-tier-section ai-exec-section" aria-label={apple ? "内存调度模式" : "显存调度模式"}>
+            <section className="ai-tier-section ai-exec-section" aria-label={apple ? tr("aiModelCenterDialog.memoryPolicy") : tr("aiModelCenterDialog.vramPolicy")}>
               <div className="ai-section-head">
-                <span className="ai-section-title">{apple ? "内存调度模式" : "显存调度模式"}</span>
+                <span className="ai-section-title">{apple ? tr("aiModelCenterDialog.memoryPolicy") : tr("aiModelCenterDialog.vramPolicy")}</span>
                 <span className="ai-section-caption">
-                  {appleSerial ? "当前统一内存仅启用严格串行" : "严格串行按阶段逐个加载并卸载重模型"}
+                  {appleSerial ? tr("aiModelCenterDialog.unifiedMemoryCurrentlySupportsSequentialMode") : tr("aiModelCenterDialog.sequentialModeLoadsOneHeavyModel")}
                 </span>
               </div>
-              <div className="ai-tier-pills ai-pills-3" role="group" aria-label="串行或常驻调度切换">
+              <div className="ai-tier-pills ai-pills-3" role="group" aria-label={tr("aiModelCenterDialog.sequentialOrResident")}>
                 {EXECUTION_MODE_OPTIONS.map((opt) => {
                   const selected = executionMode === opt.value;
                   return (
@@ -2137,14 +2138,14 @@ export function AIModelCenterDialog({
               </div>
             </section>
 
-            <section className="ai-tier-section ai-license-section" aria-label="模型协议与画质策略">
+            <section className="ai-tier-section ai-license-section" aria-label={tr("aiModelCenterDialog.licensesAndQuality")}>
               <div className="ai-section-head">
-                <span className="ai-section-title">模型协议选择</span>
+                <span className="ai-section-title">{tr("aiModelCenterDialog.licensePolicy")}</span>
                 <span className="ai-section-caption">
-                  按使用场景自由切换，立即生效并自动识别本机已下载权重
+                  {tr("aiModelCenterDialog.appliesImmediatelyAndDetectsInstalledWeights")}
                 </span>
               </div>
-              <div className="ai-tier-pills ai-pills-2" role="group" aria-label="模型商业授权筛选">
+              <div className="ai-tier-pills ai-pills-2" role="group" aria-label={tr("aiModelCenterDialog.filterCommercialLicenses")}>
                 <button
                   type="button"
                   className={`ai-tier-pill ${commercialOnly ? "selected" : ""}`}
@@ -2153,10 +2154,10 @@ export function AIModelCenterDialog({
                   onClick={() => void handleLicensePolicyChange(true)}
                 >
                   <span className="ai-tier-pill-code">
-                    {commercialOnlyLocked ? "COMMERCIAL · LOCKED" : "COMMERCIAL"}
+                    {commercialOnlyLocked ? tr("aiModelCenterDialog.commercialLocked") : tr("aiModelCenterDialog.commercial")}
                   </span>
-                  <span className="ai-tier-pill-name">仅商用合规权重</span>
-                  <span className="ai-tier-pill-hint">严格仅用 MIT / Apache-2.0 / BSD-2-Clause 权重（发际线由 SCHP ATR-18 驱动）</span>
+                  <span className="ai-tier-pill-name">{tr("aiModelCenterDialog.commercialSafeWeightsOnly")}</span>
+                  <span className="ai-tier-pill-hint">{tr("aiModelCenterDialog.mitApache20Bsd2")}</span>
                 </button>
                 {showPersonalTracks && (
                   <button
@@ -2166,35 +2167,35 @@ export function AIModelCenterDialog({
                     disabled={busyAction !== null}
                     onClick={() => void handleLicensePolicyChange(false)}
                   >
-                    <span className="ai-tier-pill-code">ALL · 扩展模式</span>
-                    <span className="ai-tier-pill-name">完整扩展 / 个人叠加权重</span>
-                    <span className="ai-tier-pill-hint">额外解锁 SegFormer-B5 19 类五官发际线、Sapiens 等扩展模型</span>
+                    <span className="ai-tier-pill-code">{tr("aiModelCenterDialog.allExtended")}</span>
+                    <span className="ai-tier-pill-name">{tr("aiModelCenterDialog.extendedAndPersonalWeights")}</span>
+                    <span className="ai-tier-pill-hint">{tr("aiModelCenterDialog.addsSegformerB5For19Face")}</span>
                   </button>
                 )}
               </div>
             </section>
 
             {hw && pool && (
-              <section className="ai-tier-section" aria-label="本机硬件信息">
+              <section className="ai-tier-section" aria-label={tr("aiModelCenterDialog.localHardware")}>
                 <div className="ai-section-head">
-                  <span className="ai-section-title">本机硬件信息</span>
+                  <span className="ai-section-title">{tr("aiModelCenterDialog.localHardware")}</span>
                 </div>
                 <div className="ai-settings-meta-box tnum">
                   <span>
-                    系统内存：可用 {formatMb(hw.ram_available_mb)} / 总计 {formatMb(hw.ram_total_mb)}
+                    {tr("aiModelCenterDialog.ramAvailable")} {formatMb(hw.ram_available_mb)} {tr("aiModelCenterDialog.total")} {formatMb(hw.ram_total_mb)}
                   </span>
-                  <span>计算精度：{hw.gpu.fp16_supported ? "FP16 加速" : "FP32 / INT8"}</span>
+                  <span>{tr("aiModelCenterDialog.precision")} {hw.gpu.fp16_supported ? tr("aiModelCenterDialog.fp16Acceleration") : "FP32 / INT8"}</span>
                   <span>
-                    调度策略：
+                    {tr("aiModelCenterDialog.scheduling")}
                     {pool.serial_mode
-                      ? "严格串行（单次最多 1 个重模型）"
+                      ? tr("aiModelCenterDialog.sequentialOneHeavyModel")
                       : pool.keep_resident
-                        ? "旗舰常驻"
-                        : `空闲 ${Math.round(pool.idle_unload_seconds)}s 自动卸载`}
+                        ? tr("aiModelCenterDialog.ultraResident")
+                        : tr("aiModelCenterDialog.unloadAfterSIdle", { value: Math.round(pool.idle_unload_seconds) })}
                   </span>
                   {activeAccel?.models_dir && (
                     <span className="ai-models-path" title={activeAccel.models_dir}>
-                      本地模型目录：{activeAccel.models_dir}
+                      {tr("aiModelCenterDialog.localModels")} {activeAccel.models_dir}
                     </span>
                   )}
                 </div>
@@ -2211,7 +2212,7 @@ export function AIModelCenterDialog({
             hidden={activeTab !== "generative"}
           >
             <p className="ai-section-caption">
-              局部消除使用本机 LaMa 或 MI-GAN。
+              {tr("aiModelCenterDialog.localRemovalUsesLamaOrMi")}
             </p>
 
             {showPersonalTracks && personalBeautyGRPO && (

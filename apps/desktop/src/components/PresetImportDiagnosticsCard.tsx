@@ -1,22 +1,23 @@
+import { tr } from "../i18n";
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, FileWarning, Sparkles, X } from "lucide-react";
 import { useState } from "react";
 import type { PresetBatchImportResponse, PresetImportReport, PresetV2 } from "../types/api";
 
 const FORMAT_LABELS: Record<string, string> = {
   lightroom_xmp: "LR XMP",
-  lightroom_lrtemplate: "LR 经典",
-  lightroom_dng: "LR 手机 DNG",
-  photoshop_acv: "PS ACV 曲线",
-  photoshop_amp: "PS AMP 曲线",
+  get lightroom_lrtemplate() { return tr("presetImportDiagnosticsCard.lrClassic"); },
+  get lightroom_dng() { return tr("presetImportDiagnosticsCard.lrMobileDng"); },
+  get photoshop_acv() { return tr("presetImportDiagnosticsCard.psAcvCurves"); },
+  get photoshop_amp() { return tr("presetImportDiagnosticsCard.psAmpCurves"); },
   lut_cube: "3D CUBE",
   lut_3dl: "3DL LUT",
   lut_look: "Adobe LOOK",
   capture_one_costyle: "Capture One",
   capture_one_copreset: "Capture One",
   davinci_drx: "DaVinci DRX",
-  portrait_craft_v2: "原生 v2",
-  portrait_craft_v1: "旧版 v1",
-  preset_pack_zip: "预设包",
+  get portrait_craft_v2() { return tr("presetImportDiagnosticsCard.nativeV2"); },
+  get portrait_craft_v1() { return tr("presetImportDiagnosticsCard.legacyV1"); },
+  get preset_pack_zip() { return tr("presetImportDiagnosticsCard.presetPack"); },
 };
 
 interface PresetImportDiagnosticsCardProps {
@@ -65,7 +66,7 @@ function ReportItemRow({
             className="link-btn preset-import-apply-btn"
             onClick={() => onApplyPreset(preset)}
           >
-            套用
+            {tr("presetImportDiagnosticsCard.apply")}
           </button>
         )}
       </div>
@@ -84,7 +85,7 @@ function ReportItemRow({
           {report.diagnostics.map((diag, idx) => (
             <li key={`${diag.source_key}-${idx}`} className={`is-${diag.status}`}>
               <span className="preset-import-diag-status">
-                {diag.status === "mapped" ? "已映射" : diag.status === "approximate" ? "近似" : "已跳过"}
+                {diag.status === "mapped" ? tr("presetImportDiagnosticsCard.mapped") : diag.status === "approximate" ? tr("presetImportDiagnosticsCard.approximate") : tr("presetImportDiagnosticsCard.skipped")}
               </span>
               <code>{diag.source_key}</code>
               {diag.target_field && <span className="preset-import-diag-arrow">→ {diag.target_field}</span>}
@@ -104,24 +105,24 @@ export function PresetImportDiagnosticsCard({
   onDismiss,
 }: PresetImportDiagnosticsCardProps) {
   return (
-    <section className="preset-import-diagnostics" aria-label="商业预设导入诊断报告">
+    <section className="preset-import-diagnostics" aria-label={tr("presetImportDiagnosticsCard.studioPresetImportReport")}>
       <div className="preset-import-diagnostics-top">
         <div className="preset-import-diagnostics-title">
           <CheckCircle2 size={13} aria-hidden="true" />
-          <strong>导入诊断报告</strong>
-          <span className="preset-import-count-chip is-ok">成功 {result.imported_count}</span>
+          <strong>{tr("presetImportDiagnosticsCard.importReport")}</strong>
+          <span className="preset-import-count-chip is-ok">{tr("deliveryJobs.success")} {result.imported_count}</span>
           {result.imported_luts > 0 && (
             <span className="preset-import-count-chip is-lut">LUT {result.imported_luts}</span>
           )}
           {result.failed_count > 0 && (
-            <span className="preset-import-count-chip is-err">失败 {result.failed_count}</span>
+            <span className="preset-import-count-chip is-err">{tr("deliveryJobs.failed")} {result.failed_count}</span>
           )}
         </div>
         <button
           type="button"
           className="preset-slot-icon-btn"
-          aria-label="关闭导入诊断报告"
-          title="关闭诊断报告"
+          aria-label={tr("presetImportDiagnosticsCard.closeImportReport")}
+          title={tr("presetImportDiagnosticsCard.closeReport")}
           onClick={onDismiss}
         >
           <X size={13} />
@@ -145,7 +146,7 @@ export function PresetImportDiagnosticsCard({
         <div className="preset-import-errors" role="alert">
           <div className="preset-import-errors-head">
             <FileWarning size={12} aria-hidden="true" />
-            <span>以下 {result.errors.length} 项未能导入（已安全跳过）</span>
+            <span>{tr("presetImportDiagnosticsCard.following")} {result.errors.length} {tr("presetImportDiagnosticsCard.itemsSkippedSafely")}</span>
           </div>
           <ul>
             {result.errors.map((err, idx) => (

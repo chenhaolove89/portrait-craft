@@ -1,3 +1,7 @@
+import { historyMessage, type HistoryLabel } from "../i18n/history";
+import { renderHistoryLabel } from "../i18n/history";
+import { tr, locale } from "../i18n";
+import { classicDescription } from "../services/presetText";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Check, Copy, RotateCcw, Sparkles, Undo2, Upload } from "lucide-react";
@@ -79,14 +83,14 @@ export function buildGenerativePanelKeys(
 }
 
 const HUES: { key: Hue; label: string; color: string }[] = [
-  { key: "red", label: "红", color: "#d66864" },
-  { key: "orange", label: "橙", color: "#da9256" },
-  { key: "yellow", label: "黄", color: "#d2ba55" },
-  { key: "green", label: "绿", color: "#68b574" },
-  { key: "aqua", label: "青", color: "#52b4b4" },
-  { key: "blue", label: "蓝", color: "#688fd8" },
-  { key: "purple", label: "紫", color: "#9c7bd2" },
-  { key: "magenta", label: "洋红", color: "#c974a4" },
+  { key: "red", get label() { return tr("editWorkbench.red"); }, color: "#d66864" },
+  { key: "orange", get label() { return tr("editWorkbench.orange"); }, color: "#da9256" },
+  { key: "yellow", get label() { return tr("editWorkbench.yellow"); }, color: "#d2ba55" },
+  { key: "green", get label() { return tr("editWorkbench.green"); }, color: "#68b574" },
+  { key: "aqua", get label() { return tr("editWorkbench.aqua"); }, color: "#52b4b4" },
+  { key: "blue", get label() { return tr("editWorkbench.blue"); }, color: "#688fd8" },
+  { key: "purple", get label() { return tr("editWorkbench.purple"); }, color: "#9c7bd2" },
+  { key: "magenta", get label() { return tr("editWorkbench.magenta"); }, color: "#c974a4" },
 ];
 
 const DEFAULT_LIQUIFY_STATE: LiquifyEditorState = {
@@ -108,23 +112,23 @@ const DEFAULT_DODGE_BURN_STATE: DodgeBurnEditorState = {
 
 export function classifyPresetTier(preset: PresetConfig): { id: Exclude<PresetTierFilter, "all">; label: string } {
   if (preset.name === "commercial_portrait" || preset.name === "bridal_luminous") {
-    return { id: "flagship", label: "商业婚纱" };
+    return { id: "flagship", label: tr("editWorkbench.bridal") };
   }
-  if (preset.name === "child_safe") return { id: "child", label: "护童" };
+  if (preset.name === "child_safe") return { id: "child", label: tr("communityPlazaView.childSafe") };
   if (
     preset.name === "studio_portrait" ||
     preset.name === "korean_studio" ||
     preset.name === "cool_glow_portrait" ||
     preset.name === "vivid_portrait"
   ) {
-    return { id: "studio", label: "影棚韩系" };
+    return { id: "studio", label: tr("editWorkbench.koreanStudio") };
   }
   if (
     preset.name === "japanese_airy" ||
     preset.name === "forest_fresh" ||
     preset.name === "backlit_warm"
   ) {
-    return { id: "outdoor", label: "外景清新" };
+    return { id: "outdoor", label: tr("editWorkbench.freshOutdoors") };
   }
   if (
     preset.name === "film_editorial" ||
@@ -132,9 +136,9 @@ export function classifyPresetTier(preset: PresetConfig): { id: Exclude<PresetTi
     preset.name === "night_neon_portrait" ||
     preset.name === "monochrome_editorial"
   ) {
-    return { id: "film", label: "胶片氛围" };
+    return { id: "film", label: tr("editWorkbench.filmMood") };
   }
-  return { id: "natural", label: "真实自然" };
+  return { id: "natural", label: tr("editWorkbench.natural") };
 }
 
 export interface EditWorkbenchProps {
@@ -144,7 +148,7 @@ export interface EditWorkbenchProps {
   presetThumbnails?: Record<string, string>;
   presetThumbnailsLoading?: boolean;
   onSelectPreset: (name: string) => void;
-  onChange: (recipe: WorkbenchRecipe, label?: string) => void;
+  onChange: (recipe: WorkbenchRecipe, label?: HistoryLabel) => void;
   onReset: () => void;
   canUndo?: boolean;
   onUndo?: () => void;
@@ -169,7 +173,7 @@ export interface EditWorkbenchProps {
   onSelectFace: (faceIndex: number | null) => void;
   localEditorState: LocalEditorState;
   onLocalEditorState: (patch: Partial<LocalEditorState>) => void;
-  onLocalSettings: (settings: EditSettings, label?: string) => void;
+  onLocalSettings: (settings: EditSettings, label?: HistoryLabel) => void;
   manualRepair: ManualRepairActions;
   previewReady: boolean;
   clothingCoverage: number | null;
@@ -425,7 +429,7 @@ export function EditWorkbench({
   const settings = recipe.adjustments;
   const filteredPresets = useMemo(
     () => presets.filter((preset) => tierFilter === "all" || classifyPresetTier(preset).id === tierFilter),
-    [presets, tierFilter],
+    [locale(), presets, tierFilter],
   );
   const activePresetMeta = presets.find((preset) => preset.name === recipe.preset);
   const unretouched = useMemo(() => isRecipeUnretouched(recipe), [recipe]);
@@ -446,7 +450,7 @@ export function EditWorkbench({
 
   const isChildSafePreset = recipe.preset === "child_safe";
   const activePresetTitle =
-    unretouched && !isChildSafePreset ? "原图" : getPresetTitle(activePresetMeta, recipe.preset);
+    unretouched && !isChildSafePreset ? tr("centerViewport.original2") : getPresetTitle(activePresetMeta, recipe.preset);
   const canStepBack = canUndo ?? historyIndex > 0;
   const handleStepBack = () => {
     if (onUndo) {
@@ -462,9 +466,9 @@ export function EditWorkbench({
     [activeSlotSummary, effectivePresetDefaults, recipe, showClothingMask],
   );
 
-  const updateColor = (partial: Partial<ColorAdjustments>, label = "Color") =>
+  const updateColor = (partial: Partial<ColorAdjustments>, label: HistoryLabel = historyMessage("editWorkbench.color")) =>
     onChange({ ...recipe, adjustments: { ...settings, [scope]: { ...color, ...partial } } }, label);
-  const updateFraming = (partial: Partial<Framing>, label = "Framing") => {
+  const updateFraming = (partial: Partial<Framing>, label: HistoryLabel = historyMessage("editWorkbench.framing")) => {
     if (cropMode && onDraftFramingChange) {
       onDraftFramingChange({ ...(draftFraming ?? settings.framing), ...partial });
       return;
@@ -514,15 +518,15 @@ export function EditWorkbench({
 
   const renderPresetList = () => (
     <>
-      <div className="preset-tabs-bar" role="tablist" aria-label="预设分档筛选">
+      <div className="preset-tabs-bar" role="tablist" aria-label={tr("editWorkbench.filterPresetGroups")}>
         {([
-          ["all", "全部"],
-          ["flagship", "婚纱"],
-          ["studio", "影棚"],
-          ["outdoor", "外景"],
-          ["film", "胶片"],
-          ["natural", "自然"],
-          ["child", "护童"],
+          ["all", tr("aiModelCenterDialog.all")],
+          ["flagship", tr("editWorkbench.bridal2")],
+          ["studio", tr("editWorkbench.studio")],
+          ["outdoor", tr("editWorkbench.outdoor")],
+          ["film", tr("editWorkbench.film")],
+          ["natural", tr("editWorkbench.natural2")],
+          ["child", tr("communityPlazaView.childSafe")],
         ] as const).map(([key, label]) => (
           <button
             key={key}
@@ -536,7 +540,7 @@ export function EditWorkbench({
           </button>
         ))}
       </div>
-      <div className="preset-text-list" role="group" aria-label="内置人像预设">
+      <div className="preset-text-list" role="group" aria-label={tr("editWorkbench.builtInPortraits")}>
         {filteredPresets.map((preset) => {
           const tier = classifyPresetTier(preset);
           const isCurrent = (!unretouched || isChildSafePreset) && recipe.preset === preset.name;
@@ -547,7 +551,7 @@ export function EditWorkbench({
                 type="button"
                 className="preset-list-trigger"
                 aria-pressed={isCurrent}
-                title={`${title} · ${preset.description}`}
+                title={`${title} · ${classicDescription(preset)}`}
                 onClick={() => onSelectPreset(preset.name)}
               >
                 <span className="preset-list-check" aria-hidden="true">
@@ -566,7 +570,7 @@ export function EditWorkbench({
   );
 
   return (
-    <section className="edit-workbench accordion-workbench has-icon-rail" data-preview-on-release aria-label="人像精修控制台">
+    <section className="edit-workbench accordion-workbench has-icon-rail" data-preview-on-release aria-label={tr("editWorkbench.portraitControls")}>
       <div className="atelier-main-column">
         <div className="adjustments-head">
           <div className="section-header-row">
@@ -575,7 +579,7 @@ export function EditWorkbench({
               <button
                 type="button"
                 className="preset-badge-pill"
-                title="点击切换风格预设"
+                title={tr("editWorkbench.changeStylePreset")}
                 onClick={() => selectCategory("presets")}
               >
                 {activeSlotSummary || activePresetTitle}
@@ -587,11 +591,11 @@ export function EditWorkbench({
                   type="button"
                   className="btn btn-glass btn-xs atelier-autopilot-btn"
                   disabled={autoPilotBusy}
-                  title="智能分析曝光、白平衡与场景光比，一键匹配初修参数"
+                  title={tr("editWorkbench.analyzeExposureWhiteBalanceAndLighting")}
                   onClick={onRunAutoPilot}
                 >
                   <Sparkles size={13} aria-hidden="true" />
-                  {autoPilotBusy ? "分析中…" : "AI 初修"}
+                  {autoPilotBusy ? tr("editWorkbench.analyzing") : tr("editWorkbench.aiAuto")}
                 </button>
               )}
               <button
@@ -599,22 +603,22 @@ export function EditWorkbench({
                 className="btn btn-glass btn-xs atelier-history-btn"
                 disabled={!canStepBack}
                 onClick={handleStepBack}
-                title="返回上一步操作 (Ctrl+Z)"
-                aria-label="返回上一步"
+                title={tr("editWorkbench.undoLastEditCtrlZ")}
+                aria-label={tr("editWorkbench.undoLastEdit")}
               >
                 <Undo2 size={13} aria-hidden="true" />
-                <span>返回</span>
+                <span>{tr("editWorkbench.back")}</span>
               </button>
               <button
                 type="button"
                 className="btn btn-glass btn-xs atelier-history-btn"
                 disabled={unretouched && !activeSlotSummary && !isChildSafePreset}
                 onClick={onReset}
-                title="取消全部修图效果，恢复原图"
-                aria-label="重置全部参数"
+                title={tr("editWorkbench.resetEditsToTheOriginal")}
+                aria-label={tr("editWorkbench.resetAll")}
               >
                 <RotateCcw size={13} aria-hidden="true" />
-                <span>重置</span>
+                <span>{tr("cropStraightenOverlay.reset")}</span>
               </button>
             </div>
           </div>
@@ -622,12 +626,12 @@ export function EditWorkbench({
           {historyEntries.length > 1 && (
             <select
               className="edit-history-select"
-              aria-label="调节历史"
+              aria-label={tr("editWorkbench.editHistory")}
               value={historyIndex}
               onChange={(event) => onHistorySelect(Number(event.target.value))}
             >
               {historyEntries.map((entry, index) => (
-                <option key={entry.id} value={index}>{index + 1}. {entry.label}</option>
+                <option key={entry.id} value={index}>{index + 1}. {renderHistoryLabel(entry)}</option>
               ))}
             </select>
           )}
@@ -697,11 +701,11 @@ export function EditWorkbench({
             <div className="slider-stack">
               <DarkroomHistogram histogram={histogram} histogramRgb={histogramRgb} exif={exif} />
 
-              <div className="atelier-subtabs" role="tablist" aria-label="调色子分类">
+              <div className="atelier-subtabs" role="tablist" aria-label={tr("editWorkbench.colorCategories")}>
                 {([
-                  ["tone", "色彩光影"],
-                  ["regions", "HSL 调色"],
-                  ["lutMatch", "LUT 与追色"],
+                  ["tone", tr("editWorkbench.lightAndColor")],
+                  ["regions", tr("editWorkbench.hslColor")],
+                  ["lutMatch", tr("editWorkbench.lutAndMatching")],
                 ] as const).map(([key, label]) => (
                   <button
                     key={key}
@@ -717,10 +721,10 @@ export function EditWorkbench({
               </div>
 
               {(colorSubTab === "tone" || colorSubTab === "regions") && (
-                <div className="edit-tabs edit-scopes" role="group" aria-label="调节区域">
+                <div className="edit-tabs edit-scopes" role="group" aria-label={tr("editWorkbench.targetRegion")}>
                   {(["color", "subject", "background", "clothing"] as const).map((name) => (
                     <button type="button" key={name} aria-pressed={scope === name} onClick={() => setScope(name)}>
-                      {{ color: "全图", subject: "主体", background: "背景", clothing: "衣物" }[name]}
+                      {{ color: tr("editWorkbench.global"), subject: tr("editWorkbench.subject"), background: tr("editWorkbench.background"), clothing: tr("editWorkbench.clothing") }[name]}
                     </button>
                   ))}
                 </div>
@@ -729,17 +733,17 @@ export function EditWorkbench({
               {scope === "clothing" && (colorSubTab === "tone" || colorSubTab === "regions") && (
                 <div className="semantic-clothing-controls">
                   <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`} role="status">
-                    {!clothingModelAvailable ? "衣物识别模型不可用" : clothingCoverage === null
-                      ? (previewReady ? "衣物蒙版不可用" : "正在识别衣物…")
+                    {!clothingModelAvailable ? tr("editWorkbench.clothingModelUnavailable") : clothingCoverage === null
+                      ? (previewReady ? tr("editWorkbench.clothingMaskUnavailable") : tr("editWorkbench.detectingClothing"))
                       : clothingCoverage < 0.001
-                        ? "未检测到可靠的衣物区域。"
-                        : `衣物覆盖画面的 ${(clothingCoverage * 100).toFixed(1)}%。`}
+                        ? tr("editWorkbench.noReliableClothingRegionDetected")
+                        : tr("editWorkbench.clothingCovers", { value: (clothingCoverage * 100).toFixed(1) })}
                   </div>
                   <label className="geometry-toggle atelier-switch-row">
-                    <span>显示衣物蒙版叠加</span>
+                    <span>{tr("editWorkbench.overlayClothingMask")}</span>
                     <input
                       type="checkbox"
-                      aria-label="显示衣物蒙版"
+                      aria-label={tr("editWorkbench.showClothingMask")}
                       disabled={!clothingMaskAvailable || clothingDisabled}
                       checked={showClothingMask}
                       onChange={(event) => onShowClothingMask(event.target.checked)}
@@ -779,7 +783,7 @@ export function EditWorkbench({
 
               <div hidden={colorSubTab !== "regions"}>
                 <div className="slider-stack">
-                  <div className="hue-swatches" role="group" aria-label="HSL 色相通道">
+                  <div className="hue-swatches" role="group" aria-label={tr("editWorkbench.hslHueChannel")}>
                     {HUES.map(({ key, label, color: swatch }) => (
                       <button
                         key={key}
@@ -794,12 +798,12 @@ export function EditWorkbench({
                   </div>
                   {(() => {
                     const hslDisabled = scope === "clothing" && clothingDisabled;
-                    const hslCap = hslDisabled ? (clothingModelAvailable ? "未检出衣物" : "需衣物模型") : undefined;
-                    const hslCapTitle = hslDisabled ? (clothingModelAvailable ? "未检出衣物区域" : "衣物识别模型不可用") : undefined;
+                    const hslCap = hslDisabled ? (clothingModelAvailable ? tr("editWorkbench.noClothing") : tr("editWorkbench.clothingModelNeeded")) : undefined;
+                    const hslCapTitle = hslDisabled ? (clothingModelAvailable ? tr("editWorkbench.noClothingRegion") : tr("editWorkbench.clothingModelUnavailable")) : undefined;
                     return (
                       <>
                         <OpticalSlider
-                          label="色相 (°)"
+                          label={tr("colorGradingWheels.hue")}
                           min={-45}
                           max={45}
                           step={1}
@@ -812,7 +816,7 @@ export function EditWorkbench({
                           onChange={(value) => updateBand("hue", value)}
                         />
                         <OpticalSlider
-                          label="饱和度"
+                          label={tr("colorGradingWheels.saturation")}
                           min={-1}
                           max={1}
                           disabled={hslDisabled}
@@ -823,7 +827,7 @@ export function EditWorkbench({
                           onChange={(value) => updateBand("saturation", value)}
                         />
                         <OpticalSlider
-                          label="明度"
+                          label={tr("colorGradingWheels.luminance2")}
                           min={-1}
                           max={1}
                           disabled={hslDisabled}
@@ -834,7 +838,7 @@ export function EditWorkbench({
                           onChange={(value) => updateBand("lightness", value)}
                         />
                         <OpticalSlider
-                          label="饱和度上限"
+                          label={tr("editWorkbench.saturationLimit")}
                           min={0}
                           max={1}
                           disabled={hslDisabled}
@@ -859,7 +863,7 @@ export function EditWorkbench({
                     activeVirtualCopyId={activeVirtualCopyId}
                     onChange={(lut, label) => onLocalSettings({ ...settings, lut }, label)}
                   />
-                  <div className="edit-subdivider">AI 追色</div>
+                  <div className="edit-subdivider">{tr("colorMatchPanel.aiColorMatch")}</div>
                   {colorMatchControls}
                 </div>
               </div>
@@ -898,7 +902,7 @@ export function EditWorkbench({
                         onSelectFace(null);
                         onChange(
                           { ...recipe, face_edits: edits, adjustments: { ...settings, cleanup_id: id ?? undefined } },
-                          id ? "AI 局部消除" : "移除 AI 消除图层",
+                          id ? tr("editWorkbench.aiRemoval") : tr("editWorkbench.removeAiRemovalLayer"),
                         );
                       }}
                     />
@@ -914,13 +918,13 @@ export function EditWorkbench({
             type="button"
             className="btn btn-glass"
             disabled={syncAvailableCount < 1}
-            title={syncAvailableCount > 0 ? `同步当前参数到其余 ${syncAvailableCount} 张照片` : "在底部胶片带多选或导入多张照片后可用"}
+            title={syncAvailableCount > 0 ? tr("editWorkbench.syncSettingsToOtherPhotos", { syncAvailableCount }) : tr("editWorkbench.selectMultipleFilmstripPhotosOrImport")}
             onClick={onOpenSync}
           >
-            <Copy size={14} aria-hidden="true" /> 同步参数{syncAvailableCount > 0 ? ` (${syncAvailableCount})` : ""}
+            <Copy size={14} aria-hidden="true" /> {tr("app.syncSettings")}{syncAvailableCount > 0 ? ` (${syncAvailableCount})` : ""}
           </button>
           <button type="button" className="btn btn-primary" onClick={onGoDelivery}>
-            <Upload size={14} aria-hidden="true" /> 导出成片
+            <Upload size={14} aria-hidden="true" /> {tr("editWorkbench.exportPhotos")}
           </button>
         </footer>
       </div>

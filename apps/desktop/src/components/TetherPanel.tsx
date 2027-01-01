@@ -1,3 +1,4 @@
+import { tr, photoUnit } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { Camera, Copy, Lock, MonitorPlay, Sparkles, Square, Wifi } from "lucide-react";
 import { getFtpTetherStatus, startFtpTether, stopFtpTether } from "../services/client";
@@ -161,7 +162,7 @@ export function TetherPanel({
       }
     } catch (err) {
       if (!mountedRef.current || ftpToggleSeqRef.current !== seq) return;
-      setFtpNotice(err instanceof Error ? err.message : "无线 FTP 操作失败");
+      setFtpNotice(err instanceof Error ? err.message : tr("tetherPanel.wirelessFtpFailed"));
     } finally {
       if (ftpToggleSeqRef.current === seq) {
         ftpToggleInFlightRef.current = false;
@@ -172,22 +173,22 @@ export function TetherPanel({
 
   const handleCopyFtp = async () => {
     if (!ftpStatus) return;
-    const ip = ftpStatus.host_ips[0] || "<本机局域网IP>";
-    const text = `主机: ${ip}\n端口: ${ftpStatus.port}\n用户名: ${ftpStatus.username}\n密码: ${ftpStatus.password}\n模式: 被动(PASV)`;
+    const ip = ftpStatus.host_ips[0] || tr("tetherPanel.lanIp");
+    const text = tr("tetherPanel.hostPortUserPasswordPassivePasv", { ip, port: ftpStatus.port, username: ftpStatus.username, password: ftpStatus.password });
     try {
       await navigator.clipboard?.writeText(text);
-      setFtpNotice("已复制无线 FTP 配置");
+      setFtpNotice(tr("tetherPanel.ftpSettingsCopied"));
     } catch {
       setFtpNotice(`${ip}:${ftpStatus.port} (${ftpStatus.username}/${ftpStatus.password})`);
     }
   };
 
   const statusLabel = session?.status === "watching"
-    ? "监视中"
+    ? tr("tetherPanel.watching")
     : session?.status === "stopped"
-      ? "已停止"
+      ? tr("tetherPanel.stopped")
       : session?.status === "error"
-        ? "连接异常"
+        ? tr("tetherPanel.connectionError")
         : "";
   const activePresetLabel = localizePresetName(currentPresetName, currentPresetName);
   const cleanWatchDir = cleanTetherDirInput(watchDir);
@@ -200,10 +201,10 @@ export function TetherPanel({
       onOpenChange={setPanelOpen}
       summary={
         <>
-          <Camera size={14} aria-hidden="true" /> 联机即拍即修
+          <Camera size={14} aria-hidden="true" /> {tr("tetherPanel.tetheredEditing")}
           {session && (
             <span className={`tether-summary-badge ${watching ? "is-live" : ""}`}>
-              {watching ? "Live · " : ""}已导入 {session.captured_count} 张
+              {watching ? tr("tetherPanel.live") + " " : ""}{tr("tetherPanel.imported")} {session.captured_count} {photoUnit(session.captured_count)}
             </span>
           )}
         </>
@@ -211,9 +212,9 @@ export function TetherPanel({
     >
 
       <label className="field">
-        <span>相机监视文件夹</span>
+        <span>{tr("tetherPanel.cameraWatchFolder")}</span>
         <input
-          aria-label="相机监视文件夹"
+          aria-label={tr("tetherPanel.cameraWatchFolder")}
           value={watchDir}
           disabled={watching}
           onChange={(event) => setWatchDir(event.target.value)}
@@ -221,9 +222,9 @@ export function TetherPanel({
       </label>
 
       <label className="field">
-        <span>拍摄导入文件夹</span>
+        <span>{tr("tetherPanel.captureFolder")}</span>
         <input
-          aria-label="拍摄导入文件夹"
+          aria-label={tr("tetherPanel.captureFolder")}
           value={sessionDir}
           disabled={watching}
           onChange={(event) => setSessionDir(event.target.value)}
@@ -237,10 +238,10 @@ export function TetherPanel({
           disabled={watching}
           onChange={(event) => setRecursive(event.target.checked)}
         />{" "}
-        包含子文件夹
+        {tr("tetherPanel.includeSubfolders")}
       </label>
 
-      <div className="tether-live-card" aria-label="联机即拍即修配置">
+      <div className="tether-live-card" aria-label={tr("tetherPanel.tetherSettings")}>
         <label className="tether-live-toggle">
           <input
             type="checkbox"
@@ -248,22 +249,22 @@ export function TetherPanel({
             onChange={(event) => onUpdateLiveConfig?.({ autoGrade: event.target.checked })}
           />
           <Sparkles size={13} aria-hidden="true" />
-          <span>自动套配方即拍即修</span>
+          <span>{tr("tetherPanel.autoApplyRecipe")}</span>
         </label>
 
         {liveConfig.autoGrade && (
           <div className="tether-live-recipe-row">
             <label className="field">
-              <span>联机精修配方</span>
+              <span>{tr("tetherPanel.tetherRecipe")}</span>
               <select
-                aria-label="联机精修配方"
+                aria-label={tr("tetherPanel.tetherRecipe")}
                 value={liveConfig.gradeSource}
                 onChange={(event) => onUpdateLiveConfig?.({ gradeSource: event.target.value })}
               >
-                <option value="current_recipe">锁定当前精修配方（{activePresetLabel}）</option>
+                <option value="current_recipe">{tr("tetherPanel.currentName", { name: activePresetLabel })}</option>
                 {presets.map((preset) => (
                   <option key={preset.name} value={preset.name}>
-                    预设 · {localizePresetName(preset.name, preset.display_name)}
+                    {tr("tetherPanel.preset")} {localizePresetName(preset.name, preset.display_name)}
                   </option>
                 ))}
               </select>
@@ -272,10 +273,10 @@ export function TetherPanel({
               <button
                 type="button"
                 className="btn btn-glass btn-xs tether-lock-btn"
-                title="将当前画布最新调色/美颜参数重新锁定为后续新片默认配方"
+                title={tr("tetherPanel.useCurrentColorAndRetouchSettings")}
                 onClick={() => onUpdateLiveConfig({ gradeSource: "current_recipe" }, { relockCurrentRecipe: true })}
               >
-                <Lock size={11} aria-hidden="true" /> 锁定当前配方
+                <Lock size={11} aria-hidden="true" /> {tr("tetherPanel.lockCurrentRecipe2")}
               </button>
             )}
           </div>
@@ -288,17 +289,17 @@ export function TetherPanel({
             onChange={(event) => onUpdateLiveConfig?.({ autoAdvance: event.target.checked })}
           />
           <MonitorPlay size={13} aria-hidden="true" />
-          <span>新片自动上屏 (Auto-Advance)</span>
+          <span>{tr("tetherPanel.autoAdvance")}</span>
         </label>
         <p className="tether-live-hint">
           {liveConfig.autoAdvance
-            ? "开启后，新片稳定入库并完成首帧预热后自动切屏展示成片。"
-            : "关闭后，新片将静默入库并套用配方，绝不打断你正在精修的旧片画布。"}
+            ? tr("tetherPanel.showEachNewEditAfterImport")
+            : tr("tetherPanel.importAndApplySettingsInThe")}
         </p>
       </div>
 
       <div className="delivery-controls">
-        <p className="delivery-note">将相机联机软件的保存路径设为监视文件夹，原片全程只读。</p>
+        <p className="delivery-note">{tr("tetherPanel.setYourCameraSoftwareToSave")}</p>
         <button
           type="button"
           className={`btn ${watching ? "btn-danger-soft" : "btn-secondary"}`}
@@ -306,34 +307,34 @@ export function TetherPanel({
           onClick={() => (watching ? onStop() : onStart(cleanWatchDir, cleanSessionDir, recursive, liveConfig))}
         >
           {watching ? <Square size={13} /> : <Camera size={13} />}
-          {watching ? "停止联机" : isStarting ? "正在启动…" : "开始联机即拍"}
+          {watching ? tr("tetherPanel.stopTethering") : isStarting ? tr("tetherPanel.starting") : tr("tetherPanel.startTethering")}
         </button>
       </div>
 
       {session && (
         <div className="delivery-status" role="status">
-          <strong>{statusLabel}</strong> · 已导入 {session.captured_count} 张
-          {session.failed_count > 0 ? ` · 失败 ${session.failed_count} 张` : ""}
+          <strong>{statusLabel}</strong> {tr("tetherPanel.imported2")} {session.captured_count} {photoUnit(session.captured_count)}
+          {session.failed_count > 0 ? " " + tr("tetherPanel.failed", { failed_count: session.failed_count }) : ""}
           {session.auto_grade && (
             <span className="tether-status-chip">
-              即拍即修：{localizePresetName(session.live_preset, session.live_preset || "当前配方")}
+              {tr("tetherPanel.autoEdit")} {localizePresetName(session.live_preset, session.live_preset || tr("tetherPanel.currentRecipe"))}
             </span>
           )}
           {lastCapture && (
             <div className="tether-last-capture">
-              最新成片：{lastCapture.filename}
-              {lastCapture.preview_warmed ? " · 首帧已预热" : ""}
+              {tr("tetherPanel.latest")} {lastCapture.filename}
+              {lastCapture.preview_warmed ? " " + tr("tetherPanel.firstPreviewReady") : ""}
             </div>
           )}
           {session.last_error && <span className="delivery-error">{session.last_error}</span>}
         </div>
       )}
 
-      <div className="tether-live-card" aria-label="无线 FTP 直传接收">
+      <div className="tether-live-card" aria-label={tr("tetherPanel.receiveWirelessFtp")}>
         <div className="tether-live-recipe-row">
           <span className="tether-live-toggle">
             <Wifi size={13} aria-hidden="true" />
-            <strong>无线 FTP 相机直传</strong>
+            <strong>{tr("tetherPanel.cameraWiFiFtp")}</strong>
           </span>
           <button
             type="button"
@@ -341,28 +342,28 @@ export function TetherPanel({
             disabled={ftpBusy}
             onClick={() => void handleToggleFtp()}
           >
-            {ftpBusy ? "处理中…" : ftpStatus?.running ? "关闭无线 FTP" : "开启无线 FTP"}
+            {ftpBusy ? tr("communityPlazaView.processing") : ftpStatus?.running ? tr("tetherPanel.disableFtp") : tr("tetherPanel.enableFtp")}
           </button>
         </div>
         <p className="tether-live-hint">
           {ftpStatus?.running
-            ? `已运行（只写安全模式）· 已收 ${ftpStatus.received_count} 张${ftpStatus.last_filename ? ` · 最新 ${ftpStatus.last_filename}` : ""}`
-            : "适用于佳能/尼康/索尼/富士/松下/徕卡机身 Wi-Fi 直传至当前工作区或项目。"}
+            ? tr("tetherPanel.writeOnlyReceived", { received_count: ftpStatus.received_count, value: ftpStatus.last_filename ? " " + tr("tetherPanel.latest2", { last_filename: ftpStatus.last_filename }) : "" })
+            : tr("tetherPanel.transferOverWiFiFromCanon")}
         </p>
         {ftpStatus?.running && (
           <div className="delivery-status" role="status">
             <div>
               <strong>
-                {ftpStatus.host_ips[0] || "本机局域网"}:{ftpStatus.port}
+                {ftpStatus.host_ips[0] || tr("tetherPanel.localNetwork")}:{ftpStatus.port}
               </strong>{" "}
-              · 账号 <code>{ftpStatus.username}</code> / 密码 <code>{ftpStatus.password}</code>
+              {tr("tetherPanel.account")} <code>{ftpStatus.username}</code> {tr("tetherPanel.password")} <code>{ftpStatus.password}</code>
             </div>
             <button
               type="button"
               className="btn btn-glass btn-xs"
               onClick={() => void handleCopyFtp()}
             >
-              <Copy size={11} aria-hidden="true" /> 复制相机 FTP 参数
+              <Copy size={11} aria-hidden="true" /> {tr("tetherPanel.copyCameraFtpSettings")}
             </button>
           </div>
         )}

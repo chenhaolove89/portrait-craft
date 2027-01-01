@@ -1,3 +1,5 @@
+import { historyMessage, type HistoryLabel } from "../i18n/history";
+import { tr } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { RotateCcw } from "lucide-react";
@@ -9,12 +11,12 @@ interface ToneCurveEditorProps {
   color: ColorAdjustments;
   defaultColor: ColorAdjustments;
   histogram?: number[];
-  onChange: (patch: Partial<ColorAdjustments>, label: string) => void;
+  onChange: (patch: Partial<ColorAdjustments>, label: HistoryLabel) => void;
 }
 
 const DEFAULT_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
 const KNOT_X = [0, 0.25, 0.5, 0.75, 1] as const;
-const KNOT_LABELS = ["黑场", "阴影", "中间调", "高光", "白场"] as const;
+const knotLabels = () => [tr("toneCurveEditor.blackPoint"), tr("centerViewport.shadows"), tr("centerViewport.midtones"), tr("centerViewport.highlights"), tr("toneCurveEditor.whitePoint")] as const;
 
 const CHANNELS: Array<{
   key: CurveChannel;
@@ -23,9 +25,9 @@ const CHANNELS: Array<{
   stroke: string;
 }> = [
   { key: "rgb", field: "curve", label: "RGB", stroke: "#eceef2" },
-  { key: "red", field: "curve_red", label: "红", stroke: "#e07874" },
-  { key: "green", field: "curve_green", label: "绿", stroke: "#6bc284" },
-  { key: "blue", field: "curve_blue", label: "蓝", stroke: "#6c9be0" },
+  { key: "red", field: "curve_red", get label() { return tr("editWorkbench.red"); }, stroke: "#e07874" },
+  { key: "green", field: "curve_green", get label() { return tr("editWorkbench.green"); }, stroke: "#6bc284" },
+  { key: "blue", field: "curve_blue", get label() { return tr("editWorkbench.blue"); }, stroke: "#6c9be0" },
 ];
 
 /** Evaluate C1 monotonic PCHIP interpolation matching backend adjustments._pchip_curve_lut and WebGL2 buildPchipCurveLut. */
@@ -91,7 +93,7 @@ export function ToneCurveEditor({
     pointerId: number;
     index: number;
     field: "curve" | "curve_red" | "curve_green" | "curve_blue";
-    label: string;
+    label: HistoryLabel;
     startY: number;
     didDrag: boolean;
     draft: ToneCurve;
@@ -101,7 +103,7 @@ export function ToneCurveEditor({
   const pendingEmitRef = useRef<{
     field: "curve" | "curve_red" | "curve_green" | "curve_blue";
     curve: ToneCurve;
-    label: string;
+    label: HistoryLabel;
   } | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
@@ -164,7 +166,7 @@ export function ToneCurveEditor({
       pointerId: event.pointerId,
       index,
       field: channelMeta.field,
-      label: `${channelMeta.label}曲线 · ${KNOT_LABELS[index]}`,
+      label: historyMessage("toneCurveEditor.curve", { label: channelMeta.label, KNOT_LABELS: knotLabels()[index] }),
       startY: event.clientY,
       didDrag: false,
       draft: initial,
@@ -249,13 +251,13 @@ export function ToneCurveEditor({
     dragRef.current = null;
     setDraftCurve(null);
     setActiveKnot(null);
-    onChange({ [channelMeta.field]: [...defaultChannelCurve] as ToneCurve }, `重置${channelMeta.label}曲线`);
+    onChange({ [channelMeta.field]: [...defaultChannelCurve] as ToneCurve }, historyMessage("toneCurveEditor.resetCurve", { label: channelMeta.label }));
   }
 
   return (
     <div className="tone-curve-editor">
       <div className="tone-curve-head">
-        <div className="tone-curve-channels" role="tablist" aria-label="RGB 曲线通道">
+        <div className="tone-curve-channels" role="tablist" aria-label={tr("toneCurveEditor.rgbChannels")}>
           {CHANNELS.map((item) => (
             <button
               key={item.key}
@@ -280,8 +282,8 @@ export function ToneCurveEditor({
         <button
           type="button"
           className="link-btn curve-reset-btn"
-          aria-label={`重置${channelMeta.label}曲线`}
-          title={`重置${channelMeta.label}通道曲线`}
+          aria-label={tr("toneCurveEditor.resetCurve", { label: channelMeta.label })}
+          title={tr("toneCurveEditor.resetChannelCurve", { label: channelMeta.label })}
           disabled={!isDirty(channelMeta)}
           onClick={resetCurrentChannel}
         >
@@ -295,7 +297,7 @@ export function ToneCurveEditor({
           viewBox="0 0 200 200"
           className="tone-curve-svg"
           role="application"
-          aria-label={`${channelMeta.label} 影调曲线编辑器`}
+          aria-label={tr("toneCurveEditor.toneCurveEditor", { label: channelMeta.label })}
           onPointerMove={handleSvgPointerMove}
           onPointerUp={handleSvgPointerUp}
           onPointerCancel={handleSvgPointerCancel}
@@ -324,7 +326,7 @@ export function ToneCurveEditor({
             const isActive = activeKnot === index;
             return (
               <circle
-                key={KNOT_LABELS[index]}
+                key={index}
                 cx={cx}
                 cy={cy}
                 r={isActive ? 6.5 : 5}
@@ -334,7 +336,7 @@ export function ToneCurveEditor({
                 strokeWidth="2"
                 role="slider"
                 tabIndex={0}
-                aria-label={`${channelMeta.label}曲线 ${KNOT_LABELS[index]}`}
+                aria-label={tr("toneCurveEditor.curve2", { label: channelMeta.label, KNOT_LABELS: knotLabels()[index] })}
                 aria-valuemin={0}
                 aria-valuemax={1}
                 aria-valuenow={Math.round(currentCurve[index] * 100) / 100}
@@ -344,7 +346,7 @@ export function ToneCurveEditor({
                   if (Math.abs(savedCurve[index] - defaultChannelCurve[index]) <= 1e-4) return;
                   const next = [...savedCurve] as ToneCurve;
                   next[index] = defaultChannelCurve[index];
-                  onChange({ [channelMeta.field]: next }, `重置 ${channelMeta.label} ${KNOT_LABELS[index]}`);
+                  onChange({ [channelMeta.field]: next }, historyMessage("toneCurveEditor.reset", { label: channelMeta.label, KNOT_LABELS: knotLabels()[index] }));
                 }}
                 onKeyDown={(event) => {
                   const delta = event.key === "ArrowUp" ? 0.02 : event.key === "ArrowDown" ? -0.02 : 0;
@@ -354,14 +356,14 @@ export function ToneCurveEditor({
                   if (Math.abs(clamped - savedCurve[index]) <= 1e-4) return;
                   const next = [...savedCurve] as ToneCurve;
                   next[index] = clamped;
-                  onChange({ [channelMeta.field]: next }, `${channelMeta.label}曲线 · ${KNOT_LABELS[index]}`);
+                  onChange({ [channelMeta.field]: next }, historyMessage("toneCurveEditor.curve", { label: channelMeta.label, KNOT_LABELS: knotLabels()[index] }));
                 }}
               />
             );
           })}
         </svg>
         <div className="tone-curve-readout tnum">
-          {KNOT_LABELS.map((label, idx) => (
+          {knotLabels().map((label, idx) => (
             <span key={label} className={activeKnot === idx ? "active" : ""}>
               <em>{label.slice(0, 1)}</em> {Math.round(currentCurve[idx] * 255)}
             </span>

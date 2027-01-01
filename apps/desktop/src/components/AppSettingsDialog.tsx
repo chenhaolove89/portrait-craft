@@ -1,3 +1,6 @@
+import { errorDetail } from "../services/errorDetail";
+import { tr } from "../i18n";
+import { LanguageSelect } from "../i18n/LanguageSelect";
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -133,19 +136,19 @@ function formatGpuSummary(
   const isCpuArch = !cleanName || /^(x86_64|amd64|arm64|aarch64|cpu)$/i.test(cleanName);
   if (isCpuArch && vram <= 0) {
     return {
-      title: "CPU 推理模式",
-      subtitle: "未检测到独立显卡，已自动启用轻量兼容档位",
+      title: tr("appSettingsDialog.cpuInference"),
+      subtitle: tr("appSettingsDialog.noDedicatedGpuFoundLightMode"),
       hasDedicatedGpu: false,
     };
   }
   const vramText =
     vram >= 1024
-      ? `${(vram / 1024).toFixed(1)} GB 显存`
+      ? tr("appSettingsDialog.gbVram", { value: (vram / 1024).toFixed(1) })
       : vram > 0
-        ? `${vram} MB 显存`
-        : "共享内存";
+        ? tr("appSettingsDialog.mbVram", { vram })
+        : tr("aiModelCenterDialog.sharedMemory");
   return {
-    title: cleanName || "独立显卡加速",
+    title: cleanName || tr("appSettingsDialog.dedicatedGpu"),
     subtitle: vramText,
     hasDedicatedGpu: vram > 0,
   };
@@ -159,14 +162,14 @@ const EXPERIENCE_MODES: ReadonlyArray<{
 }> = [
   {
     mode: "off",
-    title: "关闭（纯离线）",
-    subtitle: "不记录或发送导出统计。",
-    tag: "默认",
+    get title() { return tr("appSettingsDialog.offOffline"); },
+    get subtitle() { return tr("appSettingsDialog.noExportDataRecordedOrSent"); },
+    get tag() { return tr("appSettingsDialog.default"); },
   },
   {
     mode: "anonymous_recipe",
-    title: "匿名导出统计",
-    subtitle: "发送导出格式、位深、耗时、手工修复标记、时间和单次事件编号，不含照片、配方或路径。",
+    get title() { return tr("appSettingsDialog.anonymousExportStatistics"); },
+    get subtitle() { return tr("appSettingsDialog.sendsFormatBitDepthDurationManual"); },
   },
 ];
 
@@ -179,18 +182,18 @@ const NAV_GROUPS: ReadonlyArray<{
   }>;
 }> = [
   {
-    groupLabel: "精修偏好",
+    get groupLabel() { return tr("appSettingsDialog.retouchPreferences"); },
     items: [
-      { id: "general", label: "通用", icon: SlidersHorizontal },
-      { id: "performance", label: "性能", icon: Cpu },
-      { id: "experience", label: "体验改善", icon: Sparkles },
+      { id: "general", get label() { return tr("appSettingsDialog.general"); }, icon: SlidersHorizontal },
+      { id: "performance", get label() { return tr("appSettingsDialog.performance"); }, icon: Cpu },
+      { id: "experience", get label() { return tr("appSettingsDialog.usageData"); }, icon: Sparkles },
     ],
   },
   {
-    groupLabel: "系统",
+    get groupLabel() { return tr("appSettingsDialog.system"); },
     items: [
-      { id: "engine", label: "引擎状态", icon: Activity },
-      { id: "updates", label: "软件更新", icon: ArrowUpCircle },
+      { id: "engine", get label() { return tr("appSettingsDialog.engineStatus"); }, icon: Activity },
+      { id: "updates", get label() { return tr("appSettingsDialog.softwareUpdates"); }, icon: ArrowUpCircle },
     ],
   },
 ];
@@ -200,24 +203,24 @@ const SECTION_META: Record<
   { title: string; subtitle: string }
 > = {
   general: {
-    title: "通用",
-    subtitle: "界面外观、启动行为与常用工作区入口",
+    get title() { return tr("appSettingsDialog.general"); },
+    get subtitle() { return tr("appSettingsDialog.appearanceStartupAndShortcuts"); },
   },
   performance: {
-    title: "性能",
-    subtitle: "图形加速、AI 能力模型与多端协同",
+    get title() { return tr("appSettingsDialog.performance"); },
+    get subtitle() { return tr("appSettingsDialog.graphicsAiModelsAndConnectedDevices"); },
   },
   experience: {
-    title: "体验改善",
-    subtitle: "管理导出统计和本地同步队列",
+    get title() { return tr("appSettingsDialog.usageData"); },
+    get subtitle() { return tr("appSettingsDialog.manageExportStatisticsAndPendingUploads"); },
   },
   engine: {
-    title: "引擎状态",
-    subtitle: "本地解码管线、处理引擎与安全隔离状态",
+    get title() { return tr("appSettingsDialog.engineStatus"); },
+    get subtitle() { return tr("appSettingsDialog.decodingImageProcessingAndSecurity"); },
   },
   updates: {
-    title: "软件更新",
-    subtitle: "检查并获取 Portrait Craft 最新离线安装包",
+    get title() { return tr("appSettingsDialog.softwareUpdates"); },
+    get subtitle() { return tr("appSettingsDialog.checkForTheLatestOfflinePortrait"); },
   },
 };
 
@@ -356,7 +359,7 @@ export function AppSettingsDialog({
       })
       .catch((err) => {
         if (!cancelled && mountedRef.current && telSeqRef.current === seq) {
-          setTelError(err instanceof Error ? err.message : "读取体验改善配置失败");
+          setTelError(err instanceof Error ? err.message : tr("appSettingsDialog.couldNotLoadUsageSettings"));
         }
       })
       .finally(() => {
@@ -463,7 +466,7 @@ export function AppSettingsDialog({
       if (noticeText) emitNotice(noticeText, "info");
     } catch (err) {
       if (!mountedRef.current || telSeqRef.current !== seq) return;
-      const msg = err instanceof Error ? err.message : "保存体验改善设置失败";
+      const msg = err instanceof Error ? err.message : tr("appSettingsDialog.couldNotSaveUsageSettings");
       setTelError(msg);
       emitNotice(msg, "error");
     } finally {
@@ -483,27 +486,27 @@ export function AppSettingsDialog({
       if (res.deferred) {
         emitNotice(
           res.error ||
-            `服务端正在限流或存储保护冷却中，约 ${res.retry_after_seconds ?? 15} 秒后自动继续同步。`,
+            tr("appSettingsDialog.serverRateOrStorageLimitSync", { value: res.retry_after_seconds ?? 15 }),
           "info",
         );
       } else if (res.throttled) {
         emitNotice(
           res.uploaded > 0
-            ? `已同步 ${res.uploaded} 条统计，其余队列将在后台按限流节奏自动继续上传。`
-            : `已触发客户端限流保护，剩余统计将在后台排队自动同步。`,
+            ? tr("appSettingsDialog.syncedRecordsRemainingUploadsWillResume", { uploaded: res.uploaded })
+            : tr("appSettingsDialog.clientRateLimitReachedRemainingData"),
           "info",
         );
       } else {
         emitNotice(
           res.error
-            ? `已同步 ${res.uploaded} 组，失败 ${res.failed} 组：${res.error}`
-            : `已同步 ${res.uploaded} 条导出统计。`,
+            ? tr("appSettingsDialog.syncedBatchesFailed", { uploaded: res.uploaded, failed: res.failed, error: res.error })
+            : tr("appSettingsDialog.syncedExportRecords", { uploaded: res.uploaded }),
           res.error ? "error" : "info",
         );
       }
     } catch (err) {
       if (!mountedRef.current || telSeqRef.current !== seq) return;
-      setTelError(err instanceof Error ? err.message : "同步缓冲队列失败");
+      setTelError(err instanceof Error ? err.message : tr("appSettingsDialog.queueSyncFailed"));
     } finally {
       if (mountedRef.current && telSeqRef.current === seq) setFlushBusy(false);
     }
@@ -518,10 +521,10 @@ export function AppSettingsDialog({
       const next = await clearTelemetryQueue();
       if (!mountedRef.current || telSeqRef.current !== seq) return;
       setTelemetry(next);
-      emitNotice("已清空本地待传缓冲队列。", "info");
+      emitNotice(tr("appSettingsDialog.clearedPendingLocalUploads"), "info");
     } catch (err) {
       if (!mountedRef.current || telSeqRef.current !== seq) return;
-      setTelError(err instanceof Error ? err.message : "清空缓冲失败");
+      setTelError(err instanceof Error ? err.message : tr("appSettingsDialog.couldNotClearQueue"));
     } finally {
       if (mountedRef.current && telSeqRef.current === seq) setClearBusy(false);
     }
@@ -542,19 +545,19 @@ export function AppSettingsDialog({
       if (res.all_installed) {
         const msg =
           downloadedCount > 0
-            ? `已自动补全 ${downloadedCount} 项基础组件，全部 ${total}/${total} 项 SHA-256 校验通过。`
-            : `全部 ${total}/${total} 项基础组件已内置就绪，SHA-256 完整性校验通过。`;
+            ? tr("appSettingsDialog.installedComponentsPassedSha256Verification", { downloadedCount, total, total3: total })
+            : tr("appSettingsDialog.allComponentsReadyAndSha256", { total, total2: total });
         setFoundationFeedback({ kind: "ok", text: msg });
         onNotice?.(msg);
       } else {
         const installedCount = res.models.filter((m) => m.installed).length;
-        const msg = `当前已就绪 ${installedCount}/${total} 项，仍有缺失组件未能补全。`;
+        const msg = tr("appSettingsDialog.readySomeComponentsAreStillMissing", { installedCount, total });
         setFoundationFeedback({ kind: "error", text: msg });
         onNotice?.(msg);
       }
     } catch (err) {
       if (!mountedRef.current || foundationSeqRef.current !== seq) return;
-      const msg = err instanceof Error ? err.message : "基础组件补全失败";
+      const msg = err instanceof Error ? err.message : tr("appSettingsDialog.componentInstallationFailed");
       setFoundationFeedback({ kind: "error", text: msg });
       onNotice?.(msg);
     } finally {
@@ -574,7 +577,7 @@ export function AppSettingsDialog({
       if (res.checked) markStartupUpdateChecked();
     } catch (err) {
       if (!mountedRef.current) return;
-      emitNotice(err instanceof Error ? err.message : "检查更新失败", "error");
+      emitNotice(err instanceof Error ? err.message : tr("appSettingsDialog.updateCheckFailed"), "error");
     } finally {
       if (mountedRef.current) {
         setUpdateChecking(false);
@@ -585,7 +588,7 @@ export function AppSettingsDialog({
   async function handleOpenExternalUrl(url: string, label: string) {
     const ok = await openExternalReleaseUrl(url);
     if (!ok) {
-      emitNotice(`无法自动打开${label}，请手动访问：${url}`, "error");
+      emitNotice(tr("appSettingsDialog.couldNotOpenVisitManually", { label, url }), "error");
     }
   }
 
@@ -625,14 +628,14 @@ export function AppSettingsDialog({
         {/* Left Navigation Sidebar (PixCake style) */}
         <aside className="pc-settings-sidebar">
           <div className="pc-settings-brand">
-            <h1 id="app-settings-dialog-title">设置</h1>
+            <h1 id="app-settings-dialog-title">{tr("appSettingsDialog.settings")}</h1>
           </div>
 
           <nav
             className="pc-settings-nav"
             role="tablist"
             aria-orientation="vertical"
-            aria-label="设置分类"
+            aria-label={tr("appSettingsDialog.settingsCategories")}
           >
             {NAV_GROUPS.map((group) => (
               <div key={group.groupLabel} className="pc-settings-nav-group">
@@ -655,7 +658,7 @@ export function AppSettingsDialog({
                       <Icon size={15} aria-hidden="true" />
                       <span>{item.label}</span>
                       {item.id === "updates" && updateResult?.update_available && (
-                        <span className="pc-settings-nav-dot" aria-label="发现新版本" />
+                        <span className="pc-settings-nav-dot" aria-label={tr("appSettingsDialog.updateAvailable")} />
                       )}
                     </button>
                   );
@@ -682,17 +685,17 @@ export function AppSettingsDialog({
                   type="button"
                   className="btn btn-glass btn-xs"
                   onClick={onRefreshHealth}
-                  title="重新探测硬件与本地服务"
+                  title={tr("appSettingsDialog.rescanHardwareAndLocalServices")}
                 >
                   <RefreshCw size={12} aria-hidden="true" />
-                  <span>刷新</span>
+                  <span>{tr("aiModelCenterDialog.refresh")}</span>
                 </button>
               )}
               <button
                 type="button"
                 className="btn btn-glass btn-icon"
                 onClick={onClose}
-                aria-label="关闭设置"
+                aria-label={tr("appSettingsDialog.closeSettings")}
               >
                 <X size={15} aria-hidden="true" />
               </button>
@@ -715,7 +718,7 @@ export function AppSettingsDialog({
                 <button
                   type="button"
                   className="btn btn-glass btn-xs"
-                  aria-label="关闭提示"
+                  aria-label={tr("app.dismiss")}
                   onClick={() => setInlineNotice(null)}
                 >
                   <X size={12} aria-hidden="true" />
@@ -726,20 +729,26 @@ export function AppSettingsDialog({
             {section === "general" && (
               <>
                 <section className="pc-settings-section">
-                  <h3 className="pc-settings-section-title">界面外观</h3>
+                  <h3 className="pc-settings-section-title">{tr("appSettingsDialog.appearance")}</h3>
                   <div className="pc-settings-card">
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
-                        <strong>界面材质</strong>
+                        <strong>{tr("appSettingsDialog.language")}</strong>
+                      </div>
+                      <LanguageSelect />
+                    </div>
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>{tr("appSettingsDialog.surfaceFinish")}</strong>
                         <span>
-                          切换暗房毛玻璃透光层级
-                          {resolvedReducedTransp ? "（系统已开启降透明）" : ""}
+                          {tr("appSettingsDialog.adjustDarkroomGlassTransparency")}
+                          {resolvedReducedTransp ? tr("appSettingsDialog.systemTransparencyReduced") : ""}
                         </span>
                       </div>
                       <div
                         className="pc-segmented"
                         role="group"
-                        aria-label="界面材质偏好"
+                        aria-label={tr("appSettingsDialog.interfaceMaterial")}
                       >
                         {GLASS_MATERIAL_OPTIONS.map((opt) => {
                           const selected = resolvedGlassPref === opt.mode;
@@ -763,12 +772,12 @@ export function AppSettingsDialog({
                 </section>
 
                 <section className="pc-settings-section">
-                  <h3 className="pc-settings-section-title">工作流</h3>
+                  <h3 className="pc-settings-section-title">{tr("appSettingsDialog.workflow")}</h3>
                   <div className="pc-settings-card">
                     <label className="pc-setting-row pc-setting-row-clickable">
                       <div className="pc-setting-copy">
-                        <strong>启动恢复上次项目</strong>
-                        <span>打开软件时自动进入最近一次编辑的工作区</span>
+                        <strong>{tr("appSettingsDialog.reopenLastProject")}</strong>
+                        <span>{tr("appSettingsDialog.resumeTheMostRecentWorkspaceOn")}</span>
                       </div>
                       <input
                         type="checkbox"
@@ -785,19 +794,19 @@ export function AppSettingsDialog({
 
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
-                        <strong>RAW 色彩解码</strong>
+                        <strong>{tr("appSettingsDialog.rawColorDecoding")}</strong>
                         <span>
-                          内置 18+ 主流机身双光源 DCP 矩阵、2-EV 高光色度重建及 AgX 胶片滚降
+                          {tr("appSettingsDialog.dualIlluminantDcpMatricesFor18")}
                         </span>
                       </div>
-                      <span className="pc-status-pill is-ok">默认启用</span>
+                      <span className="pc-status-pill is-ok">{tr("appSettingsDialog.onByDefault")}</span>
                     </div>
                   </div>
                 </section>
 
                 {(onOpenShortcuts || (activeProjectName && onOpenProjectSettings)) && (
                   <section className="pc-settings-section">
-                    <h3 className="pc-settings-section-title">快捷入口</h3>
+                    <h3 className="pc-settings-section-title">{tr("appSettingsDialog.quickAccess")}</h3>
                     <div className="pc-settings-card">
                       {onOpenShortcuts && (
                         <button
@@ -811,8 +820,8 @@ export function AppSettingsDialog({
                           <div className="pc-setting-copy-with-icon">
                             <Keyboard size={15} aria-hidden="true" />
                             <div className="pc-setting-copy">
-                              <strong>快捷键</strong>
-                              <span>查看画布比对、选片评级与精修快捷键（按 ? 随时呼出）</span>
+                              <strong>{tr("appSettingsDialog.keyboardShortcuts")}</strong>
+                              <span>{tr("appSettingsDialog.canvasRatingAndRetouchShortcutsPress")}</span>
                             </div>
                           </div>
                           <ChevronRight size={15} className="pc-setting-chevron" aria-hidden="true" />
@@ -831,8 +840,8 @@ export function AppSettingsDialog({
                           <div className="pc-setting-copy-with-icon">
                             <FolderCog size={15} aria-hidden="true" />
                             <div className="pc-setting-copy">
-                              <strong>项目设置</strong>
-                              <span>当前项目：{activeProjectName}</span>
+                              <strong>{tr("appSettingsDialog.projectSettings")}</strong>
+                              <span>{tr("appSettingsDialog.currentProject")} {activeProjectName}</span>
                             </div>
                           </div>
                           <ChevronRight size={15} className="pc-setting-chevron" aria-hidden="true" />
@@ -848,7 +857,7 @@ export function AppSettingsDialog({
             {section === "performance" && (
               <>
                 <section className="pc-settings-section">
-                  <h3 className="pc-settings-section-title">图形处理器</h3>
+                  <h3 className="pc-settings-section-title">{tr("appSettingsDialog.graphicsProcessor")}</h3>
                   <div className="pc-settings-card">
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
@@ -858,30 +867,30 @@ export function AppSettingsDialog({
                       <span
                         className={`pc-status-pill ${gpuSummary.hasDedicatedGpu ? "is-ok" : "is-neutral"}`}
                       >
-                        {tierCode ? `档位 ${tierCode}` : "自动探测"}
+                        {tierCode ? tr("appSettingsDialog.tier", { tierCode }) : tr("appSettingsDialog.autoDetect")}
                       </span>
                     </div>
 
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
-                        <strong>推理后端</strong>
-                        <span>ONNX Runtime 当前激活的执行引擎</span>
+                        <strong>{tr("appSettingsDialog.inferenceBackend")}</strong>
+                        <span>{tr("appSettingsDialog.activeOnnxRuntimeProvider")}</span>
                       </div>
                       <code className="pc-inline-code">{activeProvider}</code>
                     </div>
 
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
-                        <strong>实时调色预览</strong>
-                        <span>WebGL2 60fps 全算子暗房加速引擎</span>
+                        <strong>{tr("appSettingsDialog.liveColorPreview")}</strong>
+                        <span>{tr("appSettingsDialog.webgl2DarkroomAccelerationAt60Fps")}</span>
                       </div>
-                      <span className="pc-status-pill is-ok">已启用</span>
+                      <span className="pc-status-pill is-ok">{tr("appSettingsDialog.enabled")}</span>
                     </div>
                   </div>
                 </section>
 
                 <section className="pc-settings-section">
-                  <h3 className="pc-settings-section-title">扩展能力</h3>
+                  <h3 className="pc-settings-section-title">{tr("appSettingsDialog.extensions")}</h3>
                   <div className="pc-settings-card">
                     {onOpenModelCenter && (
                       <button
@@ -895,12 +904,12 @@ export function AppSettingsDialog({
                         <div className="pc-setting-copy-with-icon">
                           <Cpu size={15} aria-hidden="true" />
                           <div className="pc-setting-copy">
-                            <strong>模型管理</strong>
-                            <span>管理本地 AI 能力模型、下载镜像源、显存调度及云端算力</span>
+                            <strong>{tr("aiModelCenterDialog.modelManager")}</strong>
+                            <span>{tr("appSettingsDialog.manageLocalModelsMirrorsVramAnd")}</span>
                           </div>
                         </div>
                         <span className="pc-setting-action-meta">
-                          打开 <ChevronRight size={14} aria-hidden="true" />
+                          {tr("appSettingsDialog.open")} <ChevronRight size={14} aria-hidden="true" />
                         </span>
                       </button>
                     )}
@@ -917,15 +926,15 @@ export function AppSettingsDialog({
                         <div className="pc-setting-copy-with-icon">
                           <Smartphone size={15} aria-hidden="true" />
                           <div className="pc-setting-copy">
-                            <strong>手机互联</strong>
-                            <span>局域网快传与跨网异地联机修图通道</span>
+                            <strong>{tr("appSettingsDialog.mobileLink")}</strong>
+                            <span>{tr("appSettingsDialog.fastLanTransferAndRemoteTethered")}</span>
                           </div>
                         </div>
                         <span className="pc-setting-action-meta">
                           <span
                             className={`pc-status-pill ${mobileP2pActive ? "is-ok" : "is-neutral"}`}
                           >
-                            {mobileP2pActive ? "已连接" : "未开启"}
+                            {mobileP2pActive ? tr("appSettingsDialog.connected") : tr("appSettingsDialog.off")}
                           </span>
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
@@ -934,9 +943,9 @@ export function AppSettingsDialog({
 
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
-                        <strong>基础人像组件</strong>
+                        <strong>{tr("appSettingsDialog.portraitComponents")}</strong>
                         <span>
-                          52 维面部表情、3D 头姿、21 点美手、发丝分割及 33 点全身姿态（Apache-2.0）
+                          {tr("appSettingsDialog.52ExpressionValues3dHeadPose")}
                         </span>
                       </div>
                       <div className="pc-btn-row">
@@ -947,10 +956,8 @@ export function AppSettingsDialog({
                             }`}
                           >
                             {foundationStatus.all_installed
-                              ? `${foundationStatus.models.length}/${foundationStatus.models.length} 已就绪`
-                              : `缺少 ${
-                                  foundationStatus.models.filter((m) => !m.installed).length
-                                } 项`}
+                              ? tr("appSettingsDialog.ready", { count: foundationStatus.models.length, count2: foundationStatus.models.length })
+                              : tr("appSettingsDialog.missing", { count: foundationStatus.models.filter((m) => !m.installed).length })}
                           </span>
                         )}
                         <button
@@ -966,12 +973,12 @@ export function AppSettingsDialog({
                           )}
                           <span>
                             {foundationBusy
-                              ? "校验中…"
+                              ? tr("appSettingsDialog.verifying")
                               : foundationStatus?.all_installed
-                                ? "重新校验"
+                                ? tr("appSettingsDialog.verifyAgain")
                                 : foundationStatus
-                                  ? "立即补全"
-                                  : "校验补全"}
+                                  ? tr("appSettingsDialog.installMissing")
+                                  : tr("appSettingsDialog.verifyAndInstall")}
                           </span>
                         </button>
                       </div>
@@ -996,8 +1003,8 @@ export function AppSettingsDialog({
             {section === "experience" && (
               <>
                 <section className="pc-settings-section">
-                  <h3 className="pc-settings-section-title">数据采集级别</h3>
-                  <div className="pc-radio-cards" role="radiogroup" aria-label="体验改善模式">
+                  <h3 className="pc-settings-section-title">{tr("appSettingsDialog.dataCollection")}</h3>
+                  <div className="pc-radio-cards" role="radiogroup" aria-label={tr("appSettingsDialog.usageDataMode")}>
                     {EXPERIENCE_MODES.map((item) => {
                       const selected = (telemetry?.mode ?? "off") === item.mode;
                       return (
@@ -1013,7 +1020,7 @@ export function AppSettingsDialog({
                             onChange={() =>
                               void applyTelemetryPatch(
                                 { mode: item.mode },
-                                `体验改善模式已切换为：${item.title}`,
+                                tr("appSettingsDialog.usageModeChangedTo", { title: item.title }),
                               )
                             }
                           />
@@ -1033,12 +1040,12 @@ export function AppSettingsDialog({
                 {telemetry && telemetry.mode !== "off" && (
                   <section className="pc-settings-section">
                     <h3 className="pc-settings-section-title">
-                      同步设置
+                      {tr("appSettingsDialog.syncSettings")}
                     </h3>
                     <div className="pc-settings-card">
                       <label className="pc-setting-row pc-setting-row-clickable">
                         <div className="pc-setting-copy">
-                          <strong>导出后自动同步</strong>
+                          <strong>{tr("appSettingsDialog.syncAfterExport")}</strong>
                         </div>
                         <input
                           type="checkbox"
@@ -1060,24 +1067,24 @@ export function AppSettingsDialog({
                     <ShieldCheck size={15} aria-hidden="true" />
                     <p>
                       {telemetry?.has_api_key
-                        ? <>接收地址 {telemetry.endpoint_url}</>
-                        : "未配置写入令牌，仅保留本地统计。"}
+                        ? <>{tr("appSettingsDialog.destination")} {telemetry.endpoint_url}</>
+                        : tr("appSettingsDialog.noWriteTokenStatisticsStayLocal")}
                     </p>
                   </div>
                 </section>
 
                 <section className="pc-settings-section">
-                  <h3 className="pc-settings-section-title">本地同步队列</h3>
+                  <h3 className="pc-settings-section-title">{tr("appSettingsDialog.localQueue")}</h3>
                   <div className="pc-settings-card">
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
                         <strong className="tnum">
-                          待传 {telemetry?.queued_bundles ?? 0} 组（
+                          {tr("appSettingsDialog.pending")} {telemetry?.queued_bundles ?? 0} {tr("appSettingsDialog.batches")}
                           {formatBytes(telemetry?.queued_bytes ?? 0)}）
                         </strong>
                         <span className="tnum">
-                          累计同步 {telemetry?.uploaded_total ?? 0} 组 · 儿童柔护预设跳过{" "}
-                          {telemetry?.skipped_child_safe_total ?? 0} 次
+                          {tr("appSettingsDialog.synced")} {telemetry?.uploaded_total ?? 0} {tr("appSettingsDialog.batchesChildSafeSkips")}{" "}
+                          {telemetry?.skipped_child_safe_total ?? 0} {tr("appSettingsDialog.times")}
                         </span>
                       </div>
                       <div className="pc-btn-row">
@@ -1097,7 +1104,7 @@ export function AppSettingsDialog({
                           ) : (
                             <CloudUpload size={12} aria-hidden="true" />
                           )}
-                          <span>立即同步</span>
+                          <span>{tr("appSettingsDialog.syncNow")}</span>
                         </button>
                         <button
                           type="button"
@@ -1106,7 +1113,7 @@ export function AppSettingsDialog({
                           onClick={() => void handleClearQueue()}
                         >
                           <Trash2 size={12} aria-hidden="true" />
-                          <span>{clearBusy ? "清空中…" : "清空缓存"}</span>
+                          <span>{clearBusy ? tr("appSettingsDialog.clearing") : tr("appSettingsDialog.clearCache")}</span>
                         </button>
                       </div>
                     </div>
@@ -1126,49 +1133,49 @@ export function AppSettingsDialog({
                 {healthError && (
                   <div className="health-alert is-error" role="alert">
                     <div>
-                      <strong>本地后端服务未连接</strong>
+                      <strong>{tr("appSettingsDialog.localEngineDisconnected")}</strong>
                       <p>{healthError}</p>
                     </div>
                   </div>
                 )}
 
                 <section className="pc-settings-section">
-                  <h3 className="pc-settings-section-title">本地服务</h3>
+                  <h3 className="pc-settings-section-title">{tr("appSettingsDialog.localService")}</h3>
                   <div className="pc-settings-card">
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
-                        <strong>回环服务地址</strong>
-                        <span>仅绑定本机回环网卡，拒绝局域网未授权访问</span>
+                        <strong>{tr("appSettingsDialog.loopbackAddress")}</strong>
+                        <span>{tr("appSettingsDialog.loopbackOnlyBlocksUnauthorizedLanAccess")}</span>
                       </div>
                       <code className="pc-inline-code">{sessionInfo.baseUrl}</code>
                     </div>
 
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
-                        <strong>动态端口协商</strong>
-                        <span>冲突时自动分配可用本地端口</span>
+                        <strong>{tr("appSettingsDialog.dynamicPort")}</strong>
+                        <span>{tr("appSettingsDialog.useAFreePortOnConflict")}</span>
                       </div>
-                      <span className="pc-status-pill is-ok tnum">端口 {sessionInfo.port}</span>
+                      <span className="pc-status-pill is-ok tnum">{tr("appSettingsDialog.port")} {sessionInfo.port}</span>
                     </div>
 
                     <div className="pc-setting-row">
                       <div className="pc-setting-copy">
-                        <strong>会话隔离保护</strong>
-                        <span>WebView CSP 策略已启用</span>
+                        <strong>{tr("appSettingsDialog.sessionIsolation")}</strong>
+                        <span>{tr("appSettingsDialog.webviewCspEnabled")}</span>
                       </div>
                       <span className="pc-status-pill is-ok">
-                        {sessionInfo.tokenProtected ? "256-bit 会话口令" : "本地开发模式"}
+                        {sessionInfo.tokenProtected ? tr("appSettingsDialog.256BitSessionToken") : tr("appSettingsDialog.localDevelopment")}
                       </span>
                     </div>
 
                     {resolvedHealth && (
                       <div className="pc-setting-row">
                         <div className="pc-setting-copy">
-                          <strong>MCP 工具服务</strong>
-                          <span>可供外部 AI 助手调用的本地修图工具集</span>
+                          <strong>{tr("appSettingsDialog.mcpTools")}</strong>
+                          <span>{tr("appSettingsDialog.localEditingToolsForExternalAi")}</span>
                         </div>
                         <span className="pc-status-pill is-neutral tnum">
-                          已挂载 {resolvedHealth.mcp.tool_count} 项
+                          {tr("appSettingsDialog.available")} {resolvedHealth.mcp.tool_count} {tr("appSettingsDialog.items")}
                         </span>
                       </div>
                     )}
@@ -1177,7 +1184,7 @@ export function AppSettingsDialog({
 
                 {resolvedHealth && (
                   <section className="pc-settings-section">
-                    <h3 className="pc-settings-section-title">图像处理引擎</h3>
+                    <h3 className="pc-settings-section-title">{tr("appSettingsDialog.imageEngine")}</h3>
                     <div className="pc-settings-card">
                       {[
                         ...(resolvedHealth.tools.rawpy ? [resolvedHealth.tools.rawpy] : []),
@@ -1192,7 +1199,7 @@ export function AppSettingsDialog({
                           <span
                             className={`pc-status-pill tnum ${tool.available ? "is-ok" : "is-warn"}`}
                           >
-                            {tool.available ? tool.version || "可用" : "未检测到"}
+                            {tool.available ? tool.version || tr("appSettingsDialog.available2") : tr("appSettingsDialog.notDetected")}
                           </span>
                         </div>
                       ))}
@@ -1212,8 +1219,8 @@ export function AppSettingsDialog({
                         P
                       </div>
                       <div className="pc-setting-copy">
-                        <strong>Portrait Craft 桌面端</strong>
-                        <span className="tnum">当前版本 v{currentVersion}</span>
+                        <strong>{tr("appSettingsDialog.portraitCraftDesktop")}</strong>
+                        <span className="tnum">{tr("appSettingsDialog.versionV")}{currentVersion}</span>
                       </div>
                     </div>
                     <button
@@ -1227,18 +1234,18 @@ export function AppSettingsDialog({
                         className={updateChecking ? "ai-spin" : undefined}
                         aria-hidden="true"
                       />
-                      <span>{updateChecking ? "正在检查…" : "检查更新"}</span>
+                      <span>{updateChecking ? tr("appSettingsDialog.checking") : tr("appSettingsDialog.checkForUpdates")}</span>
                     </button>
                   </div>
                 </section>
 
                 <section className="pc-settings-section">
-                  <h3 className="pc-settings-section-title">更新策略</h3>
+                  <h3 className="pc-settings-section-title">{tr("appSettingsDialog.updatePolicy")}</h3>
                   <div className="pc-settings-card">
                     <label className="pc-setting-row pc-setting-row-clickable">
                       <div className="pc-setting-copy">
-                        <strong>启动时自动检查新版本</strong>
-                        <span>通过 GitHub Releases 自动探测离线安装包（每 4 小时至多一次）</span>
+                        <strong>{tr("appSettingsDialog.checkForUpdatesAtStartup")}</strong>
+                        <span>{tr("appSettingsDialog.checkGithubReleasesForOfflineInstallers")}</span>
                       </div>
                       <input
                         type="checkbox"
@@ -1259,7 +1266,7 @@ export function AppSettingsDialog({
                   {updateResult?.update_available && updateResult.latest_version ? (
                     <div className="health-update-card is-available" role="status">
                       <div className="health-update-card-head">
-                        <strong>发现新版本 v{updateResult.latest_version}</strong>
+                        <strong>{tr("appSettingsDialog.updateAvailableV")}{updateResult.latest_version}</strong>
                         {updateResult.published_at && (
                           <small>{updateResult.published_at.slice(0, 10)}</small>
                         )}
@@ -1271,13 +1278,13 @@ export function AppSettingsDialog({
                         <button
                           type="button"
                           className="btn btn-accent btn-xs"
-                          onClick={() => void handleOpenExternalUrl(downloadUrl, "新版本下载链接")}
+                          onClick={() => void handleOpenExternalUrl(downloadUrl, tr("appSettingsDialog.updateLinks"))}
                         >
                           <Download size={12} aria-hidden="true" />
                           <span>
                             {updateResult.recommended_asset_name
-                              ? `下载安装包${assetSize ? ` (${assetSize})` : ""}`
-                              : "前往下载新版本"}
+                              ? tr("appSettingsDialog.downloadInstaller", { value: assetSize ? ` (${assetSize})` : "" })
+                              : tr("appSettingsDialog.getUpdate")}
                           </span>
                         </button>
                         {updateResult.recommended_asset_url && (
@@ -1285,11 +1292,11 @@ export function AppSettingsDialog({
                             type="button"
                             className="btn btn-glass btn-xs"
                             onClick={() =>
-                              void handleOpenExternalUrl(updateResult.release_url, "版本发布页")
+                              void handleOpenExternalUrl(updateResult.release_url, tr("appSettingsDialog.releasePage"))
                             }
                           >
                             <ExternalLink size={12} aria-hidden="true" />
-                            <span>发布说明</span>
+                            <span>{tr("appSettingsDialog.releaseNotes")}</span>
                           </button>
                         )}
                         {!isUpdateDismissed && (
@@ -1301,23 +1308,23 @@ export function AppSettingsDialog({
                               setDismissedVer(updateResult.latest_version!);
                             }}
                           >
-                            忽略此版本
+                            {tr("appSettingsDialog.skipThisVersion")}
                           </button>
                         )}
                       </div>
                     </div>
                   ) : updateResult?.error ? (
                     <p className="health-hint-warn" role="alert">
-                      {updateResult.error}
+                      {errorDetail(updateResult, updateResult.error).message}
                     </p>
                   ) : updateResult?.checked ? (
                     <div className="pc-settings-status-note is-ok" role="status">
                       <CheckCircle2 size={14} aria-hidden="true" />
-                      <span>当前已是最新版本（v{currentVersion}）。</span>
+                      <span>{tr("appSettingsDialog.currentRelease", { version: currentVersion })}</span>
                     </div>
                   ) : (
                     <div className="pc-settings-status-note">
-                      <span>点击上方「检查更新」获取 GitHub Releases 最新离线安装包。</span>
+                      <span>{tr("appSettingsDialog.checkForUpdatesAboveToGet")}</span>
                     </div>
                   )}
                 </section>

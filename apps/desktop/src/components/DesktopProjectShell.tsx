@@ -1,3 +1,5 @@
+import { tr } from "../i18n";
+import { finishLanguageMigration } from "../i18n";
 import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
@@ -109,44 +111,44 @@ interface StartupFlowState {
 
 function formatNativeExitReason(status: NativeBackendStatus | null): string {
   if (status?.sidecar_found === false && status.launch_mode === "none") {
-    return "未找到本地引擎程序 portrait-craft-backend.exe（可能被安全软件隔离或安装不完整），请将安装目录加入白名单或重新安装。";
+    return tr("desktopProjectShell.portraitCraftBackendExeIsMissing");
   }
   const code = status?.last_exit_code;
   if (code === -1073741515 || code === 3221225781) {
-    return "本地引擎因缺少系统运行库无法启动（退出码 0xC0000135），请安装 Microsoft Visual C++ 2015–2022 Redistributable (x64) 后点击重试。";
+    return tr("desktopProjectShell.missingRuntime0xc0000135InstallMicrosoftVisual");
   }
   if (code === -1073741819 || code === 3221225477) {
-    return "本地引擎在初始化原生加速组件时异常退出（退出码 0xC0000005），建议更新显卡驱动或点击重试。";
+    return tr("desktopProjectShell.accelerationFailedAtStartup0xc0000005Update");
   }
   if (typeof code === "number") {
-    return `本地修图引擎进程启动后异常退出（退出码 ${code}），请查看下方日志摘要或点击「重新启动并连接」重试。`;
+    return tr("desktopProjectShell.engineExitedWithCodeCheckThe", { code });
   }
-  return "本地修图引擎进程未能保持运行，可能被安全软件拦截或初始化异常。请点击「重新启动并连接」重试。";
+  return tr("desktopProjectShell.engineStoppedCheckSecuritySoftwareOr");
 }
 
 function formatStartupError(err: unknown, isRemote: boolean): string {
   if (err instanceof ApiHttpError) {
     if (err.status === 401 || err.status === 403) {
       return isRemote
-        ? "远端服务器拒绝访问（HTTP 403），请进入离线界面并在「设置」中核对访问令牌 Token。"
-        : "本地引擎会话鉴权未通过（HTTP 403），请点击「重新启动并连接」刷新握手令牌。";
+        ? tr("desktopProjectShell.remoteAccessDeniedHttp403Open")
+        : tr("desktopProjectShell.sessionRejectedHttp403RestartAnd");
     }
     if (err.status === 402) {
-      return err.message || "商业授权未激活或已过期，请检查许可证配置。";
+      return err.message || tr("desktopProjectShell.commercialLicenseInactiveOrExpiredCheck");
     }
-    return err.message || `服务返回异常状态（HTTP ${err.status}）。`;
+    return err.message || tr("desktopProjectShell.serviceErrorHttp", { status: err.status });
   }
   if (err instanceof Error && err.message) {
     if (/failed to fetch|networkerror|load failed|err_connection|econnrefused/i.test(err.message)) {
       return isRemote
-        ? "无法连接到远端修图服务器，请确认网络、服务器地址、端口及防火墙设置。"
-        : "无法连接到本地 AI 修图引擎，后台服务可能尚未启动完成或被安全软件拦截。";
+        ? tr("desktopProjectShell.remoteConnectionFailedCheckNetworkAddress")
+        : tr("desktopProjectShell.localEngineUnavailableItMayBe");
     }
     return err.message;
   }
   return isRemote
-    ? "远端修图服务器未在预期时间内响应，请重试或进入离线界面检查连接配置。"
-    : "本地 AI 修图引擎未能在预期时间内响应，请重试或进入离线界面查看设置。";
+    ? tr("desktopProjectShell.serverTimedOutRetryOrCheck")
+    : tr("desktopProjectShell.localEngineTimedOutRetryOr");
 }
 
 export function DesktopProjectShell({
@@ -219,7 +221,7 @@ export function DesktopProjectShell({
     projectId: string; payload: ProjectWorkspaceUpdateRequest; seq: number;
   }>(async ({ projectId, payload, seq }) => {
     const current = activeSessionRef.current;
-    if (current?.project.project_id !== projectId) throw new Error("当前项目已切换。");
+    if (current?.project.project_id !== projectId) throw new Error(tr("desktopProjectShell.projectChanged"));
     const checkpoint = await persistWorkspace(current.checkpoint, payload);
     const saved = checkpoint.server;
     const curRef = activeSessionRef.current;
@@ -274,7 +276,7 @@ export function DesktopProjectShell({
       !quickDraftMode.open,
     onInstalled: (preset) => {
       setPresetsV2((prev) => [preset, ...prev.filter((item) => item.id !== preset.id)]);
-      showHubNotice(`已安装社区预设「${preset.name}」，进入任意项目即可在「风格预设」中套用。`);
+      showHubNotice(tr("desktopProjectShell.installedFindItUnderStylePresets", { name: preset.name }));
     },
     onNotice: showHubNotice,
   });
@@ -368,6 +370,7 @@ export function DesktopProjectShell({
       try {
         const list = await listProjects({ includeArchived: true });
         if (projectsSeqRef.current === seq) {
+          finishLanguageMigration(list.length > 0);
           setProjects(list);
           setHubError(null);
           setStartupFlow((prev) =>
@@ -428,8 +431,8 @@ export function DesktopProjectShell({
         try {
           await flushPendingWorkspaceSave();
         } catch {
-          const discard = await confirm("最新修改尚未保存，仍要退出并放弃这些修改吗？", {
-            kind: "warning", okLabel: "放弃修改并退出", cancelLabel: "返回编辑",
+          const discard = await confirm(tr("desktopProjectShell.discardUnsavedChangesAndQuit"), {
+            kind: "warning", okLabel: tr("desktopProjectShell.discardAndQuit"), cancelLabel: tr("desktopProjectShell.returnToEditing"),
           }).catch(() => false);
           if (!discard) event.preventDefault();
         }
@@ -618,7 +621,7 @@ export function DesktopProjectShell({
                 retrying: false,
                 error: exitedEarly
                   ? formatNativeExitReason(latest)
-                  : "等待本地修图引擎响应超时（90 秒）。首次启动解压引擎组件或杀毒软件扫描可能耗时较长，可点击「重新启动并连接」重试。",
+                  : tr("desktopProjectShell.engineTimedOutAfter90Seconds"),
               }));
               return;
             }
@@ -734,7 +737,7 @@ export function DesktopProjectShell({
           endpoint: activeEndpoint,
           engineVersion,
           retrying: false,
-          error: "引擎服务已启动，但读取项目列表失败，请点击重试或进入离线界面查看详情。",
+          error: tr("desktopProjectShell.engineReadyButProjectsCouldNot"),
         }));
         return;
       }
@@ -752,8 +755,8 @@ export function DesktopProjectShell({
         try {
           const folderTail = legacyWorkspace.input_dir.trim().split(/[/\\]/).filter(Boolean).pop();
           const migrated = await createProject({
-            project_name: folderTail ? `历史工作区 · ${folderTail}` : "历史未归档工作区",
-            notes: "升级至项目制工作流时自动保留的原桌面工作区记录",
+            project_name: folderTail ? tr("desktopProjectShell.legacyWorkspace", { folderTail }) : tr("desktopProjectShell.unarchivedWorkspace"),
+            notes: tr("desktopProjectShell.desktopWorkspaceRetainedDuringTheProject"),
             origin: "migrated_legacy",
             output_dir: legacyWorkspace.output_dir || "",
           });
@@ -796,7 +799,7 @@ export function DesktopProjectShell({
           if (refreshed) effectiveList = refreshed;
         } catch (error) {
           if (!isStale()) {
-            setHubError(`历史工作区未完成迁移，原存档已保留。${error instanceof Error ? error.message : String(error)}`);
+            setHubError(tr("desktopProjectShell.migrationIncompleteOriginalWorkspacePreserved", { value: error instanceof Error ? error.message : String(error) }));
             setStartupFlow((prev) => ({
               ...prev,
               stage: "ready",
@@ -896,7 +899,7 @@ export function DesktopProjectShell({
           const nextAcc = await updateAccelerationConfig({ download_mirror: mirror });
           setAiAcceleration(nextAcc);
         } catch (err) {
-          setModelSetupError(err instanceof Error ? err.message : "切换下载线路失败");
+          setModelSetupError(err instanceof Error ? err.message : tr("desktopProjectShell.couldNotSwitchDownloadSource"));
         }
       }
     },
@@ -930,7 +933,7 @@ export function DesktopProjectShell({
         await refreshAiModelsState(false);
       } catch (err) {
         setModelSetupError(
-          err instanceof Error ? err.message : "启动模型下载失败，请稍后重试",
+          err instanceof Error ? err.message : tr("desktopProjectShell.downloadCouldNotStartRetryLater"),
         );
       } finally {
         setModelSetupBusy(false);
@@ -946,7 +949,7 @@ export function DesktopProjectShell({
       await cancelAIModelDownloads();
       await refreshAiModelsState(false);
     } catch (err) {
-      setModelSetupError(err instanceof Error ? err.message : "暂停下载失败");
+      setModelSetupError(err instanceof Error ? err.message : tr("desktopProjectShell.pauseFailed"));
     } finally {
       setModelSetupBusy(false);
     }
@@ -1007,7 +1010,7 @@ export function DesktopProjectShell({
       try {
         const inspection = await inspectPaths(cleaned);
         const paths = inspection.images.map((image) => image.path);
-        if (paths.length === 0) throw new Error("未找到支持的原片。");
+        if (paths.length === 0) throw new Error(tr("desktopProjectShell.noSupportedOriginalsFound"));
         const folder =
           cleaned.length === 1 &&
           Boolean(inspection.folder) &&
@@ -1266,9 +1269,9 @@ export function DesktopProjectShell({
 
   const saveAlert = saveError && (
     <div className="hub-save-alert" role="alert">
-      <span>最新修改未保存。{saveError}</span>
+      <span>{tr("desktopProjectShell.changesNotSaved")} {saveError}</span>
       <button type="button" className="btn btn-glass btn-xs"
-        onClick={() => void flushPendingWorkspaceSave().catch(() => {})}>重试</button>
+        onClick={() => void flushPendingWorkspaceSave().catch(() => {})}>{tr("aiModelCenterDialog.retry")}</button>
     </div>
   );
 
@@ -1310,9 +1313,9 @@ export function DesktopProjectShell({
         />
         {saveAlert || (activeSession.checkpoint.merged && (
           <div className="hub-save-alert" role="status">
-            <span>已合并其他设备的修改</span>
+            <span>{tr("desktopProjectShell.mergedChangesFromOtherDevices")}</span>
             <button type="button" className="btn btn-glass btn-xs"
-              onClick={() => void openProjectByRecord(activeSession.project)}>刷新图库</button>
+              onClick={() => void openProjectByRecord(activeSession.project)}>{tr("desktopProjectShell.refreshLibrary")}</button>
           </div>
         ))}
         <ProjectSettingsDialog

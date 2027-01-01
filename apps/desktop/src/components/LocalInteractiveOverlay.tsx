@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { predictInteractiveMask } from "../services/client";
@@ -226,7 +227,7 @@ export function LocalInteractiveOverlay({
             },
           },
           true,
-          "SAM 2.1 框选局部蒙版",
+          tr("localInteractiveOverlay.sam21BoxMask"),
         );
       }
       return;
@@ -246,7 +247,7 @@ export function LocalInteractiveOverlay({
         },
       },
       true,
-      nextLabel === 1 ? "SAM 2.1 正向点选目标" : "SAM 2.1 负向排除点",
+      nextLabel === 1 ? tr("localInteractiveOverlay.sam21IncludePoint") : tr("localInteractiveOverlay.sam21ExcludePoint"),
     );
   }
 
@@ -273,7 +274,7 @@ export function LocalInteractiveOverlay({
         cursor: suspended ? "grab" : "crosshair",
         pointerEvents: suspended ? "none" : "auto",
       }}
-      aria-label="SAM 2.1 AI 点选与框选交互画布"
+      aria-label={tr("localInteractiveOverlay.sam21SelectionCanvas")}
       onContextMenu={(e) => e.preventDefault()}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -284,7 +285,7 @@ export function LocalInteractiveOverlay({
       {activeFastMask && (
         <img
           src={activeFastMask.maskPng}
-          alt="SAM 2.1 实时分割蒙版预览"
+          alt={tr("localInteractiveOverlay.sam21LiveMask")}
           className="clothing-mask-overlay"
           style={{ pointerEvents: "none" }}
         />
@@ -322,7 +323,7 @@ export function LocalInteractiveOverlay({
         .map((item) => (
           <span
             key={`${item.origIdx}_${item.framed[0]}_${item.framed[1]}`}
-            title={item.label === 1 ? `正向锚点 #${item.origIdx + 1}` : `排除锚点 #${item.origIdx + 1}`}
+            title={item.label === 1 ? tr("localInteractiveOverlay.include", { value: item.origIdx + 1 }) : tr("localInteractiveOverlay.exclude", { value: item.origIdx + 1 })}
             style={{
               position: "absolute",
               left: `${item.framed[0] * 100}%`,

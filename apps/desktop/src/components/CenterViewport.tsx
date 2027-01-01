@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent } from "react";
 import { isTauri } from "@tauri-apps/api/core";
@@ -150,12 +151,7 @@ interface CenterViewportProps {
   onNotice?: (message: string) => void;
 }
 
-const VIEWS = [
-  ["after", "效果"],
-  ["split", "卷帘"],
-  ["compare", "双屏"],
-  ["reference", "参考"],
-] as const;
+type ComparisonView = "after" | "split" | "compare" | "reference" | "before";
 
 function LocalMaskOverlay({ src, detail, rect }: {
   src: string;
@@ -179,7 +175,7 @@ function LocalMaskOverlay({ src, detail, rect }: {
     : undefined;
   return (
     <>
-      <img src={src} alt="复合局部蒙版预览" className="clothing-mask-overlay" style={{ clipPath }} />
+      <img src={src} alt={tr("centerViewport.compositeMaskPreview")} className="clothing-mask-overlay" style={{ clipPath }} />
       {detail && rect && (
         <img
           key={detail}
@@ -264,7 +260,7 @@ export function CenterViewport({
   onUpdateRelight,
   onNotice,
 }: CenterViewportProps) {
-  const [view, setView] = useState<(typeof VIEWS)[number][0] | "before">("after");
+  const [view, setView] = useState<ComparisonView>("after");
   const [wipePercent, setWipePercent] = useState(50);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [splitDiffLevel, setSplitDiffLevel] = useState<"identical" | "subtle" | "visible" | null>(null);
@@ -803,7 +799,7 @@ export function CenterViewport({
     const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1");
     if (!cleaned) return;
     if (isNetworkOrDevicePath(cleaned)) {
-      onNotice?.("安全策略已拦截：参考图禁止使用 UNC 网络路径或设备路径，请选择本机文件。");
+      onNotice?.(tr("centerViewport.networkAndDevicePathsAreBlocked"));
       return;
     }
     onChangeReferencePath?.(cleaned);
@@ -815,12 +811,12 @@ export function CenterViewport({
     if (isTauri()) {
       try {
         const picked = await openDialog({
-          title: "选择对照参考样片",
+          title: tr("centerViewport.chooseAReference"),
           directory: false,
           multiple: false,
           filters: [
             {
-              name: "图像文件",
+              name: tr("centerViewport.imageFiles"),
               extensions: ["jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "heif", "dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2"],
             },
           ],
@@ -830,7 +826,7 @@ export function CenterViewport({
         }
         return;
       } catch (error) {
-        onNotice?.(error instanceof Error ? error.message : "无法打开参考样片选择窗口。");
+        onNotice?.(error instanceof Error ? error.message : tr("centerViewport.couldNotOpenTheReferencePicker"));
       }
     }
     setRefInputValue(referencePath ?? "");
@@ -854,7 +850,7 @@ export function CenterViewport({
     if (paths.length > 0) {
       assignReferencePath(paths[0]);
     } else if (files.length > 0) {
-      onNotice?.("浏览器环境不支持直接获取本地路径，请点击「输入参考路径」加载本地样片。");
+      onNotice?.(tr("centerViewport.yourBrowserHidesLocalPathsUse"));
     }
   }, [assignReferencePath, onNotice]);
 
@@ -1316,38 +1312,38 @@ export function CenterViewport({
   );
   const showBackendProtectMask = hasBackendProtectMask && protectMaskMatchesRendered;
   const liquifyModeLabel: Record<string, string> = {
-    push: "推拉刷",
-    reconstruct: "重建刷",
-    freeze_paint: "冻结保护",
-    freeze_erase: "擦除冻结",
+    push: tr("centerViewport.warpBrush"),
+    reconstruct: tr("centerViewport.reconstruct"),
+    freeze_paint: tr("centerViewport.freeze"),
+    freeze_erase: tr("centerViewport.thaw"),
   };
   const freqSepToolLabel: Record<string, string> = {
-    mixer_smooth: "低频 · 柔笔匀光影 (Mixer)",
-    low_sample_paint: "低频 · 吸色柔涂",
-    high_clone: "高频 · 克隆图章 (Alt取源)",
-    high_heal: "高频 · 祛瑕疵/碎发",
+    mixer_smooth: tr("centerViewport.lowMixerBrush"),
+    low_sample_paint: tr("centerViewport.lowSampleAndPaint"),
+    high_clone: tr("centerViewport.highCloneAltToSample"),
+    high_heal: tr("centerViewport.highSpotsAndFlyaways"),
   };
   const freqSepSoloLabel: Record<FreqSepSoloView, string> = {
     composite: "",
-    low: " · 仅低频检视",
-    high: " · 仅高频纹理 (50%灰)",
+    low: " " + tr("centerViewport.lowOnly"),
+    high: " " + tr("centerViewport.highOnly50Gray"),
   };
   const activeBrushLabel = cropActive
     ? null
     : colorRangePickerActive
-      ? "颜色范围吸管 · 请点击画面目标颜色（如树叶绿或肤色）"
+      ? tr("centerViewport.colorRangeSampleATargetSuch")
       : eyedropperActive
-        ? "白平衡吸管 · 请点击画面中性灰或白色区域"
+        ? tr("centerViewport.whiteBalanceClickNeutralGrayOr")
         : liquifyActive && liquifyState
-          ? `手工液化 · ${liquifyModeLabel[liquifyState.mode] ?? "推拉"}`
+          ? tr("centerViewport.liquify", { value: liquifyModeLabel[liquifyState.mode] ?? tr("centerViewport.warp") })
           : dodgeBurnActive && dodgeBurnState
-            ? `中性灰 · ${dodgeBurnState.mode === "dodge" ? "减淡提亮 (Dodge)" : "加深修容 (Burn)"} · ${{ shadows: "阴影", midtones: "中间调", highlights: "高光" }[dodgeBurnState.range]}`
+            ? tr("centerViewport.dodgeAndBurn", { value: dodgeBurnState.mode === "dodge" ? tr("centerViewport.dodge") : tr("centerViewport.burn"), value2: { shadows: tr("centerViewport.shadows"), midtones: tr("centerViewport.midtones"), highlights: tr("centerViewport.highlights") }[dodgeBurnState.range] })
             : freqSepActive && freqSepState
-              ? `高低频 · ${freqSepToolLabel[freqSepState.tool] ?? "双层精修"}${freqSepSoloLabel[freqSepState.soloView]}`
+              ? tr("centerViewport.frequencySeparation", { value: freqSepToolLabel[freqSepState.tool] ?? tr("centerViewport.twoLayerRetouch"), freqSepSoloLabel: freqSepSoloLabel[freqSepState.soloView] })
               : repairActive
-                ? ({ protect: "护痣 / 护妆保护画笔（AI 免疫区）", heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
+                ? ({ protect: tr("centerViewport.protectMolesAndMakeupFromAi"), heal: tr("centerViewport.heal"), clone: tr("centerViewport.cloneStamp"), skin: tr("centerViewport.skinMask"), hairline: tr("centerViewport.hairlineMask") }[tool!] ?? tr("centerViewport.repairTools"))
                 : localActive
-                  ? `局部调整 · ${localLayer?.name ?? "图层"}${localBrushRefine ? (localEditorState.brush.mode === "erase" ? "（笔刷扣除）" : "（笔刷加选）") : ""}`
+                  ? tr("centerViewport.localEdit", { value: localLayer?.name ?? tr("centerViewport.layer"), value2: localBrushRefine ? (localEditorState.brush.mode === "erase" ? tr("centerViewport.subtract") : tr("centerViewport.add")) : "" })
                   : null;
 
   function renderLayerStack(kind: "before" | "after") {
@@ -1365,7 +1361,7 @@ export function CenterViewport({
                 setSourceFrame({ url: pendingSource, size: [naturalWidth, naturalHeight] });
               }
             } : undefined}
-            alt={kind === "before" ? "原图预览" : "精修效果预览"}
+            alt={kind === "before" ? tr("centerViewport.originalPreview") : tr("centerViewport.retouchPreview")}
             className="viewer-photo viewer-base-photo"
             crossOrigin="anonymous"
             draggable={false}
@@ -1389,7 +1385,7 @@ export function CenterViewport({
           <>
             <img
               src={roiSrc}
-              alt={kind === "before" ? "原图 1:1 高清区域" : "精修 1:1 高清区域"}
+              alt={kind === "before" ? tr("centerViewport.originalAt11") : tr("centerViewport.editedAt11")}
               className="viewer-roi-layer"
               style={roiOverlayStyle}
               crossOrigin="anonymous"
@@ -1424,16 +1420,16 @@ export function CenterViewport({
 
   const splitHintText = splitting && basePreview
     ? isDraggingSplit
-      ? `原图 ${roundedWipe}% · 精修 ${100 - roundedWipe}%`
+      ? tr("centerViewport.originalEdited", { roundedWipe, roundedWipe2: 100 - roundedWipe })
       : previewBusy
-        ? "正在渲染精修对比预览…"
+        ? tr("centerViewport.renderingComparison")
         : gpuLiveActive && gpuDelta !== null
-          ? "卷帘实时对比 · 左右拖动中线查看前后变化"
+          ? tr("centerViewport.dragTheDividerToCompareBefore")
           : recipeUnretouched || splitDiffLevel === "identical"
-            ? "卷帘对比 · 当前尚未调参（左右画面一致），请在右侧选预设或调参后对比"
+            ? tr("centerViewport.noChangesYetChooseAPreset")
             : splitDiffLevel === "subtle"
-              ? "卷帘对比 · 当前为轻度自然修饰（差异较细微），调大参数或切换预设对比更明显"
-              : `左右拖动中线或点击画面对比 · 原图 ${roundedWipe}% | 精修 ${100 - roundedWipe}%`
+              ? tr("centerViewport.editsAreSubtleIncreaseStrengthOr")
+              : tr("centerViewport.dragOrClickToCompareOriginal", { roundedWipe, roundedWipe2: 100 - roundedWipe })
     : null;
 
   const showEngineConnectingMask = !basePreview && backendState === "connecting";
@@ -1451,7 +1447,7 @@ export function CenterViewport({
   return (
     <section
       className={`edit-viewer ${domDragOver || isDraggingOver ? "is-drop-active" : ""}`}
-      aria-label="编辑画布"
+      aria-label={tr("centerViewport.editingCanvas")}
       onDragOver={(event) => {
         event.preventDefault();
         if (!domDragOver) setDomDragOver(true);
@@ -1479,7 +1475,7 @@ export function CenterViewport({
               onLostPointerCapture={handlePanePointerUp}
             >
               <div className="viewer-safe-bounds" aria-hidden="true" />
-              <span className="viewer-image-label">原图 · {zoomPercent}%</span>
+              <span className="viewer-image-label">{tr("centerViewport.original")} {zoomPercent}%</span>
               <div className="preview-image-wrap viewport-canvas-stage" style={stageTransformStyle}>
                 {renderLayerStack("before")}
               </div>
@@ -1489,7 +1485,7 @@ export function CenterViewport({
           {referencing && (
             <div
               className={`viewer-pane viewer-reference-pane ${refDragOver ? "is-ref-drop" : ""}`}
-              aria-label="参考图对照面板"
+              aria-label={tr("centerViewport.referencePanel")}
               onDragOver={(event) => {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1505,7 +1501,7 @@ export function CenterViewport({
               <div className="reference-pane-bar pc-glass-l2">
                 <span className="reference-pane-title">
                   <BookOpen size={12} aria-hidden="true" />
-                  {referencePath ? `参考样片 · ${referencePath.split(/[\\/]/).pop()}` : "参考图对照（Reference）"}
+                  {referencePath ? tr("centerViewport.reference2", { value: referencePath.split(/[\\/]/).pop() }) : tr("centerViewport.referenceView")}
                 </span>
                 <div className="reference-pane-actions">
                   <button
@@ -1513,7 +1509,7 @@ export function CenterViewport({
                     className="btn btn-glass btn-xs"
                     onClick={() => void handlePickReferenceFile()}
                   >
-                    <FolderOpen size={11} aria-hidden="true" /> {referencePath ? "更换" : "选择样片"}
+                    <FolderOpen size={11} aria-hidden="true" /> {referencePath ? tr("centerViewport.replace") : tr("centerViewport.choosePhoto")}
                   </button>
                   <button
                     type="button"
@@ -1523,13 +1519,13 @@ export function CenterViewport({
                       setRefInputOpen((open) => !open);
                     }}
                   >
-                    路径
+                    {tr("centerViewport.path")}
                   </button>
                   {referencePath && (
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
-                      aria-label="清除参考图"
+                      aria-label={tr("centerViewport.clearReference")}
                       onClick={() => onChangeReferencePath?.(null)}
                     >
                       <X size={11} aria-hidden="true" />
@@ -1548,14 +1544,14 @@ export function CenterViewport({
                 >
                   <input
                     type="text"
-                    aria-label="本机参考图路径"
-                    placeholder="输入本机样片路径（禁止 UNC/网络路径）…"
+                    aria-label={tr("centerViewport.localReferencePath")}
+                    placeholder={tr("centerViewport.localPathOnlyNoUncOr")}
                     value={refInputValue}
                     onChange={(event) => setRefInputValue(event.target.value)}
                     autoFocus
                   />
-                  <button type="submit" className="btn btn-accent btn-xs">载入</button>
-                  <button type="button" className="btn btn-glass btn-xs" onClick={() => setRefInputOpen(false)}>取消</button>
+                  <button type="submit" className="btn btn-accent btn-xs">{tr("centerViewport.load")}</button>
+                  <button type="button" className="btn btn-glass btn-xs" onClick={() => setRefInputOpen(false)}>{tr("aiModelCenterDialog.cancel")}</button>
                 </form>
               )}
 
@@ -1563,7 +1559,7 @@ export function CenterViewport({
                 <div className="reference-image-wrap">
                   <img
                     src={safeReferenceUrl}
-                    alt="参考样片"
+                    alt={tr("centerViewport.referencePhoto")}
                     className="viewer-photo reference-photo"
                     draggable={false}
                     onError={() => setRefLoadError(true)}
@@ -1572,14 +1568,14 @@ export function CenterViewport({
               ) : (
                 <div className="reference-empty">
                   <BookOpen size={24} aria-hidden="true" />
-                  <strong>{refLoadError ? "参考样片载入失败或超出安全目录" : "拖入或选择一张参考样片"}</strong>
-                  <small>左侧静态锁定参考色调，右侧实时手调三色轮 / 曲线 / HSL 追色</small>
+                  <strong>{refLoadError ? tr("centerViewport.referenceUnavailableOrOutsideAllowedFolders") : tr("centerViewport.dropOrChooseAReferencePhoto")}</strong>
+                  <small>{tr("centerViewport.keepTheReferenceOnTheLeft")}</small>
                   <button
                     type="button"
                     className="btn btn-glass btn-xs"
                     onClick={() => void handlePickReferenceFile()}
                   >
-                    <FolderOpen size={12} aria-hidden="true" /> 选择本地样片
+                    <FolderOpen size={12} aria-hidden="true" /> {tr("centerViewport.chooseLocalPhoto")}
                   </button>
                 </div>
               )}
@@ -1596,7 +1592,7 @@ export function CenterViewport({
             onLostPointerCapture={handlePanePointerUp}
           >
             <div ref={attachPrimaryPane} className="viewer-safe-bounds" aria-hidden="true" />
-            {(comparing || referencing) && <span className="viewer-image-label viewer-label-after">当前精修 · {zoomPercent}%</span>}
+            {(comparing || referencing) && <span className="viewer-image-label viewer-label-after">{tr("centerViewport.currentEdit")} {zoomPercent}%</span>}
             {splitting && basePreview ? (
               <div
                 ref={splitWrapRef}
@@ -1633,7 +1629,7 @@ export function CenterViewport({
                         <canvas
                           ref={softProofCanvasRef}
                           className="viewer-softproof-canvas"
-                          aria-label="ICC 软打样与超色域警告层"
+                          aria-label={tr("centerViewport.iccSoftProofAndGamutWarning")}
                           style={gpuLiveActive && gpuDelta !== null ? { opacity: 0 } : undefined}
                         />
                         {useRoiSoftProof && roiOverlayStyle && (
@@ -1654,7 +1650,7 @@ export function CenterViewport({
                       <canvas
                         ref={clippingCanvasRef}
                         className="viewer-clipping-canvas"
-                        aria-label="高光阴影剪裁警示层"
+                        aria-label={tr("centerViewport.clippingOverlay")}
                       />
                     )}
                   </div>
@@ -1669,19 +1665,19 @@ export function CenterViewport({
                 <span
                   className={`viewer-image-label ${clampedWipe < 10 ? "is-edge-hidden" : ""}`}
                 >
-                  原图
+                  {tr("centerViewport.original2")}
                 </span>
                 <span
                   className={`viewer-image-label viewer-label-after viewer-label-right ${clampedWipe > 90 ? "is-edge-hidden" : ""}`}
                 >
-                  精修
+                  {tr("burstEyeMatrixView.retouch")}
                 </span>
                 <div
                   className={`split-divider ${isDraggingSplit ? "is-dragging" : ""}`}
                   style={{ left: wipePctCss }}
                   role="slider"
                   tabIndex={0}
-                  aria-label="前后对比卷帘位置，支持左右拖动或方向键微调"
+                  aria-label={tr("centerViewport.dragTheComparisonDividerOrUse")}
                   aria-valuemin={0}
                   aria-valuemax={100}
                   aria-valuenow={roundedWipe}
@@ -1723,7 +1719,7 @@ export function CenterViewport({
                   </span>
                   {isDraggingSplit && (
                     <span className="split-wipe-badge tnum" aria-hidden="true">
-                      原图 {roundedWipe}% · 精修 {100 - roundedWipe}%
+                      {tr("centerViewport.original2")} {roundedWipe}{tr("centerViewport.edited2")} {100 - roundedWipe}%
                     </span>
                   )}
                 </div>
@@ -1738,14 +1734,14 @@ export function CenterViewport({
                   setPixelReadout(null);
                 }}
               >
-                {holdingBefore && <span className="viewer-image-label">原图对比 · 松开恢复精修</span>}
+                {holdingBefore && <span className="viewer-image-label">{tr("centerViewport.originalReleaseToRestoreEdits")}</span>}
                 {renderLayerStack(showingBefore ? "before" : "after")}
                 {softProofActive && (
                   <>
                     <canvas
                       ref={softProofCanvasRef}
                       className="viewer-softproof-canvas"
-                      aria-label="ICC 软打样与超色域警告层"
+                      aria-label={tr("centerViewport.iccSoftProofAndGamutWarning")}
                       style={gpuLiveActive && gpuDelta !== null && !showingBefore ? { opacity: 0 } : undefined}
                     />
                     {useRoiSoftProof && roiOverlayStyle && (
@@ -1766,7 +1762,7 @@ export function CenterViewport({
                   <canvas
                     ref={clippingCanvasRef}
                     className="viewer-clipping-canvas"
-                    aria-label="高光阴影剪裁警示层"
+                    aria-label={tr("centerViewport.clippingOverlay")}
                   />
                 )}
                 {cropActive && basePreview && draftFraming && onDraftFramingChange && (
@@ -1783,7 +1779,7 @@ export function CenterViewport({
                     className="wb-eyedropper-overlay"
                     role="button"
                     tabIndex={0}
-                    aria-label="颜色范围蒙版吸管取色区域"
+                    aria-label={tr("centerViewport.colorRangeSamplingArea")}
                     style={effectivePanActive || isPanning ? { pointerEvents: "none" } : undefined}
                     onPointerDown={(event) => {
                       if (effectivePanActive || event.button !== 0) return;
@@ -1811,7 +1807,7 @@ export function CenterViewport({
                     className="wb-eyedropper-overlay"
                     role="button"
                     tabIndex={0}
-                    aria-label="白平衡吸管取点区域"
+                    aria-label={tr("centerViewport.whiteBalanceSamplingArea")}
                     style={effectivePanActive || isPanning ? { pointerEvents: "none" } : undefined}
                     onPointerDown={(event) => {
                       if (effectivePanActive || event.button !== 0) return;
@@ -1828,12 +1824,12 @@ export function CenterViewport({
                 {showOverlayControls && basePreview && !cropActive && !eyedropperActive && (
                   <>
                     {showClothingMask && !repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && basePreview.clothing_mask && (
-                      <img src={basePreview.clothing_mask} alt="衣物蒙版" className="clothing-mask-overlay" />
+                      <img src={basePreview.clothing_mask} alt={tr("centerViewport.clothingMask")} className="clothing-mask-overlay" />
                     )}
                     {mask && repairEditor.showMask && !liquifyActive && !dodgeBurnActive && !freqSepActive &&
                       (mask !== "protect" || showBackendProtectMask) &&
                       basePreview.portrait_mask_target === mask && basePreview.portrait_mask && (
-                        <img src={basePreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
+                        <img src={basePreview.portrait_mask} alt={tr("centerViewport.portraitCorrectionMask")} className="clothing-mask-overlay" />
                       )}
                     {!repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && localActive && localLayer && localEditorState.showMask &&
                       showBackendLocalMask && basePreview.local_mask && (
@@ -1939,7 +1935,7 @@ export function CenterViewport({
                         }
                         cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
                         onPickSource={tool === "clone" ? onPickCloneSource : undefined}
-                        label={tool === "protect" ? "AI 保护画布" : repairActive ? "手动修复画布" : "局部蒙版画布"}
+                        label={tool === "protect" ? tr("centerViewport.aiProtectionCanvas") : repairActive ? tr("centerViewport.repairCanvas") : tr("centerViewport.localMaskCanvas")}
                         onStroke={repairActive ? onRepairStroke : (stroke) => {
                           if (localLayer) onLocalStroke(localLayer.id, stroke);
                         }}
@@ -1973,8 +1969,8 @@ export function CenterViewport({
                         <button
                           type="button"
                           className={`face-marker ${selectedFace === region.face_index ? "active" : ""}`}
-                          title={`点击独立精修人物 ${region.face_index + 1}`}
-                          aria-label={`调节人物 ${region.face_index + 1}`}
+                          title={tr("centerViewport.retouchPersonSeparately", { value: region.face_index + 1 })}
+                          aria-label={tr("centerViewport.editPerson", { value: region.face_index + 1 })}
                           aria-pressed={selectedFace === region.face_index}
                           onClick={() => onSelectFace(region.face_index)}
                         >
@@ -1996,8 +1992,8 @@ export function CenterViewport({
                 <div className="viewer-retouch-loading-card pc-glass-l2">
                   <span className="viewer-retouch-spinner" aria-hidden="true" />
                   <div className="viewer-retouch-loading-copy">
-                    <strong>正在启动本地修图引擎…</strong>
-                    <span>首次启动需加载本地 AI 服务，就绪后将自动生成预览</span>
+                    <strong>{tr("centerViewport.startingLocalEngine")}</strong>
+                    <span>{tr("centerViewport.aiLoadsOnFirstLaunchPreview")}</span>
                   </div>
                 </div>
               </div>
@@ -2011,8 +2007,8 @@ export function CenterViewport({
                 <div className="viewer-retouch-loading-card pc-glass-l2">
                   <AlertTriangle size={20} className="viewer-retouch-warn-icon" aria-hidden="true" />
                   <div className="viewer-retouch-loading-copy">
-                    <strong>本地修图引擎未连接</strong>
-                    <span>{previewError || "服务尚未就绪或连接已断开，请稍候或手动重连"}</span>
+                    <strong>{tr("centerViewport.localEngineDisconnected")}</strong>
+                    <span>{previewError || tr("centerViewport.serviceUnavailableWaitOrReconnect")}</span>
                   </div>
                   {onRetryBackend && (
                     <button
@@ -2020,7 +2016,7 @@ export function CenterViewport({
                       className="btn btn-glass-accent btn-xs"
                       onClick={handleRetryBackend}
                     >
-                      重新连接
+                      {tr("centerViewport.reconnect")}
                     </button>
                   )}
                 </div>
@@ -2035,7 +2031,7 @@ export function CenterViewport({
                 <div className="viewer-retouch-loading-card pc-glass-l2">
                   <AlertTriangle size={20} className="viewer-retouch-warn-icon" aria-hidden="true" />
                   <div className="viewer-retouch-loading-copy">
-                    <strong>预览渲染失败</strong>
+                    <strong>{tr("centerViewport.previewFailed")}</strong>
                     <span>{previewError}</span>
                   </div>
                   <button
@@ -2043,7 +2039,7 @@ export function CenterViewport({
                     className="btn btn-glass-accent btn-xs"
                     onClick={handleRetryPreview}
                   >
-                    重试渲染
+                    {tr("centerViewport.retryRender")}
                   </button>
                 </div>
               </div>
@@ -2060,12 +2056,12 @@ export function CenterViewport({
                   <div className="viewer-retouch-loading-copy">
                     <strong>
                       {!basePreview
-                        ? "正在分析人像与加载预览…"
+                        ? tr("centerViewport.analyzingFacesAndLoadingPreview")
                         : highResActive
-                          ? "正在精修 1:1 高清细节…"
-                          : "正在智能精修中…"}
+                          ? tr("centerViewport.retouching11Details")
+                          : tr("centerViewport.retouching")}
                     </strong>
-                    <span>请稍候，完成后将自动刷新画面</span>
+                    <span>{tr("centerViewport.previewWillRefreshAutomatically")}</span>
                   </div>
                 </div>
               </div>
@@ -2074,7 +2070,7 @@ export function CenterViewport({
 
           {/* ── 画布顶部悬浮像素读数仪（RGB + CIE Lab）、软打样与死白死黑警示徽标 ── */}
           {(pixelReadout || clippingWarning || softProofActive) && (
-            <div className="viewer-hud-readout pc-glass-l2" role="status" aria-label="像素色彩、软打样与曝光检视仪">
+            <div className="viewer-hud-readout pc-glass-l2" role="status" aria-label={tr("centerViewport.pixelColorProofAndExposureMonitor")}>
               {pixelReadout ? (
                 <div className="hud-color-metrics tnum">
                   <span
@@ -2092,20 +2088,20 @@ export function CenterViewport({
                 </div>
               ) : (
                 <div className="hud-color-metrics hud-placeholder">
-                  <span>悬停画面读取 RGB / CIE Lab</span>
+                  <span>{tr("centerViewport.hoverForRgbCieLab")}</span>
                 </div>
               )}
               {softProofActive && (
                 <>
                   <span className="hud-sep" aria-hidden="true" />
-                  <span className="hud-softproof-legend tnum" aria-label="ICC 软打样与超色域统计">
+                  <span className="hud-softproof-legend tnum" aria-label={tr("centerViewport.iccProofAndGamutStatistics")}>
                     <span className="softproof-chip">
-                      {softProofMode === "off" ? "sRGB 色域检测" : SOFT_PROOF_LABELS[softProofMode]}
+                      {softProofMode === "off" ? tr("centerViewport.srgbGamutCheck") : SOFT_PROOF_LABELS[softProofMode]}
                     </span>
                     {gamutWarning && (
                       <span className="hud-gamut-stat">
                         <span className="clip-dot clip-gamut" aria-hidden="true" />
-                        超色域 {softProofStats ? `${softProofStats.outOfGamutPct.toFixed(1)}%` : "0.0%"}
+                        {tr("centerViewport.outOfGamut")} {softProofStats ? `${softProofStats.outOfGamutPct.toFixed(1)}%` : "0.0%"}
                       </span>
                     )}
                   </span>
@@ -2114,11 +2110,11 @@ export function CenterViewport({
               {clippingWarning && (
                 <>
                   <span className="hud-sep" aria-hidden="true" />
-                  <span className="hud-clip-legend tnum" aria-label="高光阴影剪裁警示统计">
+                  <span className="hud-clip-legend tnum" aria-label={tr("centerViewport.clippingStatistics")}>
                     <span className="clip-dot clip-hi" aria-hidden="true" />
-                    过曝 {clippingStats && clippingStats.totalPixels > 0 ? `${((clippingStats.highlightPixels / clippingStats.totalPixels) * 100).toFixed(1)}%` : "0.0%"}
+                    {tr("centerViewport.clippedWhites")} {clippingStats && clippingStats.totalPixels > 0 ? `${((clippingStats.highlightPixels / clippingStats.totalPixels) * 100).toFixed(1)}%` : "0.0%"}
                     <span className="clip-dot clip-lo" aria-hidden="true" />
-                    死黑 {clippingStats && clippingStats.totalPixels > 0 ? `${((clippingStats.shadowPixels / clippingStats.totalPixels) * 100).toFixed(1)}%` : "0.0%"}
+                    {tr("centerViewport.clippedBlacks")} {clippingStats && clippingStats.totalPixels > 0 ? `${((clippingStats.shadowPixels / clippingStats.totalPixels) * 100).toFixed(1)}%` : "0.0%"}
                   </span>
                 </>
               )}
@@ -2127,7 +2123,7 @@ export function CenterViewport({
 
           {effectivePanActive && (
             <div className="viewer-pan-hint" role="status">
-              <Hand size={13} aria-hidden="true" /> 抓手模式 · 拖动平移画布
+              <Hand size={13} aria-hidden="true" /> {tr("centerViewport.handDragToPan")}
             </div>
           )}
 
@@ -2135,11 +2131,11 @@ export function CenterViewport({
             <div className="viewer-render-state" role="status">
               <span className={`render-pulse ${previewBusy || showingPendingSource ? "busy" : ""}`} aria-hidden="true" />
               <span>
-                {showingPendingSource ? "原图 · 正在精修…" : gpuLiveActive && gpuDelta !== null
-                  ? (previewBusy ? "实时预览 · 正在精修…" : "实时预览")
+                {showingPendingSource ? tr("centerViewport.originalRetouching") : gpuLiveActive && gpuDelta !== null
+                  ? (previewBusy ? tr("centerViewport.livePreviewRetouching") : tr("centerViewport.livePreview"))
                   : previewBusy
-                    ? (highResActive ? "正在渲染 1:1 高清区域…" : "正在精修渲染…")
-                    : "参数已更新，待刷新"}
+                    ? (highResActive ? tr("centerViewport.renderingAt11") : tr("centerViewport.renderingEdits"))
+                    : tr("centerViewport.settingsChangedRefreshPending")}
               </span>
             </div>
           )}
@@ -2151,18 +2147,18 @@ export function CenterViewport({
                 <button
                   type="button"
                   className="pill-solo-reset-btn"
-                  title="切换回高低频完整合成视图"
+                  title={tr("centerViewport.showBothFrequencyLayers")}
                   onClick={() => onFreqSepSoloView("composite")}
                 >
-                  切回合成
+                  {tr("centerViewport.composite")}
                 </button>
               )}
               {onQuickToolAction && (
                 <button
                   type="button"
                   className="pill-close-btn"
-                  aria-label="退出画笔模式回到抓手"
-                  title="退出画笔模式"
+                  aria-label={tr("centerViewport.leaveBrushAndReturnToHand")}
+                  title={tr("centerViewport.exitBrush")}
                   onClick={() => onQuickToolAction("hand")}
                 >
                   <X size={12} aria-hidden="true" />
@@ -2174,14 +2170,14 @@ export function CenterViewport({
           {!activeBrushLabel && freqSepState && freqSepState.soloView !== "composite" && onFreqSepSoloView && (
             <div className="viewer-brush-pill pc-glass-l2" role="status">
               <span>
-                {freqSepState.soloView === "low" ? "单频检视 · 仅低频（光影色彩）" : "单频检视 · 仅高频（50% 灰纹理层）"}
+                {freqSepState.soloView === "low" ? tr("centerViewport.lowOnlyLightAndColor") : tr("centerViewport.highOnlyTextureOn50Gray")}
               </span>
               <button
                 type="button"
                 className="pill-solo-reset-btn"
                 onClick={() => onFreqSepSoloView("composite")}
               >
-                恢复合成
+                {tr("centerViewport.restoreComposite")}
               </button>
             </div>
           )}
@@ -2217,7 +2213,7 @@ export function CenterViewport({
           <div
             className="floating-canvas-pill pc-glass-l2"
             role="toolbar"
-            aria-label="画布悬浮工具栏"
+            aria-label={tr("centerViewport.floatingCanvasToolbar")}
             {...({ focusgroup: "toolbar wrap" } as Record<string, unknown>)}
             onKeyDown={(event) => {
               if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
@@ -2239,26 +2235,26 @@ export function CenterViewport({
               buttons[nextIndex].focus();
             }}
           >
-            <div className="pill-group" role="group" aria-label="画布缩放">
+            <div className="pill-group" role="group" aria-label={tr("centerViewport.zoom")}>
               <button
                 type="button"
                 className={`pill-btn ${zoomMode === "fit" ? "active" : ""}`}
                 aria-pressed={zoomMode === "fit"}
                 disabled={!basePreview}
-                title="适应屏幕 (快捷键 0)"
+                title={tr("centerViewport.fitToScreen0")}
                 onClick={() => {
                   onZoomMode("fit");
                   setPan({ x: 0, y: 0 });
                 }}
               >
-                适应
+                {tr("centerViewport.fit")}
               </button>
               <button
                 type="button"
                 className={`pill-btn tnum ${zoomMode === "100" ? "active" : ""}`}
                 aria-pressed={zoomMode === "100"}
                 disabled={!basePreview}
-                title="100% 原生像素高清 ROI (快捷键 1)"
+                title={tr("centerViewport.100NativePixels1")}
                 onClick={() => onZoomMode("100")}
               >
                 100%
@@ -2268,19 +2264,19 @@ export function CenterViewport({
                 className={`pill-btn tnum ${zoomMode === "200" ? "active" : ""}`}
                 aria-pressed={zoomMode === "200"}
                 disabled={!basePreview}
-                title="200% 超清局部检视 (快捷键 2)"
+                title={tr("centerViewport.inspectAt2002")}
                 onClick={() => onZoomMode("200")}
               >
                 200%
               </button>
               {(zoomMode === "fit" || zoomMode === "custom") && (
-                <span className="pill-zoom-readout tnum" aria-label="当前缩放倍率">{zoomPercent}%</span>
+                <span className="pill-zoom-readout tnum" aria-label={tr("centerViewport.currentZoom")}>{zoomPercent}%</span>
               )}
             </div>
 
             <span className="pill-divider" role="separator" aria-orientation="vertical" />
 
-            <div className="pill-group" role="group" aria-label="比对模式">
+            <div className="pill-group" role="group" aria-label={tr("centerViewport.compare")}>
               <button
                 type="button"
                 className={`pill-btn ${(basePreview ? view : "before") === "after" ? "active" : ""}`}
@@ -2288,7 +2284,7 @@ export function CenterViewport({
                 disabled={!sourcePath || !basePreview}
                 onClick={() => setView("after")}
               >
-                效果
+                {tr("centerViewport.edited")}
               </button>
               <button
                 type="button"
@@ -2297,8 +2293,8 @@ export function CenterViewport({
                 disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive || relightGizmoActive}
                 title={
                   !basePreview
-                    ? (backendState === "connecting" ? "正在启动本地引擎，就绪后即可开启卷帘对比" : "等待预览加载完成后即可开启卷帘对比")
-                    : "开启可拖动卷帘分屏对比（左右拖动中线或点击画面）"
+                    ? (backendState === "connecting" ? tr("centerViewport.wipeAvailableOnceTheEngineStarts") : tr("centerViewport.waitForPreviewToCompare"))
+                    : tr("centerViewport.dragDividerOrClickToCompare")
                 }
                 onClick={() => {
                   const next = view === "split" ? "after" : "split";
@@ -2307,36 +2303,36 @@ export function CenterViewport({
                 }}
               >
                 <SplitSquareHorizontal size={13} aria-hidden="true" />
-                <span>卷帘</span>
+                <span>{tr("centerViewport.wipe")}</span>
               </button>
               <button
                 type="button"
                 className={`pill-btn ${view === "compare" ? "active" : ""}`}
                 aria-pressed={view === "compare"}
                 disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive || relightGizmoActive}
-                title="左右双屏联动对比"
+                title={tr("centerViewport.linkedSideBySideComparison")}
                 onClick={() => setView((v) => (v === "compare" ? "after" : "compare"))}
               >
                 <Columns2 size={13} aria-hidden="true" />
-                <span>双屏</span>
+                <span>{tr("centerViewport.sideBySide")}</span>
               </button>
               <button
                 type="button"
                 className={`pill-btn ${view === "reference" ? "accent-active" : ""}`}
                 aria-pressed={view === "reference"}
                 disabled={!sourcePath}
-                title="左侧锁定参考样片，右侧实时手调追色（Reference View）"
+                title={tr("centerViewport.lockReferenceOnLeftAndMatch")}
                 onClick={() => setView((v) => (v === "reference" ? "after" : "reference"))}
               >
                 <BookOpen size={13} aria-hidden="true" />
-                <span>参考</span>
+                <span>{tr("centerViewport.reference")}</span>
               </button>
               {basePreview && view !== "before" && (
                 <button
                   type="button"
                   className={`pill-btn hold-orig-btn ${holdingBefore ? "accent-active" : ""}`}
-                  title="按住快速查看原图 (快捷键 \ )"
-                  aria-label="按住看原图"
+                  title={tr("centerViewport.holdForOriginal")}
+                  aria-label={tr("centerViewport.holdForOriginal2")}
                   onPointerDown={(event) => {
                     if (event.button !== 0) return;
                     onHoldingBefore(true);
@@ -2346,20 +2342,20 @@ export function CenterViewport({
                   onPointerCancel={() => onHoldingBefore(false)}
                 >
                   <Eye size={13} aria-hidden="true" />
-                  <span>原图</span>
+                  <span>{tr("centerViewport.original2")}</span>
                 </button>
               )}
             </div>
 
             <span className="pill-divider" role="separator" aria-orientation="vertical" />
 
-            <div className="pill-group" role="group" aria-label="画布工具">
+            <div className="pill-group" role="group" aria-label={tr("centerViewport.canvasTools")}>
               <button
                 type="button"
                 className={`pill-btn pill-icon-btn ${effectivePanActive || (!repairActive && !localActive && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive && zoomMode !== "fit") ? "active" : ""}`}
                 aria-pressed={panToolLocked}
-                title="抓手平移（长按 Space 或放大后拖动）"
-                aria-label="抓手平移"
+                title={tr("centerViewport.panWithSpaceOrDragWhen")}
+                aria-label={tr("centerViewport.pan")}
                 onClick={() => {
                   if (repairActive || localActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive) {
                     onQuickToolAction?.("hand");
@@ -2378,8 +2374,8 @@ export function CenterViewport({
                     className={`pill-btn pill-icon-btn ${cropActive ? "accent-active" : ""}`}
                     aria-pressed={cropActive}
                     disabled={!basePreview}
-                    title="构图裁切、任意拉直与透视校正 (快捷键 C)"
-                    aria-label="裁切拉直"
+                    title={tr("centerViewport.cropStraightenAndCorrectPerspectiveC")}
+                    aria-label={tr("centerViewport.cropAndStraighten")}
                     onClick={() => {
                       setPanToolLocked(false);
                       onQuickToolAction(cropActive ? "hand" : "crop");
@@ -2392,8 +2388,8 @@ export function CenterViewport({
                     className={`pill-btn pill-icon-btn ${liquifyActive ? "accent-active" : ""}`}
                     aria-pressed={liquifyActive}
                     disabled={!basePreview}
-                    title="画布手工液化推拉与冻结保护 (快捷键 L)"
-                    aria-label="手工液化"
+                    title={tr("centerViewport.liquifyAndFreezeL")}
+                    aria-label={tr("centerViewport.liquify2")}
                     onClick={() => {
                       setPanToolLocked(false);
                       onQuickToolAction(liquifyActive ? "hand" : "liquify");
@@ -2406,8 +2402,8 @@ export function CenterViewport({
                     className={`pill-btn pill-icon-btn ${dodgeBurnActive ? "accent-active" : ""}`}
                     aria-pressed={dodgeBurnActive}
                     disabled={!basePreview}
-                    title="手工中性灰加深 / 减淡画笔 (Dodge & Burn)"
-                    aria-label="中性灰加深减淡"
+                    title={tr("centerViewport.dodgeAndBurnBrush")}
+                    aria-label={tr("centerViewport.dodgeAndBurn2")}
                     onClick={() => {
                       setPanToolLocked(false);
                       onQuickToolAction(dodgeBurnActive ? "hand" : "dodge_burn");
@@ -2420,8 +2416,8 @@ export function CenterViewport({
                     className={`pill-btn pill-icon-btn ${freqSepActive ? "accent-active" : ""}`}
                     aria-pressed={freqSepActive}
                     disabled={!basePreview}
-                    title="手工高低频分离双层画笔 (快捷键 F)"
-                    aria-label="高低频 (F)"
+                    title={tr("centerViewport.twoLayerFrequencyBrushF")}
+                    aria-label={tr("centerViewport.frequenciesF")}
                     onClick={() => {
                       setPanToolLocked(false);
                       onQuickToolAction(freqSepActive ? "hand" : "frequency_separation");
@@ -2434,8 +2430,8 @@ export function CenterViewport({
                     className={`pill-btn pill-icon-btn ${repairActive && tool === "protect" ? "accent-active" : ""}`}
                     aria-pressed={repairActive && tool === "protect"}
                     disabled={!basePreview}
-                    title="护痣 / 护妆保护画笔（AI 免疫保护区）"
-                    aria-label="护痣保护画笔"
+                    title={tr("centerViewport.protectMolesAndMakeupFromAi2")}
+                    aria-label={tr("centerViewport.protectionBrush")}
                     onClick={() => {
                       setPanToolLocked(false);
                       onQuickToolAction(repairActive && tool === "protect" ? "hand" : "protect");
@@ -2447,8 +2443,8 @@ export function CenterViewport({
                     type="button"
                     className={`pill-btn pill-icon-btn ${repairActive && tool !== "protect" ? "accent-active" : ""}`}
                     aria-pressed={repairActive && tool !== "protect"}
-                    title="修复画笔 / 克隆 / 蒙版修正"
-                    aria-label="修复画笔"
+                    title={tr("centerViewport.healCloneOrRefineMasks")}
+                    aria-label={tr("centerViewport.healingBrush")}
                     onClick={() => {
                       setPanToolLocked(false);
                       onQuickToolAction(repairActive && tool !== "protect" ? "hand" : "heal");
@@ -2460,8 +2456,8 @@ export function CenterViewport({
                     type="button"
                     className={`pill-btn pill-icon-btn ${localActive ? "accent-active" : ""}`}
                     aria-pressed={localActive}
-                    title="局部调整蒙版（画笔 / 线性 / 径向）"
-                    aria-label="局部蒙版"
+                    title={tr("centerViewport.brushLinearAndRadialMasks")}
+                    aria-label={tr("centerViewport.localMasks")}
                     onClick={() => {
                       setPanToolLocked(false);
                       onQuickToolAction(localActive ? "hand" : "local");
@@ -2474,8 +2470,8 @@ export function CenterViewport({
                     className={`pill-btn pill-icon-btn ${eyedropperActive ? "accent-active" : ""}`}
                     aria-pressed={eyedropperActive}
                     disabled={!basePreview}
-                    title="白平衡吸管取点 (快捷键 I)"
-                    aria-label="白平衡吸管"
+                    title={tr("centerViewport.sampleWhiteBalanceI")}
+                    aria-label={tr("centerViewport.whiteBalancePicker")}
                     onClick={() => {
                       setPanToolLocked(false);
                       onQuickToolAction(eyedropperActive ? "hand" : "eyedropper");
@@ -2489,8 +2485,8 @@ export function CenterViewport({
                       className={`pill-btn pill-icon-btn ${relightGizmoActive ? "accent-active" : ""}`}
                       aria-pressed={relightGizmoActive}
                       disabled={!basePreview}
-                      title="3D 虚拟影棚双光源画布追光手柄"
-                      aria-label="3D 追光手柄"
+                      title={tr("centerViewport.dual3dStudioLightHandles")}
+                      aria-label={tr("centerViewport.3dLightHandles")}
                       onClick={() => {
                         setPanToolLocked(false);
                         onToggleRelightGizmo(!relightGizmoActive);
@@ -2507,8 +2503,8 @@ export function CenterViewport({
                   className={`pill-btn ${softProofMode !== "off" ? "accent-active" : ""}`}
                   aria-pressed={softProofMode !== "off"}
                   disabled={!basePreview}
-                  title="循环切换 ICC 软打样模拟（关闭 / sRGB / Display P3）"
-                  aria-label="ICC 软打样模拟"
+                  title={tr("centerViewport.cycleIccProofOffSrgbDisplay")}
+                  aria-label={tr("centerViewport.iccSoftProof")}
                   onClick={() => {
                     const next: SoftProofMode =
                       softProofMode === "off" ? "srgb" : softProofMode === "srgb" ? "display_p3" : "off";
@@ -2516,7 +2512,7 @@ export function CenterViewport({
                   }}
                 >
                   <MonitorCheck size={13} aria-hidden="true" />
-                  <span>{softProofMode === "off" ? "软打样" : softProofMode === "srgb" ? "sRGB" : "P3"}</span>
+                  <span>{softProofMode === "off" ? tr("centerViewport.softProof") : softProofMode === "srgb" ? "sRGB" : "P3"}</span>
                 </button>
               )}
               {onToggleGamutWarning && (
@@ -2525,8 +2521,8 @@ export function CenterViewport({
                   className={`pill-btn pill-icon-btn ${gamutWarning ? "gamut-active" : ""}`}
                   aria-pressed={gamutWarning}
                   disabled={!basePreview}
-                  title="超目标色域荧光高亮警告（标出超出 sRGB 色域的高饱和唇色/霓虹区）"
-                  aria-label="超色域荧光警告"
+                  title={tr("centerViewport.highlightColorsOutsideSrgbIncludingSaturated")}
+                  aria-label={tr("centerViewport.gamutWarning")}
                   onClick={onToggleGamutWarning}
                 >
                   <Palette size={14} aria-hidden="true" />
@@ -2538,8 +2534,8 @@ export function CenterViewport({
                   className={`pill-btn pill-icon-btn ${clippingWarning ? "accent-active" : ""}`}
                   aria-pressed={clippingWarning}
                   disabled={!basePreview}
-                  title="高光过曝(红) / 阴影死黑(蓝)警示 (快捷键 J)"
-                  aria-label="高光阴影剪裁警示"
+                  title={tr("centerViewport.clippedHighlightsInRedShadowsIn")}
+                  aria-label={tr("centerViewport.clippingWarning")}
                   onClick={onToggleClippingWarning}
                 >
                   <AlertTriangle size={14} aria-hidden="true" />
@@ -2549,8 +2545,8 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn pill-icon-btn ${showFaceOverlay ? "active" : ""}`}
                 aria-pressed={showFaceOverlay}
-                title="显示 / 隐藏人物四角取景标"
-                aria-label="人脸取景标开关"
+                title={tr("centerViewport.showOrHideFaceBrackets")}
+                aria-label={tr("centerViewport.toggleFaceBrackets")}
                 disabled={!basePreview?.face_regions.length}
                 onClick={() => setShowFaceOverlay((v) => !v)}
               >
@@ -2560,8 +2556,8 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn pill-icon-btn ${livePreview ? "accent-active" : ""}`}
                 aria-pressed={livePreview}
-                title="参数变动后自动刷新预览"
-                aria-label="实时预览"
+                title={tr("centerViewport.refreshAutomaticallyAfterEdits")}
+                aria-label={tr("centerViewport.livePreview")}
                 onClick={() => onLivePreview(!livePreview)}
               >
                 <Zap size={13} aria-hidden="true" />
@@ -2569,8 +2565,8 @@ export function CenterViewport({
               <button
                 type="button"
                 className={`pill-btn pill-icon-btn ${previewBusy ? "is-spinning" : ""}`}
-                aria-label="刷新预览"
-                title="立即刷新渲染"
+                aria-label={tr("centerViewport.refreshPreview")}
+                title={tr("centerViewport.renderNow")}
                 disabled={!sourcePath || previewBusy}
                 onClick={handleRetryPreview}
               >
@@ -2587,15 +2583,15 @@ export function CenterViewport({
             <span className="atelier-corner bl" aria-hidden="true" />
             <span className="atelier-corner br" aria-hidden="true" />
             <div className="empty-icon-ring"><ImageIcon size={24} aria-hidden="true" /></div>
-            <h2 className="empty-atelier-title">拖入照片或文件夹，开始人像精修</h2>
-            <p className="empty-atelier-sub">支持相机 RAW 原片极速转档、16-bit 高色深调色与多人独立精修</p>
-            <div className="empty-atelier-formats" aria-label="支持的图像格式">
+            <h2 className="empty-atelier-title">{tr("centerViewport.dropPhotosOrAFolderTo")}</h2>
+            <p className="empty-atelier-sub">{tr("centerViewport.fastRawConversion16BitGrading")}</p>
+            <div className="empty-atelier-formats" aria-label={tr("centerViewport.supportedFormats")}>
               <span>ARW</span>
               <span>CR3</span>
               <span>NEF</span>
               <span>RAF</span>
               <span>DNG</span>
-              <span>TIFF 16-bit</span>
+              <span>{tr("centerViewport.tiff16Bit")}</span>
               <span>JPEG</span>
             </div>
           </div>
@@ -2606,8 +2602,8 @@ export function CenterViewport({
         <div className="canvas-drop-overlay" aria-live="polite">
           <div className="canvas-drop-card">
             <ImageIcon size={28} aria-hidden="true" />
-            <strong>松开立即导入照片 / 文件夹</strong>
-            <small>自动导入底部胶片栏 · 原片全程无损保护</small>
+            <strong>{tr("centerViewport.dropToImportPhotosOrFolders")}</strong>
+            <small>{tr("centerViewport.addsToFilmstripOriginalsStayUntouched")}</small>
           </div>
         </div>
       )}

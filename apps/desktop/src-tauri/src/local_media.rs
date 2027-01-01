@@ -103,7 +103,7 @@ fn modified_epoch_ms(meta: &std::fs::Metadata) -> u64 {
 
 pub fn scan_media_folder_impl(dir: &Path, recursive: bool) -> Result<LocalFolderScanResult, String> {
     if !dir.exists() || !dir.is_dir() {
-        return Err(format!("目录不存在或不可访问：{}", dir.display()));
+        return Err(format!("native.directory: {}", dir.display()));
     }
 
     let walker = if recursive {
@@ -313,15 +313,15 @@ pub fn extract_largest_embedded_jpeg(raw_bytes: &[u8]) -> Option<&[u8]> {
 
 pub fn extract_local_preview_impl(path: &Path) -> Result<LocalPreviewResult, String> {
     if !path.is_file() {
-        return Err(format!("文件不存在：{}", path.display()));
+        return Err(format!("native.file: {}", path.display()));
     }
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取文件信息：{e}"))?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("native.fileInfo: {e}"))?;
     if meta.len() > MAX_PREVIEW_READ_BYTES {
-        return Err("文件体积超过 128 MiB 预览提取上限。".to_string());
+        return Err("native.previewLimit".to_string());
     }
     let ext = extension_lower(path).unwrap_or_default();
     let is_raw = is_raw_ext(&ext);
-    let data = std::fs::read(path).map_err(|e| format!("读取文件失败：{e}"))?;
+    let data = std::fs::read(path).map_err(|e| format!("native.read: {e}"))?;
 
     let (mime_type, preview_slice): (&str, &[u8]) = if ext == "jpg" || ext == "jpeg" {
         ("image/jpeg", data.as_slice())
@@ -331,11 +331,11 @@ pub fn extract_local_preview_impl(path: &Path) -> Result<LocalPreviewResult, Str
         ("image/webp", data.as_slice())
     } else if is_raw {
         let embedded = extract_largest_embedded_jpeg(&data).ok_or_else(|| {
-            format!("未能从 RAW 文件 {} 中找到有效内嵌 JPEG 预览帧。", path.display())
+            format!("native.rawPreview: {}", path.display())
         })?;
         ("image/jpeg", embedded)
     } else {
-        return Err(format!("暂不支持本地 L0 快速预览扩展名：.{ext}"));
+        return Err(format!("native.previewFormat: .{ext}"));
     };
 
     let dims = if mime_type == "image/jpeg" {
@@ -357,15 +357,15 @@ pub fn extract_local_preview_impl(path: &Path) -> Result<LocalPreviewResult, Str
 
 pub fn compute_file_sha256_impl(path: &Path) -> Result<LocalFileFingerprint, String> {
     if !path.is_file() {
-        return Err(format!("文件不存在：{}", path.display()));
+        return Err(format!("native.file: {}", path.display()));
     }
-    let file = File::open(path).map_err(|e| format!("打开文件失败：{e}"))?;
-    let meta = file.metadata().map_err(|e| format!("读取元数据失败：{e}"))?;
+    let file = File::open(path).map_err(|e| format!("native.open: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("native.metadata: {e}"))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("读取文件流失败：{e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| format!("native.stream: {e}"))?;
         if n == 0 {
             break;
         }
@@ -399,7 +399,7 @@ pub async fn scan_local_media_folder(
     let rec = recursive.unwrap_or(false);
     tokio::task::spawn_blocking(move || scan_media_folder_impl(&target, rec))
         .await
-        .map_err(|e| format!("扫描线程异常：{e}"))?
+        .map_err(|e| format!("native.scanThread: {e}"))?
 }
 
 #[tauri::command]
@@ -407,7 +407,7 @@ pub async fn extract_local_raw_preview(path: String) -> Result<LocalPreviewResul
     let target = PathBuf::from(path);
     tokio::task::spawn_blocking(move || extract_local_preview_impl(&target))
         .await
-        .map_err(|e| format!("预览提取线程异常：{e}"))?
+        .map_err(|e| format!("native.previewThread: {e}"))?
 }
 
 #[tauri::command]
@@ -415,7 +415,7 @@ pub async fn compute_local_file_sha256(path: String) -> Result<LocalFileFingerpr
     let target = PathBuf::from(path);
     tokio::task::spawn_blocking(move || compute_file_sha256_impl(&target))
         .await
-        .map_err(|e| format!("指纹计算线程异常：{e}"))?
+        .map_err(|e| format!("native.hashThread: {e}"))?
 }
 
 #[tauri::command]
@@ -428,7 +428,7 @@ pub async fn upload_local_asset_chunked(
 ) -> Result<ChunkedUploadResult, String> {
     let base = endpoint.trim().trim_end_matches('/').to_string();
     if !(base.starts_with("http://") || base.starts_with("https://")) {
-        return Err("远端服务器地址必须以 http:// 或 https:// 开头。".to_string());
+        return Err("native.remoteUrl".to_string());
     }
     let variant_str = match variant.as_deref().unwrap_or("original") {
         "proxy_2k" => "proxy_2k",
@@ -442,12 +442,12 @@ pub async fn upload_local_asset_chunked(
     let fp_path = file_path.clone();
     let fp = tokio::task::spawn_blocking(move || compute_file_sha256_impl(&fp_path))
         .await
-        .map_err(|e| format!("计算 SHA-256 失败：{e}"))??;
+        .map_err(|e| format!("native.hash: {e}"))??;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+        .map_err(|e| format!("native.httpClient: {e}"))?;
 
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(tok) = token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -473,17 +473,17 @@ pub async fn upload_local_asset_chunked(
         }))
         .send()
         .await
-        .map_err(|e| format!("初始化分片上传失败：{e}"))?;
+        .map_err(|e| format!("native.uploadInit: {e}"))?;
 
     if !init_resp.status().is_success() {
         let code = init_resp.status();
         let body = init_resp.text().await.unwrap_or_default();
-        return Err(format!("服务器拒绝上传初始化 (HTTP {code})：{body}"));
+        return Err(format!("native.uploadDenied: HTTP {code} · {body}"));
     }
     let init_json: serde_json::Value = init_resp
         .json()
         .await
-        .map_err(|e| format!("解析上传初始化响应失败：{e}"))?;
+        .map_err(|e| format!("native.initResponse: {e}"))?;
 
     if init_json.get("already_exists").and_then(|v| v.as_bool()) == Some(true) {
         return Ok(ChunkedUploadResult {
@@ -499,7 +499,7 @@ pub async fn upload_local_asset_chunked(
     let upload_id = init_json
         .get("upload_id")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "服务器未返回有效 upload_id。".to_string())?
+        .ok_or_else(|| "native.uploadId".to_string())?
         .to_string();
     let server_chunk_size = init_json
         .get("chunk_size")
@@ -518,15 +518,15 @@ pub async fn upload_local_asset_chunked(
         let offset = (idx as u64) * (server_chunk_size as u64);
         let read_path = file_path.clone();
         let chunk_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-            let mut f = File::open(&read_path).map_err(|e| format!("打开分片源文件失败：{e}"))?;
+            let mut f = File::open(&read_path).map_err(|e| format!("native.chunkFile: {e}"))?;
             f.seek(SeekFrom::Start(offset))
-                .map_err(|e| format!("定位文件分片偏移失败：{e}"))?;
+                .map_err(|e| format!("native.chunkOffset: {e}"))?;
             let mut buf = vec![0u8; server_chunk_size];
             let mut filled = 0usize;
             while filled < server_chunk_size {
                 let n = f
                     .read(&mut buf[filled..])
-                    .map_err(|e| format!("读取文件分片失败：{e}"))?;
+                    .map_err(|e| format!("native.chunkRead: {e}"))?;
                 if n == 0 {
                     break;
                 }
@@ -536,7 +536,7 @@ pub async fn upload_local_asset_chunked(
             Ok(buf)
         })
         .await
-        .map_err(|e| format!("分片读取线程异常：{e}"))??;
+        .map_err(|e| format!("native.chunkThread: {e}"))??;
 
         uploaded_bytes = uploaded_bytes.saturating_add(chunk_bytes.len() as u64);
         let chunk_url = format!("{base}/api/assets/upload/{upload_id}/chunk?chunk_index={idx}");
@@ -547,11 +547,11 @@ pub async fn upload_local_asset_chunked(
             .body(chunk_bytes)
             .send()
             .await
-            .map_err(|e| format!("上传第 {idx} 分片失败：{e}"))?;
+            .map_err(|e| format!("native.chunkUpload: {idx} · {e}"))?;
         if !put_resp.status().is_success() {
             let code = put_resp.status();
             let body = put_resp.text().await.unwrap_or_default();
-            return Err(format!("第 {idx} 分片被服务器拒绝 (HTTP {code})：{body}"));
+            return Err(format!("native.chunkDenied: {idx} · HTTP {code} · {body}"));
         }
     }
 
@@ -563,16 +563,16 @@ pub async fn upload_local_asset_chunked(
         .json(&serde_json::json!({ "expected_sha256": fp.sha256 }))
         .send()
         .await
-        .map_err(|e| format!("完成上传校验失败：{e}"))?;
+        .map_err(|e| format!("native.uploadVerify: {e}"))?;
     if !complete_resp.status().is_success() {
         let code = complete_resp.status();
         let body = complete_resp.text().await.unwrap_or_default();
-        return Err(format!("服务端完成校验失败 (HTTP {code})：{body}"));
+        return Err(format!("native.verifyDenied: HTTP {code} · {body}"));
     }
     let done_json: serde_json::Value = complete_resp
         .json()
         .await
-        .map_err(|e| format!("解析上传完成响应失败：{e}"))?;
+        .map_err(|e| format!("native.completionResponse: {e}"))?;
 
     Ok(ChunkedUploadResult {
         deduplicated: false,

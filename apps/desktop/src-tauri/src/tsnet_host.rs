@@ -212,12 +212,12 @@ pub struct DesktopTsnetHostManager {
 
 pub fn encode_pcm3_pairing_code(ticket: &UnifiedPairingTicketV3) -> Result<String, String> {
     if ticket.v != 3 {
-        return Err("PCM3 统一配对票据版本号必须为 3".to_string());
+        return Err("native.ticketVersion".to_string());
     }
     if ticket.token.trim().len() < 8 {
-        return Err("PCM3 配对票据缺少有效的访问密钥 Token".to_string());
+        return Err("native.ticketToken".to_string());
     }
-    let json = serde_json::to_vec(ticket).map_err(|e| format!("序列化 PCM3 配对码失败：{e}"))?;
+    let json = serde_json::to_vec(ticket).map_err(|e| format!("native.pcm3: {e}"))?;
     Ok(format!("{PCM3_PAIRING_PREFIX}{}", base64url_encode(&json)))
 }
 
@@ -232,12 +232,12 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
             b'-' | b'+' => 62,
             b'_' | b'/' => 63,
             b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return Err("Base64URL 包含非法字符".to_string()),
+            _ => return Err("native.base64Characters".to_string()),
         };
         vals.push(v);
     }
     if vals.len() % 4 == 1 {
-        return Err("Base64URL 长度无效".to_string());
+        return Err("native.base64Length".to_string());
     }
     let mut out = Vec::with_capacity((vals.len() * 3) / 4);
     for chunk in vals.chunks(4) {
@@ -261,15 +261,15 @@ pub fn decode_pcm3_pairing_code(raw: &str) -> Result<UnifiedPairingTicketV3, Str
     let trimmed = raw.trim();
     let encoded = trimmed
         .strip_prefix(PCM3_PAIRING_PREFIX)
-        .ok_or_else(|| "统一配对码必须以 PCM3: 开头".to_string())?;
+        .ok_or_else(|| "native.pcm3Prefix".to_string())?;
     let bytes = base64url_decode(encoded)?;
     let ticket: UnifiedPairingTicketV3 =
-        serde_json::from_slice(&bytes).map_err(|e| format!("解析 PCM3 票据失败：{e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("native.parsePcm3: {e}"))?;
     if ticket.v != 3 {
-        return Err(format!("不支持的 PCM3 版本号：{}", ticket.v));
+        return Err(format!("native.pcm3Version: {}", ticket.v));
     }
     if ticket.token.trim().len() < 8 {
-        return Err("PCM3 票据缺少有效访问密钥 Token".to_string());
+        return Err("native.pcm3Token".to_string());
     }
     Ok(ticket)
 }
@@ -558,33 +558,33 @@ fn decode_chunked_body(bytes: &[u8]) -> Result<String, String> {
     loop {
         let rest = &bytes[pos..];
         let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
-            return Err("tsnet 控制面 chunked 响应缺少块长度行结尾".to_string());
+            return Err("native.chunkLine".to_string());
         };
         let size_line = std::str::from_utf8(&rest[..crlf])
-            .map_err(|_| "tsnet 控制面 chunked 长度行不是有效 UTF-8".to_string())?;
+            .map_err(|_| "native.chunkEncoding".to_string())?;
         let hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex, 16)
-            .map_err(|_| format!("无法解析 tsnet 控制面 chunked 块长度：{hex}"))?;
+            .map_err(|_| format!("native.chunkLength: {hex}"))?;
         pos += crlf + 2;
         if chunk_len == 0 {
             break;
         }
         let Some(chunk_end) = pos.checked_add(chunk_len) else {
-            return Err("tsnet 控制面 chunked 响应体被截断".to_string());
+            return Err("native.truncated".to_string());
         };
         let Some(next_pos) = chunk_end.checked_add(2) else {
-            return Err("tsnet 控制面 chunked 响应体被截断".to_string());
+            return Err("native.truncated".to_string());
         };
         if next_pos > bytes.len() {
-            return Err("tsnet 控制面 chunked 响应体被截断".to_string());
+            return Err("native.truncated".to_string());
         }
         out.extend_from_slice(&bytes[pos..chunk_end]);
         if &bytes[chunk_end..next_pos] != b"\r\n" {
-            return Err("tsnet 控制面 chunked 块结尾格式损坏".to_string());
+            return Err("native.chunkEnd".to_string());
         }
         pos = next_pos;
     }
-    String::from_utf8(out).map_err(|_| "tsnet 控制面解码后响应不是有效 UTF-8".to_string())
+    String::from_utf8(out).map_err(|_| "native.decodedBody".to_string())
 }
 
 async fn local_control_request(
@@ -595,13 +595,13 @@ async fn local_control_request(
     body_json: Option<&str>,
 ) -> Result<(u16, String), String> {
     if !addr.ip().is_loopback() {
-        return Err("拒绝连接非回环控制面地址".to_string());
+        return Err("native.nonLoopback".to_string());
     }
 
     let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
         .await
-        .map_err(|_| "连接本机 tsnet 侧车控制面超时".to_string())?
-        .map_err(|e| format!("连接本机 tsnet 侧车失败：{e}"))?;
+        .map_err(|_| "native.connectTimeout".to_string())?
+        .map_err(|e| format!("native.connect: {e}"))?;
 
     let payload = body_json.unwrap_or("");
     let req = if body_json.is_some() {
@@ -618,32 +618,32 @@ async fn local_control_request(
     stream
         .write_all(req.as_bytes())
         .await
-        .map_err(|e| format!("写入 tsnet 控制面请求失败：{e}"))?;
+        .map_err(|e| format!("native.request: {e}"))?;
 
     let mut raw = Vec::with_capacity(4096);
     tokio::time::timeout(Duration::from_secs(12), stream.read_to_end(&mut raw))
         .await
-        .map_err(|_| "读取 tsnet 控制面响应超时".to_string())?
-        .map_err(|e| format!("读取 tsnet 控制面响应失败：{e}"))?;
+        .map_err(|_| "native.readTimeout".to_string())?
+        .map_err(|e| format!("native.response: {e}"))?;
 
     let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err("tsnet 控制面返回格式损坏".to_string());
+        return Err("native.responseFormat".to_string());
     };
     let head = std::str::from_utf8(&raw[..sep])
-        .map_err(|_| "tsnet 控制面响应头不是有效 UTF-8".to_string())?;
+        .map_err(|_| "native.headers".to_string())?;
     let body_bytes = &raw[sep + 4..];
     let status_line = head.lines().next().unwrap_or("");
     let code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("无法解析 tsnet 控制面状态行：{status_line}"))?;
+        .ok_or_else(|| format!("native.statusLine: {status_line}"))?;
 
     let decoded_body = if is_chunked_transfer_encoding(head) {
         decode_chunked_body(body_bytes)?
     } else {
         String::from_utf8(body_bytes.to_vec())
-            .map_err(|_| "tsnet 控制面响应体不是有效 UTF-8".to_string())?
+            .map_err(|_| "native.responseEncoding".to_string())?
     };
 
     Ok((code, decoded_body))
@@ -801,14 +801,14 @@ impl DesktopTsnetHostManager {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("启动 portrait-craft-tsnet 侧车失败：{e}"))?;
+            .map_err(|e| format!("native.tsnetSpawn: {e}"))?;
         let stdin_keepalive = child.stdin.take();
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("无法读取 portrait-craft-tsnet 侧车输出管道".to_string());
+                return Err("native.tsnetOutput".to_string());
             }
         };
 
@@ -820,7 +820,7 @@ impl DesktopTsnetHostManager {
                 let mut line = String::new();
                 reader
                     .read_line(&mut line)
-                    .map_err(|e| format!("读取 tsnet 侧车握手信息失败：{e}"))?;
+                    .map_err(|e| format!("native.handshake: {e}"))?;
                 Ok::<String, String>(line)
             }),
         )
@@ -835,12 +835,12 @@ impl DesktopTsnetHostManager {
             Ok(Err(err)) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("侧车握手任务异常：{err}"));
+                return Err(format!("native.handshakeTask: {err}"));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("等待 portrait-craft-tsnet 侧车初始化超时（8秒）".to_string());
+                return Err("native.tsnetTimeout".to_string());
             }
         };
 
@@ -849,7 +849,7 @@ impl DesktopTsnetHostManager {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("解析 tsnet 侧车握手 JSON 失败：{e}"));
+                return Err(format!("native.handshakeJson: {e}"));
             }
         };
 
@@ -863,13 +863,13 @@ impl DesktopTsnetHostManager {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("tsnet 侧车返回了非法控制面地址 ({host_port})：{e}"));
+                return Err(format!("native.controlAddress: {host_port} · {e}"));
             }
         };
         if !control_addr.ip().is_loopback() {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("tsnet 侧车控制面必须绑定 127.0.0.1 回环地址".to_string());
+            return Err("native.bindLoopback".to_string());
         }
 
         *guard = Some(SidecarProcess {
@@ -1313,7 +1313,7 @@ impl DesktopTsnetHostManager {
         iroh_status: Option<&DesktopP2pHostStatus>,
     ) -> Result<DesktopTsnetHostStatus, String> {
         let binary_path = discover_tsnet_sidecar_binary(resource_dir, triple).ok_or_else(|| {
-            "未找到内嵌 Tailscale 侧车程序 portrait-craft-tsnet，请先编译或安装完整版桌面客户端。".to_string()
+            "native.tsnetMissing".to_string()
         })?;
         let p2p_cfg = load_or_create_config(p2p_config_path)?;
         let (shared_token, _) = effective_token_for(&p2p_cfg);
@@ -1376,7 +1376,7 @@ impl DesktopTsnetHostManager {
             let detail = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(ToOwned::to_owned))
-                .unwrap_or_else(|| format!("启动内嵌 Tailscale 失败 (HTTP {code})"));
+                .unwrap_or_else(|| format!("native.tailscale: HTTP {code}"));
             return Err(detail);
         }
 
@@ -1520,7 +1520,7 @@ impl DesktopTsnetHostManager {
             let ts_state_dir = state_dir.join("tailscale-state");
             if let Err(err) = std::fs::remove_dir_all(&ts_state_dir) {
                 if err.kind() != std::io::ErrorKind::NotFound {
-                    return Err(format!("清理本地 Tailscale 登录凭证失败：{err}"));
+                    return Err(format!("native.credentials: {err}"));
                 }
             }
         }
@@ -1711,7 +1711,7 @@ mod tests {
         let err = local_control_request(remote, "secret", "GET", "/control/status", None)
             .await
             .expect_err("must reject non-loopback");
-        assert!(err.contains("非回环"));
+        assert!(err.contains("native.nonLoopback"));
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 
@@ -18,7 +19,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
-    const message = error instanceof Error ? error.message : String(error || "未知渲染异常");
+    const message = error instanceof Error ? error.message : String(error || tr("errorBoundary.unknownRenderError"));
     return { hasError: true, message };
   }
 
@@ -64,10 +65,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           }}
         >
           <h1 style={{ margin: "0 0 10px", fontSize: 18 }}>
-            {this.props.title ?? "界面遇到意外异常"}
+            {this.props.title ?? tr("errorBoundary.unexpectedInterfaceError")}
           </h1>
           <p style={{ margin: "0 0 14px", fontSize: 13, lineHeight: 1.6, color: "#b6bccb" }}>
-            您的原始照片和本地历史记录均未受损。可以尝试直接恢复当前视图，或重新载入工作台。
+            {tr("errorBoundary.originalsAndLocalHistoryAreSafe")}
           </p>
           {this.state.message && (
             <pre
@@ -101,7 +102,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 fontSize: 13,
               }}
             >
-              尝试恢复视图
+              {tr("errorBoundary.restoreView")}
             </button>
             <button
               type="button"
@@ -117,7 +118,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 fontSize: 13,
               }}
             >
-              重新载入工作台
+              {tr("errorBoundary.reloadWorkspace")}
             </button>
           </div>
         </div>

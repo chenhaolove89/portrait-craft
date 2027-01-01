@@ -124,7 +124,7 @@ describe("collaboration save and conflict planning", () => {
     }], index: 1 };
     const merged = appendRemoteHistory({ [path]: withLocal, "D:\\Other.jpg": createHistory(makeRecipe()) }, path, updated);
     expect(merged[path].entries.map((entry) => entry.label)).toEqual([
-      "Initial state", "Local adjustment", "协作更新 · 修图师乙",
+      "初始状态", "Local adjustment", "协作更新 · 修图师乙",
     ]);
     expect(merged[path].entries).toHaveLength(3);
     expect(jumpHistory(merged[path], 1).entries[1].recipe.adjustments.color.exposure).toBe(0.5);

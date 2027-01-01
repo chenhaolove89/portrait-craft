@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 /**
  * WKWebView drops an idle fetch after about a minute. A first local MLX
  * preview can take longer. Use WebKit's explicit XHR timeout on this route
@@ -26,7 +27,7 @@ export function fetchEngineResponse(url: string, init: RequestInit): Promise<Res
     new Headers(init.headers).forEach((value, name) => xhr.setRequestHeader(name, value));
     xhr.onload = () => {
       if (xhr.status === 0) {
-        reject(new TypeError("无法连接本地预览服务"));
+        reject(new TypeError(tr("macPreviewTransport.localPreviewUnavailable")));
         return;
       }
       const body = [204, 205, 304].includes(xhr.status) ? null : xhr.responseText;
@@ -35,8 +36,8 @@ export function fetchEngineResponse(url: string, init: RequestInit): Promise<Res
         headers: { "Content-Type": xhr.getResponseHeader("Content-Type") ?? "application/json" },
       }));
     };
-    xhr.onerror = () => reject(new TypeError("无法连接本地预览服务"));
-    xhr.ontimeout = () => reject(new DOMException("照片预览已超过 25 分钟，请检查模型运行状态", "TimeoutError"));
+    xhr.onerror = () => reject(new TypeError(tr("macPreviewTransport.localPreviewUnavailable")));
+    xhr.ontimeout = () => reject(new DOMException(tr("macPreviewTransport.previewExceeded25MinutesCheckModel"), "TimeoutError"));
     xhr.onabort = () => reject(abortError());
     signal?.addEventListener("abort", abort, { once: true });
     xhr.send(init.body as string);

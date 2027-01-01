@@ -1,3 +1,6 @@
+import { formatDate, formatNumber } from "../i18n";
+import { tr } from "../i18n";
+import { locale } from "../i18n";
 import { isTauri } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -56,12 +59,12 @@ export interface HubQuickFeature {
 const QUICK_FEATURES: readonly HubQuickFeature[] = [
   {
     id: "studio",
-    title: "影棚高定",
-    subtitle: "商业原生肌理",
+    get title() { return tr("projectHubView.coutureStudio"); },
+    get subtitle() { return tr("projectHubView.naturalStudioTexture"); },
     image: "/assets/hub/feature-studio.jpg",
     icon: "studio",
     seed: {
-      titleSuffix: "影棚高定项目",
+      get titleSuffix() { return tr("projectHubView.studioProject"); },
       defaultPresets: {
         portrait_preset_id: "builtin:portrait:studio_editorial",
         portrait_strength: 1.0,
@@ -72,12 +75,12 @@ const QUICK_FEATURES: readonly HubQuickFeature[] = [
   },
   {
     id: "backlit",
-    title: "AI 逆光补光",
-    subtitle: "暖阳人像提亮",
+    get title() { return tr("projectHubView.aiFillLight"); },
+    get subtitle() { return tr("projectHubView.warmBacklitPortraits"); },
     image: "/assets/hub/feature-backlit.jpg",
     icon: "backlit",
     seed: {
-      titleSuffix: "逆光人像项目",
+      get titleSuffix() { return tr("projectHubView.backlitPortraits"); },
       defaultPresets: {
         portrait_preset_id: "builtin:portrait:porcelain_glow",
         portrait_strength: 1.0,
@@ -88,12 +91,12 @@ const QUICK_FEATURES: readonly HubQuickFeature[] = [
   },
   {
     id: "idphoto",
-    title: "专业证件照",
-    subtitle: "300DPI 智能排版",
+    get title() { return tr("projectHubView.idPhotos"); },
+    get subtitle() { return tr("projectHubView.300DpiAutoLayout"); },
     image: "/assets/hub/feature-idphoto.jpg",
     icon: "idphoto",
     seed: {
-      titleSuffix: "专业证件照",
+      get titleSuffix() { return tr("projectHubView.idPhotos"); },
       defaultPresets: {
         portrait_preset_id: "builtin:portrait:id_clean",
         portrait_strength: 1.0,
@@ -104,12 +107,12 @@ const QUICK_FEATURES: readonly HubQuickFeature[] = [
   },
   {
     id: "child",
-    title: "幼童柔护",
-    subtitle: "零美型自然保护",
+    get title() { return tr("projectHubView.gentleForChildren"); },
+    get subtitle() { return tr("projectHubView.naturalNoReshaping"); },
     image: "/assets/hub/feature-child.jpg",
     icon: "child",
     seed: {
-      titleSuffix: "亲子童真项目",
+      get titleSuffix() { return tr("projectHubView.familyPortraits"); },
       defaultPresets: {
         portrait_preset_id: "builtin:portrait:child_safe",
         portrait_strength: 1.0,
@@ -120,12 +123,12 @@ const QUICK_FEATURES: readonly HubQuickFeature[] = [
   },
   {
     id: "colormatch",
-    title: "暗房仿色",
-    subtitle: "3D LUT 胶片色调",
+    get title() { return tr("projectHubView.colorMatch"); },
+    get subtitle() { return tr("projectHubView.3dLutFilmTones"); },
     image: "/assets/hub/feature-colormatch.jpg",
     icon: "colormatch",
     seed: {
-      titleSuffix: "暗房调色项目",
+      get titleSuffix() { return tr("projectHubView.colorGradingProject"); },
       defaultPresets: {
         portrait_preset_id: "builtin:portrait:natural_raw",
         portrait_strength: 1.0,
@@ -137,11 +140,11 @@ const QUICK_FEATURES: readonly HubQuickFeature[] = [
 ];
 
 const GALLERY_TABS: ReadonlyArray<{ id: "all" | ProjectStatus; label: string }> = [
-  { id: "all", label: "最近浏览" },
-  { id: "culling", label: "选片中" },
-  { id: "retouching", label: "精修中" },
-  { id: "delivered", label: "已交付" },
-  { id: "draft", label: "待导入" },
+  { id: "all", get label() { return tr("projectHubView.recent"); } },
+  { id: "culling", get label() { return tr("projectHubView.culling"); } },
+  { id: "retouching", get label() { return tr("projectHubView.retouching"); } },
+  { id: "delivered", get label() { return tr("projectHubView.delivered"); } },
+  { id: "draft", get label() { return tr("projectHubView.awaitingImport"); } },
 ];
 
 export interface ProjectHubViewProps {
@@ -189,21 +192,15 @@ export interface ProjectHubViewProps {
 function formatUpdatedTimestamp(iso: string): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "";
-  const d = new Date(ts);
-  const y = d.getFullYear();
-  const m = d.getMonth() + 1;
-  const day = d.getDate();
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `更新于 ${y}.${m}.${day} ${hh}:${mm}`;
+  return tr("projectHubView.updated", { time: formatDate(new Date(ts)) });
 }
 
 function formatCoverCountBadge(stats: { total_images: number; edited_images: number }): string {
-  if (stats.total_images <= 0) return "待导入";
+  if (stats.total_images <= 0) return tr("projectHubView.awaitingImport");
   if (stats.edited_images > 0) {
-    return `已修 ${stats.edited_images} 张，共 ${stats.total_images} 张`;
+    return tr("projectHubView.ofEdited", { edited_images: formatNumber(stats.edited_images), total_images: formatNumber(stats.total_images) });
   }
-  return `共 ${stats.total_images} 张`;
+  return tr("projectHubView.total", { total_images: formatNumber(stats.total_images) });
 }
 
 function renderFeatureIcon(kind: HubQuickFeature["icon"]) {
@@ -338,7 +335,7 @@ export function ProjectHubView({
     const sorted = [...list];
     sorted.sort((a, b) => {
       if (sortMode === "name") {
-        return a.project_name.localeCompare(b.project_name, "zh-CN");
+        return a.project_name.localeCompare(b.project_name, locale());
       }
       if (sortMode === "updated") {
         return Date.parse(b.updated_at || "") - Date.parse(a.updated_at || "");
@@ -348,7 +345,7 @@ export function ProjectHubView({
       return bTime - aTime;
     });
     return sorted;
-  }, [projects, sidebarSection, statusFilter, searchQuery, sortMode]);
+  }, [locale(), projects, sidebarSection, statusFilter, searchQuery, sortMode]);
 
   const handleDeleteConfirm = async (project: ProjectSummary) => {
     setBusyActionId(project.project_id);
@@ -397,17 +394,17 @@ export function ProjectHubView({
   const showStatusTabs = sidebarSection === "home" || sidebarSection === "local";
 
   const sectionHeading: Record<HubSidebarSection, string> = {
-    home: "主页",
-    local: "本地项目",
-    mobile: "手机同步",
-    delivered: "已交付客片",
-    archived: "已归档项目",
+    home: tr("projectHubView.home"),
+    local: tr("projectHubView.localProjects"),
+    mobile: tr("projectHubView.mobileSync"),
+    delivered: tr("projectHubView.deliveredPhotos"),
+    archived: tr("projectHubView.archivedProjects"),
   };
 
   return (
     <div className="project-hub-root">
       {/* Left Minimal Atelier Sidebar */}
-      <aside className="hub-sidebar" aria-label="项目中心导航">
+      <aside className="hub-sidebar" aria-label={tr("projectHubView.projectNavigation")}>
         <div className="hub-brand">
           <span className="workbench-mark hub-brand-mark">
             <img src="/assets/logo-mark.svg" alt="" width={24} height={24} className="workbench-mark-img" />
@@ -429,7 +426,7 @@ export function ProjectHubView({
             }}
           >
             <Home size={15} aria-hidden="true" />
-            <span>主页</span>
+            <span>{tr("projectHubView.home")}</span>
           </button>
 
           <button
@@ -438,7 +435,7 @@ export function ProjectHubView({
             onClick={() => onOpenAiToolbox?.()}
           >
             <Cpu size={15} aria-hidden="true" />
-            <span>AI 工具箱</span>
+            <span>{tr("projectHubView.aiTools")}</span>
             <ArrowUpRight size={12} className="hub-nav-trail" aria-hidden="true" />
           </button>
 
@@ -451,7 +448,7 @@ export function ProjectHubView({
             }}
           >
             <FolderKanban size={15} aria-hidden="true" />
-            <span>本地项目</span>
+            <span>{tr("projectHubView.localProjects")}</span>
             {sectionCounts.local > 0 && <span className="hub-nav-count tnum">{sectionCounts.local}</span>}
           </button>
 
@@ -461,9 +458,9 @@ export function ProjectHubView({
             onClick={() => setSidebarSection("mobile")}
           >
             <Smartphone size={15} aria-hidden="true" />
-            <span>手机同步</span>
+            <span>{tr("projectHubView.mobileSync")}</span>
             {mobileP2pActive ? (
-              <span className="hub-live-dot" title="手机联机服务在线" aria-hidden="true" />
+              <span className="hub-live-dot" title={tr("projectHubView.mobileLinkOnline")} aria-hidden="true" />
             ) : sectionCounts.mobile > 0 ? (
               <span className="hub-nav-count tnum">{sectionCounts.mobile}</span>
             ) : null}
@@ -475,7 +472,7 @@ export function ProjectHubView({
             onClick={() => setSidebarSection("delivered")}
           >
             <CheckCircle2 size={15} aria-hidden="true" />
-            <span>选片交付</span>
+            <span>{tr("deliveryJobs.deliverPicks")}</span>
             {sectionCounts.delivered > 0 && (
               <span className="hub-nav-count tnum">{sectionCounts.delivered}</span>
             )}
@@ -487,7 +484,7 @@ export function ProjectHubView({
             onClick={() => setSidebarSection("archived")}
           >
             <Archive size={15} aria-hidden="true" />
-            <span>已归档</span>
+            <span>{tr("projectHubView.archived")}</span>
             {sectionCounts.archived > 0 && (
               <span className="hub-nav-count tnum">{sectionCounts.archived}</span>
             )}
@@ -503,7 +500,7 @@ export function ProjectHubView({
               style={{ marginBottom: "8px", width: "100%" }}
             >
               <Settings2 size={15} aria-hidden="true" />
-              <span>设置</span>
+              <span>{tr("appSettingsDialog.settings")}</span>
             </button>
           )}
           <label className="hub-pref-toggle">
@@ -512,7 +509,7 @@ export function ProjectHubView({
               checked={autoOpenLastProject}
               onChange={(e) => onToggleAutoOpenLast(e.target.checked)}
             />
-            <span>下次自动进入上次项目</span>
+            <span>{tr("projectHubView.reopenLastProjectOnStartup")}</span>
           </label>
         </div>
       </aside>
@@ -527,15 +524,15 @@ export function ProjectHubView({
                 className="hub-continue-pill"
                 disabled={Boolean(openingProjectId)}
                 onClick={() => onOpenProject(lastProject)}
-                title={`继续修图：${lastProject.project_name}`}
+                title={tr("projectHubView.continueEditing", { project_name: lastProject.project_name })}
               >
                 <Clock size={13} aria-hidden="true" />
-                <span className="hub-continue-label">继续：{lastProject.project_name}</span>
+                <span className="hub-continue-label">{tr("projectHubView.resumeNamed", { name: lastProject.project_name })}</span>
                 <ArrowRight size={12} aria-hidden="true" />
               </button>
             ) : (
               <span className="hub-topbar-caption" translate="no">
-                PROJECT HUB
+                {tr("projectHubView.projectHub")}
               </span>
             )}
           </div>
@@ -546,15 +543,15 @@ export function ProjectHubView({
               <input
                 type="search"
                 value={searchQuery}
-                placeholder="搜索所有项目"
-                aria-label="搜索项目名、客户或原片路径"
+                placeholder={tr("projectHubView.searchAllProjects")}
+                aria-label={tr("projectHubView.searchProjectClientOrSourcePath")}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
               {searchQuery && (
                 <button
                   type="button"
                   className="hub-search-clear"
-                  aria-label="清空搜索"
+                  aria-label={tr("projectHubView.clearSearch")}
                   onClick={() => setSearchQuery("")}
                 >
                   <X size={12} />
@@ -577,30 +574,30 @@ export function ProjectHubView({
                 }}
                 title={
                   engineStatus.state === "ready"
-                    ? `${engineStatus.isRemote ? "远端" : "本地"} AI 引擎已就绪${engineStatus.version ? ` · v${engineStatus.version}` : ""}${engineStatus.accelerator ? ` · ${engineStatus.accelerator}` : ""}${engineStatus.endpoint ? ` (${engineStatus.endpoint})` : ""}`
+                    ? tr("projectHubView.aiReady", { value: engineStatus.isRemote ? tr("projectHubView.remote") : tr("projectHubView.local"), value2: engineStatus.version ? ` · v${engineStatus.version}` : "", value3: engineStatus.accelerator ? ` · ${engineStatus.accelerator}` : "", value4: engineStatus.endpoint ? ` (${engineStatus.endpoint})` : "" })
                     : engineStatus.state === "starting"
-                      ? "本地 AI 引擎正在后台启动中…"
-                      : "引擎尚未连接，点击重新启动并检测连接"
+                      ? tr("projectHubView.localAiStartingInBackground")
+                      : tr("projectHubView.engineOfflineClickToRestartAnd")
                 }
                 aria-label={
                   engineStatus.state === "ready"
                     ? engineStatus.isRemote
-                      ? "远端引擎已就绪"
-                      : "本地引擎已就绪"
+                      ? tr("projectHubView.remoteEngineReady")
+                      : tr("projectHubView.localEngineReady")
                     : engineStatus.state === "starting"
-                      ? "引擎启动中"
-                      : "引擎未连接，点击重试"
+                      ? tr("projectHubView.engineStarting")
+                      : tr("projectHubView.offlineRetry")
                 }
               >
                 <span className="hub-engine-pill-dot" aria-hidden="true" />
                 <span>
                   {engineStatus.state === "ready"
                     ? engineStatus.isRemote
-                      ? "远端就绪"
-                      : "引擎就绪"
+                      ? tr("projectHubView.remoteReady")
+                      : tr("projectHubView.engineReady")
                     : engineStatus.state === "starting"
-                      ? "启动中…"
-                      : "引擎未连接"}
+                      ? tr("aiModelCenterDialog.starting")
+                      : tr("projectHubView.engineOffline")}
                 </span>
               </button>
             )}
@@ -610,8 +607,8 @@ export function ProjectHubView({
                 type="button"
                 className="hub-model-progress-pill tnum"
                 onClick={onOpenModelSetup ?? onOpenAiToolbox}
-                title={`AI 模型后台下载中（已就绪 ${modelPackProgress.installedCount}/${modelPackProgress.totalCount} 项），点击查看进度或暂停`}
-                aria-label={`AI 模型下载进度 ${Math.round(modelPackProgress.overallProgress * 100)}%`}
+                title={tr("projectHubView.downloadingAiModelsReadyClickFor", { installedCount: modelPackProgress.installedCount, totalCount: modelPackProgress.totalCount })}
+                aria-label={tr("projectHubView.aiDownloads", { value: Math.round(modelPackProgress.overallProgress * 100) })}
               >
                 <Loader2 size={12} className="spin" aria-hidden="true" />
                 <span>AI {Math.round(modelPackProgress.overallProgress * 100)}%</span>
@@ -626,10 +623,10 @@ export function ProjectHubView({
                 type="button"
                 className="hub-model-progress-pill is-failed"
                 onClick={onOpenModelSetup ?? onOpenAiToolbox}
-                title={`有 ${modelPackProgress.failedCount} 个 AI 模型下载中断，点击重试`}
-                aria-label={`AI 模型有 ${modelPackProgress.failedCount} 项下载中断，点击重试`}
+                title={tr("projectHubView.aiDownloadsInterruptedClickToRetry", { failedCount: modelPackProgress.failedCount })}
+                aria-label={tr("projectHubView.modelsInterruptedRetry", { failedCount: modelPackProgress.failedCount })}
               >
-                <span>AI 下载中断</span>
+                <span>{tr("projectHubView.aiDownloadsInterrupted")}</span>
               </button>
             )}
 
@@ -637,8 +634,8 @@ export function ProjectHubView({
               type="button"
               className={`hub-icon-btn ${mobileP2pActive ? "is-online" : ""}`}
               onClick={onOpenMobileP2p}
-              title="手机联机 / 外拍项目同步"
-              aria-label="手机联机"
+              title={tr("projectHubView.mobileLinkFieldSync")}
+              aria-label={tr("projectHubView.mobileLink")}
             >
               <Smartphone size={14} aria-hidden="true" />
               {mobileP2pActive && <span className="hub-live-dot" aria-hidden="true" />}
@@ -649,8 +646,8 @@ export function ProjectHubView({
                 type="button"
                 className="hub-icon-btn"
                 onClick={onOpenAiToolbox}
-                title="AI 模型加速中心"
-                aria-label="AI 模型加速中心"
+                title={tr("projectHubView.aiModelCenter")}
+                aria-label={tr("projectHubView.aiModelCenter")}
               >
                 <Cpu size={14} aria-hidden="true" />
               </button>
@@ -662,7 +659,7 @@ export function ProjectHubView({
               onClick={() => onOpenCreate()}
             >
               <FolderPlus size={14} aria-hidden="true" />
-              <span>新建项目</span>
+              <span>{tr("projectHubView.newProject")}</span>
             </button>
           </div>
         </header>
@@ -679,7 +676,7 @@ export function ProjectHubView({
                     disabled={Boolean(openingProjectId)}
                     onClick={onOpenQuickDraft}
                   >
-                    进入离线临时工作台
+                    {tr("projectHubView.openTemporaryOfflineEditor")}
                   </button>
                 )}
               </div>
@@ -687,8 +684,8 @@ export function ProjectHubView({
 
             {showHeroAndFeatures && (
               <>
-                <section className="hub-hero-section" aria-label="快捷入口">
-                  <h1 className="hub-section-title">主页</h1>
+                <section className="hub-hero-section" aria-label={tr("appSettingsDialog.quickAccess")}>
+                  <h1 className="hub-section-title">{tr("projectHubView.home")}</h1>
                   <div className="hub-hero-grid">
                     {/* Primary 2x Hero Card: Photo Import / Drag-and-Drop */}
                     <button
@@ -708,9 +705,9 @@ export function ProjectHubView({
                         {importingDrop ? <Loader2 size={20} className="spin" /> : <Plus size={22} strokeWidth={2.2} />}
                       </span>
                       <span className="hub-hero-card-title">
-                        {importingDrop ? "正在创建并导入…" : dragActive ? "松手即可创建项目并导入" : "照片导入"}
+                        {importingDrop ? tr("projectHubView.creatingAndImporting") : dragActive ? tr("projectHubView.dropToCreateAndImport") : tr("projectHubView.importPhotos")}
                       </span>
-                      <span className="hub-hero-card-desc">拖动文件夹或点击新建项目导入原片</span>
+                      <span className="hub-hero-card-desc">{tr("projectHubView.dropAFolderOrCreateA")}</span>
                     </button>
 
                     {/* Secondary Hero Card 1: Tether / Mobile Sync */}
@@ -732,9 +729,9 @@ export function ProjectHubView({
                         <Camera size={18} aria-hidden="true" />
                         {mobileP2pActive && <span className="hub-live-dot" aria-hidden="true" />}
                       </span>
-                      <span className="hub-hero-card-title">联机拍摄</span>
+                      <span className="hub-hero-card-title">{tr("projectHubView.tethering")}</span>
                       <span className="hub-hero-card-desc">
-                        {mobileP2pActive ? "手机联机在线 · 实时同步" : "相机与手机实时同步"}
+                        {mobileP2pActive ? tr("projectHubView.mobileConnectedLiveSync") : tr("projectHubView.liveCameraAndPhoneSync")}
                       </span>
                     </button>
 
@@ -747,8 +744,8 @@ export function ProjectHubView({
                       <span className="hub-hero-icon-box">
                         <Cpu size={18} aria-hidden="true" />
                       </span>
-                      <span className="hub-hero-card-title">AI 工具箱</span>
-                      <span className="hub-hero-card-desc">28 模型与暗房加速</span>
+                      <span className="hub-hero-card-title">{tr("projectHubView.aiTools")}</span>
+                      <span className="hub-hero-card-desc">{tr("projectHubView.28ModelsAndAcceleration")}</span>
                     </button>
 
                     {/* Secondary Hero Card 3: AI Retouch Assistant */}
@@ -761,16 +758,16 @@ export function ProjectHubView({
                       <span className="hub-hero-icon-box">
                         <Sparkles size={18} aria-hidden="true" />
                       </span>
-                      <span className="hub-hero-card-title">AI 修图助手</span>
-                      <span className="hub-hero-card-desc">自然语言智能修图</span>
+                      <span className="hub-hero-card-title">{tr("projectHubView.aiAssistant")}</span>
+                      <span className="hub-hero-card-desc">{tr("projectHubView.editWithPrompts")}</span>
                     </button>
                   </div>
                 </section>
 
                 {/* Quick Features Strip */}
-                <section className="hub-feature-section" aria-label="快捷功能">
+                <section className="hub-feature-section" aria-label={tr("projectHubView.quickActions")}>
                   <div className="hub-subsection-head">
-                    <h2>快捷功能</h2>
+                    <h2>{tr("projectHubView.quickActions")}</h2>
                   </div>
                   <div className="hub-feature-strip">
                     {QUICK_FEATURES.map((feat) => (
@@ -796,10 +793,10 @@ export function ProjectHubView({
             )}
 
             {/* Projects Gallery */}
-            <section className="hub-gallery-section" aria-label="项目列表">
+            <section className="hub-gallery-section" aria-label={tr("projectHubView.projects")}>
               <div className="hub-gallery-bar">
                 {showStatusTabs ? (
-                  <div className="hub-gallery-tabs" role="tablist" aria-label="按项目状态筛选">
+                  <div className="hub-gallery-tabs" role="tablist" aria-label={tr("projectHubView.filterByProjectStatus")}>
                     {GALLERY_TABS.map((tab) => {
                       const active = statusFilter === tab.id;
                       return (
@@ -823,17 +820,17 @@ export function ProjectHubView({
                 )}
 
                 <div className="hub-gallery-controls">
-                  <span className="hub-control-chip tnum">全部项目 {filteredProjects.length}</span>
+                  <span className="hub-control-chip tnum">{tr("projectHubView.allProjects")} {filteredProjects.length}</span>
 
-                  <label className="hub-sort-select-wrap" aria-label="排序方式">
+                  <label className="hub-sort-select-wrap" aria-label={tr("projectHubView.sortBy")}>
                     <select
                       className="hub-sort-select"
                       value={sortMode}
                       onChange={(e) => setSortMode(e.target.value as HubSortMode)}
                     >
-                      <option value="opened">上次打开时间</option>
-                      <option value="updated">最近更新时间</option>
-                      <option value="name">按名称排序</option>
+                      <option value="opened">{tr("projectHubView.lastOpened")}</option>
+                      <option value="updated">{tr("projectHubView.lastUpdated")}</option>
+                      <option value="name">{tr("projectHubView.name")}</option>
                     </select>
                   </label>
 
@@ -842,10 +839,10 @@ export function ProjectHubView({
                     className="hub-control-btn"
                     disabled={loading}
                     onClick={onRefresh}
-                    title="刷新项目列表"
+                    title={tr("projectHubView.refreshProjects")}
                   >
                     <RefreshCw size={12} className={loading ? "spin" : ""} aria-hidden="true" />
-                    <span>刷新</span>
+                    <span>{tr("aiModelCenterDialog.refresh")}</span>
                   </button>
                 </div>
               </div>
@@ -853,21 +850,21 @@ export function ProjectHubView({
               {(loading || engineStarting) && projects.length === 0 ? (
                 <div className="project-hub-empty">
                   <Loader2 size={22} className="spin accent-icon" />
-                  <p>{engineStarting ? "正在静默启动本地修图引擎…" : "正在加载本地项目库…"}</p>
+                  <p>{engineStarting ? tr("projectHubView.startingLocalEngine") : tr("projectHubView.loadingLocalProjects")}</p>
                 </div>
               ) : filteredProjects.length === 0 ? (
                 <div className="project-hub-empty">
                   <FolderOpen size={28} className="accent-icon" aria-hidden="true" />
-                  <h2>{projects.length === 0 ? "还没有修图项目" : "当前筛选条件下没有匹配项目"}</h2>
+                  <h2>{projects.length === 0 ? tr("projectHubView.noProjectsYet") : tr("projectHubView.noMatchingProjects")}</h2>
                   <p>
                     {projects.length === 0
-                      ? "点击上方「照片导入」创建第一个客片项目，或直接将原片文件夹拖入导入；也可开启手机联机接收外拍同步项目。"
-                      : "尝试切换上方分组标签或清空搜索关键词。"}
+                      ? tr("projectHubView.importPhotosAboveDropAFolder")
+                      : tr("projectHubView.changeCategoriesOrClearYourSearch")}
                   </p>
                   <div className="project-hub-empty-actions">
                     <button type="button" className="btn btn-glass-accent" onClick={() => onOpenCreate()}>
                       <FolderPlus size={14} />
-                      <span>新建第一个修图项目</span>
+                      <span>{tr("projectHubView.createFirstProject")}</span>
                     </button>
                     {onOpenQuickDraft && (
                       <button
@@ -876,7 +873,7 @@ export function ProjectHubView({
                         disabled={Boolean(openingProjectId)}
                         onClick={onOpenQuickDraft}
                       >
-                        临时快速修单张
+                        {tr("projectHubView.quickEditOnePhoto")}
                       </button>
                     )}
                   </div>
@@ -919,7 +916,7 @@ export function ProjectHubView({
                             className={`hub-cover-btn ${collageClass}`}
                             disabled={Boolean(openingProjectId)}
                             onClick={() => onOpenProject(project)}
-                            aria-label={`打开项目：${project.project_name}`}
+                            aria-label={tr("projectHubView.openProject", { project_name: project.project_name })}
                           >
                             {coverUrls.length > 0 ? (
                               coverUrls.slice(0, 3).map((url, idx) => (
@@ -939,7 +936,7 @@ export function ProjectHubView({
                             ) : (
                               <div className="hub-cover-empty">
                                 <ImageIcon size={22} aria-hidden="true" />
-                                <span>{stats.total_images > 0 ? `${stats.total_images} 张原片` : "待导入原片"}</span>
+                                <span>{stats.total_images > 0 ? tr("projectHubView.originals", { total_images: formatNumber(stats.total_images) }) : tr("projectHubView.awaitingOriginals")}</span>
                               </div>
                             )}
 
@@ -951,14 +948,14 @@ export function ProjectHubView({
                                 {project.origin === "mobile_sync" && (
                                   <span className="hub-cover-chip is-mobile">
                                     <Smartphone size={10} aria-hidden="true" />
-                                    手机同步
+                                    {tr("projectHubView.mobileSync")}
                                   </span>
                                 )}
                                 {project.origin === "migrated_legacy" && (
-                                  <span className="hub-cover-chip">历史</span>
+                                  <span className="hub-cover-chip">{tr("projectHubView.history")}</span>
                                 )}
                                 {st === "delivered" && (
-                                  <span className="hub-cover-chip is-ok">已交付</span>
+                                  <span className="hub-cover-chip is-ok">{tr("projectHubView.delivered")}</span>
                                 )}
                               </div>
                             )}
@@ -973,7 +970,7 @@ export function ProjectHubView({
                             {isOpening && (
                               <div className="project-card-opening">
                                 <Loader2 size={18} className="spin" />
-                                <span>正在载入项目…</span>
+                                <span>{tr("projectHubView.openingProject")}</span>
                               </div>
                             )}
                           </button>
@@ -986,7 +983,7 @@ export function ProjectHubView({
                             <button
                               type="button"
                               className="hub-card-more-btn"
-                              aria-label={`更多操作：${project.project_name}`}
+                              aria-label={tr("projectHubView.moreActions", { project_name: project.project_name })}
                               aria-expanded={isMenuOpen}
                               aria-haspopup="menu"
                               onClick={(e) => {
@@ -1013,7 +1010,7 @@ export function ProjectHubView({
                                   }}
                                 >
                                   <FolderOpen size={13} aria-hidden="true" />
-                                  <span>打开项目</span>
+                                  <span>{tr("projectHubView.openProject2")}</span>
                                 </button>
 
                                 <button
@@ -1026,12 +1023,12 @@ export function ProjectHubView({
                                   }}
                                 >
                                   <Settings2 size={13} aria-hidden="true" />
-                                  <span>项目设置</span>
+                                  <span>{tr("appSettingsDialog.projectSettings")}</span>
                                 </button>
 
                                 <div className="hub-popover-divider" />
                                 <div className="hub-popover-section-label">
-                                  状态 · {stMeta.label}
+                                  {tr("projectHubView.status")} {stMeta.label}
                                 </div>
                                 <div className="hub-popover-status-grid">
                                   {PROJECT_STATUS_ORDER.map((item) => {
@@ -1055,7 +1052,7 @@ export function ProjectHubView({
 
                                 {isDeleting ? (
                                   <div className="hub-popover-delete-box">
-                                    <span>仅删除项目索引，原片安全保留</span>
+                                    <span>{tr("projectHubView.deleteProjectIndexOnlyOriginalsAre")}</span>
                                     <div className="hub-popover-delete-actions">
                                       <button
                                         type="button"
@@ -1063,7 +1060,7 @@ export function ProjectHubView({
                                         disabled={busyActionId === project.project_id}
                                         onClick={() => setConfirmDeleteId(null)}
                                       >
-                                        取消
+                                        {tr("aiModelCenterDialog.cancel")}
                                       </button>
                                       <button
                                         type="button"
@@ -1071,7 +1068,7 @@ export function ProjectHubView({
                                         disabled={busyActionId === project.project_id}
                                         onClick={() => void handleDeleteConfirm(project)}
                                       >
-                                        确认删除
+                                        {tr("aiModelCenterDialog.confirmDeletion")}
                                       </button>
                                     </div>
                                   </div>
@@ -1083,7 +1080,7 @@ export function ProjectHubView({
                                     onClick={() => setConfirmDeleteId(project.project_id)}
                                   >
                                     <Trash2 size={13} aria-hidden="true" />
-                                    <span>删除项目</span>
+                                    <span>{tr("projectHubView.deleteProject")}</span>
                                   </button>
                                 )}
                               </div>
@@ -1105,7 +1102,7 @@ export function ProjectHubView({
                               <Sparkles
                                 size={11}
                                 className="hub-title-preset-dot"
-                                aria-label="已绑定默认预设"
+                                aria-label={tr("projectHubView.defaultPresetLinked")}
                               />
                             )}
                           </button>

@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 
@@ -144,9 +145,9 @@ export function OpticalSlider({
 
   const showZeroTick = bipolar || (clampedDefault > min + span * 0.03 && clampedDefault < max - span * 0.03);
   const baseHint = hint
-    ? `${hint} · 单击数值直接输入 · 双击复位 (${defaultFormatted}${suffix})`
-    : `单击数值直接输入 · 双击名称或轨道恢复默认 (${defaultFormatted}${suffix})`;
-  const resolvedCapTitle = capLabel ? (capTitle ?? `当前受限：${capLabel}`) : undefined;
+    ? tr("opticalSlider.clickToEnterDoubleClickTo", { hint, defaultFormatted, suffix })
+    : tr("opticalSlider.clickValueToTypeDoubleClick", { defaultFormatted, suffix });
+  const resolvedCapTitle = capLabel ? (capTitle ?? tr("opticalSlider.limited", { capLabel })) : undefined;
 
   return (
     <div
@@ -164,8 +165,8 @@ export function OpticalSlider({
           <button
             type="button"
             className="range-reset-dot"
-            aria-label={`恢复 ${label} 默认值`}
-            title={`恢复默认值 (${defaultFormatted}${suffix})`}
+            aria-label={tr("opticalSlider.resetToDefault", { label })}
+            title={tr("opticalSlider.restoreDefault", { defaultFormatted, suffix })}
             onClick={handleReset}
             onDoubleClick={handleReset}
           />
@@ -177,7 +178,7 @@ export function OpticalSlider({
           type="text"
           inputMode="decimal"
           className="pc-slider-num-input tnum"
-          aria-label={`直接输入 ${label} 数值`}
+          aria-label={tr("opticalSlider.enterValue", { label })}
           disabled={disabled}
           value={draftText}
           onChange={(event) => setDraftText(event.target.value)}

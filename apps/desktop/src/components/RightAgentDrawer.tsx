@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { Activity, Bot, Plug, Send, Wrench } from "lucide-react";
 import { connectAgentWebSocket } from "../services/client";
@@ -44,7 +45,7 @@ export function RightAgentDrawer({
     {
       id: "welcome",
       role: "assistant",
-      text: "修图助手已就绪。选择照片后可直接描述修图需求（如“祛油光、祛黑眼圈眼袋并开启中性灰磨皮”），所有 AI 方案都会先生成实图预览，经你确认后才应用。",
+      text: tr("rightAgentDrawer.selectAPhotoAndDescribeThe"),
     },
   ]);
   const wsRef = useRef<WebSocket | null>(null);
@@ -113,7 +114,7 @@ export function RightAgentDrawer({
                 id: `${Date.now()}-${Math.random()}`,
                 role: "tool",
                 toolName: event.tool_name || "tool",
-                text: `正在调用 ${event.tool_name}`,
+                text: tr("rightAgentDrawer.calling", { tool_name: event.tool_name }),
                 payload: event.tool_args,
               },
             ]);
@@ -124,23 +125,23 @@ export function RightAgentDrawer({
             if (!proposal) {
               setEntries((prev) => [...prev, {
                 id, role: "tool", toolName: event.tool_name || "tool",
-                text: `${event.tool_name} 执行完成`, payload: event.tool_result,
+                text: tr("rightAgentDrawer.complete", { tool_name: event.tool_name }), payload: event.tool_result,
               }]);
               return;
             }
             setRenderingId(proposal.id);
             setEntries((prev) => [...prev, {
               id, role: "tool", toolName: "prepare_edit",
-              text: "正在生成精修预览…", proposal, previewState: "rendering",
+              text: tr("rightAgentDrawer.generatingRetouchPreview"), proposal, previewState: "rendering",
             }]);
             void prepareRef.current(proposal).then(() => {
               setEntries((prev) => prev.map((entry) => entry.id === id
-                ? { ...entry, text: "预览已生成，确认效果后即可应用。", previewState: "ready" }
+                ? { ...entry, text: tr("rightAgentDrawer.previewReadyReviewAndApply"), previewState: "ready" }
                 : entry));
             }).catch((problem: unknown) => {
               setEntries((prev) => prev.map((entry) => entry.id === id ? {
-                ...entry, text: "预览生成未完成。", previewState: "error",
-                actionError: problem instanceof Error ? problem.message : "预览生成失败",
+                ...entry, text: tr("rightAgentDrawer.previewIncomplete"), previewState: "error",
+                actionError: problem instanceof Error ? problem.message : tr("rightAgentDrawer.previewFailed"),
               } : entry));
             }).finally(() => setRenderingId((current) => (current === proposal.id ? null : current)));
           }
@@ -195,7 +196,7 @@ export function RightAgentDrawer({
         {
           id: `${Date.now()}-err`,
           role: "assistant",
-          text: "修图助手连接已断开，请确认本地后端服务正在运行，或点击上方「刷新连接」重连。",
+          text: tr("rightAgentDrawer.assistantDisconnectedCheckTheLocalEngine"),
         },
       ]);
     }
@@ -209,59 +210,59 @@ export function RightAgentDrawer({
       <div className="panel-header">
         <div className="brand-title">
           <Bot size={17} className="accent-icon" aria-hidden="true" />
-          <span>修图助手</span>
+          <span>{tr("rightAgentDrawer.editAssistant")}</span>
         </div>
         <span className={`badge ${connected ? "badge-ok" : "badge-offline"}`}>
-          {connected ? "已连接" : "未连接"}
+          {connected ? tr("appSettingsDialog.connected") : tr("collaborationPanel.disconnected")}
         </span>
       </div>
 
       <section className="section-card status-card">
         <div className="section-header-row">
           <div className="section-label">
-            <Activity size={13} /> 后端与工具
+            <Activity size={13} /> {tr("rightAgentDrawer.engineAndTools")}
           </div>
           <button type="button" className="link-btn" onClick={handleRefreshConnection}>
-            刷新连接
+            {tr("rightAgentDrawer.refreshConnection")}
           </button>
         </div>
 
         {health ? (
           <div className="health-grid">
             <div className="health-row">
-              <span>本地后端</span>
+              <span>{tr("rightAgentDrawer.localEngine")}</span>
               <span className="pill-ok">{health.status} v{health.version}</span>
             </div>
             <div className="health-row">
               <span>PhotoCraft CLI</span>
               <span className={health.tools.photocraft.available ? "pill-ok" : "pill-warn"}>
-                {health.tools.photocraft.available ? "已就绪" : "未安装"}
+                {health.tools.photocraft.available ? tr("rightAgentDrawer.ready") : tr("rightAgentDrawer.notInstalled")}
               </span>
             </div>
             <div className="health-row">
               <span>darktable CLI</span>
               <span className={health.tools.darktable.available ? "pill-ok" : "pill-warn"}>
-                {health.tools.darktable.available ? "已就绪" : "未安装"}
+                {health.tools.darktable.available ? tr("rightAgentDrawer.ready") : tr("rightAgentDrawer.notInstalled")}
               </span>
             </div>
             <div className="health-row">
-              <span>修复 / 抠图</span>
+              <span>{tr("rightAgentDrawer.healCutOut")}</span>
               <span
                 className="pill-ok"
                 title={`${String(health.compute.local.inpaint_backend ?? "texture-preserving-cv")} · ${String(health.compute.local.subject_matting_backend ?? "mediapipe")}`}
               >
-                {String(health.compute.local.inpaint_backend ?? "").includes("onnx") ? "LaMa ONNX" : "纹理保留修复"} · {String(health.compute.local.subject_matting_backend ?? "").includes("onnx") ? "ONNX 抠图" : "MediaPipe"}
+                {String(health.compute.local.inpaint_backend ?? "").includes("onnx") ? "LaMa ONNX" : tr("rightAgentDrawer.texturePreservingRepair")} · {String(health.compute.local.subject_matting_backend ?? "").includes("onnx") ? tr("rightAgentDrawer.onnxMatting") : "MediaPipe"}
               </span>
             </div>
             <div className="health-row">
               <span>
-                <Plug size={12} /> MCP 工具
+                <Plug size={12} /> {tr("rightAgentDrawer.mcpTools")}
               </span>
-              <span className="pill-ok">{health.mcp.tool_count} 个</span>
+              <span className="pill-ok">{health.mcp.tool_count} {tr("communityPlazaView.feeds")}</span>
             </div>
           </div>
         ) : (
-          <div className="empty-muted">{healthError || "正在检查后端连接…"}</div>
+          <div className="empty-muted">{healthError || tr("rightAgentDrawer.checkingEngineConnection")}</div>
         )}
       </section>
 
@@ -270,17 +271,17 @@ export function RightAgentDrawer({
           type="button"
           className="chip-btn"
           disabled={Boolean(renderingId)}
-          onClick={() => sendMessage("查看全部预设")}
+          onClick={() => sendMessage(tr("rightAgentDrawer.viewAllPresets"))}
         >
-          查看预设
+          {tr("rightAgentDrawer.viewPresets")}
         </button>
         <button type="button" className="chip-btn" disabled={!inputPath || !!renderingId}
-          onClick={() => sendMessage("提亮、暖一点、柔肤，稍微背景虚化")}>
-          自然精修
+          onClick={() => sendMessage(tr("rightAgentDrawer.brightenWarmSlightlySoftenSkinAnd"))}>
+          {tr("rightAgentDrawer.naturalRetouch")}
         </button>
         <button type="button" className="chip-btn" disabled={!inputPath || !!renderingId}
-          onClick={() => sendMessage("祛油光、祛黑眼圈和法令纹，开启中性灰磨皮")}>
-          商业精修专项
+          onClick={() => sendMessage(tr("rightAgentDrawer.reduceShineDarkCirclesAndSmile"))}>
+          {tr("rightAgentDrawer.studioRetouch")}
         </button>
       </div>
 
@@ -291,18 +292,18 @@ export function RightAgentDrawer({
               <div className="agent-edit-proposal">
                 <div className="tool-card-title"><Wrench size={12} /><span>{entry.text}</span></div>
                 <ul>{entry.proposal.changes.map((change) => <li key={change}>{change}</li>)}</ul>
-                <button type="button" className="btn btn-secondary" aria-label="应用 AI 调节"
+                <button type="button" className="btn btn-secondary" aria-label={tr("rightAgentDrawer.applyAiAdjustments")}
                   disabled={entry.previewState !== "ready" || appliedIds.has(entry.proposal.id)}
                   onClick={() => {
                     if (onApplyEdit(entry.proposal!)) {
                       setAppliedIds((prev) => new Set(prev).add(entry.proposal!.id));
                     } else {
                       setEntries((prev) => prev.map((candidate) => candidate.id === entry.id ? {
-                        ...candidate, actionError: "该预览已过期，请选回对应照片后重新生成。",
+                        ...candidate, actionError: tr("rightAgentDrawer.thisPreviewIsStaleReselectThe"),
                       } : candidate));
                     }
                   }}>
-                  {appliedIds.has(entry.proposal.id) ? "已应用" : "应用调节"}
+                  {appliedIds.has(entry.proposal.id) ? tr("rightAgentDrawer.applied") : tr("rightAgentDrawer.applyEdits")}
                 </button>
                 {entry.actionError && <div className="text-warn" role="alert">{entry.actionError}</div>}
               </div>
@@ -337,15 +338,15 @@ export function RightAgentDrawer({
           value={input}
           disabled={Boolean(renderingId)}
           onChange={(e) => setInput(e.target.value)}
-          aria-label="给修图助手的消息"
-          placeholder={renderingId ? "正在生成预览，请稍候…" : "输入修图需求"}
+          aria-label={tr("rightAgentDrawer.messageTheAssistant")}
+          placeholder={renderingId ? tr("rightAgentDrawer.preparingPreview") : tr("rightAgentDrawer.describeYourEdit")}
         />
         <button
           type="submit"
           className="btn btn-primary btn-icon"
           disabled={Boolean(renderingId)}
-          title={renderingId ? "正在生成预览，请稍候…" : "发送"}
-          aria-label={renderingId ? "正在生成预览，请稍候…" : "发送"}
+          title={renderingId ? tr("rightAgentDrawer.preparingPreview") : tr("rightAgentDrawer.send")}
+          aria-label={renderingId ? tr("rightAgentDrawer.preparingPreview") : tr("rightAgentDrawer.send")}
         >
           <Send size={15} aria-hidden="true" />
         </button>

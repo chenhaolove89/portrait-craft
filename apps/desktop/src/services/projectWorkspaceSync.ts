@@ -1,3 +1,4 @@
+import { historyMessage } from "../i18n/history";
 import type {
   ProjectWorkspacePhoto as Photo,
   ProjectWorkspaceState as Workspace,
@@ -40,14 +41,14 @@ function mergeEdits(base: Photo | undefined, local: Photo, remote: Photo): Photo
   if (!same(remote.recipe, base?.recipe) && !same(remote.recipe, local.recipe)
     && ![...entries, ...extra].some((entry) => same(entry.recipe, remote.recipe))) {
     extra.push({
-      id: `sync_${remote.photo_id}_${remote.updated_at}`, label: "同步配方",
+      id: `sync_${remote.photo_id}_${remote.updated_at}`, ...historyMessage("projectWorkspaceSync.syncRecipe"),
       created_at: remote.updated_at, recipe: remote.recipe, preset_stack: remote.preset_stack,
     });
   }
   let history = local.history;
   if (extra.length) {
     if (!entries.length) entries.push({
-      id: `local_${local.updated_at}`, label: "本机配方", created_at: local.updated_at,
+      id: `local_${local.updated_at}`, ...historyMessage("projectWorkspaceSync.localRecipe"), created_at: local.updated_at,
       recipe: local.recipe, preset_stack: local.preset_stack,
     });
     const index = Math.max(0, Math.min(Number(local.history?.index) || 0, entries.length - 1));

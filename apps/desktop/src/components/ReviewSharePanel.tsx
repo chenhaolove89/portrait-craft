@@ -1,3 +1,5 @@
+import { tr } from "../i18n";
+import { formatDate } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, ExternalLink, Link2, RefreshCw, Send, Users, X } from "lucide-react";
 import {
@@ -19,13 +21,13 @@ interface ReviewSharePanelProps {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "选片分享请求失败，请重试。";
+  return error instanceof Error ? error.message : tr("reviewSharePanel.reviewRequestFailedRetry");
 }
 
 export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelProps) {
   const [reviews, setReviews] = useState<ReviewAdminGallery[]>([]);
   const [links, setLinks] = useState(loadReviewLinks);
-  const [title, setTitle] = useState("客户选片");
+  const [title, setTitle] = useState(tr("reviewSharePanel.clientReview"));
   const [hours, setHours] = useState(168);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -80,7 +82,7 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
       rememberReviewLink(created.review.review_id, created.share_url);
       setLinks((current) => ({ ...current, [created.review.review_id]: created.share_url }));
       setReviews((current) => [created.review, ...current]);
-      const message = `已为 ${created.review.images.length} 张照片创建真实修图预览和独立选片链接。`;
+      const message = tr("reviewSharePanel.createdEditedPreviewsForPhotosAnd", { count: created.review.images.length });
       setNotice(message);
       onNotice(message);
     } catch (reason) {
@@ -96,14 +98,14 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
     setError(null);
     setNotice(null);
     if (!navigator.clipboard?.writeText) {
-      setError("浏览器未允许自动复制，请选中链接后手动复制。");
+      setError(tr("reviewSharePanel.clipboardBlockedSelectAndCopyThe"));
       return;
     }
     try {
       await navigator.clipboard.writeText(url);
-      setNotice("选片链接已复制。请只把链接发送给需要选片的客户。");
+      setNotice(tr("reviewSharePanel.linkCopiedShareOnlyWithThe"));
     } catch {
-      setError("浏览器未允许自动复制，请选中链接后手动复制。");
+      setError(tr("reviewSharePanel.clipboardBlockedSelectAndCopyThe"));
     }
   };
 
@@ -126,7 +128,7 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
         return next;
       });
       setReviews((current) => current.map((item) => item.review_id === review.review_id ? updated : item));
-      setNotice("选片链接已撤销；已提交的意见仍保留在摄影师的管理列表中。");
+      setNotice(tr("reviewSharePanel.linkRevokedSubmittedFeedbackRemainsAvailable"));
     } catch (reason) {
       if (!mountedRef.current) return;
       setError(errorMessage(reason));
@@ -147,7 +149,7 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
       const result = await applyReviewShare(review.review_id, clients[review.review_id] || undefined);
       if (!mountedRef.current) return;
       onApply(result.items);
-      const message = `已收回 ${result.client_name} 的第 ${result.version} 版选片：${result.items.filter((item) => item.flag === "keep").length} 张保留，评分和逐张意见已写入图库。`;
+      const message = tr("reviewSharePanel.importedSVersionPicksRatingsAnd", { client_name: result.client_name, version: result.version, count: result.items.filter((item) => item.flag === "keep").length });
       setNotice(message);
       onNotice(message);
     } catch (reason) {
@@ -160,59 +162,59 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
   };
 
   return <details className="review-share-panel">
-    <summary><Users size={14} /> 协同选片与客户意见 <span>{reviews.reduce((total, review) => total + review.submissions.length, 0)} 份反馈</span></summary>
+    <summary><Users size={14} /> {tr("reviewSharePanel.clientReviewAndFeedback")} <span>{reviews.reduce((total, review) => total + review.submissions.length, 0)} {tr("reviewSharePanel.responses")}</span></summary>
     <div className="review-share-create">
-      <label>选片集名称<input value={title} maxLength={120} onChange={(event) => setTitle(event.target.value)} /></label>
-      <label>有效期<select aria-label="Review expiry" value={hours} onChange={(event) => setHours(Number(event.target.value))}>
-        <option value={24}>24 小时</option><option value={168}>7 天</option><option value={720}>30 天</option>
+      <label>{tr("reviewSharePanel.galleryName")}<input value={title} maxLength={120} onChange={(event) => setTitle(event.target.value)} /></label>
+      <label>{tr("reviewSharePanel.expires")}<select aria-label={tr("reviewSharePanel.reviewExpiry")} value={hours} onChange={(event) => setHours(Number(event.target.value))}>
+        <option value={24}>{tr("reviewSharePanel.24Hours")}</option><option value={168}>{tr("reviewSharePanel.7Days")}</option><option value={720}>{tr("reviewSharePanel.30Days")}</option>
       </select></label>
       <button type="button" className="btn btn-accent" disabled={!title.trim() || items.length === 0 || items.length > 500 || !!pending}
-        onClick={() => void create()}><Link2 size={14} />{pending === "create" ? "正在生成预览…" : `分享当前 ${items.length} 张`}</button>
+        onClick={() => void create()}><Link2 size={14} />{pending === "create" ? tr("reviewSharePanel.generatingPreviews") : tr("reviewSharePanel.sharePhotos", { count: items.length })}</button>
     </div>
-    <p className="delivery-note">每张照片使用自己的修图配方。客户仅能看到 JPEG 预览，无法通过分享接口访问 RAW 或本地路径。</p>
-    <p className="delivery-note">链接由此电脑的服务提供，客户需要能够访问该服务；当前不包含公有云托管或公网自动开放。</p>
+    <p className="delivery-note">{tr("reviewSharePanel.eachPhotoUsesItsOwnEdits")}</p>
+    <p className="delivery-note">{tr("reviewSharePanel.thisComputerHostsTheLinkClients")}</p>
     <button type="button" className="review-refresh" disabled={!!pending} onClick={() => void refresh()}>
-      <RefreshCw size={12} />{pending === "refresh" ? "正在刷新…" : "刷新客户反馈"}</button>
+      <RefreshCw size={12} />{pending === "refresh" ? tr("reviewSharePanel.refreshing") : tr("reviewSharePanel.refreshFeedback")}</button>
     {error && <p className="delivery-error" role="alert">{error}</p>}
     {notice && <p className="review-share-notice" role="status">{notice}</p>}
     <div className="review-share-list">
       {reviews.map((review) => <details className="review-share-record" key={review.review_id}>
-        <summary><span>{review.title}</span><small>{review.images.length} 张 · {review.submissions.length} 份反馈 · {{ active: "有效", expired: "已到期", revoked: "已撤销" }[review.status]}</small></summary>
+        <summary><span>{review.title}</span><small>{review.images.length} {tr("collaborationPanel.photos")} {review.submissions.length} {tr("reviewSharePanel.responses2")} {{ active: tr("reviewSharePanel.active"), expired: tr("reviewSharePanel.expired"), revoked: tr("reviewSharePanel.revoked") }[review.status]}</small></summary>
         {review.status === "active" && links[review.review_id] && <div className="review-share-link">
-          <input aria-label={`${review.title} 的分享链接`} readOnly value={links[review.review_id]} onFocus={(event) => event.target.select()} />
-          <button type="button" className="btn btn-secondary" onClick={() => void copy(links[review.review_id])}><Copy size={13} />复制</button>
-          <a className="btn btn-secondary" href={links[review.review_id]} target="_blank" rel="noopener noreferrer"><ExternalLink size={13} />打开</a>
+          <input aria-label={tr("reviewSharePanel.reviewLinkFor", { title: review.title })} readOnly value={links[review.review_id]} onFocus={(event) => event.target.select()} />
+          <button type="button" className="btn btn-secondary" onClick={() => void copy(links[review.review_id])}><Copy size={13} />{tr("presetLibrary.copy2")}</button>
+          <a className="btn btn-secondary" href={links[review.review_id]} target="_blank" rel="noopener noreferrer"><ExternalLink size={13} />{tr("appSettingsDialog.open")}</a>
         </div>}
-        {review.status === "active" && !links[review.review_id] && <p className="delivery-note">此分享创建于其他浏览器。为保护令牌，服务器不重复显示链接；可撤销后重新创建。</p>}
+        {review.status === "active" && !links[review.review_id] && <p className="delivery-note">{tr("reviewSharePanel.createdInAnotherBrowserTheServer")}</p>}
         {review.submissions.length > 0 && <div className="review-share-apply">
-          <select aria-label={`选择 ${review.title} 的客户`} value={clients[review.review_id] || ""}
+          <select aria-label={tr("reviewSharePanel.chooseClientFor", { title: review.title })} value={clients[review.review_id] || ""}
             onChange={(event) => setClients({ ...clients, [review.review_id]: event.target.value })}>
-            <option value="">最近提交的客户</option>
+            <option value="">{tr("reviewSharePanel.latestRespondent")}</option>
             {review.submissions.map((submission) => <option key={submission.client_id} value={submission.client_id}>
-              {submission.client_name} · 第 {submission.version} 版</option>)}
+              {submission.client_name} {tr("reviewSharePanel.revision", { version: submission.version })}</option>)}
           </select>
-          <button type="button" className="btn btn-accent" disabled={!!pending} onClick={() => void apply(review)}><Check size={13} />收回选片与意见</button>
+          <button type="button" className="btn btn-accent" disabled={!!pending} onClick={() => void apply(review)}><Check size={13} />{tr("reviewSharePanel.importPicksAndComments")}</button>
         </div>}
         {review.submissions.map((submission) => <details className="review-submission" key={submission.client_id}>
-          <summary>{submission.client_name} · 第 {submission.version} 版 <time dateTime={submission.submitted_at}>{new Date(submission.submitted_at).toLocaleString("zh-CN")}</time></summary>
+          <summary>{submission.client_name} {tr("reviewSharePanel.revision", { version: submission.version })} <time dateTime={submission.submitted_at}>{formatDate(submission.submitted_at)}</time></summary>
           <ul>{submission.selections.map((selection) => {
             const image = review.images.find((item) => item.image_id === selection.image_id);
             return <li key={selection.image_id}><strong>{image?.filename || selection.image_id}</strong>
-              <span>{selectionLabel(selection.flag)} · {selection.rating} 星</span>
+              <span>{selectionLabel(selection.flag)} · {selection.rating} {tr("reviewSharePanel.stars")}</span>
               {selection.comment && <p>{selection.comment}</p>}</li>;
           })}</ul>
         </details>)}
         {review.status !== "revoked" && (
           confirmRevokeId === review.review_id ? (
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-              <span className="delivery-note" style={{ margin: 0 }}>撤销后客户将无法打开此页面：</span>
+              <span className="delivery-note" style={{ margin: 0 }}>{tr("reviewSharePanel.revokingBlocksClientAccessToThis")}</span>
               <button
                 type="button"
                 className="review-revoke"
                 disabled={!!pending}
                 onClick={() => void revoke(review)}
               >
-                <X size={12} />确认撤销
+                <X size={12} />{tr("reviewSharePanel.confirmRevocation")}
               </button>
               <button
                 type="button"
@@ -220,7 +222,7 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
                 disabled={!!pending}
                 onClick={() => setConfirmRevokeId(null)}
               >
-                取消
+                {tr("aiModelCenterDialog.cancel")}
               </button>
             </div>
           ) : (
@@ -230,12 +232,12 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
               disabled={!!pending}
               onClick={() => setConfirmRevokeId(review.review_id)}
             >
-              <X size={12} />撤销链接
+              <X size={12} />{tr("reviewSharePanel.revokeLink")}
             </button>
           )
         )}
       </details>)}
     </div>
-    {reviews.length === 0 && !error && <p className="delivery-note"><Send size={12} /> 创建链接后，客户的提交会显示在这里。</p>}
+    {reviews.length === 0 && !error && <p className="delivery-note"><Send size={12} /> {tr("reviewSharePanel.submissionsWillAppearHereAfterYou")}</p>}
   </details>;
 }

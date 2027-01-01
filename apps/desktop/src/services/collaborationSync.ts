@@ -1,3 +1,5 @@
+import { historyMessage } from "../i18n/history";
+import { tr } from "../i18n";
 import type { WorkbenchRecipe } from "../types/api";
 import type {
   PendingSharedImage,
@@ -141,7 +143,7 @@ export function appendRemoteHistory(
     ...histories,
     [path]: appendHistory(
       current, { ...image.recipe, color_match: recipe?.color_match ?? null },
-      `协作更新 · ${image.updated_by.display_name}`, image.updated_at, false,
+      historyMessage("collaborationSync.collaborativeEdit", { display_name: image.updated_by.display_name }), image.updated_at, false,
     ),
   };
 }
@@ -171,7 +173,7 @@ export function createSharedImageUpdate(options: {
   const { base, fingerprint, local } = options;
   if (base && (base.source_sha256 !== fingerprint.source_sha256 ||
     base.source_size_bytes !== fingerprint.source_size_bytes)) {
-    throw new Error("原图字节已变化，不能覆盖原共享照片；请将它作为新照片导入。");
+    throw new Error(tr("collaborationSync.originalBytesChangedImportAsA"));
   }
   return {
     imageId: options.imageId ?? createSharedImageId(),

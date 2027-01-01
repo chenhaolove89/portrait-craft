@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type {
   BrushStroke,
   InteractiveMaskPrompt,
@@ -41,58 +42,58 @@ export interface SemanticLocalMaskSpec {
 export const SEMANTIC_LOCAL_MASK_SPECS: ReadonlyArray<SemanticLocalMaskSpec> = [
   {
     id: "face_skin",
-    label: "面部皮肤",
-    shortLabel: "面肤",
-    hint: "SegFormer 19类面部皮肤精准分割（自动避开眉眼唇与镜框）",
+    get label() { return tr("localBrushControls.facialSkin"); },
+    get shortLabel() { return tr("local.face"); },
+    get hint() { return tr("local.segformerSeparatesFacialSkinFromEyes"); },
     defaultAdjustments: { exposure: 0.15, shadows: 0.1 },
   },
   {
     id: "body_skin",
-    label: "身体皮肤",
-    shortLabel: "体肤",
-    hint: "颈肩、锁骨与四肢裸露皮肤隔离蒙版，轻松统一全身影调",
+    get label() { return tr("localBrushControls.bodySkin"); },
+    get shortLabel() { return tr("local.body"); },
+    get hint() { return tr("local.isolateNeckShouldersCollarbonesAndLimbs"); },
     defaultAdjustments: { exposure: 0.15, temperature: 0.04 },
   },
   {
     id: "hair",
-    label: "头发",
-    shortLabel: "头发",
-    hint: "全图长发与额前发丝融合蒙版，提亮发丝质感或压暗发色",
+    get label() { return tr("localBrushControls.hair"); },
+    get shortLabel() { return tr("localBrushControls.hair"); },
+    get hint() { return tr("local.maskLongHairAndFlyawaysTo"); },
     defaultAdjustments: { contrast: 0.12, clarity: 0.18 },
   },
   {
     id: "lips",
-    label: "嘴唇",
-    shortLabel: "嘴唇",
-    hint: "精细上下唇轮廓蒙版，独立微调唇色色相、饱和度与立体感",
+    get label() { return tr("localBrushControls.lips"); },
+    get shortLabel() { return tr("localBrushControls.lips"); },
+    get hint() { return tr("local.refineUpperAndLowerLipHue"); },
     defaultAdjustments: { saturation: 0.18, contrast: 0.08 },
   },
   {
     id: "eyes",
-    label: "虹膜与眼白",
-    shortLabel: "眼眸",
-    hint: "精准双眼虹膜与眼白蒙版，局部提亮眼神并增强虹膜通透清晰度",
+    get label() { return tr("localBrushControls.irisAndSclera"); },
+    get shortLabel() { return tr("local.eyes"); },
+    get hint() { return tr("local.brightenEyesAndSharpenIrisesUsing"); },
     defaultAdjustments: { exposure: 0.18, clarity: 0.25, sharpness: 0.22 },
   },
   {
     id: "eyebrows",
-    label: "眉毛",
-    shortLabel: "眉毛",
-    hint: "双眉轮廓隔离蒙版，独立压暗加浓或提升眉流清晰度",
+    get label() { return tr("localBrushControls.brows"); },
+    get shortLabel() { return tr("localBrushControls.brows"); },
+    get hint() { return tr("local.isolateBrowsToDarkenOrDefine"); },
     defaultAdjustments: { contrast: 0.15, blacks: -0.15, clarity: 0.2 },
   },
   {
     id: "clothing",
-    label: "衣物",
-    shortLabel: "衣物",
-    hint: "礼服与服装区域隔离蒙版，独立改色、压高光或增强面料质感",
+    get label() { return tr("editWorkbench.clothing"); },
+    get shortLabel() { return tr("editWorkbench.clothing"); },
+    get hint() { return tr("local.recolorClothingControlHighlightsAndBring"); },
     defaultAdjustments: { clarity: 0.16, contrast: 0.1 },
   },
   {
     id: "sky",
-    label: "天空",
-    shortLabel: "天空",
-    hint: "结合 3D 深度与远景先验自动锁定天空，一键去雾压暗增蓝",
+    get label() { return tr("localBrushControls.sky"); },
+    get shortLabel() { return tr("localBrushControls.sky"); },
+    get hint() { return tr("local.detectSkyByDepthAndDistance"); },
     defaultAdjustments: { exposure: -0.35, dehaze: 0.35, saturation: 0.12 },
   },
 ];
@@ -298,7 +299,7 @@ export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
     return [{
       id: candidate.id,
       name: typeof candidate.name === "string" && candidate.name.trim()
-        ? candidate.name.slice(0, 80) : "Local adjustment",
+        ? candidate.name.slice(0, 80) : tr("app.localAdjustment"),
       visible: candidate.visible !== false,
       opacity: bounded(candidate.opacity, 1, 0, 1),
       mask_type: maskType,
@@ -363,7 +364,7 @@ export function createLocalLayer(
   if (maskType === "linear_gradient") {
     return {
       id,
-      name: `线性渐变 ${index + 1}`,
+      name: tr("local.linearGradient", { value: index + 1 }),
       visible: true,
       opacity: 1,
       mask_type: "linear_gradient",
@@ -380,7 +381,7 @@ export function createLocalLayer(
   if (maskType === "radial_gradient") {
     return {
       id,
-      name: `径向渐变 ${index + 1}`,
+      name: tr("local.radialGradient", { value: index + 1 }),
       visible: true,
       opacity: 1,
       mask_type: "radial_gradient",
@@ -402,7 +403,7 @@ export function createLocalLayer(
   if (maskType === "interactive_ai") {
     return {
       id,
-      name: `AI 点选蒙版 ${index + 1}`,
+      name: tr("local.aiSelection", { value: index + 1 }),
       visible: true,
       opacity: 1,
       mask_type: "interactive_ai",
@@ -420,7 +421,7 @@ export function createLocalLayer(
   if (maskType === "subject") {
     return {
       id,
-      name: `主体蒙版 ${index + 1}`,
+      name: tr("local.subjectMask", { value: index + 1 }),
       visible: true,
       opacity: 1,
       mask_type: "subject",
@@ -437,7 +438,7 @@ export function createLocalLayer(
   if (maskType === "background") {
     return {
       id,
-      name: `背景蒙版 ${index + 1}`,
+      name: tr("local.backgroundMask", { value: index + 1 }),
       visible: true,
       opacity: 1,
       mask_type: "background",
@@ -453,7 +454,7 @@ export function createLocalLayer(
   }
   return {
     id,
-    name: `Local ${index + 1}`,
+    name: tr("local.local", { value: index + 1 }),
     visible: true,
     opacity: 1,
     mask_type: "brush",

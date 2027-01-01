@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { Cloud, CloudOff, PlugZap } from "lucide-react";
 import {
@@ -34,14 +35,14 @@ const PROVIDER_OPTIONS: ReadonlyArray<{
   },
   {
     value: "gcp_gce_tunnel",
-    code: "SSH 隧道",
-    label: "GCE GPU + SSH 隧道",
+    get code() { return tr("cloudGpuCard.sshTunnel"); },
+    get label() { return tr("cloudGpuCard.gceGpuSshTunnel"); },
     placeholder: "http://127.0.0.1:8443",
   },
   {
     value: "custom",
     code: "HTTPS",
-    label: "自建私有 HTTPS 节点",
+    get label() { return tr("cloudGpuCard.privateHttpsEndpoint"); },
     placeholder: "https://gpu.example.com",
   },
 ];
@@ -141,12 +142,12 @@ export function CloudGpuCard({
       onCloudChanged?.();
       onNotice?.(
         next.enabled
-          ? "已启用可选自带云 GPU 算力（混合模式自动加速，异常时无缝回退本机 GPU）"
-          : "已关闭云端算力，保持 100% 本机离线推理",
+          ? tr("cloudGpuCard.cloudGpuEnabledHybridModeAccelerates")
+          : tr("cloudGpuCard.cloudOffAllInferenceRunsOffline"),
       );
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
-      setError(err instanceof Error ? err.message : "保存云算力配置失败");
+      setError(err instanceof Error ? err.message : tr("cloudGpuCard.couldNotSaveCloudSettings"));
     } finally {
       if (mountedRef.current && actionSeqRef.current === actionSeq) setActionBusy(null);
     }
@@ -172,7 +173,7 @@ export function CloudGpuCard({
       }
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
-      setError(err instanceof Error ? err.message : "云算力连通性测试失败");
+      setError(err instanceof Error ? err.message : tr("cloudGpuCard.cloudConnectionTestFailed"));
     } finally {
       if (mountedRef.current && actionSeqRef.current === actionSeq) setActionBusy(null);
     }
@@ -193,8 +194,8 @@ export function CloudGpuCard({
         <span id="ai-cloud-gpu-title" className="ai-section-title">
           {status?.enabled ? <Cloud size={13} aria-hidden="true" /> : <CloudOff size={13} aria-hidden="true" />}{" "}
           {sharedWithPersonal
-            ? "私有云节点（Cloud Run / SSH 隧道）"
-            : "自带云算力（Google Cloud GPU / 私有节点）"}
+            ? tr("cloudGpuCard.privateCloudCloudRunSsh")
+            : tr("cloudGpuCard.yourCloudGpuGoogleCloudPrivate")}
         </span>
         <button
           type="button"
@@ -202,23 +203,23 @@ export function CloudGpuCard({
           onClick={() => setExpanded((prev) => !prev)}
           aria-expanded={expanded}
         >
-          {expanded ? "收起" : status?.enabled ? "已连接 · 编辑" : "纯本地 · 配置"}
+          {expanded ? tr("cloudGpuCard.collapse") : status?.enabled ? tr("cloudGpuCard.connectedEdit") : tr("cloudGpuCard.localConfigure")}
         </button>
       </div>
 
       {!expanded && (
         <p className="ai-personal-message">
           {status?.enabled
-            ? `当前已接入云节点 (${status.base_url})${sharedWithPersonal ? "，与上方 Colab 节点同步" : ""}；异常时自动回退本机显卡。`
+            ? tr("cloudGpuCard.cloudConnectedFallsBackToLocal", { base_url: status.base_url, value: sharedWithPersonal ? tr("cloudGpuCard.syncedWithColabAbove") : "" })
             : sharedWithPersonal
-              ? "与上方 Colab 节点共用云端配置，如需切换为 Cloud Run L4 或 SSH 隧道可展开配置。"
-              : "本机显卡在严格串行模式下即可独立完成全部 AI 精修；如需接入自有 Google Cloud L4 / GCE GPU 可展开配置。"}
+              ? tr("cloudGpuCard.sharesSettingsWithColabAboveExpand")
+              : tr("cloudGpuCard.sequentialModeRunsAllEditsLocally")}
         </p>
       )}
 
       {expanded && (
         <div className="ai-model-row ai-personal-model">
-          <div className="ai-tier-pills ai-pills-3" role="group" aria-label="云 GPU 节点类型">
+          <div className="ai-tier-pills ai-pills-3" role="group" aria-label={tr("cloudGpuCard.cloudGpuType")}>
             {PROVIDER_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
@@ -240,7 +241,7 @@ export function CloudGpuCard({
           <div className="ai-personal-model-line">
             <input
               type="url"
-              aria-label="云端 GPU 服务地址"
+              aria-label={tr("cloudGpuCard.cloudGpuEndpoint")}
               placeholder={activeProvider.placeholder}
               value={baseUrl}
               disabled={busy !== null}
@@ -254,11 +255,11 @@ export function CloudGpuCard({
           <div className="ai-personal-model-line">
             <input
               type="password"
-              aria-label="Bearer 访问密钥"
+              aria-label={tr("cloudGpuCard.bearerToken")}
               placeholder={
                 status?.has_token
-                  ? "已安全保存 Bearer Token（留空保持不变）"
-                  : "可选：Bearer Token（部署脚本自动生成）"
+                  ? tr("cloudGpuCard.tokenStoredSecurelyLeaveBlankTo")
+                  : tr("cloudGpuCard.optionalDeploymentToken")
               }
               value={tokenDraft}
               disabled={busy !== null}
@@ -274,7 +275,7 @@ export function CloudGpuCard({
               onClick={() => void handleTest()}
             >
               <PlugZap size={13} aria-hidden="true" />
-              {busy === "test" ? "正在探测…" : "测试连通性"}
+              {busy === "test" ? tr("cloudGpuCard.probing") : tr("cloudGpuCard.testConnection")}
             </button>
             <button
               type="button"
@@ -282,7 +283,7 @@ export function CloudGpuCard({
               disabled={busy !== null || !baseUrl.trim()}
               onClick={() => void handleSave(true)}
             >
-              保存并启用云算力
+              {tr("cloudGpuCard.saveAndEnableCloud")}
             </button>
             {status?.enabled && (
               <button
@@ -291,14 +292,14 @@ export function CloudGpuCard({
                 disabled={busy !== null}
                 onClick={() => void handleSave(false)}
               >
-                关闭并切回纯本地
+                {tr("cloudGpuCard.disableAndReturnToLocal")}
               </button>
             )}
           </div>
 
           <p className="ai-personal-message">
-            仅支持 HTTPS 远端地址或本机 SSH 隧道（127.0.0.1），部署脚本位于仓库{" "}
-            <code>deploy/gcp-gpu-worker/</code>（Google Cloud Run L4 闲置自动缩容 0 费用）。
+            {tr("cloudGpuCard.useHttpsOrALocalSsh")}{" "}
+            <code>deploy/gcp-gpu-worker/</code>{tr("cloudGpuCard.cloudRunL4ScalesToZero")}
           </p>
 
           {testResult && (
@@ -307,8 +308,8 @@ export function CloudGpuCard({
               role="status"
             >
               {testResult.ok
-                ? `连接成功（${testResult.latency_ms} ms）${remoteGpuLabel ? ` · 远端显卡：${remoteGpuLabel}` : ""}`
-                : `无法连接：${testResult.error ?? testResult.status}`}
+                ? tr("cloudGpuCard.connectedMs", { latency_ms: testResult.latency_ms, value: remoteGpuLabel ? " " + tr("cloudGpuCard.remoteGpu", { remoteGpuLabel }) : "" })
+                : tr("cloudGpuCard.connectionFailed", { status: testResult.error ?? testResult.status })}
             </p>
           )}
           {error && (

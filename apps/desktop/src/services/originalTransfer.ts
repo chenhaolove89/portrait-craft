@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 export interface OriginalSaveHandle {
   createWritable: () => Promise<WritableStream<Uint8Array>>;
 }
@@ -27,7 +28,7 @@ export async function saveOriginalFile(
       throw reason;
     }
     const response = await download();
-    if (!response.body) throw new Error("浏览器无法流式读取原图，请使用新版 Chrome 或 Edge。");
+    if (!response.body) throw new Error(tr("originalTransfer.browserCannotStreamOriginalsUseA"));
     await response.body.pipeTo(await handle.createWritable());
     return true;
   }

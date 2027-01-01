@@ -77,9 +77,9 @@ describe("preset library persistence and interchange", () => {
   });
 
   it("rejects unsupported formats, invalid bundles, and unsafe thumbnail data", () => {
-    expect(() => parseRecipeBundle("{}")).toThrow(/version 1/);
-    expect(() => parseRecipeBundle(JSON.stringify({ kind: "portrait-craft.preset-library", version: 2, presets: [] }))).toThrow(/version 1/);
-    expect(() => parseRecipeBundle(JSON.stringify({ kind: "portrait-craft.preset-library", version: 1, presets: [] }))).toThrow(/between 1 and 64/);
+    expect(() => parseRecipeBundle("{}")).toThrow(/版本 1/);
+    expect(() => parseRecipeBundle(JSON.stringify({ kind: "portrait-craft.preset-library", version: 2, presets: [] }))).toThrow(/版本 1/);
+    expect(() => parseRecipeBundle(JSON.stringify({ kind: "portrait-craft.preset-library", version: 1, presets: [] }))).toThrow(/1 至 64/);
     const bundle = JSON.parse(createRecipeBundle([createSavedRecipe("Safe", makeRecipe())])) as {
       presets: Array<{ thumbnail: string }>;
     };
@@ -113,7 +113,7 @@ describe("preset library persistence and interchange", () => {
           method: "reinhard",
         },
       };
-      expect(() => parseRecipeBundle(JSON.stringify(crafted))).toThrow(/network or device path/i);
+      expect(() => parseRecipeBundle(JSON.stringify(crafted))).toThrow(/网络或设备路径/);
       const normalized = normalizeRecipe(crafted as ReturnType<typeof makeRecipe>);
       expect(normalized.color_match).toBeNull();
     }

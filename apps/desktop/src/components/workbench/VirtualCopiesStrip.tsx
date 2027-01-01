@@ -1,3 +1,4 @@
+import { tr } from "../../i18n";
 import { useEffect, useState } from "react";
 import { Check, Layers, Pencil, Plus, Trash2, X } from "lucide-react";
 import type { VirtualCopy } from "../../services/virtualCopies";
@@ -39,14 +40,14 @@ export function VirtualCopiesStrip({
   if (virtualCopies.length === 0) return null;
 
   return (
-    <div className="vc-bar" aria-label="同图虚拟副本（A/B 风格快照）">
-      <span className="vc-bar-title" title="同图虚拟副本 (A/B 风格快照)">
+    <div className="vc-bar" aria-label={tr("virtualCopiesStrip.virtualCopiesForThisPhotoA")}>
+      <span className="vc-bar-title" title={tr("virtualCopiesStrip.virtualCopiesABStyles")}>
         <Layers size={11} aria-hidden="true" />
-        <span className="pc-sr-only">虚拟副本 (A/B)</span>
-        <span aria-hidden="true">快照</span>
+        <span className="pc-sr-only">{tr("virtualCopiesStrip.virtualCopiesAB")}</span>
+        <span aria-hidden="true">{tr("virtualCopiesStrip.snapshot")}</span>
       </span>
 
-      <div className="vc-pills" role="tablist" aria-label="虚拟副本切换条">
+      <div className="vc-pills" role="tablist" aria-label={tr("virtualCopiesStrip.switchVirtualCopies")}>
         {virtualCopies.map((copy) => {
           const isActive = copy.id === activeVirtualCopyId;
           const isEditing = editingCopyId === copy.id;
@@ -62,7 +63,7 @@ export function VirtualCopiesStrip({
               >
                 <input
                   type="text"
-                  aria-label="重命名虚拟副本"
+                  aria-label={tr("virtualCopiesStrip.renameVirtualCopy")}
                   value={editingCopyName}
                   maxLength={48}
                   autoFocus
@@ -78,7 +79,7 @@ export function VirtualCopiesStrip({
                 <button
                   type="submit"
                   className="vc-mini-action"
-                  aria-label="确认重命名"
+                  aria-label={tr("virtualCopiesStrip.confirmRename")}
                   onMouseDown={(event) => event.preventDefault()}
                 >
                   <Check size={11} aria-hidden="true" />
@@ -86,7 +87,7 @@ export function VirtualCopiesStrip({
                 <button
                   type="button"
                   className="vc-mini-action"
-                  aria-label="取消重命名"
+                  aria-label={tr("virtualCopiesStrip.cancelRename")}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => setEditingCopyId(null)}
                 >
@@ -106,7 +107,7 @@ export function VirtualCopiesStrip({
               <button
                 type="button"
                 className="vc-pill-label"
-                title={`切换到「${copy.name}」· 双击重命名`}
+                title={tr("virtualCopiesStrip.switchToDoubleClickToRename", { name: copy.name })}
                 onClick={() => {
                   if (!isActive) onSelectVirtualCopy(copy.id);
                 }}
@@ -121,8 +122,8 @@ export function VirtualCopiesStrip({
                 <button
                   type="button"
                   className="vc-mini-action"
-                  aria-label={`重命名 ${copy.name}`}
-                  title="重命名副本"
+                  aria-label={tr("virtualCopiesStrip.rename", { name: copy.name })}
+                  title={tr("virtualCopiesStrip.renameCopy")}
                   onClick={(event) => {
                     event.stopPropagation();
                     setEditingCopyId(copy.id);
@@ -136,8 +137,8 @@ export function VirtualCopiesStrip({
                 <button
                   type="button"
                   className="vc-mini-action is-danger"
-                  aria-label={`删除 ${copy.name}`}
-                  title="删除虚拟副本"
+                  aria-label={tr("aiModelCenterDialog.delete", { modelName: copy.name })}
+                  title={tr("virtualCopiesStrip.deleteVirtualCopy")}
                   onClick={(event) => {
                     event.stopPropagation();
                     onDeleteVirtualCopy(copy.id);
@@ -155,8 +156,8 @@ export function VirtualCopiesStrip({
         type="button"
         className="vc-add-icon-btn"
         disabled={virtualCopies.length >= 12}
-        title="以当前手调参数派生轻量虚拟副本（绝不复制原片文件）"
-        aria-label="新建副本"
+        title={tr("virtualCopiesStrip.createASettingsSnapshotWithoutDuplicating")}
+        aria-label={tr("virtualCopiesStrip.newCopy")}
         onClick={onCreateVirtualCopy}
       >
         <Plus size={12} aria-hidden="true" />

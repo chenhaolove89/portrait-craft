@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { Contrast, Eye, EyeOff, Moon, Sun, Trash2, Undo2 } from "lucide-react";
 import type { DodgeBurnRange, EditSettings } from "../types/api";
 import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
@@ -13,9 +14,9 @@ interface ManualDodgeBurnControlsProps {
 }
 
 const RANGES: Array<{ id: DodgeBurnRange; label: string }> = [
-  { id: "shadows", label: "阴影" },
-  { id: "midtones", label: "中间调" },
-  { id: "highlights", label: "高光" },
+  { id: "shadows", get label() { return tr("centerViewport.shadows"); } },
+  { id: "midtones", get label() { return tr("centerViewport.midtones"); } },
+  { id: "highlights", get label() { return tr("centerViewport.highlights"); } },
 ];
 
 export function ManualDodgeBurnControls({
@@ -34,7 +35,7 @@ export function ManualDodgeBurnControls({
     <div className="dodge-burn-controls">
       <div className="liquify-header-row">
         <span className="liquify-count-badge tnum">
-          <Contrast size={12} aria-hidden="true" /> 减淡 {dodgeCount} · 加深 {burnCount}
+          <Contrast size={12} aria-hidden="true" /> {tr("manualDodgeBurnControls.dodge")} {dodgeCount} {tr("manualDodgeBurnControls.burn")} {burnCount}
         </span>
         <button
           type="button"
@@ -43,32 +44,32 @@ export function ManualDodgeBurnControls({
           aria-pressed={state.active}
           onClick={() => onState({ active: !state.active })}
         >
-          {state.active ? "退出中性灰" : "进入中性灰画笔"}
+          {state.active ? tr("manualDodgeBurnControls.exitDodgeAndBurn") : tr("manualDodgeBurnControls.startDodgeAndBurn")}
         </button>
       </div>
 
-      <div className="edit-tabs dodge-burn-mode-tabs" role="group" aria-label="中性灰光影模式">
+      <div className="edit-tabs dodge-burn-mode-tabs" role="group" aria-label={tr("manualDodgeBurnControls.dodgeAndBurnMode")}>
         <button
           type="button"
           aria-pressed={state.active && state.mode === "dodge"}
           disabled={!previewReady}
-          title="柔和提亮鼻梁、眉骨、苹果肌或泪沟暗影"
+          title={tr("manualDodgeBurnControls.lightenNoseBrowCheekbonesOrTear")}
           onClick={() => onState({ active: true, mode: "dodge" })}
         >
-          <Sun size={13} aria-hidden="true" /> 减淡提亮 (Dodge)
+          <Sun size={13} aria-hidden="true" /> {tr("centerViewport.dodge")}
         </button>
         <button
           type="button"
           aria-pressed={state.active && state.mode === "burn"}
           disabled={!previewReady}
-          title="柔和压暗下颌缘、鼻侧与发际修容阴影"
+          title={tr("manualDodgeBurnControls.shadeJawNoseAndHairlineGently")}
           onClick={() => onState({ active: true, mode: "burn" })}
         >
-          <Moon size={13} aria-hidden="true" /> 加深修容 (Burn)
+          <Moon size={13} aria-hidden="true" /> {tr("centerViewport.burn")}
         </button>
       </div>
 
-      <div className="edit-tabs dodge-burn-range-tabs" role="group" aria-label="作用色调范围">
+      <div className="edit-tabs dodge-burn-range-tabs" role="group" aria-label={tr("manualDodgeBurnControls.tonalRange")}>
         {RANGES.map((item) => (
           <button
             key={item.id}
@@ -84,7 +85,7 @@ export function ManualDodgeBurnControls({
 
       <div className="slider-stack">
         <OpticalSlider
-          label="画笔半径 ([ / ])"
+          label={tr("frequencySeparationControls.brushRadius")}
           min={0.004}
           max={0.28}
           step={0.004}
@@ -92,11 +93,11 @@ export function ManualDodgeBurnControls({
           defaultValue={0.04}
           value={state.radius}
           disabled={!previewReady}
-          hint="相对画面边长的中性灰画笔半径比例"
+          hint={tr("manualDodgeBurnControls.dodgeAndBurnRadiusRelativeTo")}
           onChange={(val) => onState({ radius: val })}
         />
         <OpticalSlider
-          label="边缘羽化"
+          label={tr("frequencySeparationControls.feather")}
           min={0}
           max={1}
           step={0.05}
@@ -106,7 +107,7 @@ export function ManualDodgeBurnControls({
           onChange={(val) => onState({ feather: val })}
         />
         <OpticalSlider
-          label="笔触流量"
+          label={tr("frequencySeparationControls.flow")}
           min={0.05}
           max={1}
           step={0.02}
@@ -116,7 +117,7 @@ export function ManualDodgeBurnControls({
           onChange={(val) => onState({ flow: val })}
         />
         <OpticalSlider
-          label="数位板压感灵敏度"
+          label={tr("frequencySeparationControls.penPressureSensitivity")}
           min={0}
           max={1}
           step={0.05}
@@ -125,13 +126,13 @@ export function ManualDodgeBurnControls({
           suffix="%"
           value={state.pressureSensitivity ?? 0.85}
           disabled={!previewReady}
-          hint="Wacom/手写笔动态压感控制单步流量与倾角柔化；鼠标绘制自动保持恒定流量"
+          hint={tr("manualDodgeBurnControls.penPressureAndTiltControlFlow")}
           onChange={(val) => onState({ pressureSensitivity: val })}
         />
       </div>
 
       {strokes.length >= 128 && (
-        <p className="person-hint" role="status">已达 128 笔上限，撤销或清空后可继续绘制。</p>
+        <p className="person-hint" role="status">{tr("manualDodgeBurnControls.128StrokesReachedUndoOrClear")}</p>
       )}
 
       <div className="local-layer-actions liquify-actions">
@@ -141,16 +142,16 @@ export function ManualDodgeBurnControls({
           onClick={() => onState({ showOverlay: !state.showOverlay })}
         >
           {state.showOverlay ? <Eye size={12} aria-hidden="true" /> : <EyeOff size={12} aria-hidden="true" />}
-          {state.showOverlay ? "显示笔触轨迹" : "隐藏笔触轨迹"}
+          {state.showOverlay ? tr("manualDodgeBurnControls.showStrokePaths") : tr("manualDodgeBurnControls.hideStrokePaths")}
         </button>
         <button
           type="button"
           className="link-btn icon-link"
           disabled={!strokes.length}
           onClick={onUndo}
-          title="撤销最后一笔中性灰加深/减淡"
+          title={tr("manualDodgeBurnControls.undoLastDodgeOrBurnStroke")}
         >
-          <Undo2 size={12} aria-hidden="true" /> 单笔撤销
+          <Undo2 size={12} aria-hidden="true" /> {tr("manualDodgeBurnControls.undoStroke")}
         </button>
         <button
           type="button"
@@ -158,7 +159,7 @@ export function ManualDodgeBurnControls({
           disabled={!strokes.length}
           onClick={onClear}
         >
-          <Trash2 size={12} aria-hidden="true" /> 清空全部
+          <Trash2 size={12} aria-hidden="true" /> {tr("frequencySeparationControls.clearAll")}
         </button>
       </div>
     </div>

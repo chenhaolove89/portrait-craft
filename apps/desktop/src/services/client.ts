@@ -1,3 +1,7 @@
+import { locale } from "../i18n";
+import { nativeMessage } from "../i18n/native";
+import { tr } from "../i18n";
+import { errorDetail } from "./errorDetail";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   AgentEvent,
@@ -223,14 +227,14 @@ export function configureBackendConnection(
     return;
   }
   if (profile.mode && profile.mode !== lockedMode) {
-    throw new Error(`当前安装包已构建期锁定为 ${lockedMode} 模式，不允许运行时切换模式。`);
+    throw new Error(tr("client.thisBuildIsLockedToMode", { lockedMode }));
   }
   const effectiveUrl =
     lockedMode === "cloud_saas" && getBuildLockedCloudUrl()
       ? getBuildLockedCloudUrl()
       : profile.baseUrl.trim().replace(/\/$/, "");
   if (!/^https?:\/\//i.test(effectiveUrl)) {
-    throw new Error("远端后端地址必须以 http:// 或 https:// 开头。");
+    throw new Error(tr("client.remoteUrlMustBeginWithHttp"));
   }
   remoteBackendProfile = {
     mode: lockedMode,
@@ -324,14 +328,14 @@ export async function getNativeBackendStatus(): Promise<NativeBackendStatus | nu
   if (!isTauri()) return null;
   const status = await invoke<NativeBackendStatus>("get_backend_status").catch(() => null);
   syncNativeBindingFromStatus(status);
-  return status;
+  return status?.last_error ? { ...status, last_error: nativeMessage(status.last_error) } : status;
 }
 
 export async function restartNativeBackend(): Promise<NativeBackendStatus | null> {
   if (!isTauri()) return null;
   const status = await invoke<NativeBackendStatus>("restart_backend").catch(() => null);
   syncNativeBindingFromStatus(status);
-  return status;
+  return status?.last_error ? { ...status, last_error: nativeMessage(status.last_error) } : status;
 }
 
 export async function waitForNativeBackendReady(options?: {
@@ -447,7 +451,7 @@ export async function probeBackendServer(
       license: null,
       nasMounts: [],
       scheduler: null,
-      error: "服务器地址必须以 http:// 或 https:// 开头。",
+      error: tr("client.serverUrlMustBeginWithHttp"),
     };
   }
   const headers: Record<string, string> = {};
@@ -478,10 +482,10 @@ export async function probeBackendServer(
       scheduler: null,
       error:
         ed.status === 403
-          ? "服务器拒绝访问（HTTP 403），请检查访问令牌 Token。"
+          ? tr("client.accessDeniedHttp403CheckThe")
           : ed.status > 0
-            ? `无法读取服务端版本信息（HTTP ${ed.status}）。`
-            : "无法连接到目标服务器，请确认地址、端口与防火墙设置。",
+            ? tr("client.cannotReadServerVersionHttp", { status: ed.status })
+            : tr("client.cannotConnectCheckAddressPortAnd"),
     };
   }
 
@@ -513,7 +517,7 @@ function toWsBaseUrl(httpBase: string): string {
 
 export class ApiHttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, readonly licenseReason?: string) {
     super(message);
     this.name = "ApiHttpError";
     this.status = status;
@@ -532,7 +536,7 @@ function shouldSetDefaultJsonContentType(body: RequestInit["body"]): boolean {
 }
 
 function buildRequestHeaders(init?: RequestInit): Record<string, string> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { "Accept-Language": locale() };
   if (shouldSetDefaultJsonContentType(init?.body)) {
     headers["Content-Type"] = "application/json";
   }
@@ -573,36 +577,15 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
   }
   if (!response.ok) {
     let detail = `HTTP ${response.status}`;
+    let licenseReason: string | undefined;
     try {
-      const payload = (await response.json()) as {
-        detail?: string | Array<{ msg?: string; loc?: Array<string | number>; type?: string }>;
-      };
-      if (typeof payload.detail === "string" && payload.detail) {
-        detail = payload.detail;
-      } else if (Array.isArray(payload.detail)) {
-        const extraCount = payload.detail.filter((entry) => entry.type === "extra_forbidden").length;
-        const formatted = Array.from(
-          new Set(
-            payload.detail
-              .map((entry) => {
-                const field = Array.isArray(entry.loc)
-                  ? entry.loc.filter((part) => part !== "body").join(".")
-                  : "";
-                if (!entry.msg) return "";
-                return field ? `${field}: ${entry.msg}` : entry.msg;
-              })
-              .filter(Boolean),
-          ),
-        );
-        const summary = formatted.slice(0, 3).join("；") + (formatted.length > 3 ? ` 等共 ${formatted.length} 项` : "");
-        detail = extraCount >= 3
-          ? `前后端版本不匹配，请完全退出后重启桌面端：${summary}`
-          : summary || detail;
-      }
+      const decoded = errorDetail(await response.json(), detail);
+      detail = decoded.message;
+      licenseReason = decoded.licenseReason;
     } catch {
       // ignore non-JSON body
     }
-    throw new ApiHttpError(response.status, detail);
+    throw new ApiHttpError(response.status, detail, licenseReason);
   }
   return response;
 }
@@ -915,7 +898,7 @@ export async function sampleLocalColor(
     },
   );
   if (!Array.isArray(rgb) || rgb.length !== 3 || !rgb.every((v) => Number.isFinite(v) && v >= 0 && v <= 1)) {
-    throw new Error("取色结果无效，请重新取色。");
+    throw new Error(tr("client.invalidSamplePickTheColorAgain"));
   }
   return rgb;
 }
@@ -1100,7 +1083,7 @@ export async function analyzeCulling(options: AnalyzeCullingOptions): Promise<Cu
 
   while (status.status !== "completed") {
     if (status.status === "failed") {
-      throw new Error(status.error || "AI 智能选片分析失败");
+      throw new Error(status.error || tr("client.aiCullingFailed"));
     }
     if (options.signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
@@ -1118,7 +1101,7 @@ export async function analyzeCulling(options: AnalyzeCullingOptions): Promise<Cu
   }
 
   if (!status.report) {
-    throw new Error("AI 智能选片结果为空");
+    throw new Error(tr("client.noAiCullingResults"));
   }
   return status.report;
 }
@@ -1634,7 +1617,7 @@ export async function remapCleanupFaces(
     body: JSON.stringify({ ...source, next_cleanup_id: nextId, face_indices: edits.map((e) => e.face_index) }),
   });
   if (indices.length !== edits.length || indices.some((idx) => !Number.isInteger(idx) || idx < 0)) {
-    throw new Error("无法核对逐人精修归属。");
+    throw new Error(tr("client.couldNotVerifyPerPersonAssignments"));
   }
   return edits.map((edit, i) => ({ ...edit, face_index: indices[i] }));
 }

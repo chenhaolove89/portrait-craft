@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DodgeBurnEditorState } from "../components/DodgeBurnCanvas";
 import { DEFAULT_FREQ_SEP_STATE } from "../components/FrequencySeparationCanvas";
@@ -139,7 +140,7 @@ export function useManualCanvasTools({
           (layer) => ({ ...layer, strokes: [...layer.strokes, stroke].slice(-64) }),
         ),
       },
-    }, stroke.mode === "erase" ? "Erase local mask" : "Paint local mask", false);
+    }, stroke.mode === "erase" ? tr("useManualCanvasTools.eraseLocalMask") : tr("useManualCanvasTools.paintLocalMask"), false);
   }, [commit, recipe]);
 
   const handleLocalUpdateLayer = useCallback((updatedLayer: LocalAdjustment, doCommit: boolean, label: string) => {
@@ -187,13 +188,13 @@ export function useManualCanvasTools({
       }));
       commit(
         { ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: nextLayers } },
-        "颜色范围吸管取色",
+        tr("useManualCanvasTools.sampleColorRange"),
         false,
       );
       setLocalEditorState((current) => ({ ...current, colorRangePicker: false, showMask: true }));
     } catch (err) {
       if (!controller.signal.aborted) {
-        setEditorFeedback(err instanceof Error ? err.message : "取色失败，请重试。");
+        setEditorFeedback(err instanceof Error ? err.message : tr("useManualCanvasTools.couldNotSampleColorTryAgain"));
       }
     } finally {
       if (rangeAbortRef.current === controller) rangeAbortRef.current = null;
@@ -226,7 +227,7 @@ export function useManualCanvasTools({
         ...recipe.adjustments,
         liquify_strokes: [...existing, stroke],
       },
-    }, stroke.mode === "reconstruct" ? "液化重建笔刷" : "手工液化推拉", false);
+    }, stroke.mode === "reconstruct" ? tr("useManualCanvasTools.liquifyReconstructBrush") : tr("useManualCanvasTools.manualLiquifyPush"), false);
   }, [commit, recipe]);
 
   const handleFreezeStroke = useCallback((stroke: BrushStroke) => {
@@ -238,7 +239,7 @@ export function useManualCanvasTools({
         ...recipe.adjustments,
         liquify_freeze_strokes: [...existing, stroke],
       },
-    }, stroke.mode === "erase" ? "擦除液化冻结区" : "绘制液化冻结保护", false);
+    }, stroke.mode === "erase" ? tr("useManualCanvasTools.eraseLiquifyFreezeMask") : tr("useManualCanvasTools.paintLiquifyFreezeMask"), false);
   }, [commit, recipe]);
 
   const handleUndoLiquify = useCallback(() => {
@@ -250,7 +251,7 @@ export function useManualCanvasTools({
         ...recipe.adjustments,
         liquify_strokes: existing.slice(0, -1),
       },
-    }, "撤销上一笔液化", false);
+    }, tr("useManualCanvasTools.undoLastLiquifyStroke"), false);
   }, [commit, recipe]);
 
   const handleUndoFreeze = useCallback(() => {
@@ -262,7 +263,7 @@ export function useManualCanvasTools({
         ...recipe.adjustments,
         liquify_freeze_strokes: existing.slice(0, -1),
       },
-    }, "撤销上一笔冻结蒙版", false);
+    }, tr("useManualCanvasTools.undoLastFreezeStroke"), false);
   }, [commit, recipe]);
 
   const handleClearLiquify = useCallback(() => {
@@ -270,7 +271,7 @@ export function useManualCanvasTools({
     commit({
       ...recipe,
       adjustments: { ...recipe.adjustments, liquify_strokes: [] },
-    }, "清空手工液化", false);
+    }, tr("useManualCanvasTools.clearManualLiquify"), false);
   }, [commit, recipe]);
 
   const handleClearFreeze = useCallback(() => {
@@ -278,7 +279,7 @@ export function useManualCanvasTools({
     commit({
       ...recipe,
       adjustments: { ...recipe.adjustments, liquify_freeze_strokes: [] },
-    }, "清空液化冻结蒙版", false);
+    }, tr("useManualCanvasTools.clearLiquifyFreezeMask"), false);
   }, [commit, recipe]);
 
   const updateDodgeBurnState = useCallback((patch: Partial<DodgeBurnEditorState>) => {
@@ -294,7 +295,7 @@ export function useManualCanvasTools({
         ...recipe.adjustments,
         dodge_burn_strokes: [...existing, stroke],
       },
-    }, stroke.mode === "dodge" ? "中性灰减淡提亮" : "中性灰加深修容", false);
+    }, stroke.mode === "dodge" ? tr("useManualCanvasTools.dodgeHighlights") : tr("useManualCanvasTools.burnContours"), false);
   }, [commit, recipe]);
 
   const handleUndoDodgeBurn = useCallback(() => {
@@ -306,7 +307,7 @@ export function useManualCanvasTools({
         ...recipe.adjustments,
         dodge_burn_strokes: existing.slice(0, -1),
       },
-    }, "撤销上一笔中性灰", false);
+    }, tr("useManualCanvasTools.undoLastDodgeOrBurnStroke"), false);
   }, [commit, recipe]);
 
   const handleClearDodgeBurn = useCallback(() => {
@@ -314,7 +315,7 @@ export function useManualCanvasTools({
     commit({
       ...recipe,
       adjustments: { ...recipe.adjustments, dodge_burn_strokes: [] },
-    }, "清空全部中性灰笔刷", false);
+    }, tr("useManualCanvasTools.clearAllDodgeAndBurnStrokes"), false);
   }, [commit, recipe]);
 
   const updateFreqSepState = useCallback((patch: Partial<FrequencySeparationEditorState>) => {
@@ -347,7 +348,7 @@ export function useManualCanvasTools({
           low_strokes: [...current.low_strokes, stroke],
         },
       },
-    }, stroke.mode === "mixer_smooth" ? "高低频·低频柔笔匀光影" : "高低频·低频吸色柔涂", false);
+    }, stroke.mode === "mixer_smooth" ? tr("useManualCanvasTools.lowFrequencyEvenLighting") : tr("useManualCanvasTools.lowFrequencySampleAndBlend"), false);
   }, [commit, recipe]);
 
   const handleFreqSepHighStroke = useCallback((stroke: FreqSepHighStroke) => {
@@ -362,7 +363,7 @@ export function useManualCanvasTools({
           high_strokes: [...current.high_strokes, stroke],
         },
       },
-    }, stroke.mode === "high_clone" ? "高低频·高频克隆图章" : "高低频·高频祛瑕疵/碎发", false);
+    }, stroke.mode === "high_clone" ? tr("useManualCanvasTools.highFrequencyCloneStamp") : tr("useManualCanvasTools.highFrequencyBlemishesAndFlyaways"), false);
   }, [commit, recipe]);
 
   const handleUndoFreqSepLow = useCallback(() => {
@@ -377,7 +378,7 @@ export function useManualCanvasTools({
           low_strokes: current.low_strokes.slice(0, -1),
         },
       },
-    }, "撤销上一笔低频光影", false);
+    }, tr("useManualCanvasTools.undoLastLowFrequencyStroke"), false);
   }, [commit, recipe]);
 
   const handleUndoFreqSepHigh = useCallback(() => {
@@ -392,7 +393,7 @@ export function useManualCanvasTools({
           high_strokes: current.high_strokes.slice(0, -1),
         },
       },
-    }, "撤销上一笔高频纹理", false);
+    }, tr("useManualCanvasTools.undoLastHighFrequencyStroke"), false);
   }, [commit, recipe]);
 
   const handleClearFreqSep = useCallback(() => {
@@ -408,7 +409,7 @@ export function useManualCanvasTools({
           high_strokes: [],
         },
       },
-    }, "清空全部高低频笔刷", false);
+    }, tr("useManualCanvasTools.clearAllFrequencySeparationStrokes"), false);
   }, [commit, recipe]);
 
   const enterCropMode = useCallback(() => {
@@ -426,7 +427,7 @@ export function useManualCanvasTools({
           ...recipe.adjustments,
           framing: normalizeFraming(draftFraming),
         },
-      }, "构图裁切与透视校正");
+      }, tr("useManualCanvasTools.cropAndPerspectiveCorrection"));
     }
     setCropMode(false);
     setDraftFraming(null);
@@ -473,13 +474,13 @@ export function useManualCanvasTools({
             tint: sample.tint,
           },
         },
-      }, "白平衡吸管校准");
+      }, tr("useManualCanvasTools.whiteBalanceEyedropper"));
       setEditorFeedback(
-        `白平衡已校准 · 色温 ${Math.round(sample.temperature * 100)} / 色调 ${Math.round(sample.tint * 100)}`,
+        tr("useManualCanvasTools.whiteBalanceSetTemperatureTint", { value: Math.round(sample.temperature * 100), value2: Math.round(sample.tint * 100) }),
       );
     } catch (err) {
       if (controller.signal.aborted) return;
-      setEditorFeedback(err instanceof Error ? err.message : "白平衡采样失败，请重试。");
+      setEditorFeedback(err instanceof Error ? err.message : tr("useManualCanvasTools.whiteBalanceSamplingFailedTryAgain"));
     } finally {
       if (wbAbortRef.current === controller) {
         wbAbortRef.current = null;
@@ -508,8 +509,8 @@ export function useManualCanvasTools({
       if (current.length >= 64) return;
       const mask_corrections = { ...adjustments.mask_corrections, [tool]: [...current, stroke] };
       const label = tool === "protect"
-        ? (stroke.mode === "erase" ? "擦除护痣保护区" : "涂抹护痣保护区")
-        : (stroke.mode === "erase" ? "擦除人像蒙版" : "增加人像蒙版");
+        ? (stroke.mode === "erase" ? tr("useManualCanvasTools.eraseMoleProtection") : tr("useManualCanvasTools.paintMoleProtection"))
+        : (stroke.mode === "erase" ? tr("useManualCanvasTools.erasePortraitMask") : tr("useManualCanvasTools.addPortraitMask"));
       commit({ ...recipe, adjustments: { ...adjustments, mask_corrections } }, label, false);
     } else if (tool === "heal" || tool === "clone") {
       if (adjustments.repairs.length >= 64 || (tool === "clone" && !cloneSource)) return;
@@ -524,7 +525,7 @@ export function useManualCanvasTools({
         source: tool === "clone" ? cloneSource : null,
         engine: tool === "heal" ? "cv" : undefined,
       }];
-      commit({ ...recipe, adjustments: { ...adjustments, repairs } }, tool === "heal" ? "Heal stroke" : "Clone stroke", false);
+      commit({ ...recipe, adjustments: { ...adjustments, repairs } }, tool === "heal" ? tr("useManualCanvasTools.healStroke") : tr("useManualCanvasTools.cloneStroke"), false);
     }
   }, [commit, recipe, repairEditor]);
 
@@ -536,13 +537,13 @@ export function useManualCanvasTools({
       const current = adjustments.mask_corrections[tool] ?? [];
       if (!current.length) return;
       const mask_corrections = { ...adjustments.mask_corrections, [tool]: current.slice(0, -1) };
-      commit({ ...recipe, adjustments: { ...adjustments, mask_corrections } }, "撤销上一笔蒙版", false);
+      commit({ ...recipe, adjustments: { ...adjustments, mask_corrections } }, tr("useManualCanvasTools.undoLastMaskStroke"), false);
       return;
     }
     const lastIdx = [...adjustments.repairs].map((s) => s.kind).lastIndexOf(tool);
     if (lastIdx < 0) return;
     const repairs = [...adjustments.repairs.slice(0, lastIdx), ...adjustments.repairs.slice(lastIdx + 1)];
-    commit({ ...recipe, adjustments: { ...adjustments, repairs } }, "撤销上一笔修复", false);
+    commit({ ...recipe, adjustments: { ...adjustments, repairs } }, tr("useManualCanvasTools.undoLastRepairStroke"), false);
   }, [commit, recipe, repairEditor]);
 
   const clearRepairStrokes = useCallback(() => {
@@ -552,7 +553,7 @@ export function useManualCanvasTools({
     const cleared = tool === "skin" || tool === "hairline" || tool === "protect"
       ? { ...adjustments, mask_corrections: { ...adjustments.mask_corrections, [tool]: [] } }
       : { ...adjustments, repairs: adjustments.repairs.filter((stroke) => stroke.kind !== tool) };
-    commit({ ...recipe, adjustments: cleared }, "Clear repair strokes", false);
+    commit({ ...recipe, adjustments: cleared }, tr("useManualCanvasTools.clearRepairStrokes"), false);
   }, [commit, recipe, repairEditor]);
 
   const handleQuickToolAction = useCallback((kind: QuickToolKind) => {
@@ -599,7 +600,7 @@ export function useManualCanvasTools({
         setLocalEditorState((current) => ({ ...current, layerId: targetLayer.id, toolActive: true, showMask: true }));
       } else {
         const created = createLocalLayer(crypto.randomUUID(), existingLayers.length);
-        commit({ ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: [created] } }, "新建局部调整");
+        commit({ ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: [created] } }, tr("useManualCanvasTools.newLocalAdjustment"));
         setLocalEditorState((current) => ({ ...current, layerId: created.id, toolActive: true, showMask: true }));
       }
     }

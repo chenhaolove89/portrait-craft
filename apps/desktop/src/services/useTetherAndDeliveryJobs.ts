@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { MutableRefObject } from "react";
 import {
@@ -319,7 +320,7 @@ export function useTetherAndDeliveryJobs({
         [capture.imported_path]: {
           entries: [{
             id: `tether-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            label: `联机即拍即修 · ${presetLabel}`,
+            label: tr("useTetherAndDeliveryJobs.tetheredRetouch", { presetLabel }),
             created_at: now,
             recipe: structuredClone(seeded),
             virtual_copy_id: "master",
@@ -358,20 +359,20 @@ export function useTetherAndDeliveryJobs({
         }
         cb.setEditorFeedback(
           autoGradeEnabled
-            ? `联机新片已入库并自动精修上屏：${capture.filename}（相机原片只读保护）。`
-            : `联机新片已校验入库并自动上屏：${capture.filename}（相机原片未修改）。`,
+            ? tr("useTetherAndDeliveryJobs.importedRetouchedAndDisplayedCameraOriginal", { filename: capture.filename })
+            : tr("useTetherAndDeliveryJobs.verifiedImportedAndDisplayedCameraOriginal", { filename: capture.filename }),
         );
       } else {
         cb.setEditorFeedback(
           autoGradeEnabled
-            ? `联机新片已静默入库并套用精修配方：${capture.filename}（未打断当前画布）。`
-            : `联机新片已静默入库：${capture.filename}（自动上屏已关闭，未打断当前精修）。`,
+            ? tr("useTetherAndDeliveryJobs.importedInTheBackgroundAndApplied", { filename: capture.filename })
+            : tr("useTetherAndDeliveryJobs.importedInTheBackgroundAutoDisplay", { filename: capture.filename }),
         );
       }
     } catch (err) {
       if (unmountedRef.current) return;
       callbacksRef.current.setEditorFeedback(
-        err instanceof Error ? err.message : "Unable to load the imported capture",
+        err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.unableToLoadTheImportedCapture"),
       );
     }
   }, [
@@ -439,7 +440,7 @@ export function useTetherAndDeliveryJobs({
       setTetherSession((current) => current?.status === "watching" ? {
         ...current,
         status: "error",
-        last_error: "Connection closed. Reconnect to confirm the capture session state.",
+        last_error: tr("useTetherAndDeliveryJobs.connectionClosedReconnectToConfirmThe"),
       } : current);
     });
     tetherSocketRef.current = ws;
@@ -466,7 +467,7 @@ export function useTetherAndDeliveryJobs({
       } else {
         setTetherSession(watching);
         callbacksRef.current.setEditorFeedback(
-          "检测到其他项目的联机拍摄仍在后台运行，已自动隔离以保护当前项目目录；如需在当前项目开启，请先停止旧会话。",
+          tr("useTetherAndDeliveryJobs.anotherProjectIsCapturingInThe"),
         );
       }
     }).catch(() => {
@@ -504,7 +505,7 @@ export function useTetherAndDeliveryJobs({
       const cleanWatchDir = cleanFolderPath(watchDir);
       const cleanSessionDir = cleanFolderPath(sessionDir);
       if (!cleanWatchDir || !cleanSessionDir) {
-        setEditorFeedback("请先填写有效的相机监视文件夹与拍摄导入文件夹。");
+        setEditorFeedback(tr("useTetherAndDeliveryJobs.chooseValidCameraWatchAndCapture"));
         return;
       }
       const session = await startTetherSession(
@@ -516,7 +517,7 @@ export function useTetherAndDeliveryJobs({
       localSessionIdsRef.current.add(session.session_id);
       attachTether(session);
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Unable to start tethered capture");
+      setEditorFeedback(err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.unableToStartTetheredCapture"));
     } finally {
       setTetherStarting(false);
     }
@@ -534,7 +535,7 @@ export function useTetherAndDeliveryJobs({
     }
     if (tetherSession?.status === "watching") {
       if (!isTetherSessionOwnedByProject(tetherSession, activeProjectDirsRef.current, localSessionIdsRef.current)) {
-        setEditorFeedback("当前联机监听属于其他项目，已仅更新本地预设配置，未修改外部联机会话。");
+        setEditorFeedback(tr("useTetherAndDeliveryJobs.anotherProjectOwnsThisCaptureSession"));
         return;
       }
       try {
@@ -544,10 +545,10 @@ export function useTetherAndDeliveryJobs({
         );
         setTetherSession(updated);
         if (options?.relockCurrentRecipe) {
-          setEditorFeedback("已将当前精修配方重新锁定为联机自动套用配方。");
+          setEditorFeedback(tr("useTetherAndDeliveryJobs.lockedTheCurrentRecipeForAutomatic"));
         }
       } catch (err) {
-        setEditorFeedback(err instanceof Error ? err.message : "更新联机即拍即修配置失败");
+        setEditorFeedback(err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.couldNotUpdateTetheredRetouchSettings"));
       }
     }
   };
@@ -558,7 +559,7 @@ export function useTetherAndDeliveryJobs({
     try {
       setTetherSession(await stopTetherSession(tetherSession.session_id));
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Unable to stop tethered capture");
+      setEditorFeedback(err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.unableToStopTetheredCapture"));
     } finally {
       setTetherStarting(false);
     }
@@ -572,7 +573,7 @@ export function useTetherAndDeliveryJobs({
     try {
       const scopedImages = images ?? [];
       if (importScope === "paths" && !scopedImages.length) {
-        setEditorFeedback("当前没有可导出的已导入照片。");
+        setEditorFeedback(tr("useTetherAndDeliveryJobs.noImportedPhotosAvailableForExport"));
         return;
       }
       const job = await submitBatchJob(buildBatchPayload({
@@ -588,10 +589,10 @@ export function useTetherAndDeliveryJobs({
       }));
       trackSubmittedJob(job, true);
       if (hasManualEdits(recipe.adjustments)) {
-        setEditorFeedback("如需带上单张照片的修复笔刷，请使用「导出当前」或「按选片导出」。");
+        setEditorFeedback(tr("useTetherAndDeliveryJobs.useExportCurrentOrExportPicks"));
       }
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Batch submission failed");
+      setEditorFeedback(err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.batchSubmissionFailed"));
     } finally {
       setIsSubmitting(false);
     }
@@ -627,7 +628,7 @@ export function useTetherAndDeliveryJobs({
       const duplicateStem = safeFilenameTemplate?.enabled ? null : findDuplicateOutputStem(preparedItems);
       if (duplicateStem) {
         setEditorFeedback(
-          `检测到重复的输出文件名 "${duplicateStem}"（不同目录或格式重名会导致导出互相覆盖），请移除重名项后再导出。`,
+          tr("useTetherAndDeliveryJobs.duplicateOutputNameFilesFromDifferent", { duplicateStem }),
         );
         return;
       }
@@ -654,8 +655,8 @@ export function useTetherAndDeliveryJobs({
         trackSubmittedJob(job, i === 0);
       }
     } catch (err) {
-      const reason = err instanceof Error ? err.message : "交付提交失败";
-      setEditorFeedback(submitted ? `已提交 ${submitted} / ${items.length} 张，后续批次提交失败。${reason}` : reason);
+      const reason = err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.deliverySubmissionFailed");
+      setEditorFeedback(submitted ? tr("useTetherAndDeliveryJobs.submittedPhotosALaterBatchFailed", { submitted, count: items.length, reason }) : reason);
     } finally {
       setIsSubmitting(false);
     }
@@ -673,7 +674,7 @@ export function useTetherAndDeliveryJobs({
     } catch (err) {
       if (unmountedRef.current || seq !== verifySeqRef.current || activeJobIdRef.current !== jobId) return;
       setDeliveryVerification(null);
-      setEditorFeedback(err instanceof Error ? err.message : "Delivery verification failed");
+      setEditorFeedback(err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.deliveryVerificationFailed"));
     }
   };
 
@@ -681,9 +682,9 @@ export function useTetherAndDeliveryJobs({
     try {
       const updated = await cancelJob(jobId);
       upsertJob(updated);
-      setEditorFeedback("已发送任务取消请求。");
+      setEditorFeedback(tr("useTetherAndDeliveryJobs.cancellationRequested"));
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "取消导出任务失败");
+      setEditorFeedback(err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.couldNotCancelExport"));
     }
   };
 
@@ -692,13 +693,13 @@ export function useTetherAndDeliveryJobs({
       const retried = await retryJob(jobId);
       if (retried.job_id === jobId && retried.status === "completed") {
         upsertJob(retried);
-        setEditorFeedback("已校验交付文件并恢复清单。");
+        setEditorFeedback(tr("useTetherAndDeliveryJobs.verifiedDeliveryFilesAndRestoredThe"));
         return;
       }
       trackSubmittedJob(retried, true);
-      setEditorFeedback(`已将失败/未完成的 ${retried.total_images} 张照片重新加入导出队列。`);
+      setEditorFeedback(tr("useTetherAndDeliveryJobs.requeuedFailedOrIncompleteExports", { total_images: retried.total_images }));
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "重试失败项请求失败");
+      setEditorFeedback(err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.couldNotRetryFailedItems"));
     }
   };
 
@@ -707,7 +708,7 @@ export function useTetherAndDeliveryJobs({
       const res = await openInPhotoCraft(targetPath);
       setEditorFeedback(res.message);
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Failed to launch PhotoCraft");
+      setEditorFeedback(err instanceof Error ? err.message : tr("useTetherAndDeliveryJobs.failedToLaunchPhotocraft"));
     }
   };
 

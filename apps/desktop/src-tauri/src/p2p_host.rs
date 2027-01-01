@@ -172,16 +172,16 @@ fn encode_hex(bytes: &[u8]) -> String {
 fn decode_hex_32(hex: &str) -> Result<[u8; 32], String> {
     let trimmed = hex.trim();
     if trimmed.len() != 64 {
-        return Err("持久化私钥长度异常（应为 64 位十六进制）".to_string());
+        return Err("native.keyLength".to_string());
     }
     let mut out = [0u8; 32];
     for (idx, chunk) in trimmed.as_bytes().chunks(2).enumerate() {
         let hi = (chunk[0] as char)
             .to_digit(16)
-            .ok_or_else(|| "私钥包含非法字符".to_string())?;
+            .ok_or_else(|| "native.keyCharacters".to_string())?;
         let lo = (chunk[1] as char)
             .to_digit(16)
-            .ok_or_else(|| "私钥包含非法字符".to_string())?;
+            .ok_or_else(|| "native.keyCharacters".to_string())?;
         out[idx] = ((hi << 4) | lo) as u8;
     }
     Ok(out)
@@ -245,14 +245,14 @@ fn base64_standard_encode(input: &[u8]) -> String {
 }
 
 pub fn encode_pcm2_pairing_code(ticket: &P2pPairingTicket) -> Result<String, String> {
-    let json = serde_json::to_vec(ticket).map_err(|e| format!("序列化 PCM2 配对码失败：{e}"))?;
+    let json = serde_json::to_vec(ticket).map_err(|e| format!("native.pcm2: {e}"))?;
     Ok(format!("{PCM2_PAIRING_PREFIX}{}", base64url_encode(&json)))
 }
 
 /// Render a crisp high-contrast SVG QR code as a safe `data:image/svg+xml;base64,...` URL.
 pub fn render_qr_svg_data_url(text: &str) -> Result<String, String> {
     let qr = QrCode::encode_text(text, QrCodeEcc::Medium)
-        .map_err(|e| format!("生成配对二维码失败：{e:?}"))?;
+        .map_err(|e| format!("native.qr: {e:?}"))?;
     let size = qr.size();
     let border: i32 = 3;
     let total = size + border * 2;
@@ -277,7 +277,7 @@ fn parse_optional_relay_url(raw: Option<&str>) -> Result<Option<RelayUrl>, Strin
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(url) => RelayUrl::from_str(url)
             .map(Some)
-            .map_err(|e| format!("无效的自定义中继 URL ({url})：{e}")),
+            .map_err(|e| format!("native.relayUrl: {url} · {e}")),
         None => Ok(None),
     }
 }
@@ -307,9 +307,9 @@ pub fn resolve_local_backend_addr() -> SocketAddr {
 
 pub fn load_or_create_config(path: &Path) -> Result<PersistedDesktopP2pConfig, String> {
     if path.is_file() {
-        let raw = fs::read_to_string(path).map_err(|e| format!("读取 P2P 配置失败：{e}"))?;
+        let raw = fs::read_to_string(path).map_err(|e| format!("native.readP2p: {e}"))?;
         let parsed: PersistedDesktopP2pConfig =
-            serde_json::from_str(&raw).map_err(|e| format!("解析 P2P 配置失败：{e}"))?;
+            serde_json::from_str(&raw).map_err(|e| format!("native.parseP2p: {e}"))?;
         let _ = decode_hex_32(&parsed.secret_key_hex)?;
         if parsed.access_token.trim().len() >= MIN_TOKEN_LEN {
             return Ok(parsed);
@@ -331,11 +331,11 @@ pub fn load_or_create_config(path: &Path) -> Result<PersistedDesktopP2pConfig, S
 pub fn save_config(path: &Path, cfg: &PersistedDesktopP2pConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建 P2P 配置目录失败：{e}"))?;
+            fs::create_dir_all(parent).map_err(|e| format!("native.createP2p: {e}"))?;
         }
     }
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败：{e}"))?;
-    fs::write(path, json).map_err(|e| format!("写入 P2P 配置失败：{e}"))
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("native.serializeP2p: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("native.writeP2p: {e}"))
 }
 
 pub fn should_autostart_from_disk(path: &Path) -> bool {
@@ -472,7 +472,7 @@ impl DesktopP2pHostManager {
                 .alpns(vec![P2P_HTTP_TUNNEL_ALPN.to_vec()])
                 .bind()
                 .await
-                .map_err(|e| format!("启动本地 P2P 测试宿主失败：{e}"))?
+                .map_err(|e| format!("native.testHost: {e}"))?
         } else if let Some(ref relay) = custom_relay {
             Endpoint::builder(presets::N0)
                 .secret_key(secret_key)
@@ -480,14 +480,14 @@ impl DesktopP2pHostManager {
                 .alpns(vec![P2P_HTTP_TUNNEL_ALPN.to_vec()])
                 .bind()
                 .await
-                .map_err(|e| format!("启动自定义中继 P2P 宿主失败：{e}"))?
+                .map_err(|e| format!("native.relayHost: {e}"))?
         } else {
             Endpoint::builder(presets::N0)
                 .secret_key(secret_key)
                 .alpns(vec![P2P_HTTP_TUNNEL_ALPN.to_vec()])
                 .bind()
                 .await
-                .map_err(|e| format!("启动桌面端 P2P 打洞宿主失败：{e}"))?
+                .map_err(|e| format!("native.desktopHost: {e}"))?
         };
 
         if !disable_relay {

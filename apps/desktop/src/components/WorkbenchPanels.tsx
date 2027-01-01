@@ -1,3 +1,5 @@
+import type { HistoryLabel } from "../i18n/history";
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
@@ -72,10 +74,10 @@ import type {
 
 export type WorkbenchMode = "library" | "edit" | "delivery";
 
-const MODES = [
-  ["library", "图库", LayoutGrid],
-  ["edit", "精修", SlidersHorizontal],
-  ["delivery", "交付", PackageCheck],
+const modes = () => [
+  ["library", tr("workbenchPanels.library"), LayoutGrid],
+  ["edit", tr("burstEyeMatrixView.retouch"), SlidersHorizontal],
+  ["delivery", tr("workbenchPanels.delivery"), PackageCheck],
 ] as const;
 
 interface WorkbenchHeaderProps {
@@ -241,12 +243,12 @@ export function WorkbenchHeader({
     if (isTauri()) {
       try {
         const selected = await open({
-          title: "选择人像照片",
+          title: tr("workbenchPanels.choosePortraits"),
           directory: false,
           multiple: true,
           filters: [
             {
-              name: "人像图像",
+              name: tr("workbenchPanels.portraitImages"),
               extensions: ["jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "heif", "dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2"],
             },
           ],
@@ -255,7 +257,7 @@ export function WorkbenchHeader({
         if (list.length) onOpenFiles(list);
         return;
       } catch (error) {
-        onNotice(error instanceof Error ? error.message : "无法打开文件选择窗口。");
+        onNotice(error instanceof Error ? error.message : tr("workbenchPanels.couldNotOpenFilePicker"));
       }
     }
     setQuickInput("");
@@ -265,14 +267,14 @@ export function WorkbenchHeader({
   async function handlePickFolder() {
     if (isTauri()) {
       try {
-        const folder = await open({ title: "打开照片文件夹", directory: true, multiple: false });
+        const folder = await open({ title: tr("workbenchPanels.openPhotoFolder"), directory: true, multiple: false });
         if (typeof folder === "string" && folder) {
           onOpenFolder(folder);
           return;
         }
         return;
       } catch (error) {
-        onNotice(error instanceof Error ? error.message : "无法打开文件夹选择窗口。");
+        onNotice(error instanceof Error ? error.message : tr("workbenchPanels.couldNotOpenFolderPicker"));
       }
     }
     setQuickInput("");
@@ -346,7 +348,7 @@ export function WorkbenchHeader({
         recommended_asset_url: null,
         recommended_asset_size_bytes: null,
         checked_at: new Date().toISOString(),
-        error: error instanceof Error ? error.message : "检查更新失败，请检查网络连接",
+        error: error instanceof Error ? error.message : tr("workbenchPanels.updateCheckFailedCheckNetwork"),
       });
     } finally {
       if (updateCheckSeqRef.current === seq) setUpdateChecking(false);
@@ -371,12 +373,12 @@ export function WorkbenchHeader({
       const res = await installFoundationModels(false);
       onRefreshHealth();
       if (res.all_installed) {
-        const msg = "已成功下载安装美体/衣物基础模型（Apache-2.0），全身美体与衣物功能已立即解锁。";
+        const msg = tr("workbenchPanels.bodyAndClothingModelsInstalledApache");
         setFoundationNotice(msg);
         onNotice(msg);
       }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : "基础模型下载失败，请检查网络连接";
+      const msg = error instanceof Error ? error.message : tr("workbenchPanels.modelDownloadFailedCheckNetwork");
       setFoundationError(msg);
       onNotice(msg);
     } finally {
@@ -408,12 +410,12 @@ export function WorkbenchHeader({
     aiModels,
   );
   const aiEngineTitleText = isAiDownloading && aiDownloadSummary
-    ? `正在后台下载 ${aiDownloadSummary.activeCount} 个 AI 模型（总进度 ${aiDownloadPct}%），点击查看详情`
+    ? tr("workbenchPanels.aiModelsDownloadingClickForDetails", { activeCount: aiDownloadSummary.activeCount, aiDownloadPct })
     : hasAiFailed && aiDownloadSummary
-      ? `有 ${aiDownloadSummary.failedCount} 个 AI 模型下载失败，点击切换国内镜像重试`
+      ? tr("workbenchPanels.downloadsFailedClickToRetryVia", { failedCount: aiDownloadSummary.failedCount })
       : acceleration
-        ? `AI 引擎档位：${tierCode} (${acceleration.hardware.gpu.name}) · ${aiAppliedCount}/${aiTotalTarget} 项模型已生效`
-        : "打开本地重型 AI 引擎与模型中心";
+        ? tr("workbenchPanels.aiTierActive", { tierCode, name: acceleration.hardware.gpu.name, aiAppliedCount, aiTotalTarget })
+        : tr("workbenchPanels.openEngineAndAiModelManager");
   const engineStarting = !offline && !health;
   const settingsBadgeTone =
     showHeaderUpdateBadge || hasAiFailed || offline
@@ -432,8 +434,8 @@ export function WorkbenchHeader({
               type="button"
               className="btn btn-glass btn-icon header-back-btn"
               onClick={onBackToProjectHub}
-              title="保存并返回项目中心"
-              aria-label="返回项目中心"
+              title={tr("workbenchPanels.saveAndReturnToProjects")}
+              aria-label={tr("workbenchPanels.backToProjects")}
             >
               <ArrowLeft size={15} aria-hidden="true" />
             </button>
@@ -445,12 +447,12 @@ export function WorkbenchHeader({
             onClick={() => setHealthDialogOpen(true)}
             title={
               offline
-                ? "PortraitCraft · 引擎未连接（点击查看诊断）"
+                ? tr("workbenchPanels.portraitCraftOfflineViewDiagnostics")
                 : engineStarting
-                  ? "PortraitCraft · 本地修图引擎启动中…（点击查看状态）"
-                  : "PortraitCraft · 引擎在线（点击查看诊断与更新）"
+                  ? tr("workbenchPanels.portraitCraftStartingViewStatus")
+                  : tr("workbenchPanels.portraitCraftOnlineDiagnosticsAndUpdates")
             }
-            aria-label="PortraitCraft 引擎状态"
+            aria-label={tr("workbenchPanels.portraitCraftEngineStatus")}
           >
             <span className="workbench-mark">
               <img src="/assets/logo-mark.svg" alt="" width={22} height={22} className="workbench-mark-img" />
@@ -466,19 +468,19 @@ export function WorkbenchHeader({
               type="button"
               className="workbench-project-pill"
               onClick={onOpenProjectSettings}
-              title={`当前项目：${activeProjectName}（点击编辑项目设置与目录）`}
+              title={tr("workbenchPanels.projectEditSettingsAndFolders", { activeProjectName })}
             >
               <span className="workbench-project-pill-name">{activeProjectName}</span>
             </button>
           )}
 
-          <div className="header-quick-open is-icon-only" role="group" aria-label="快速导入">
+          <div className="header-quick-open is-icon-only" role="group" aria-label={tr("workbenchPanels.quickImport")}>
             <button
               type="button"
               className="btn btn-glass btn-icon"
               onClick={() => void handlePickFiles()}
-              title="打开单张或多张人像文件"
-              aria-label="打开文件"
+              title={tr("workbenchPanels.openOneOrMorePortraits")}
+              aria-label={tr("workbenchPanels.openFiles")}
             >
               <FileImage size={15} aria-hidden="true" />
             </button>
@@ -486,8 +488,8 @@ export function WorkbenchHeader({
               type="button"
               className="btn btn-glass btn-icon"
               onClick={() => void handlePickFolder()}
-              title="打开整个拍摄文件夹"
-              aria-label="打开文件夹"
+              title={tr("workbenchPanels.openAnEntireShoot")}
+              aria-label={tr("workbenchPanels.openFolder")}
             >
               <FolderOpen size={15} aria-hidden="true" />
             </button>
@@ -496,8 +498,8 @@ export function WorkbenchHeader({
 
         {/* Center: Clean Symmetrical 3-Stage Mode Switcher */}
         <div className="workbench-header-center">
-          <nav className="workbench-nav" aria-label="工作模式">
-            {MODES.map(([key, label, Icon]) => {
+          <nav className="workbench-nav" aria-label={tr("workbenchPanels.workspaceMode")}>
+            {modes().map(([key, label, Icon]) => {
               const count = modeCounts?.[key];
               const showCount = modeCounts && modeCounts.library > 0 && count !== undefined;
               return (
@@ -530,7 +532,7 @@ export function WorkbenchHeader({
               title={aiEngineTitleText}
             >
               <Loader2 size={13} className="ai-spin" aria-hidden="true" />
-              <span className="tnum">AI 下载中 {aiDownloadPct}%</span>
+              <span className="tnum">{tr("workbenchPanels.aiDownloading")} {aiDownloadPct}%</span>
             </button>
           )}
 
@@ -539,8 +541,8 @@ export function WorkbenchHeader({
               type="button"
               className="btn btn-glass btn-icon header-warn-icon-btn"
               onClick={() => setHealthDialogOpen(true)}
-              title="本地引擎离线 · 点击查看诊断"
-              aria-label="本地引擎离线"
+              title={tr("workbenchPanels.engineOfflineViewDiagnostics")}
+              aria-label={tr("workbenchPanels.localEngineOffline")}
             >
               <AlertTriangle size={14} aria-hidden="true" />
             </button>
@@ -549,18 +551,18 @@ export function WorkbenchHeader({
               type="button"
               className="btn btn-glass btn-xs ai-engine-header-btn"
               onClick={() => setHealthDialogOpen(true)}
-              title="正在启动本地修图引擎，请稍候"
+              title={tr("workbenchPanels.localEngineStartingPleaseWait")}
             >
               <Loader2 size={13} className="ai-spin" aria-hidden="true" />
-              <span>引擎启动中…</span>
+              <span>{tr("workbenchPanels.startingEngine")}</span>
             </button>
           ) : pendingJobs > 0 && mode !== "delivery" ? (
             <button
               type="button"
               className="btn btn-glass btn-xs job-shortcut"
               onClick={() => onMode("delivery")}
-              title={`${pendingJobs} 个导出任务进行中 · 点击查看`}
-              aria-label={`${pendingJobs} 个导出任务进行中`}
+              title={tr("workbenchPanels.exportsRunningView", { pendingJobs })}
+              aria-label={tr("workbenchPanels.exportsRunning", { pendingJobs })}
             >
               <Workflow size={13} aria-hidden="true" />
               <span className="tnum">{pendingJobs}</span>
@@ -568,14 +570,14 @@ export function WorkbenchHeader({
           ) : null}
 
           {mode === "edit" && (
-            <div className="header-history-group" role="group" aria-label="撤销与重做">
+            <div className="header-history-group" role="group" aria-label={tr("workbenchPanels.undoAndRedo")}>
               <button
                 type="button"
                 className="btn btn-glass btn-icon"
                 disabled={!canUndo}
                 onClick={onUndo}
-                title="撤销 (Ctrl+Z)"
-                aria-label="撤销"
+                title={tr("workbenchPanels.undoCtrlZ")}
+                aria-label={tr("workbenchPanels.undo")}
               >
                 <Undo2 size={15} aria-hidden="true" />
               </button>
@@ -584,8 +586,8 @@ export function WorkbenchHeader({
                 className="btn btn-glass btn-icon"
                 disabled={!canRedo}
                 onClick={onRedo}
-                title="重做 (Ctrl+Y)"
-                aria-label="重做"
+                title={tr("workbenchPanels.redoCtrlY")}
+                aria-label={tr("workbenchPanels.redo")}
               >
                 <Redo2 size={15} aria-hidden="true" />
               </button>
@@ -598,8 +600,8 @@ export function WorkbenchHeader({
               className={`btn btn-glass btn-icon header-sync-icon-btn ${syncCount > 0 ? "has-targets" : ""}`}
               disabled={syncCount < 1}
               onClick={onOpenSync}
-              title={syncCount > 0 ? `同步当前参数到选中的 ${syncCount} 张照片` : "在胶片带多选照片后可同步参数"}
-              aria-label={`同步参数${syncCount > 0 ? ` (${syncCount})` : ""}`}
+              title={syncCount > 0 ? tr("workbenchPanels.syncSettingsToSelectedPhotos", { syncCount }) : tr("workbenchPanels.selectMultiplePhotosInTheStrip")}
+              aria-label={tr("workbenchPanels.syncSettings", { value: syncCount > 0 ? ` (${syncCount})` : "" })}
             >
               <Copy size={14} aria-hidden="true" />
               {syncCount > 0 && <span className="header-icon-badge tnum">{syncCount}</span>}
@@ -611,8 +613,8 @@ export function WorkbenchHeader({
             className={`btn btn-glass btn-icon assistant-toggle ${assistantOpen ? "is-active" : ""}`}
             aria-pressed={assistantOpen}
             aria-controls="workbench-assistant"
-            aria-label="AI 修图助手"
-            title="AI 修图助手"
+            aria-label={tr("projectHubView.aiAssistant")}
+            title={tr("projectHubView.aiAssistant")}
             onClick={onToggleAssistant}
           >
             <Sparkles size={15} aria-hidden="true" />
@@ -625,8 +627,8 @@ export function WorkbenchHeader({
               className={`btn btn-glass btn-icon header-settings-btn ${settingsMenuOpen ? "is-open" : ""}`}
               aria-haspopup="menu"
               aria-expanded={settingsMenuOpen}
-              aria-label="工作台设置与系统工具"
-              title="设置"
+              aria-label={tr("workbenchPanels.settingsAndSystemTools")}
+              title={tr("appSettingsDialog.settings")}
               onClick={() => setSettingsMenuOpen((open) => !open)}
             >
               <Settings size={15} aria-hidden="true" />
@@ -638,16 +640,16 @@ export function WorkbenchHeader({
             <div
               className="header-settings-popover pc-glass-l2"
               role="menu"
-              aria-label="工作台设置"
+              aria-label={tr("workbenchPanels.workspaceSettings")}
               hidden={!settingsMenuOpen}
             >
               <div className="settings-menu-section">
                 <div className="settings-menu-label">
                   <Droplets size={12} aria-hidden="true" />
-                  <span>界面材质 · {activeMaterialOption.shortLabel}</span>
-                  {reducedTransparency && <small>降透明</small>}
+                  <span>{tr("workbenchPanels.appearance")} {activeMaterialOption.shortLabel}</span>
+                  {reducedTransparency && <small>{tr("workbenchPanels.reducedTransparency")}</small>}
                 </div>
-                <div className="settings-material-pills" role="group" aria-label="界面材质偏好">
+                <div className="settings-material-pills" role="group" aria-label={tr("appSettingsDialog.interfaceMaterial")}>
                   {GLASS_MATERIAL_OPTIONS.map((option) => {
                     const selected = glassMaterial === option.mode;
                     const effectiveSelected = effectiveGlassMaterial === option.mode;
@@ -689,14 +691,14 @@ export function WorkbenchHeader({
                   }}
                 >
                   <Settings size={14} aria-hidden="true" />
-                  <span className="settings-menu-row-text">偏好设置</span>
+                  <span className="settings-menu-row-text">{tr("workbenchPanels.preferences")}</span>
                   <span className="settings-menu-row-meta">
                     {showHeaderUpdateBadge && updateResult?.latest_version ? (
                       <span className="settings-update-tag">
                         <ArrowUpCircle size={11} aria-hidden="true" /> v{updateResult.latest_version}
                       </span>
                     ) : offline ? (
-                      <span className="settings-offline-tag">引擎离线</span>
+                      <span className="settings-offline-tag">{tr("workbenchPanels.engineOffline")}</span>
                     ) : null}
                   </span>
                 </button>
@@ -711,9 +713,9 @@ export function WorkbenchHeader({
                   }}
                 >
                   <Activity size={14} aria-hidden="true" />
-                  <span className="settings-menu-row-text">引擎诊断</span>
+                  <span className="settings-menu-row-text">{tr("workbenchPanels.diagnostics")}</span>
                   <span className="settings-menu-row-meta">
-                    {offline ? <span className="settings-offline-tag">离线</span> : "正常"}
+                    {offline ? <span className="settings-offline-tag">{tr("communityPlazaView.offline")}</span> : tr("workbenchPanels.ok")}
                   </span>
                 </button>
               )}
@@ -734,15 +736,15 @@ export function WorkbenchHeader({
                 ) : (
                   <Cpu size={14} aria-hidden="true" />
                 )}
-                <span className="settings-menu-row-text">模型管理</span>
+                <span className="settings-menu-row-text">{tr("aiModelCenterDialog.modelManager")}</span>
                 <span className="settings-menu-row-meta tnum">
                   {isAiDownloading
-                    ? `下载中 ${aiDownloadPct}%`
+                    ? tr("aiModelCenterDialog.downloading4", { dlPct: aiDownloadPct })
                     : hasAiFailed
-                      ? "下载异常"
+                      ? tr("workbenchPanels.downloadIssue")
                       : acceleration
                         ? `AI ${tierCode}${aiAppliedCount > 0 ? ` · ${aiAppliedCount}/${aiTotalTarget}` : ""}`
-                        : "管理"}
+                        : tr("aiModelCenterDialog.manage")}
                 </span>
               </button>
 
@@ -757,15 +759,15 @@ export function WorkbenchHeader({
                   }}
                 >
                   <Smartphone size={14} aria-hidden="true" />
-                  <span className="settings-menu-row-text">手机互联</span>
+                  <span className="settings-menu-row-text">{tr("appSettingsDialog.mobileLink")}</span>
                   <span className="settings-menu-row-meta">
                     {mobileP2pActive ? (
                       <>
                         <span className="mobile-p2p-live-dot" aria-hidden="true" />
-                        <span>已连接</span>
+                        <span>{tr("appSettingsDialog.connected")}</span>
                       </>
                     ) : (
-                      <span>配对</span>
+                      <span>{tr("workbenchPanels.pair")}</span>
                     )}
                   </span>
                 </button>
@@ -781,7 +783,7 @@ export function WorkbenchHeader({
                 }}
               >
                 <Keyboard size={14} aria-hidden="true" />
-                <span className="settings-menu-row-text">快捷键</span>
+                <span className="settings-menu-row-text">{tr("appSettingsDialog.keyboardShortcuts")}</span>
                 <span className="settings-menu-row-meta">?</span>
               </button>
 
@@ -798,7 +800,7 @@ export function WorkbenchHeader({
                     }}
                   >
                     <Settings2 size={14} aria-hidden="true" />
-                    <span className="settings-menu-row-text">项目设置</span>
+                    <span className="settings-menu-row-text">{tr("appSettingsDialog.projectSettings")}</span>
                     <span className="settings-menu-row-meta">{activeProjectName}</span>
                   </button>
                 </>
@@ -818,7 +820,7 @@ export function WorkbenchHeader({
                       {[
                         resolutionLabel,
                         colorSpaceLabel,
-                        facesCount > 0 ? `${facesCount} 人` : null,
+                        facesCount > 0 ? tr("workbenchPanels.people", { facesCount }) : null,
                         mode === "edit" ? roiStatusLabel : null,
                       ]
                         .filter(Boolean)
@@ -848,13 +850,13 @@ export function WorkbenchHeader({
             <header className="health-dialog-header">
               <div className="health-dialog-title">
                 <Activity size={17} className="accent-icon" aria-hidden="true" />
-                <h1 id="health-dialog-title">引擎诊断</h1>
+                <h1 id="health-dialog-title">{tr("workbenchPanels.diagnostics")}</h1>
               </div>
               <button
                 type="button"
                 className="btn btn-glass btn-icon"
                 onClick={() => setHealthDialogOpen(false)}
-                aria-label="关闭诊断窗口"
+                aria-label={tr("workbenchPanels.closeDiagnostics")}
               >
                 <X size={15} aria-hidden="true" />
               </button>
@@ -864,7 +866,7 @@ export function WorkbenchHeader({
               <div className="health-alert is-error">
                 <AlertTriangle size={16} aria-hidden="true" />
                 <div>
-                  <strong>后端服务未连接</strong>
+                  <strong>{tr("workbenchPanels.engineDisconnected")}</strong>
                   <p>{healthError}</p>
                   <code>cd backend && uv run portrait-craft doctor</code>
                 </div>
@@ -872,8 +874,8 @@ export function WorkbenchHeader({
             ) : health ? (
               <div className="health-grid">
                 <div className="health-summary-row">
-                  <span className="health-badge is-ok"><CheckCircle2 size={13} aria-hidden="true" /> API v{health.version} 在线</span>
-                  <span className="health-badge">{health.mcp.tool_count} 个 MCP 工具已挂载</span>
+                  <span className="health-badge is-ok"><CheckCircle2 size={13} aria-hidden="true" /> API v{health.version} {tr("communityPlazaView.online")}</span>
+                  <span className="health-badge">{health.mcp.tool_count} {tr("workbenchPanels.mcpToolsAvailable")}</span>
                 </div>
 
                 <div className="health-tool-list">
@@ -886,18 +888,18 @@ export function WorkbenchHeader({
                     <div key={tool.tool} className="health-tool-row">
                       <span>{tool.tool}</span>
                       <span className={tool.available ? "is-ok" : "is-warn"}>
-                        {tool.available ? (tool.version || "可用") : "未检测到"}
+                        {tool.available ? (tool.version || tr("appSettingsDialog.available2")) : tr("appSettingsDialog.notDetected")}
                       </span>
                     </div>
                   ))}
                 </div>
 
                 <div className="health-model-box">
-                  <strong>本地 AI 模型权重检查</strong>
+                  <strong>{tr("workbenchPanels.localModelCheck")}</strong>
                   {missingLocalModels.length ? (
                     <div className="health-foundation-missing">
                       <p className="health-hint-warn">
-                        缺少基础模型：{missingLocalModels.join("、")}（解锁全身美体、天鹅颈、全身增高与衣物去褶）。
+                        {tr("workbenchPanels.missingModels")} {missingLocalModels.join("、")}{tr("workbenchPanels.bodyNeckHeightAndClothingCrease")}
                       </p>
                       <button
                         type="button"
@@ -905,12 +907,12 @@ export function WorkbenchHeader({
                         disabled={foundationInstalling}
                         onClick={() => void handleInstallFoundationModels()}
                       >
-                        {foundationInstalling ? "正在下载并校验 SHA-256…" : "一键下载安装基础模型 (25 MB · Apache-2.0)"}
+                        {foundationInstalling ? tr("workbenchPanels.downloadingAndVerifyingSha256") : tr("workbenchPanels.installCoreModels25MbApache")}
                       </button>
                       {foundationError && <p className="health-hint-warn" role="alert">{foundationError}</p>}
                     </div>
                   ) : (
-                    <p className="health-hint-ok">人像皮肤 / 姿态 / 人体衣物分割模型均已就绪。</p>
+                    <p className="health-hint-ok">{tr("workbenchPanels.skinPoseAndClothingModelsReady")}</p>
                   )}
                   {foundationNotice && (
                     <p className="health-hint-ok" role="status" aria-live="polite">{foundationNotice}</p>
@@ -930,7 +932,7 @@ export function WorkbenchHeader({
                 />
               </div>
             ) : (
-              <p className="field-hint">正在读取引擎自检信息…</p>
+              <p className="field-hint">{tr("workbenchPanels.readingEngineDiagnostics")}</p>
             )}
 
             <footer className="health-dialog-footer">
@@ -943,14 +945,14 @@ export function WorkbenchHeader({
                     onOpenModelCenter();
                   }}
                 >
-                  <Cpu size={14} aria-hidden="true" /> AI 引擎与模型中心
+                  <Cpu size={14} aria-hidden="true" /> {tr("workbenchPanels.aiEngineAndModelManager")}
                 </button>
               )}
               <button type="button" className="btn btn-glass" onClick={onRefreshHealth}>
-                <RefreshCw size={14} aria-hidden="true" /> 重新自检
+                <RefreshCw size={14} aria-hidden="true" /> {tr("workbenchPanels.checkAgain")}
               </button>
               <button type="button" className="btn btn-glass-accent" onClick={() => setHealthDialogOpen(false)}>
-                关闭
+                {tr("firstRunModelSetupDialog.close")}
               </button>
             </footer>
           </div>
@@ -987,19 +989,19 @@ export function WorkbenchHeader({
           >
             <header className="health-dialog-header">
               <h1 id="quick-open-title">
-                {quickOpenKind === "folder" ? "输入照片文件夹路径" : "输入照片文件路径"}
+                {quickOpenKind === "folder" ? tr("workbenchPanels.enterFolderPath") : tr("workbenchPanels.enterPhotoPaths")}
               </h1>
               <button
                 type="button"
                 className="btn btn-glass btn-icon"
                 onClick={() => setQuickOpenKind(null)}
-                aria-label="关闭窗口"
+                aria-label={tr("workbenchPanels.closeWindow")}
               >
                 <X size={15} aria-hidden="true" />
               </button>
             </header>
             <label className="field">
-              <span>{quickOpenKind === "folder" ? "本机文件夹完整路径" : "本机照片路径（可换行输入多张）"}</span>
+              <span>{quickOpenKind === "folder" ? tr("workbenchPanels.fullLocalFolderPath") : tr("workbenchPanels.localPhotosOnePerLine")}</span>
               {quickOpenKind === "folder" ? (
                 <input
                   type="text"
@@ -1012,7 +1014,7 @@ export function WorkbenchHeader({
                 <textarea
                   rows={4}
                   value={quickInput}
-                  placeholder="每行粘贴一个本机照片路径…"
+                  placeholder={tr("workbenchPanels.pasteOnePathPerLine")}
                   onChange={(event) => setQuickInput(event.target.value)}
                   autoFocus
                 />
@@ -1020,10 +1022,10 @@ export function WorkbenchHeader({
             </label>
             <footer className="health-dialog-footer">
               <button type="button" className="btn btn-glass" onClick={() => setQuickOpenKind(null)}>
-                取消
+                {tr("aiModelCenterDialog.cancel")}
               </button>
               <button type="submit" className="btn btn-primary" disabled={!quickInput.trim()}>
-                载入工作台
+                {tr("workbenchPanels.loadWorkspace")}
               </button>
             </footer>
           </form>
@@ -1051,7 +1053,7 @@ function FolderField({ label, value, placeholder, disabled, onChange, onNotice }
       const directory = await open({ title: label, directory: true, multiple: false });
       if (directory) onChange(directory);
     } catch (error) {
-      onNotice(error instanceof Error ? error.message : "无法打开文件夹选择窗口。");
+      onNotice(error instanceof Error ? error.message : tr("workbenchPanels.couldNotOpenFolderPicker"));
     } finally {
       setChoosing(false);
     }
@@ -1065,7 +1067,7 @@ function FolderField({ label, value, placeholder, disabled, onChange, onNotice }
           onChange={(event) => onChange(event.target.value)} />
       </label>
       {isTauri() && <button type="button" className="btn btn-glass btn-icon"
-        title={`浏览${label}`} aria-label={`浏览${label}`} disabled={disabled || choosing}
+        title={tr("workbenchPanels.browse", { label })} aria-label={tr("workbenchPanels.browse", { label })} disabled={disabled || choosing}
         onClick={() => void pickFolder()}><FolderOpen size={15} aria-hidden="true" /></button>}
     </div>
   );
@@ -1172,7 +1174,7 @@ export function GalleryInspector({
       }
     } catch (err) {
       if (controller.signal.aborted) return;
-      latestSwapRef.current.onNotice(err instanceof Error ? err.message : "睁眼换脸合成失败，请重试。");
+      latestSwapRef.current.onNotice(err instanceof Error ? err.message : tr("workbenchPanels.eyeReplacementFailedRetry"));
     } finally {
       if (swapAbortRef.current === controller) {
         swapAbortRef.current = null;
@@ -1203,27 +1205,27 @@ export function GalleryInspector({
             <div
               className="health-model-box"
               style={{ marginTop: "10px", padding: "10px 12px" }}
-              aria-label="合影连拍睁眼换脸"
+              aria-label={tr("workbenchPanels.openEyesInGroupBursts")}
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
                 <strong style={{ fontSize: "12.5px" }}>
                   <Sparkles size={12} style={{ verticalAlign: "-1px", marginRight: "4px" }} />
-                  合影 / 连拍一键睁眼换脸
+                  {tr("workbenchPanels.fixBlinksInGroupShots")}
                 </strong>
                 <select
-                  aria-label="睁眼换脸融合范围"
+                  aria-label={tr("workbenchPanels.blendArea")}
                   value={swapRegion}
                   onChange={(e) => setSwapRegion(e.target.value as "eyes_only" | "full_face")}
                   style={{ fontSize: "11.5px", padding: "2px 6px" }}
                 >
-                  <option value="eyes_only">仅眼眶与眉弓</option>
-                  <option value="full_face">全脸表情（含嘴角）</option>
+                  <option value="eyes_only">{tr("workbenchPanels.eyesAndBrowOnly")}</option>
+                  <option value="full_face">{tr("workbenchPanels.fullExpressionWithMouth")}</option>
                 </select>
               </div>
               <p className="empty-muted" style={{ fontSize: "11.5px", margin: "5px 0 8px" }}>
                 {analysis?.has_closed_eye
-                  ? `检测到人物闭眼 · 自动从同组其余 ${donorPaths.length} 张连拍匹配同一人最锐睁眼帧无损泊松融合。`
-                  : `可从同组其余 ${donorPaths.length} 张连拍检索同一人最佳睁眼表情生成无损新副本。`}
+                  ? tr("workbenchPanels.blinkDetectedMatchThisPersonS", { count: donorPaths.length })
+                  : tr("workbenchPanels.createASeparateCopyUsingThis", { count: donorPaths.length })}
               </p>
               <button
                 type="button"
@@ -1232,7 +1234,7 @@ export function GalleryInspector({
                 onClick={() => void handleRunBurstEyeSwap()}
               >
                 {swapBusy ? <Loader2 size={12} className="ai-spin" /> : <Sparkles size={12} />}
-                <span>{swapBusy ? "正在对齐身份与泊松融合…" : "一键生成睁眼合成副本"}</span>
+                <span>{swapBusy ? tr("workbenchPanels.matchingFacesAndBlending") : tr("workbenchPanels.createOpenEyeCopy")}</span>
               </button>
             </div>
           )}
@@ -1244,7 +1246,7 @@ export function GalleryInspector({
           autoOpen={!analysis}
           summary={
             <>
-              <span>当前照片预览</span>
+              <span>{tr("workbenchPanels.currentPreview")}</span>
               <span className="gallery-selection-summary-name">{photo.filename}</span>
             </>
           }
@@ -1256,21 +1258,21 @@ export function GalleryInspector({
       <CollapsibleDetails
         className="panel-section inspector-details"
         autoOpen={!photo}
-        summary="导入照片"
+        summary={tr("workbenchPanels.importPhotos")}
       >
         <form className="folder-form" onSubmit={(event) => {
           event.preventDefault();
           onInspect(path, subfolders);
         }}>
-          <FolderField label="照片文件夹" value={path} placeholder="输入或粘贴文件夹路径…"
+          <FolderField label={tr("workbenchPanels.photoFolder")} value={path} placeholder={tr("workbenchPanels.enterOrPasteFolderPath")}
             onChange={setPath} onNotice={onNotice} disabled={inspecting} />
           <div className="folder-actions">
             <label className="inline-check">
               <input type="checkbox" checked={subfolders} disabled={inspecting}
-                onChange={(event) => setSubfolders(event.target.checked)} /> 包含子文件夹
+                onChange={(event) => setSubfolders(event.target.checked)} /> {tr("tetherPanel.includeSubfolders")}
             </label>
             <button type="submit" className="btn btn-glass-accent" disabled={!path.trim() || inspecting}>
-              <FolderOpen size={14} aria-hidden="true" />{inspecting ? "正在载入…" : "载入图库"}
+              <FolderOpen size={14} aria-hidden="true" />{inspecting ? tr("workbenchPanels.loading") : tr("workbenchPanels.loadLibrary")}
             </button>
           </div>
         </form>
@@ -1286,7 +1288,7 @@ interface DeliveryInspectorProps {
   computeMode: ComputeMode;
   onComputeMode: (mode: ComputeMode) => void;
   recipe: WorkbenchRecipe;
-  onRecipe: (recipe: WorkbenchRecipe, label?: string) => void;
+  onRecipe: (recipe: WorkbenchRecipe, label?: HistoryLabel) => void;
   currentPhotoPath?: string;
   previewItems?: readonly FilenamePreviewInput[];
   sessionToneConsistency?: boolean;
@@ -1311,9 +1313,9 @@ export function DeliveryInspector({
     <div className="inspector-stack">
       <section className="panel-section">
         <div className="section-header-row">
-          <h2 className="inspector-title">导出设置</h2>
+          <h2 className="inspector-title">{tr("app.exportSettings")}</h2>
         </div>
-        <FolderField label="导出文件夹" value={outputDir} placeholder="输入或粘贴导出路径…"
+        <FolderField label={tr("workbenchPanels.outputFolder")} value={outputDir} placeholder={tr("workbenchPanels.enterOrPasteOutputPath")}
           onChange={onOutputDir} onNotice={onNotice} />
         <ExportSettings recipe={recipe} onChange={onRecipe} />
       </section>
@@ -1334,14 +1336,14 @@ export function DeliveryInspector({
       />
 
       <details className="panel-section inspector-details" open>
-        <summary>算力与批量处理</summary>
-        <div className="compute-toggle" role="group" aria-label="计算方式">
+        <summary>{tr("workbenchPanels.computeAndBatch")}</summary>
+        <div className="compute-toggle" role="group" aria-label={tr("workbenchPanels.processingMode")}>
           <button type="button" className={`compute-btn ${computeMode === "local" ? "active" : ""}`}
-            aria-pressed={computeMode === "local"} onClick={() => onComputeMode("local")}><Cpu size={14} aria-hidden="true" /> 本机引擎</button>
+            aria-pressed={computeMode === "local"} onClick={() => onComputeMode("local")}><Cpu size={14} aria-hidden="true" /> {tr("workbenchPanels.localEngine")}</button>
           <button type="button" className={`compute-btn ${computeMode === "hybrid" ? "active" : ""}`}
-            aria-pressed={computeMode === "hybrid"} onClick={() => onComputeMode("hybrid")}><Sparkles size={14} aria-hidden="true" /> 智能混合</button>
+            aria-pressed={computeMode === "hybrid"} onClick={() => onComputeMode("hybrid")}><Sparkles size={14} aria-hidden="true" /> {tr("workbenchPanels.autoHybrid")}</button>
           <button type="button" className={`compute-btn ${computeMode === "cloud" ? "active" : ""}`}
-            aria-pressed={computeMode === "cloud"} onClick={() => onComputeMode("cloud")}><Cloud size={14} aria-hidden="true" /> 云端节点</button>
+            aria-pressed={computeMode === "cloud"} onClick={() => onComputeMode("cloud")}><Cloud size={14} aria-hidden="true" /> {tr("workbenchPanels.cloudNode")}</button>
         </div>
         {onSessionToneConsistency && (
           <label className="geometry-toggle delivery-consistency-toggle">
@@ -1350,7 +1352,7 @@ export function DeliveryInspector({
               checked={sessionToneConsistency}
               onChange={(event) => onSessionToneConsistency(event.target.checked)}
             />
-            同场次肤色一致（跨图人物肤色对齐）
+            {tr("workbenchPanels.matchSkinTonesPerPersonAcross")}
           </label>
         )}
         {onSessionExposureWbSync && (
@@ -1360,11 +1362,11 @@ export function DeliveryInspector({
               checked={sessionExposureWbSync}
               onChange={(event) => onSessionExposureWbSync(event.target.checked)}
             />
-            同场次曝光与白平衡自动统一（跨图拉齐明暗色温）
+            {tr("workbenchPanels.matchExposureAndWhiteBalanceAcross")}
           </label>
         )}
         <button type="button" className="btn btn-primary btn-run" disabled={!canRunBatch || isSubmitting}
-          onClick={onRunBatch}><Upload size={14} aria-hidden="true" />批量导出成片</button>
+          onClick={onRunBatch}><Upload size={14} aria-hidden="true" />{tr("workbenchPanels.batchExport")}</button>
       </details>
     </div>
   );

@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import {
@@ -34,8 +35,8 @@ type HandleKind =
   | "e" | "se" | "s" | "sw" | "w";
 
 const ASPECT_OPTIONS: Array<{ value: AspectRatio; label: string }> = [
-  { value: "free", label: "自由比例" },
-  { value: "original", label: "原始比例" },
+  { value: "free", get label() { return tr("cropStraightenOverlay.free"); } },
+  { value: "original", get label() { return tr("cropStraightenOverlay.originalRatio"); } },
   { value: "1:1", label: "1:1" },
   { value: "4:5", label: "4:5" },
   { value: "3:4", label: "3:4" },
@@ -213,7 +214,7 @@ export function CropStraightenOverlay({
       ref={containerRef}
       className={`crop-overlay-stage ${draggingHandle ? "is-dragging" : ""} ${suspended ? "is-suspended" : ""}`}
       style={suspended ? { pointerEvents: "none" } : undefined}
-      aria-label="九宫格裁切框"
+      aria-label={tr("cropStraightenOverlay.ruleOfThirdsCrop")}
     >
       <div
         className="crop-frame-box"
@@ -235,7 +236,7 @@ export function CropStraightenOverlay({
             key={handle}
             type="button"
             className={`crop-handle crop-handle-${handle}`}
-            aria-label={`拖拽${handle}控制点调整裁切框`}
+            aria-label={tr("cropStraightenOverlay.dragHandleToCrop", { handle })}
             onPointerDown={(event) => startDrag(handle, event)}
             onPointerMove={handlePointerMove}
             onPointerUp={endDrag}
@@ -349,7 +350,7 @@ export function CropFloatingBar({
     <div
       className="crop-floating-bar pc-glass-l2"
       role="region"
-      aria-label="构图裁切与透视校正栏"
+      aria-label={tr("cropStraightenOverlay.cropAndPerspectiveTools")}
       onPointerDown={(event) => event.stopPropagation()}
     >
       <div className="crop-ruler-row">
@@ -357,11 +358,11 @@ export function CropFloatingBar({
           className={`crop-angle-ruler ${rulerDragging ? "is-dragging" : ""}`}
           role="slider"
           tabIndex={0}
-          aria-label="任意角度拉直"
+          aria-label={tr("cropStraightenOverlay.straighten")}
           aria-valuemin={-45}
           aria-valuemax={45}
           aria-valuenow={straighten}
-          title="左右拖动刻度尺微调拉直角度，双击归零"
+          title={tr("cropStraightenOverlay.dragTheRulerToStraightenDouble")}
           onPointerDown={handleRulerPointerDown}
           onPointerMove={handleRulerPointerMove}
           onPointerUp={handleRulerPointerUp}
@@ -398,7 +399,7 @@ export function CropFloatingBar({
 
       <div className="crop-controls-row">
         <select
-          aria-label="裁切比例"
+          aria-label={tr("cropStraightenOverlay.aspectRatio")}
           className="crop-ratio-select"
           value={normalized.aspect_ratio}
           onChange={(event) => applyAspectChange(event.target.value as AspectRatio)}
@@ -412,8 +413,8 @@ export function CropFloatingBar({
           <button
             type="button"
             className="pill-btn pill-icon-btn"
-            title="逆时针旋转 90°"
-            aria-label="逆时针旋转 90 度"
+            title={tr("cropStraightenOverlay.rotateLeft90")}
+            aria-label={tr("cropStraightenOverlay.rotate90DegreesLeft")}
             onClick={() => applyQuarterRotation(270)}
           >
             <RotateCcw size={13} aria-hidden="true" />
@@ -421,8 +422,8 @@ export function CropFloatingBar({
           <button
             type="button"
             className="pill-btn pill-icon-btn"
-            title="顺时针旋转 90°"
-            aria-label="顺时针旋转 90 度"
+            title={tr("cropStraightenOverlay.rotateRight90")}
+            aria-label={tr("cropStraightenOverlay.rotate90DegreesRight")}
             onClick={() => applyQuarterRotation(90)}
           >
             <RotateCw size={13} aria-hidden="true" />
@@ -431,8 +432,8 @@ export function CropFloatingBar({
             type="button"
             className={`pill-btn pill-icon-btn ${normalized.flip_horizontal ? "active" : ""}`}
             aria-pressed={normalized.flip_horizontal}
-            title="水平翻转"
-            aria-label="水平翻转"
+            title={tr("cropStraightenOverlay.flipHorizontally")}
+            aria-label={tr("cropStraightenOverlay.flipHorizontally")}
             onClick={() => onDraftChange({ ...normalized, flip_horizontal: !normalized.flip_horizontal })}
           >
             <FlipHorizontal2 size={13} aria-hidden="true" />
@@ -441,8 +442,8 @@ export function CropFloatingBar({
             type="button"
             className={`pill-btn pill-icon-btn ${normalized.flip_vertical ? "active" : ""}`}
             aria-pressed={normalized.flip_vertical}
-            title="垂直翻转"
-            aria-label="垂直翻转"
+            title={tr("cropStraightenOverlay.flipVertically")}
+            aria-label={tr("cropStraightenOverlay.flipVertically")}
             onClick={() => onDraftChange({ ...normalized, flip_vertical: !normalized.flip_vertical })}
           >
             <FlipVertical2 size={13} aria-hidden="true" />
@@ -451,7 +452,7 @@ export function CropFloatingBar({
 
         <div className="crop-persp-mini">
           <OpticalSlider
-            label="水平透视"
+            label={tr("cropStraightenOverlay.horizontalPerspective")}
             min={-100}
             max={100}
             step={1}
@@ -461,7 +462,7 @@ export function CropFloatingBar({
             onChange={(val) => onDraftChange({ ...normalized, perspective_horizontal: Math.round(val) })}
           />
           <OpticalSlider
-            label="垂直透视"
+            label={tr("cropStraightenOverlay.verticalPerspective")}
             min={-100}
             max={100}
             step={1}
@@ -473,12 +474,12 @@ export function CropFloatingBar({
         </div>
 
         <div className="crop-action-btns">
-          <button type="button" className="btn btn-glass btn-xs" onClick={onReset}>重置</button>
-          <button type="button" className="btn btn-glass btn-xs" aria-label="取消裁切" onClick={onCancel}>
+          <button type="button" className="btn btn-glass btn-xs" onClick={onReset}>{tr("cropStraightenOverlay.reset")}</button>
+          <button type="button" className="btn btn-glass btn-xs" aria-label={tr("cropStraightenOverlay.cancelCrop")} onClick={onCancel}>
             <X size={13} aria-hidden="true" />
           </button>
-          <button type="button" className="btn btn-accent btn-xs" aria-label="确认裁切" onClick={onConfirm}>
-            <Check size={13} aria-hidden="true" /> 确认
+          <button type="button" className="btn btn-accent btn-xs" aria-label={tr("cropStraightenOverlay.applyCrop")} onClick={onConfirm}>
+            <Check size={13} aria-hidden="true" /> {tr("cropStraightenOverlay.confirm")}
           </button>
         </div>
       </div>

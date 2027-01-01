@@ -65,7 +65,7 @@ describe("customer review drafts", () => {
     await fetchPublicReview("safe-token", "client-1234567890");
     expect(fetchMock).toHaveBeenCalledWith(
       "/public/shares/safe-token?client_id=client-1234567890",
-      { headers: { "Content-Type": "application/json" } },
+      { headers: { "Accept-Language": "zh-CN", "Content-Type": "application/json" } },
     );
   });
 });

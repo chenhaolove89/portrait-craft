@@ -1152,6 +1152,7 @@ export interface FaceCullMetrics {
   pitch_deg: number;
   face_score: number;
   issues: string[];
+  reason_codes?: string[];
 }
 
 export interface PhotoCullAnalysis {
@@ -1180,6 +1181,8 @@ export interface PhotoCullAnalysis {
   recommended_flag: "keep" | "reject" | "none";
   recommended_rating: number;
   recommendation_reason: string;
+  reason_codes?: string[];
+  recommendation_code?: string;
   tags: string[];
   faces: FaceCullMetrics[];
   cached: boolean;
@@ -1187,6 +1190,8 @@ export interface PhotoCullAnalysis {
 }
 
 export interface BurstGroup {
+  reason_code?: string;
+  reason_codes?: string[];
   group_id: string;
   label: string;
   photo_paths: string[];
@@ -1884,6 +1889,8 @@ export interface IdPhotoExportResult {
 }
 
 export interface UpdateCheckResult {
+  code?: string | null;
+  params?: Record<string, number>;
   current_version: string;
   latest_version: string | null;
   update_available: boolean;

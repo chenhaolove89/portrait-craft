@@ -1,3 +1,4 @@
+import { tr } from "../../i18n";
 import {
   Brush,
   Cpu,
@@ -72,14 +73,14 @@ export interface InspectorCategoryDef {
  * and rendering its corresponding category pane, without disturbing existing categories.
  */
 export const INSPECTOR_CATEGORIES: readonly InspectorCategoryDef[] = [
-  { key: "presets", shortLabel: "预设", title: "风格预设", description: "V2 叠加预设与个人预设库" },
-  { key: "portrait", shortLabel: "人像", title: "人像美化", description: "分人精修、磨皮祛瑕、面部与全身美型" },
-  { key: "makeup", shortLabel: "妆容", title: "精致妆容", description: "口红、腮红、眼影、修容与美瞳" },
-  { key: "color", shortLabel: "调色", title: "色彩调色", description: "光影曲线、HSL、三色轮、LUT 与 AI 追色" },
-  { key: "clothing", shortLabel: "服饰", title: "服饰美化", description: "衣物祛褶、去毛屑与语义蒙版" },
-  { key: "local", shortLabel: "局部", title: "局部精修", description: "画笔蒙版、液化、高低频、中性灰与修瑕" },
-  { key: "crop", shortLabel: "构图", title: "构图与证件照", description: "裁切拉直、透视校正与 300DPI 证件照排版" },
-  { key: "generative", shortLabel: "AI 工具", title: "AI 工具", description: "降噪、肤质优化、调色与局部消除" },
+  { key: "presets", get shortLabel() { return tr("inspectorCategoryRail.presets"); }, get title() { return tr("inspectorCategoryRail.stylePresets"); }, get description() { return tr("inspectorCategoryRail.v2StacksAndPersonalPresets"); } },
+  { key: "portrait", get shortLabel() { return tr("inspectorCategoryRail.portrait"); }, get title() { return tr("inspectorCategoryRail.portraitRetouch"); }, get description() { return tr("inspectorCategoryRail.perPersonSkinBlemishFaceAnd"); } },
+  { key: "makeup", get shortLabel() { return tr("inspectorCategoryRail.makeup"); }, get title() { return tr("inspectorCategoryRail.makeupDetails"); }, get description() { return tr("inspectorCategoryRail.lipstickBlushShadowContourAndContacts"); } },
+  { key: "color", get shortLabel() { return tr("inspectorCategoryRail.color"); }, get title() { return tr("inspectorCategoryRail.colorGrading"); }, get description() { return tr("inspectorCategoryRail.curvesHslWheelsLutAndAi"); } },
+  { key: "clothing", get shortLabel() { return tr("inspectorCategoryRail.clothes"); }, get title() { return tr("inspectorCategoryRail.clothingRetouch"); }, get description() { return tr("inspectorCategoryRail.creaseAndLintRemovalClothingMasks"); } },
+  { key: "local", get shortLabel() { return tr("inspectorCategoryRail.local"); }, get title() { return tr("inspectorCategoryRail.localRetouch"); }, get description() { return tr("inspectorCategoryRail.masksLiquifyFrequenciesDodgeAndBurn"); } },
+  { key: "crop", get shortLabel() { return tr("inspectorCategoryRail.frame"); }, get title() { return tr("inspectorCategoryRail.cropAndId"); }, get description() { return tr("inspectorCategoryRail.cropPerspectiveAnd300DpiId"); } },
+  { key: "generative", get shortLabel() { return tr("inspectorCategoryRail.aiTools"); }, get title() { return tr("inspectorCategoryRail.aiTools"); }, get description() { return tr("inspectorCategoryRail.denoiseRefineSkinGradeAndRemove"); } },
 ];
 
 function renderCategoryIcon(key: InspectorCategoryKey) {
@@ -464,7 +465,7 @@ export function InspectorCategoryRail({
   onOpenModelCenter,
 }: InspectorCategoryRailProps) {
   return (
-    <nav className="atelier-icon-rail" aria-label="精修功能分类栏" role="tablist" aria-orientation="vertical">
+    <nav className="atelier-icon-rail" aria-label={tr("inspectorCategoryRail.retouchCategories")} role="tablist" aria-orientation="vertical">
       <div className="atelier-icon-rail-top">
         {INSPECTOR_CATEGORIES.map((cat) => {
           const active = activeCategory === cat.key;
@@ -493,12 +494,12 @@ export function InspectorCategoryRail({
           <button
             type="button"
             className="atelier-rail-btn is-utility"
-            aria-label="AI 模型加速中心"
-            title="AI 模型加速中心 · 管理 28 个本地 ONNX 加速模型"
+            aria-label={tr("projectHubView.aiModelCenter")}
+            title={tr("inspectorCategoryRail.aiModelCenterManage28Local")}
             onClick={onOpenModelCenter}
           >
             <span className="atelier-rail-icon"><Cpu size={17} aria-hidden="true" /></span>
-            <span className="atelier-rail-label">模型</span>
+            <span className="atelier-rail-label">{tr("inspectorCategoryRail.models")}</span>
           </button>
         </div>
       )}

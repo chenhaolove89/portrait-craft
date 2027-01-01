@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 /**
  * Single source of truth for Portrait Craft desktop retouch parameters:
  * slider metadata, enum swatches, child-safe bounds, sync field groups,
@@ -128,202 +129,202 @@ export const CHILD_SAFE_MAX_BY_FIELD: Readonly<Partial<Record<PortraitField, num
 };
 
 export const SKIN_WHITENING_SPECS: PortraitRangeSpec<PortraitField>[] = [
-  { field: "skin_whitening", label: "皮肤美白", min: 0, max: 1, hint: "智能识别肤色底调，自然提亮不假白" },
-  { field: "skin_tone_unify", label: "肤色统一", min: 0, max: 1, hint: "匀净面部暗沉、晒痕与局部色差" },
-  { field: "neutral_gray", label: "中性灰磨皮", min: 0, max: 1, hint: "商业级双曲线光影匀肤，完整保留原生毛孔质感" },
-  { field: "body_skin_tone", label: "全身肤色统一", min: 0, max: 1, hint: "脸颈与手臂腿部裸露肌肤自然衔接无色差" },
-  { field: "blemish_removal", label: "祛痘祛印", min: 0, max: 1, hint: "精准消除痘痘与泛红痘印，默认保留美人痣" },
-  { field: "freckle_reduction", label: "祛斑", min: 0, max: 1, hint: "自然淡化雀斑与晒斑，保留真实皮肤肌理" },
-  { field: "mole_removal", label: "祛痣", min: 0, max: 1, hint: "默认保留个人特征真痣，拉高后精准点除" },
-  { field: "skin_smoothing", label: "水润磨皮", min: 0, max: 1, hint: "柔滑粗糙肤质，保持皮肤通透水润感" },
-  { field: "preserve_texture", label: "原生肤质保留", min: 0.72, max: 1, suffix: "%", defaultValue: 0.92, hint: "控制原生毛孔与肤质细节保留比例，拒绝塑料假面感" },
-  { field: "body_skin_smoothing", label: "身体磨皮", min: 0, max: 1 },
-  { field: "body_skin_evenness", label: "身体肤色匀净", min: 0, max: 1 },
-  { field: "hand_beautify", label: "手部美肤", min: 0, max: 1, hint: "淡化指关节暗沉与手纹，自动保护戒指与美甲" },
+  { field: "skin_whitening", get label() { return tr("parameterRegistry.skinBrightening"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.detectUndertonesAndBrightenSkinNaturally"); } },
+  { field: "skin_tone_unify", get label() { return tr("parameterRegistry.evenSkinTone"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.evenOutDullAreasTanLines"); } },
+  { field: "neutral_gray", get label() { return tr("parameterRegistry.dodgeAndBurn"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.balanceLightAndShadeWithTwo"); } },
+  { field: "body_skin_tone", get label() { return tr("parameterRegistry.matchBodySkinTone"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.blendSkinTonesAcrossTheFace"); } },
+  { field: "blemish_removal", get label() { return tr("parameterRegistry.clearAcneAndMarks"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.removePimplesAndRedMarksWhile"); } },
+  { field: "freckle_reduction", get label() { return tr("parameterRegistry.fadeSpots"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.reduceFrecklesAndSunSpotsWhile"); } },
+  { field: "mole_removal", get label() { return tr("parameterRegistry.removeMoles"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.raiseTheSliderToRemoveMoles"); } },
+  { field: "skin_smoothing", get label() { return tr("parameterRegistry.dewySmoothing"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.softenRoughPatchesForAClear"); } },
+  { field: "preserve_texture", get label() { return tr("parameterRegistry.keepSkinTexture"); }, min: 0.72, max: 1, suffix: "%", defaultValue: 0.92, get hint() { return tr("parameterRegistry.controlHowMuchNaturalPoreAnd"); } },
+  { field: "body_skin_smoothing", get label() { return tr("parameterRegistry.smoothBodySkin"); }, min: 0, max: 1 },
+  { field: "body_skin_evenness", get label() { return tr("parameterRegistry.evenBodySkinTone"); }, min: 0, max: 1 },
+  { field: "hand_beautify", get label() { return tr("parameterRegistry.retouchHands"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.lightenDarkKnucklesAndLinesWhile"); } },
 ];
 
 export const SKIN_GLOBAL_TONE_SPECS: PortraitRangeSpec<PortraitField>[] = [
-  { field: "warmth_shift", label: "肤色冷暖", min: -1, max: 1 },
-  { field: "highlight_recovery", label: "面部控光", min: 0, max: 1, hint: "柔和压暗额头与鼻梁过曝高光" },
-  { field: "shadow_lift", label: "暗部提亮", min: 0, max: 1 },
+  { field: "warmth_shift", get label() { return tr("parameterRegistry.skinWarmth"); }, min: -1, max: 1 },
+  { field: "highlight_recovery", get label() { return tr("parameterRegistry.facialHighlights"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.gentlyToneDownBrightSpotsOn"); } },
+  { field: "shadow_lift", get label() { return tr("parameterRegistry.liftShadows"); }, min: 0, max: 1 },
 ];
 
 export const WRINKLE_MAKEUP_SPECS: PortraitRangeSpec<PortraitField>[] = [
-  { field: "eye_bag_removal", label: "祛黑眼圈眼袋", min: 0, max: 1 },
-  { field: "fine_wrinkle_removal", label: "祛眼周细纹", min: 0, max: 1 },
-  { field: "nasolabial_fold", label: "祛法令纹", min: 0, max: 1 },
-  { field: "smile_line_sculpt", label: "祛嘴角纹", min: 0, max: 1 },
-  { field: "double_chin_removal", label: "祛双下巴", min: 0, max: 1, hint: "自然收紧下颌缘，淡化颌下阴影" },
-  { field: "neck_wrinkle_removal", label: "祛颈纹", min: 0, max: 1, hint: "柔和淡化颈部横纹，保留锁骨立体线条" },
-  { field: "shine_removal", label: "祛油光", min: 0, max: 1 },
-  { field: "eyeglass_glare_removal", label: "眼镜去反光", min: 0, max: 1, hint: "消除镜片反光，完整保留镜框与眼部细节" },
-  { field: "under_eye_cleanup", label: "泪沟提亮", min: 0, max: 1 },
-  { field: "dodge_burn", label: "五官立体", min: 0, max: 1 },
-  { field: "eye_white", label: "亮眼", min: 0, max: 1 },
-  { field: "eye_redness_removal", label: "祛红血丝", min: 0, max: 1, hint: "净白眼白红血丝，不伤虹膜与眼角细节" },
-  { field: "teeth_whitening", label: "牙齿美白", min: 0, max: 1 },
-  { field: "teeth_neatness", label: "牙齿修补", min: 0, max: 1, hint: "自然填补牙缝暗影，规整齿列观感" },
-  { field: "gummy_smile_reduce", label: "微笑露龈调整", min: 0, max: 1, hint: "微调上唇弧度，弱化大笑时的牙龈外露" },
-  { field: "lip_color", label: "润唇提气色", min: 0, max: 1 },
-  { field: "lip_wrinkle_smooth", label: "祛唇纹", min: 0, max: 1, hint: "抚平唇部干纹与起皮，保留自然唇线光泽" },
-  { field: "eyebrow_detail", label: "眉毛清晰", min: 0, max: 1 },
-  { field: "hair_part_fill", label: "发缝蓬松", min: 0, max: 1, hint: "自然收窄头顶发缝，修饰蓬松发量" },
-  { field: "hairline_fluff_fill", label: "发际线补发", min: 0, max: 1, hint: "顺应额角发流补充细碎绒毛，发际过渡真实自然" },
-  { field: "hair_shine", label: "发丝柔亮", min: 0, max: 1, hint: "提亮秀发柔顺光泽与层次感" },
-  { field: "white_hair_darken", label: "白发变黑", min: 0, max: 1, hint: "自然加深银白发丝，保留原生发丝质感" },
-  { field: "hair_root_touchup", label: "发根补色", min: 0, max: 1, hint: "统一发根新生黑发与染发色差" },
-  { field: "underarm_cleanup", label: "祛腋下暗沉", min: 0, max: 1 },
+  { field: "eye_bag_removal", get label() { return tr("parameterRegistry.reduceDarkCirclesAndBags"); }, min: 0, max: 1 },
+  { field: "fine_wrinkle_removal", get label() { return tr("parameterRegistry.softenEyeLines"); }, min: 0, max: 1 },
+  { field: "nasolabial_fold", get label() { return tr("parameterRegistry.softenSmileLines"); }, min: 0, max: 1 },
+  { field: "smile_line_sculpt", get label() { return tr("parameterRegistry.softenMouthLines"); }, min: 0, max: 1 },
+  { field: "double_chin_removal", get label() { return tr("parameterRegistry.reduceDoubleChin"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.defineTheJawlineAndSoftenShadows"); } },
+  { field: "neck_wrinkle_removal", get label() { return tr("parameterRegistry.softenNeckLines"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.fadeNeckCreasesWhileKeepingCollarbone"); } },
+  { field: "shine_removal", get label() { return tr("parameterRegistry.reduceShine"); }, min: 0, max: 1 },
+  { field: "eyeglass_glare_removal", get label() { return tr("parameterRegistry.removeLensGlare"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.clearLensReflectionsWhileKeepingFrames"); } },
+  { field: "under_eye_cleanup", get label() { return tr("parameterRegistry.brightenTearTroughs"); }, min: 0, max: 1 },
+  { field: "dodge_burn", get label() { return tr("parameterRegistry.defineFeatures"); }, min: 0, max: 1 },
+  { field: "eye_white", get label() { return tr("parameterRegistry.brightenEyes"); }, min: 0, max: 1 },
+  { field: "eye_redness_removal", get label() { return tr("parameterRegistry.reduceEyeRedness"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.clearRednessInTheWhitesWithout"); } },
+  { field: "teeth_whitening", get label() { return tr("parameterRegistry.whitenTeeth"); }, min: 0, max: 1 },
+  { field: "teeth_neatness", get label() { return tr("parameterRegistry.repairTeeth"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.fillDarkGapsForAMore"); } },
+  { field: "gummy_smile_reduce", get label() { return tr("parameterRegistry.reduceGumExposure"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.adjustTheUpperLipCurveTo"); } },
+  { field: "lip_color", get label() { return tr("parameterRegistry.refreshLipColor"); }, min: 0, max: 1 },
+  { field: "lip_wrinkle_smooth", get label() { return tr("parameterRegistry.smoothLipLines"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.softenDryLinesAndFlakesWhile"); } },
+  { field: "eyebrow_detail", get label() { return tr("parameterRegistry.defineBrows"); }, min: 0, max: 1 },
+  { field: "hair_part_fill", get label() { return tr("parameterRegistry.fillHairPart"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.narrowThePartForAFuller"); } },
+  { field: "hairline_fluff_fill", get label() { return tr("parameterRegistry.fillHairline"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.addFineHairsFollowingTheNatural"); } },
+  { field: "hair_shine", get label() { return tr("parameterRegistry.hairShine"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.bringOutSmoothHighlightsAndDepth"); } },
+  { field: "white_hair_darken", get label() { return tr("parameterRegistry.darkenGrayHair"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.darkenSilverStrandsWhileKeepingTheir"); } },
+  { field: "hair_root_touchup", get label() { return tr("parameterRegistry.touchUpRoots"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.blendDarkRootsIntoDyedHair"); } },
+  { field: "underarm_cleanup", get label() { return tr("parameterRegistry.lightenUnderarms"); }, min: 0, max: 1 },
 ];
 
 export const CLOTHING_RETOUCH_SPECS: PortraitRangeSpec<PortraitField>[] = [
-  { field: "clothing_dewrinkle", label: "衣物祛褶", min: 0, max: 1, hint: "平整西装、衬衫与礼服折痕，保留面料织纹与印花" },
-  { field: "clothing_lint_removal", label: "衣物去毛屑", min: 0, max: 1, hint: "清理深色礼服与西装浮尘毛屑，不伤条纹面料与配饰" },
+  { field: "clothing_dewrinkle", get label() { return tr("parameterRegistry.smoothClothing"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.smoothSuitsShirtsAndDressesWhile"); } },
+  { field: "clothing_lint_removal", get label() { return tr("parameterRegistry.removeLint"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.clearDustAndLintFromDark"); } },
 ];
 
 export const MAKEUP_STRENGTH_SPECS: ReadonlyArray<PortraitRangeSpec<PortraitField> & { historyLabel?: string }> = [
-  { field: "lipstick", label: "口红", min: 0, max: 1, hint: "贴合原生唇纹自然上色，质感清透不浮假" },
-  { field: "blush", label: "腮红", min: 0, max: 1, hint: "苹果肌自然晕染，提升红润好气色" },
-  { field: "eyeshadow", label: "眼影", min: 0, max: 1, hint: "加深眼窝轮廓层次，不遮挡睫毛与眼神" },
-  { field: "aegyo_sal", label: "卧蚕", min: 0, max: 1, hint: "柔和提亮下睑卧蚕，放大笑眼亲和力" },
-  { field: "contour", label: "修容高光", historyLabel: "修容高光", min: 0, max: 1, hint: "提亮 T 区鼻梁，自然收紧鼻翼与面颊轮廓" },
-  { field: "eyebrow_fill", label: "浓眉补缺", historyLabel: "浓眉补缺", min: 0, max: 1, hint: "顺应眉流填补断眉与淡眉尾，眉形干净利落" },
-  { field: "iris_clarity", label: "眼神通透", min: 0, max: 1, hint: "增强虹膜清澈纹理，不溢色不伤原生眼神光" },
-  { field: "contact_lens_tint", label: "美瞳", min: 0, max: 1, hint: "自然融合虹膜底色，呈现精致通透眸色" },
-  { field: "dewy_skin_highlight", label: "水光肌", min: 0, max: 1, hint: "在鼻梁、颧骨与唇峰点缀清透水光感，保留真实毛孔" },
+  { field: "lipstick", get label() { return tr("parameterRegistry.lipstick"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.applySheerColorThatFollowsNatural"); } },
+  { field: "blush", get label() { return tr("parameterRegistry.blush"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.blendAHealthyFlushOverThe"); } },
+  { field: "eyeshadow", get label() { return tr("parameterRegistry.eyeshadow"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.addDepthToTheCreaseWhile"); } },
+  { field: "aegyo_sal", get label() { return tr("parameterRegistry.underEyeHighlight"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.gentlyHighlightTheLowerLidsTo"); } },
+  { field: "contour", get label() { return tr("parameterRegistry.contourAndHighlight"); }, get historyLabel() { return tr("parameterRegistry.contourAndHighlight"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.highlightTheTZoneAndDefine"); } },
+  { field: "eyebrow_fill", get label() { return tr("parameterRegistry.fillBrows"); }, get historyLabel() { return tr("parameterRegistry.fillBrows"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.fillGapsAndSparseTailsIn"); } },
+  { field: "iris_clarity", get label() { return tr("parameterRegistry.irisClarity"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.clarifyIrisDetailWhilePreservingColor"); } },
+  { field: "contact_lens_tint", get label() { return tr("parameterRegistry.coloredContacts"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.blendColorIntoTheIrisFor"); } },
+  { field: "dewy_skin_highlight", get label() { return tr("parameterRegistry.dewyGlow"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.addSubtleShineToTheNose"); } },
 ];
 
 export const FACIAL_DETAILS: { field: FacialDetailModuleKey; label: string }[] = [
-  { field: "flyaway_removal", label: "祛额前碎发" },
-  { field: "outer_flyaway_removal", label: "祛外轮廓碎发" },
-  { field: "teeth_whitening", label: "牙齿亮白增强" },
-  { field: "catchlight", label: "眼神光" },
+  { field: "flyaway_removal", get label() { return tr("parameterRegistry.clearForeheadFlyaways"); } },
+  { field: "outer_flyaway_removal", get label() { return tr("parameterRegistry.clearStrayHairs"); } },
+  { field: "teeth_whitening", get label() { return tr("parameterRegistry.extraTeethWhitening"); } },
+  { field: "catchlight", get label() { return tr("parameterRegistry.catchlight"); } },
 ];
 
 export const CATCHLIGHT_STYLE_OPTIONS: ReadonlyArray<{ id: CatchlightStyle; label: string }> = [
-  { id: "natural", label: "原生清透" },
-  { id: "crescent", label: "弯月柔光" },
-  { id: "octabox", label: "八角柔光箱" },
-  { id: "ring", label: "环形美妆灯" },
-  { id: "window", label: "自然窗光" },
-  { id: "dual_dot", label: "双点星眸" },
+  { id: "natural", get label() { return tr("parameterRegistry.naturalClarity"); } },
+  { id: "crescent", get label() { return tr("parameterRegistry.softCrescent"); } },
+  { id: "octabox", get label() { return tr("parameterRegistry.octagonalSoftbox"); } },
+  { id: "ring", get label() { return tr("parameterRegistry.beautyRingLight"); } },
+  { id: "window", get label() { return tr("parameterRegistry.windowLight"); } },
+  { id: "dual_dot", get label() { return tr("parameterRegistry.twinHighlights"); } },
 ];
 export const VALID_CATCHLIGHT_STYLES: readonly CatchlightStyle[] = CATCHLIGHT_STYLE_OPTIONS.map((o) => o.id);
 
 export const FACE_RESHAPE_SPECS: PortraitRangeSpec<PortraitField>[] = [
-  { field: "eye_size", label: "大眼", min: -1, max: 1 },
-  { field: "eye_symmetry", label: "大小眼调整", min: 0, max: 1, hint: "智能平衡左右眼开合度，侧脸透视自然不失真" },
-  { field: "brow_symmetry", label: "高低眉调整", min: 0, max: 1, hint: "平滑对齐左右眉高，不牵拉眼周肌肤" },
-  { field: "eye_distance", label: "眼距", min: -1, max: 1, hint: "微调双眼间距，保持瞳孔圆润自然" },
-  { field: "head_tilt_correct", label: "歪头矫正", min: 0, max: 1, hint: "柔和摆正头部姿态，背景线条不变形" },
-  { field: "nose_width", label: "瘦鼻", min: -1, max: 1 },
-  { field: "mouth_width", label: "嘴型大小", min: -1, max: 1 },
-  { field: "smile_lift", label: "微笑嘴角", min: 0, max: 1, hint: "微提嘴角弧度，神态自然亲和" },
-  { field: "smooth_face_contour", label: "脸型流畅", min: 0, max: 1, hint: "平滑颧弓外扩与下颌折角，修饰柔和鹅蛋脸型" },
-  { field: "jaw_slim", label: "收下颌", min: 0, max: 1, hint: "自然内收下颌线条，兼顾正侧脸立体比例" },
-  { field: "cheekbone_slim", label: "收颧骨", min: 0, max: 1, hint: "柔和收敛突出颧弓，面部线条更顺滑" },
-  { field: "chin_length", label: "下巴长短", min: -1, max: 1 },
-  { field: "face_scale", label: "小脸", min: -1, max: 1, hint: "协调微调面部整体大小与头脸比" },
-  { field: "hairline_height", label: "发际线高低", min: -1, max: 1, hint: "向左微调可自然修饰高额头比例" },
-  { field: "hair_volume", label: "高颅顶", min: 0, max: 1, hint: "蓬松颅顶发量，修饰头包脸视觉比例" },
+  { field: "eye_size", get label() { return tr("parameterRegistry.enlargeEyes"); }, min: -1, max: 1 },
+  { field: "eye_symmetry", get label() { return tr("parameterRegistry.balanceEyeSize"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.balanceEyeOpeningWhileKeepingPerspective"); } },
+  { field: "brow_symmetry", get label() { return tr("parameterRegistry.levelBrows"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.alignTheBrowsWithoutStretchingSkin"); } },
+  { field: "eye_distance", get label() { return tr("parameterRegistry.eyeSpacing"); }, min: -1, max: 1, get hint() { return tr("parameterRegistry.adjustTheDistanceBetweenTheEyes"); } },
+  { field: "head_tilt_correct", get label() { return tr("parameterRegistry.straightenHead"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.correctHeadTiltWhileKeepingBackground"); } },
+  { field: "nose_width", get label() { return tr("parameterRegistry.slimNose"); }, min: -1, max: 1 },
+  { field: "mouth_width", get label() { return tr("parameterRegistry.mouthSize"); }, min: -1, max: 1 },
+  { field: "smile_lift", get label() { return tr("parameterRegistry.liftSmile"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.gentlyLiftTheCornersOfThe"); } },
+  { field: "smooth_face_contour", get label() { return tr("parameterRegistry.smoothFaceContour"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.softenProminentCheekbonesAndJawAngles"); } },
+  { field: "jaw_slim", get label() { return tr("parameterRegistry.narrowJaw"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.taperTheJawlineWhilePreservingFront"); } },
+  { field: "cheekbone_slim", get label() { return tr("parameterRegistry.narrowCheekbones"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.softenProminentCheekbonesForSmootherContours"); } },
+  { field: "chin_length", get label() { return tr("parameterRegistry.chinLength"); }, min: -1, max: 1 },
+  { field: "face_scale", get label() { return tr("parameterRegistry.smallerFace"); }, min: -1, max: 1, get hint() { return tr("parameterRegistry.adjustFaceSizeInProportionTo"); } },
+  { field: "hairline_height", get label() { return tr("parameterRegistry.hairlineHeight"); }, min: -1, max: 1, get hint() { return tr("parameterRegistry.moveLeftSlightlyToLowerA"); } },
+  { field: "hair_volume", get label() { return tr("parameterRegistry.crownVolume"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.addVolumeAtTheCrownTo"); } },
 ];
 
 export const BODY_RESHAPE_SPECS: PortraitRangeSpec<PortraitField>[] = [
-  { field: "head_scale", label: "小头", min: -1, max: 1 },
-  { field: "swan_neck", label: "天鹅颈", min: 0, max: 1, hint: "纤长颈部线条，头部比例保持自然" },
-  { field: "trapezius_slim", label: "消除斜方肌", min: 0, max: 1, hint: "平顺肩颈连接线条，修饰利落直角肩" },
-  { field: "shoulder_balance", label: "高低肩矫正", min: 0, max: 1, hint: "自然拉平左右肩线，改善体态歪斜" },
-  { field: "shoulder_width", label: "肩宽调整", min: -1, max: 1 },
-  { field: "accessory_breast_removal", label: "消除副乳", min: 0, max: 1, hint: "收紧腋前赘肉并淡化挤压折痕，礼服线条更干净" },
-  { field: "waist_slim", label: "瘦腰", min: 0, max: 1 },
-  { field: "arm_slim", label: "瘦手臂", min: 0, max: 1 },
-  { field: "hip_width", label: "美胯", min: -1, max: 1 },
-  { field: "leg_slim", label: "瘦腿", min: 0, max: 1 },
-  { field: "leg_length", label: "长腿", min: -1, max: 1 },
-  { field: "full_body_height", label: "全身增高", min: 0, max: 1, hint: "按身材比例自然拉长腿腰，锁定背景线条不变形" },
+  { field: "head_scale", get label() { return tr("parameterRegistry.smallerHead"); }, min: -1, max: 1 },
+  { field: "swan_neck", get label() { return tr("parameterRegistry.lengthenNeck"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.lengthenTheNecklineWhileKeepingThe"); } },
+  { field: "trapezius_slim", get label() { return tr("parameterRegistry.softenTrapezius"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.smoothTheNecklineForAMore"); } },
+  { field: "shoulder_balance", get label() { return tr("parameterRegistry.levelShoulders"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.evenOutShoulderHeightForStraighter"); } },
+  { field: "shoulder_width", get label() { return tr("parameterRegistry.shoulderWidth"); }, min: -1, max: 1 },
+  { field: "accessory_breast_removal", get label() { return tr("parameterRegistry.smoothUnderarmFolds"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.tightenTheFrontOfTheUnderarms"); } },
+  { field: "waist_slim", get label() { return tr("parameterRegistry.slimWaist"); }, min: 0, max: 1 },
+  { field: "arm_slim", get label() { return tr("parameterRegistry.slimArms"); }, min: 0, max: 1 },
+  { field: "hip_width", get label() { return tr("parameterRegistry.shapeHips"); }, min: -1, max: 1 },
+  { field: "leg_slim", get label() { return tr("parameterRegistry.slimLegs"); }, min: 0, max: 1 },
+  { field: "leg_length", get label() { return tr("parameterRegistry.lengthenLegs"); }, min: -1, max: 1 },
+  { field: "full_body_height", get label() { return tr("parameterRegistry.increaseHeight"); }, min: 0, max: 1, get hint() { return tr("parameterRegistry.lengthenLegsAndWaistProportionallyWhile"); } },
 ];
 
 export const LIPSTICK_SHADE_OPTIONS: ReadonlyArray<{ id: LipstickShade; label: string; color: string }> = [
-  { id: "bean_paste", label: "温柔豆沙", color: "#bd575e" },
-  { id: "peach", label: "清透蜜桃", color: "#de7366" },
-  { id: "crimson", label: "复古正红", color: "#ba212e" },
-  { id: "brick_red", label: "高级砖红", color: "#ab3629" },
+  { id: "bean_paste", get label() { return tr("parameterRegistry.dustyRose"); }, color: "#bd575e" },
+  { id: "peach", get label() { return tr("parameterRegistry.sheerPeach"); }, color: "#de7366" },
+  { id: "crimson", get label() { return tr("parameterRegistry.vintageRed"); }, color: "#ba212e" },
+  { id: "brick_red", get label() { return tr("parameterRegistry.burntBrick"); }, color: "#ab3629" },
 ];
 
 export const VALID_LIPSTICK_SHADES: readonly LipstickShade[] = LIPSTICK_SHADE_OPTIONS.map((item) => item.id);
 
 export const LIPSTICK_FINISH_OPTIONS: ReadonlyArray<{ id: LipstickFinish; label: string }> = [
-  { id: "satin", label: "柔润缎面" },
-  { id: "matte", label: "丝绒哑光" },
-  { id: "gloss", label: "玻璃水光" },
+  { id: "satin", get label() { return tr("parameterRegistry.softSatin"); } },
+  { id: "matte", get label() { return tr("parameterRegistry.velvetMatte"); } },
+  { id: "gloss", get label() { return tr("parameterRegistry.glassGloss"); } },
 ];
 
 export const VALID_LIPSTICK_FINISHES: readonly LipstickFinish[] = LIPSTICK_FINISH_OPTIONS.map((item) => item.id);
 
 export const BLUSH_SHADE_OPTIONS: ReadonlyArray<{ id: BlushShade; label: string; color: string }> = [
-  { id: "peach", label: "蜜桃元气", color: "#ed8f7d" },
-  { id: "rose", label: "玫瑰粉韵", color: "#e37591" },
-  { id: "apricot", label: "暖调杏橘", color: "#f09e6e" },
-  { id: "berry", label: "微醺莓果", color: "#c2597a" },
+  { id: "peach", get label() { return tr("parameterRegistry.freshPeach"); }, color: "#ed8f7d" },
+  { id: "rose", get label() { return tr("parameterRegistry.rosePink"); }, color: "#e37591" },
+  { id: "apricot", get label() { return tr("parameterRegistry.warmApricot"); }, color: "#f09e6e" },
+  { id: "berry", get label() { return tr("parameterRegistry.flushedBerry"); }, color: "#c2597a" },
 ];
 
 export const VALID_BLUSH_SHADES: readonly BlushShade[] = BLUSH_SHADE_OPTIONS.map((item) => item.id);
 
 export const CONTACT_LENS_SHADE_OPTIONS: ReadonlyArray<{ id: ContactLensShade; label: string; color: string }> = [
-  { id: "natural", label: "原生清透", color: "#544137" },
-  { id: "amber_brown", label: "琥珀暖棕", color: "#9c622b" },
-  { id: "cool_ash", label: "冷灰褐", color: "#616a73" },
-  { id: "black_tea", label: "柔雾黑茶", color: "#3b2c25" },
+  { id: "natural", get label() { return tr("parameterRegistry.naturalClarity"); }, color: "#544137" },
+  { id: "amber_brown", get label() { return tr("parameterRegistry.warmAmber"); }, color: "#9c622b" },
+  { id: "cool_ash", get label() { return tr("parameterRegistry.coolTaupe"); }, color: "#616a73" },
+  { id: "black_tea", get label() { return tr("parameterRegistry.smokyBrown"); }, color: "#3b2c25" },
 ];
 
 export const VALID_CONTACT_LENS_SHADES: readonly ContactLensShade[] = CONTACT_LENS_SHADE_OPTIONS.map((item) => item.id);
 
 export const SUBJECT_ROLE_OPTIONS: ReadonlyArray<{ id: SubjectRoleOverride; label: string }> = [
-  { id: "auto", label: "智能识别" },
-  { id: "child", label: "儿童（温和护肤 · 锁定美型）" },
-  { id: "female", label: "女士（商业人像精修）" },
-  { id: "male", label: "男士（保留胡茬 · 免上女妆）" },
-  { id: "senior", label: "长辈（自然保留岁月质感）" },
+  { id: "auto", get label() { return tr("parameterRegistry.autoDetect"); } },
+  { id: "child", get label() { return tr("parameterRegistry.childGentleSkinCareReshapingLocked"); } },
+  { id: "female", get label() { return tr("parameterRegistry.womanStudioPortraitRetouching"); } },
+  { id: "male", get label() { return tr("parameterRegistry.manKeepStubbleSkipFeminineMakeup"); } },
+  { id: "senior", get label() { return tr("parameterRegistry.seniorPreserveNaturalAgeDetail"); } },
 ];
 
 export const BACKDROP_SWATCHES: ReadonlyArray<{ label: string; color: string }> = [
-  { label: "影棚高级灰", color: "#E6E9EE" },
-  { label: "纯白证件", color: "#F6F7F9" },
-  { label: "证件天蓝", color: "#4378B8" },
-  { label: "复古暖咖", color: "#8C7462" },
-  { label: "低奢炭黑", color: "#23262B" },
+  { get label() { return tr("parameterRegistry.studioGray"); }, color: "#E6E9EE" },
+  { get label() { return tr("parameterRegistry.idWhite"); }, color: "#F6F7F9" },
+  { get label() { return tr("parameterRegistry.idSkyBlue"); }, color: "#4378B8" },
+  { get label() { return tr("parameterRegistry.vintageCoffee"); }, color: "#8C7462" },
+  { get label() { return tr("parameterRegistry.charcoalBlack"); }, color: "#23262B" },
 ];
 
 export const RELIGHT_MODIFIERS: ReadonlyArray<{ id: NonNullable<VirtualLightSource["modifier"]>; label: string; hint: string }> = [
-  { id: "direct_flash", label: "机顶直闪", hint: "氙气硬光闪光灯：高反差逆平方衰减 + 锐利微阴影" },
-  { id: "softbox", label: "方形柔光箱", hint: "宽角度柔和包裹光 + 暖色明暗过渡" },
-  { id: "octabox", label: "八角柔光", hint: "圆形棚拍美妆主光，面颊过渡奶油般顺滑" },
-  { id: "strip_rim", label: "条形轮廓光", hint: "窄束竖直轮廓光，精准勾勒发丝与肩颈边缘" },
-  { id: "ring_light", label: "环形补光", hint: "同轴环形无影补光，弱化鼻影与眼下暗区" },
-  { id: "point", label: "裸灯点光", hint: "紧凑硬调点光源，立体明暗轮廓" },
+  { id: "direct_flash", get label() { return tr("parameterRegistry.directFlash"); }, get hint() { return tr("parameterRegistry.hardXenonFlashWithContrastyInverse"); } },
+  { id: "softbox", get label() { return tr("parameterRegistry.squareSoftbox"); }, get hint() { return tr("parameterRegistry.broadWrappingLightWithWarmTonal"); } },
+  { id: "octabox", get label() { return tr("parameterRegistry.octagonalLight"); }, get hint() { return tr("parameterRegistry.roundBeautyKeyLightWithSmooth"); } },
+  { id: "strip_rim", get label() { return tr("parameterRegistry.stripRimLight"); }, get hint() { return tr("parameterRegistry.aNarrowVerticalBeamThatOutlines"); } },
+  { id: "ring_light", get label() { return tr("parameterRegistry.ringFill"); }, get hint() { return tr("parameterRegistry.onAxisFillThatSoftensNose"); } },
+  { id: "point", get label() { return tr("parameterRegistry.bareBulb"); }, get hint() { return tr("parameterRegistry.aSmallHardPointSourceFor"); } },
 ];
 
 export const RELIGHT_PRESETS: ReadonlyArray<{ id: RelightPreset; label: string; hint: string }> = [
-  { id: "none", label: "关闭", hint: "保持原片自然光影" },
-  { id: "direct_flash", label: "机顶直闪", hint: "物理直打闪光灯：前景提亮 + 逆平方深度衰减 + 压暗背景" },
-  { id: "softbox_key", label: "方形柔光箱", hint: "左侧 45° 柔光箱主光 + 右侧条形轮廓光" },
-  { id: "octabox_beauty", label: "八角美妆光", hint: "高位八角蝴蝶主光 + 底部蚌壳柔光补面" },
-  { id: "rim_contour", label: "双侧轮廓光", hint: "冷暖双侧条形轮廓光勾勒发丝与立体感" },
-  { id: "ring_fill", label: "环形无影光", hint: "正面同轴环形柔光均匀提亮面庞" },
-  { id: "studio_left", label: "左侧棚拍", hint: "经典左侧 45° 棚拍主光" },
-  { id: "studio_right", label: "右侧棚拍", hint: "经典右侧 45° 棚拍主光" },
-  { id: "top_rim", label: "顶逆轮廓", hint: "发丝与肩线顶部轮廓光" },
-  { id: "warm_sunset", label: "暖金夕阳", hint: "侧逆暖金日落光效与微暖色温" },
-  { id: "soft_fill", label: "柔和补面", hint: "逆光人像低频阴影柔和补光" },
-  { id: "custom", label: "3D 双灯追光", hint: "在画布自由拖拽 3D 主光与轮廓/辅光，支持塑光罩、色光片与聚光锥角" },
+  { id: "none", get label() { return tr("firstRunModelSetupDialog.close"); }, get hint() { return tr("parameterRegistry.keepTheOriginalLightAndShade"); } },
+  { id: "direct_flash", get label() { return tr("parameterRegistry.directFlash"); }, get hint() { return tr("parameterRegistry.directFlashBrightensTheForegroundWith"); } },
+  { id: "softbox_key", get label() { return tr("parameterRegistry.squareSoftbox"); }, get hint() { return tr("parameterRegistry.softboxKeyAt45LeftAnd"); } },
+  { id: "octabox_beauty", get label() { return tr("parameterRegistry.octagonalBeautyLight"); }, get hint() { return tr("parameterRegistry.highOctagonalButterflyKeyWithSoft"); } },
+  { id: "rim_contour", get label() { return tr("parameterRegistry.dualRimLights"); }, get hint() { return tr("parameterRegistry.warmAndCoolStripLightsOutline"); } },
+  { id: "ring_fill", get label() { return tr("parameterRegistry.shadowlessRingLight"); }, get hint() { return tr("parameterRegistry.softFrontalRingLightIlluminatesThe"); } },
+  { id: "studio_left", get label() { return tr("parameterRegistry.studioLeft"); }, get hint() { return tr("parameterRegistry.classicStudioKeyAt45Left"); } },
+  { id: "studio_right", get label() { return tr("parameterRegistry.studioRight"); }, get hint() { return tr("parameterRegistry.classicStudioKeyAt45Right"); } },
+  { id: "top_rim", get label() { return tr("parameterRegistry.highBacklight"); }, get hint() { return tr("parameterRegistry.overheadRimLightOutlinesTheHair"); } },
+  { id: "warm_sunset", get label() { return tr("parameterRegistry.goldenSunset"); }, get hint() { return tr("parameterRegistry.goldenBacklightFromTheSideWith"); } },
+  { id: "soft_fill", get label() { return tr("parameterRegistry.softFaceFill"); }, get hint() { return tr("parameterRegistry.gentlyLiftBroadFacialShadowsIn"); } },
+  { id: "custom", get label() { return tr("parameterRegistry.dual3dSpotlights"); }, get hint() { return tr("parameterRegistry.dragThe3dKeyAndRim"); } },
 ];
 
 export const RELIGHT_GEL_SWATCHES: ReadonlyArray<{ label: string; color: string | null; preview: string }> = [
-  { label: "自然白光", color: null, preview: "#F8FAFC" },
-  { label: "暖金夕阳", color: "#FFB36B", preview: "#FFB36B" },
-  { label: "复古钨丝", color: "#FFD29D", preview: "#FFD29D" },
-  { label: "影棚冰蓝", color: "#79C2FF", preview: "#79C2FF" },
-  { label: "青调轮廓", color: "#5EEAD4", preview: "#5EEAD4" },
-  { label: "氛围霓虹粉", color: "#FF85B3", preview: "#FF85B3" },
+  { get label() { return tr("parameterRegistry.naturalWhite"); }, color: null, preview: "#F8FAFC" },
+  { get label() { return tr("parameterRegistry.goldenSunset"); }, color: "#FFB36B", preview: "#FFB36B" },
+  { get label() { return tr("parameterRegistry.vintageTungsten"); }, color: "#FFD29D", preview: "#FFD29D" },
+  { get label() { return tr("parameterRegistry.studioIceBlue"); }, color: "#79C2FF", preview: "#79C2FF" },
+  { get label() { return tr("parameterRegistry.cyanRim"); }, color: "#5EEAD4", preview: "#5EEAD4" },
+  { get label() { return tr("parameterRegistry.neonPink"); }, color: "#FF85B3", preview: "#FF85B3" },
 ];
 
 export function presetVirtualLights(preset: RelightPreset): {
@@ -438,9 +439,9 @@ export function isRelightEffective(
 }
 
 export const RESTORE_MODES: ReadonlyArray<{ id: RestoreMode; label: string }> = [
-  { id: "off", label: "关闭" },
-  { id: "denoise", label: "AI 高保真去噪" },
-  { id: "deblur", label: "AI 轻微去模糊" },
+  { id: "off", get label() { return tr("firstRunModelSetupDialog.close"); } },
+  { id: "denoise", get label() { return tr("parameterRegistry.highFidelityAiDenoise"); } },
+  { id: "deblur", get label() { return tr("parameterRegistry.mildAiDeblur"); } },
 ];
 
 export const SKIN_KEYS = [

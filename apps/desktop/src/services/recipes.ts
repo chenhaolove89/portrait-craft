@@ -1,3 +1,5 @@
+import { presetDefaults } from "../i18n/protocol";
+import { tr } from "../i18n";
 import { normalizeFraming } from "./framing";
 import { normalizeLocalLayers } from "./local";
 import { withoutManualEdits } from "./manualRepair";
@@ -44,28 +46,28 @@ import type {
 
 const STORAGE_KEY = "portrait-craft.recipes.v1";
 
-export const PRESET_ZH_LABELS: Record<string, string> = {
-  commercial_portrait: "商业旗舰",
-  studio_portrait: "影棚高定",
-  vivid_portrait: "通透鲜活",
-  cool_glow_portrait: "清透冷白",
-  natural_portrait: "原生质感",
-  natural_family: "自然居家",
-  child_safe: "幼童柔护",
-  backlit_warm: "暖阳逆光",
-  bridal_luminous: "婚纱清透",
-  korean_studio: "韩系棚拍",
-  japanese_airy: "日系空气感",
-  forest_fresh: "户外森系",
-  film_editorial: "复古胶片",
-  vintage_hk: "港风电影",
-  night_neon_portrait: "夜景氛围",
-  monochrome_editorial: "高级黑白",
+export const CLASSIC_PRESET_NAMES: Record<string, string> = {
+  get commercial_portrait() { return tr("presetText.signatureEditorial"); },
+  get studio_portrait() { return tr("projectHubView.coutureStudio"); },
+  get vivid_portrait() { return tr("presetText.clearAndVivid"); },
+  get cool_glow_portrait() { return tr("recipes.coolAndClear"); },
+  get natural_portrait() { return tr("presetText.trueTexture"); },
+  get natural_family() { return tr("presetText.atHome"); },
+  get child_safe() { return tr("projectHubView.gentleForChildren"); },
+  get backlit_warm() { return tr("presetText.goldenBacklight"); },
+  get bridal_luminous() { return tr("recipes.luminousBridal"); },
+  get korean_studio() { return tr("recipes.koreanStudio"); },
+  get japanese_airy() { return tr("recipes.airyJapaneseLight"); },
+  get forest_fresh() { return tr("recipes.outdoorWoodland"); },
+  get film_editorial() { return tr("recipes.vintageFilm"); },
+  get vintage_hk() { return tr("recipes.hongKongCinema"); },
+  get night_neon_portrait() { return tr("presetText.nightAtmosphere"); },
+  get monochrome_editorial() { return tr("recipes.fineArtMonochrome"); },
 };
 
 export function localizePresetName(name?: string | null, displayName?: string | null): string {
-  if (name && PRESET_ZH_LABELS[name]) return PRESET_ZH_LABELS[name];
-  if (displayName && PRESET_ZH_LABELS[displayName]) return PRESET_ZH_LABELS[displayName];
+  if (name && CLASSIC_PRESET_NAMES[name]) return CLASSIC_PRESET_NAMES[name];
+  if (displayName && CLASSIC_PRESET_NAMES[displayName]) return CLASSIC_PRESET_NAMES[displayName];
   return displayName || name || "";
 }
 const FALLBACK_FLYAWAY: Record<string, number | undefined> = {
@@ -1277,7 +1279,7 @@ export function createSavedRecipe(
 }
 
 export function uniquePresetName(value: string, recipes: SavedRecipe[]): string {
-  const base = label(value, "Untitled preset");
+  const base = label(value, tr("recipes.untitledPreset"));
   const names = new Set(recipes.map((item) => item.name.toLocaleLowerCase()));
   if (!names.has(base.toLocaleLowerCase())) return base;
   for (let index = 2; ; index += 1) {
@@ -1318,28 +1320,28 @@ export function storeRecipes(recipes: SavedRecipe[]): void {
 
 export function parseRecipeBundle(text: string): ImportedRecipe[] {
   const root = record(JSON.parse(text) as unknown);
-  if (!root) throw new Error("Choose a Portrait Craft recipe or preset-library JSON file.");
+  if (!root) throw new Error(tr("recipes.chooseAPortraitCraftRecipeOr"));
   const bundled = root.kind === "portrait-craft.preset-library";
   if (root.version !== 1 || (bundled && !Array.isArray(root.presets)) ||
     (!bundled && typeof root.preset !== "string")) {
-    throw new Error("Unsupported preset file; expected a version 1 recipe or preset library.");
+    throw new Error(tr("recipes.unsupportedVersion"));
   }
   const entries = bundled ? root.presets as unknown[] : [root];
   if (entries.length < 1 || entries.length > 64) {
-    throw new Error("A preset library must contain between 1 and 64 presets.");
+    throw new Error(tr("recipes.aPresetLibraryMustContainBetween"));
   }
   return entries.map((value, index) => {
     const entry = record(value);
     const recipe = bundled ? entry?.recipe : entry;
     const recipeObj = record(recipe);
-    if (!entry || !recipeObj) throw new Error(`Preset ${index + 1} has no valid recipe.`);
+    if (!entry || !recipeObj) throw new Error(tr("recipes.presetHasNoValidRecipe", { value: index + 1 }));
     const colorMatch = record(recipeObj.color_match);
     if (colorMatch && typeof colorMatch.reference_path === "string" &&
       isNetworkOrDevicePath(colorMatch.reference_path)) {
-      throw new Error(`Preset ${index + 1} references an unsupported network or device path.`);
+      throw new Error(tr("recipes.presetReferencesAnUnsupportedNetworkOr", { value: index + 1 }));
     }
     return {
-      name: label(entry.name, `Imported preset ${index + 1}`),
+      name: label(entry.name, tr("recipes.importedPreset", { value: index + 1 })),
       category: label(entry.category, "Imported", 40),
       favorite: entry.favorite === true,
       thumbnail: thumbnail(entry.thumbnail),
@@ -1375,14 +1377,14 @@ export async function createPresetThumbnail(dataUrl: string): Promise<string | u
   if (!dataUrl.startsWith("data:image/")) return undefined;
   const image = await new Promise<HTMLImageElement>((resolve, reject) => {
     const candidate = new Image();
-    const timeout = globalThis.setTimeout(() => reject(new Error("Thumbnail decoding timed out.")), 2500);
+    const timeout = globalThis.setTimeout(() => reject(new Error(tr("recipes.thumbnailDecodingTimedOut"))), 2500);
     candidate.onload = () => {
       globalThis.clearTimeout(timeout);
       resolve(candidate);
     };
     candidate.onerror = () => {
       globalThis.clearTimeout(timeout);
-      reject(new Error("Could not decode the preview thumbnail."));
+      reject(new Error(tr("recipes.couldNotDecodeThePreviewThumbnail")));
     };
     candidate.src = dataUrl;
   });
@@ -1439,7 +1441,7 @@ export function encodePresetShareCode(entry: {
   const payload: Record<string, unknown> = {
     v: 1,
     n: label(entry.name, "Shared Preset", 48),
-    c: label(entry.category, "商业精修", 24),
+    c: label(entry.category, presetDefaults.retouch, 24),
     d: String(entry.description ?? "").trim().slice(0, 140),
     p: entry.recipe.preset || "commercial_portrait",
     s: entry.recipe.strength_overrides ?? {},
@@ -1453,9 +1455,9 @@ export function encodePresetShareCode(entry: {
 /** Decode a `PC1-...` share code or website share URL (`?preset=PC1-...`) into an ImportedRecipe. */
 export function parsePresetShareCode(input: string): ImportedRecipe {
   const trimmed = String(input || "").trim();
-  if (!trimmed) throw new Error("请输入 PC1-... 分享码或官网分享链接。");
+  if (!trimmed) throw new Error(tr("recipes.enterAPc1CodeOrAn"));
   if (trimmed.length > MAX_SHARE_CODE_LENGTH) {
-    throw new Error("分享码内容过长，请检查是否粘贴了多余文本。");
+    throw new Error(tr("recipes.codeTooLongCheckForExtra"));
   }
 
   let token = "";
@@ -1473,19 +1475,19 @@ export function parsePresetShareCode(input: string): ImportedRecipe {
     if (match) token = match[0];
   }
   if (!token) {
-    throw new Error("未识别到有效的 PC1-... 分享码。");
+    throw new Error(tr("recipes.noValidPc1CodeFound"));
   }
 
   let decoded: unknown;
   try {
     decoded = JSON.parse(base64UrlToUtf8(token.slice(SHARE_CODE_PREFIX.length)));
   } catch {
-    throw new Error("分享码已损坏或无法解码，请确认复制完整。");
+    throw new Error(tr("recipes.codeDamagedOrUnreadableCheckThat"));
   }
 
   const root = record(decoded);
   if (!root || root.v !== 1 || typeof root.p !== "string" || !root.p.trim()) {
-    throw new Error("分享码版本不受支持或缺少基准预设信息。");
+    throw new Error(tr("recipes.unsupportedCodeVersionOrMissingBase"));
   }
 
   const recipeObj: Record<string, unknown> = {
@@ -1500,12 +1502,12 @@ export function parsePresetShareCode(input: string): ImportedRecipe {
   const colorMatch = record(recipeObj.color_match);
   if (colorMatch && typeof colorMatch.reference_path === "string" &&
     isNetworkOrDevicePath(colorMatch.reference_path)) {
-    throw new Error("分享码包含不受支持的网络或设备路径。");
+    throw new Error(tr("recipes.thisCodeIncludesAnUnsupportedNetwork"));
   }
 
   return {
-    name: label(root.n, "分享预设", 48),
-    category: label(root.c, "社区分享", 40),
+    name: label(root.n, presetDefaults.shared, 48),
+    category: label(root.c, presetDefaults.community, 40),
     favorite: false,
     recipe: recipeObj,
   };

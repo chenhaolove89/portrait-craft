@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type { ComputeMode, PresetStackState, WorkbenchRecipe } from "./api";
 
 export type ProjectCullFlag = "none" | "keep" | "reject";
@@ -10,11 +11,11 @@ export const PROJECT_STATUS_META: Record<
   ProjectStatus,
   { label: string; tone: "muted" | "info" | "accent" | "ok" | "archive" }
 > = {
-  draft: { label: "待导入", tone: "muted" },
-  culling: { label: "选片中", tone: "info" },
-  retouching: { label: "精修中", tone: "accent" },
-  delivered: { label: "已交付", tone: "ok" },
-  archived: { label: "已归档", tone: "archive" },
+  draft: { get label() { return tr("projectHubView.awaitingImport"); }, tone: "muted" },
+  culling: { get label() { return tr("projectHubView.culling"); }, tone: "info" },
+  retouching: { get label() { return tr("projectHubView.retouching"); }, tone: "accent" },
+  delivered: { get label() { return tr("projectHubView.delivered"); }, tone: "ok" },
+  archived: { get label() { return tr("projectHubView.archived"); }, tone: "archive" },
 };
 
 export const PROJECT_STATUS_ORDER: readonly ProjectStatus[] = [

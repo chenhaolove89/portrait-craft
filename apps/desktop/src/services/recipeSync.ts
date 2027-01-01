@@ -150,29 +150,29 @@ function enforceChildSafeConstraints(
 export { CHILD_SAFE_MAX_OUTER_FLYAWAY };
 
 export const SYNC_FIELDS = [
-  ["presetBase", "预设基底"],
-  ["skinAndWhitening", "皮肤与美白"],
-  ["wrinklesAndDetails", "祛纹与细节"],
-  ["reshape", "五官美型"],
-  ["colorAndRegions", "调色与分区"],
-  ["exposure", "曝光"],
-  ["tone", "对比度与影调"],
-  ["color", "色温与色彩"],
-  ["skin", "肤色"],
-  ["portrait", "人像精修"],
-  ["portraitDetails", "碎发、牙齿与眼神光"],
-  ["subject", "主体调色"],
-  ["background", "背景调色与虚化"],
-  ["clothing", "衣物调色"],
-  ["detail", "画质细节"],
+  ["presetBase", "recipeSync.presetBase"],
+  ["skinAndWhitening", "presetStack.skinAndBrightening"],
+  ["wrinklesAndDetails", "recipeSync.linesAndDetails"],
+  ["reshape", "recipeSync.faceShape"],
+  ["colorAndRegions", "recipeSync.colorAndRegions"],
+  ["exposure", "recipeSync.exposure"],
+  ["tone", "recipeSync.contrastAndTone"],
+  ["color", "recipeSync.temperatureAndColor"],
+  ["skin", "recipeSync.skinTone"],
+  ["portrait", "recipeSync.portraitRetouch"],
+  ["portraitDetails", "recipeSync.flyawaysTeethAndCatchlights"],
+  ["subject", "recipeSync.subjectColor"],
+  ["background", "recipeSync.backgroundColorAndBlur"],
+  ["clothing", "recipeSync.clothingColor"],
+  ["detail", "recipeSync.imageDetail"],
 ] as const;
 
 export const SYNC_CATEGORIES = [
-  ["presetBase", "预设基底", "基础预设方案与安全档位"],
-  ["skinAndWhitening", "皮肤与美白", "ITA 美白、肤色统一、中性灰、磨皮、祛瑕疵"],
-  ["wrinklesAndDetails", "祛纹与细节", "眼袋、细纹、法令纹、祛油光、碎发与眼神光"],
-  ["reshape", "五官美型", "成人脸部与身形微塑比例（受护童锁保护）"],
-  ["colorAndRegions", "调色与分区", "曝光影调、主体/背景/衣物 HSL、LUT 与仿色"],
+  ["presetBase", "recipeSync.presetBase", "recipeSync.basePresetAndSafetyLevel"],
+  ["skinAndWhitening", "presetStack.skinAndBrightening", "recipeSync.itaBrighteningEvenSkinToneDodge"],
+  ["wrinklesAndDetails", "recipeSync.linesAndDetails", "recipeSync.eyeBagsFineLinesSmileLines"],
+  ["reshape", "recipeSync.faceShape", "recipeSync.subtleFaceAndBodyAdjustmentsFor"],
+  ["colorAndRegions", "recipeSync.colorAndRegions", "recipeSync.exposureToneSubjectBackgroundAndClothing"],
 ] as const;
 
 export type SyncField = typeof SYNC_FIELDS[number][0];

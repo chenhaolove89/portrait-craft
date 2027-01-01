@@ -1,3 +1,6 @@
+import { locale } from "../i18n";
+import { tr } from "../i18n";
+import { errorDetail } from "./errorDetail";
 import { getApiBaseUrl, getSessionAuthHeaders } from "./client";
 import type { DeliveryItem } from "../types/api";
 import type {
@@ -22,20 +25,20 @@ async function request<T>(path: string, init?: RequestInit, sameOrigin = false):
     response = await fetch(sameOrigin ? path : `${getApiBaseUrl()}${path}`, {
       ...init,
       headers: {
+        "Accept-Language": locale(),
         "Content-Type": "application/json",
         ...(sameOrigin ? {} : getSessionAuthHeaders()),
         ...init?.headers,
       },
     });
   } catch {
-    throw new ReviewRequestError("无法连接选片服务，请检查摄影师的电脑是否在线。", 0);
+    throw new ReviewRequestError(tr("reviewShares.cannotReachTheReviewServiceCheck"), 0);
   }
   if (!response.ok) {
-    let message = `选片请求失败（${response.status}）`;
+    let message = tr("reviewShares.reviewRequestFailed", { status: response.status });
     try {
-      const body = await response.json() as { detail?: string | Array<{ msg?: string }> };
-      if (typeof body.detail === "string") message = body.detail;
-      if (Array.isArray(body.detail)) message = body.detail.map((item) => item.msg).join("；");
+      const decoded = errorDetail(await response.json(), message);
+      message = decoded.message;
     } catch {
       // Preserve the HTTP status when the response is not JSON.
     }

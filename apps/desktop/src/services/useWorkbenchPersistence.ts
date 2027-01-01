@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 /** Encapsulates either per-project backend workspace autosave or legacy standalone workbench save. */
 
 import { useEffect, useRef } from "react";
@@ -102,14 +103,14 @@ export function useWorkbenchPersistence(params: {
       .then((saved) => {
         if (active && saved.trimmed && !persistenceTrimShown.current) {
           persistenceTrimShown.current = true;
-          setEditorFeedback("已精简较早的撤销记录，每张照片的当前效果均已保存。");
+          setEditorFeedback(tr("useWorkbenchPersistence.olderUndoEntriesTrimmedCurrentEdits"));
         }
       })
       .catch((error) => {
         if (active && !persistenceErrorShown.current) {
           persistenceErrorShown.current = true;
           setEditorFeedback(
-            `无法保存本机修图记录。 ${error instanceof Error ? error.message : String(error)}`,
+            tr("useWorkbenchPersistence.couldNotSaveLocalEditHistory", { value: error instanceof Error ? error.message : String(error) }),
           );
         }
       });

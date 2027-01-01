@@ -57,21 +57,21 @@ impl PendingDeepLinks {
 fn validate_portraitcraft_deep_link(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_DEEP_LINK_LEN {
-        return Err("Deep link is empty or exceeds size limit.".to_string());
+        return Err("native.deepLinkSize".to_string());
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("Deep link contains invalid control or whitespace characters.".to_string());
+        return Err("native.deepLinkCharacters".to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("portraitcraft://preset/install?") {
-        return Err("Only portraitcraft://preset/install?... links are accepted.".to_string());
+        return Err("native.deepLinkScheme".to_string());
     }
     let query = &lower["portraitcraft://preset/install?".len()..];
     let has_param = query
         .split('&')
         .any(|kv| kv.starts_with("code=") || kv.starts_with("url=") || kv.starts_with("preset="));
     if !has_param {
-        return Err("Deep link requires a code or url query parameter.".to_string());
+        return Err("native.deepLinkParameter".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -768,7 +768,7 @@ fn spawn_backend_process(
             Ok(child) => return Ok((child, "sidecar", log_path)),
             Err(err) => {
                 last_spawn_err = Some(format!(
-                    "无法拉起本地引擎进程 ({sidecar_display})：{err}"
+                    "native.engineSpawn: {sidecar_display} · {err}"
                 ));
             }
         }
@@ -815,14 +815,14 @@ fn spawn_backend_process(
             Ok(child) => return Ok((child, "uv_dev", log_path)),
             Err(err) => {
                 if last_spawn_err.is_none() {
-                    last_spawn_err = Some(format!("无法启动开发态本地后端 (uv)：{err}"));
+                    last_spawn_err = Some(format!("native.devEngineSpawn: {err}"));
                 }
             }
         }
     }
 
     Err((
-        last_spawn_err.unwrap_or_else(|| "未找到可用的本地后端引擎程序。".to_string()),
+        last_spawn_err.unwrap_or_else(|| "native.engineMissing".to_string()),
         last_log_path,
     ))
 }
@@ -882,7 +882,7 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
                 "portrait-craft-backend.exe"
             };
             state.set_last_error(Some(format!(
-                "未找到本地引擎程序 {binary}（可能被安全软件隔离或安装包不完整）。"
+                "native.binaryMissing: {binary}"
             )));
         }
         return;
@@ -1143,26 +1143,26 @@ async fn save_editor_workspace(
 fn validate_external_https_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if !trimmed.starts_with("https://") {
-        return Err("Only https:// URLs are permitted.".to_string());
+        return Err("native.https".to_string());
     }
     if trimmed.len() < 12 || trimmed.len() > 2048 {
-        return Err("URL length is out of allowed bounds.".to_string());
+        return Err("native.urlLength".to_string());
     }
     if trimmed.chars().any(|c| {
         c.is_whitespace()
             || c.is_control()
             || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | ';' | '\\')
     }) {
-        return Err("URL contains forbidden characters.".to_string());
+        return Err("native.urlCharacters".to_string());
     }
     let after_scheme = &trimmed["https://".len()..];
     let before_query = after_scheme.split(['?', '#']).next().unwrap_or("");
     if before_query.contains('&') {
-        return Err("URL contains forbidden characters.".to_string());
+        return Err("native.urlCharacters".to_string());
     }
     let host = before_query.split('/').next().unwrap_or("");
     if host.is_empty() || !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
-        return Err("URL host is invalid.".to_string());
+        return Err("native.urlHost".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -1205,7 +1205,7 @@ fn open_external_url(url: String) -> Result<(), String> {
         return Ok(());
     }
     #[allow(unreachable_code)]
-    Err("Unsupported platform for opening external URLs.".to_string())
+    Err("native.urlPlatform".to_string())
 }
 
 fn p2p_host_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {

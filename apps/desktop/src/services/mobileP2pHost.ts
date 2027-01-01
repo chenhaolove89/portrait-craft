@@ -1,3 +1,5 @@
+import { nativeFailure } from "../i18n/native";
+import { tr } from "../i18n";
 /** Tauri IPC client for Portrait Craft Desktop's embedded Tailscale (`tsnet`) + backup QUIC P2P (`iroh`) host. */
 
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
@@ -96,11 +98,11 @@ export function formatDesktopEndpointFingerprint(endpointId?: string | null): st
 }
 
 function resolveInvoke(invokeImpl?: DesktopInvokeFn): DesktopInvokeFn {
-  if (invokeImpl) return invokeImpl;
-  if (!isDesktopP2pSupported()) {
-    throw new Error("请在 Portrait Craft 桌面客户端中开启手机异地互联服务。");
+  if (!invokeImpl && !isDesktopP2pSupported()) {
+    throw new Error(tr("mobileP2pHost.enableMobileAccessInThePortrait"));
   }
-  return tauriInvoke as DesktopInvokeFn;
+  const invoke: DesktopInvokeFn = invokeImpl ?? tauriInvoke;
+  return <T>(command: string, args?: Record<string, unknown>) => invoke<T>(command, args).catch(nativeFailure);
 }
 
 export async function fetchMobileP2pStatus(

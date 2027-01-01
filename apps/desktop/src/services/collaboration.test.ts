@@ -89,7 +89,7 @@ describe("collaboration transport security", () => {
     expect(new URL(url).searchParams.get("match_existing")).toBe("true");
     expect(url).not.toContain("secret-token");
     expect(init.body).toBe(file);
-    expect(init.headers).toEqual({ Authorization: "Bearer secret-token" });
+    expect(init.headers).toEqual({ "Accept-Language": "zh-CN", Authorization: "Bearer secret-token" });
     expect(init.headers).not.toHaveProperty("Content-Type");
   });
 

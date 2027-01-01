@@ -1,3 +1,5 @@
+import { historyMessage, type HistoryLabel } from "../i18n/history";
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { RotateCcw } from "lucide-react";
@@ -9,9 +11,9 @@ type WheelKey = "shadows" | "midtones" | "highlights";
 type WheelViewMode = "all" | WheelKey;
 
 const WHEEL_META: ReadonlyArray<{ key: WheelKey; label: string; shortLabel: string }> = [
-  { key: "shadows", label: "阴影", shortLabel: "阴影" },
-  { key: "midtones", label: "中间调", shortLabel: "中灰" },
-  { key: "highlights", label: "高光", shortLabel: "高光" },
+  { key: "shadows", get label() { return tr("centerViewport.shadows"); }, get shortLabel() { return tr("centerViewport.shadows"); } },
+  { key: "midtones", get label() { return tr("centerViewport.midtones"); }, get shortLabel() { return tr("colorGradingWheels.midGray"); } },
+  { key: "highlights", get label() { return tr("centerViewport.highlights"); }, get shortLabel() { return tr("centerViewport.highlights"); } },
 ];
 
 interface SingleWheelProps {
@@ -211,10 +213,10 @@ function SingleColorWheel({
         className={`cg-wheel-disc ${dragging ? "is-dragging" : ""}`}
         style={{ width: `${size}px`, height: `${size}px` }}
         role="application"
-        aria-label={`${label}色轮（拖拽调色，双击复位）`}
+        aria-label={tr("colorGradingWheels.wheelDragToAdjustDoubleClick", { label })}
         data-wheel={wheelKey}
         tabIndex={0}
-        title="拖拽调整色相与饱和度 · 双击复位该色轮"
+        title={tr("colorGradingWheels.dragForHueAndSaturationDouble")}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
@@ -269,8 +271,8 @@ function SingleColorWheel({
 
       <div className="cg-wheel-luma">
         <OpticalSlider
-          label={expanded ? `${label}明度` : "明度"}
-          ariaLabel={`${label}明度`}
+          label={expanded ? tr("colorGradingWheels.luminance", { label }) : tr("colorGradingWheels.luminance2")}
+          ariaLabel={tr("colorGradingWheels.luminance", { label })}
           min={-100}
           max={100}
           step={1}
@@ -284,8 +286,8 @@ function SingleColorWheel({
       {expanded && (
         <div className="slider-stack cg-wheel-fine-sliders">
           <OpticalSlider
-            label="色相 (°)"
-            ariaLabel={`${label}色相`}
+            label={tr("colorGradingWheels.hue")}
+            ariaLabel={tr("colorGradingWheels.hue2", { label })}
             min={0}
             max={360}
             step={1}
@@ -296,8 +298,8 @@ function SingleColorWheel({
             onChange={(hue) => onChange({ ...value, hue: normalizeWheelHue(hue) })}
           />
           <OpticalSlider
-            label="饱和度"
-            ariaLabel={`${label}饱和度`}
+            label={tr("colorGradingWheels.saturation")}
+            ariaLabel={tr("colorGradingWheels.saturation2", { label })}
             min={0}
             max={100}
             step={1}
@@ -315,7 +317,7 @@ function SingleColorWheel({
 interface ColorGradingWheelsProps {
   value: ColorGradingSettings;
   defaultValue?: ColorGradingSettings;
-  onChange: (next: ColorGradingSettings, label: string) => void;
+  onChange: (next: ColorGradingSettings, label: HistoryLabel) => void;
 }
 
 export function ColorGradingWheels({
@@ -332,14 +334,14 @@ export function ColorGradingWheels({
     value.blending !== defaultValue.blending ||
     value.balance !== defaultValue.balance;
 
-  const updateWheel = (key: WheelKey, nextWheel: ColorWheelSettings, label: string) => {
+  const updateWheel = (key: WheelKey, nextWheel: ColorWheelSettings, label: HistoryLabel) => {
     onChange({ ...value, [key]: nextWheel }, label);
   };
 
   return (
-    <div className="cg-container" aria-label="颜色分级三色轮">
+    <div className="cg-container" aria-label={tr("colorGradingWheels.threeWayGrading")}>
       <div className="cg-toolbar">
-        <div className="cg-view-tabs" role="tablist" aria-label="三色轮视图切换">
+        <div className="cg-view-tabs" role="tablist" aria-label={tr("colorGradingWheels.switchWheelView")}>
           <button
             type="button"
             role="tab"
@@ -347,7 +349,7 @@ export function ColorGradingWheels({
             className={`cg-tab-btn ${viewMode === "all" ? "is-active" : ""}`}
             onClick={() => setViewMode("all")}
           >
-            三轮
+            {tr("colorGradingWheels.threeWheels")}
           </button>
           {WHEEL_META.map((item) => {
             const activeWheel = wheelValuesDiffer(value[item.key], defaultValue[item.key]);
@@ -369,7 +371,7 @@ export function ColorGradingWheels({
           type="button"
           className="link-btn cg-reset-all"
           disabled={!hasAnyChange}
-          title="复位颜色分级三色轮全部参数"
+          title={tr("colorGradingWheels.resetAllGradingSettings")}
           onClick={() =>
             onChange(
               {
@@ -379,11 +381,11 @@ export function ColorGradingWheels({
                 blending: defaultValue.blending,
                 balance: defaultValue.balance,
               },
-              "复位颜色分级三色轮",
+              tr("colorGradingWheels.resetWheels"),
             )
           }
         >
-          <RotateCcw size={11} aria-hidden="true" /> 复位
+          <RotateCcw size={11} aria-hidden="true" /> {tr("colorGradingWheels.reset")}
         </button>
       </div>
 
@@ -397,8 +399,8 @@ export function ColorGradingWheels({
               value={value[item.key]}
               defaultValue={defaultValue[item.key]}
               size={76}
-              onChange={(next) => updateWheel(item.key, next, `颜色分级·${item.label}`)}
-              onReset={() => updateWheel(item.key, { ...defaultValue[item.key] }, `复位颜色分级·${item.label}`)}
+              onChange={(next) => updateWheel(item.key, next, historyMessage("colorGradingWheels.grading", { label: item.label }))}
+              onReset={() => updateWheel(item.key, { ...defaultValue[item.key] }, historyMessage("colorGradingWheels.resetGrading", { label: item.label }))}
             />
           ))}
         </div>
@@ -415,8 +417,8 @@ export function ColorGradingWheels({
                 defaultValue={defaultValue[meta.key]}
                 size={156}
                 expanded
-                onChange={(next) => updateWheel(meta.key, next, `颜色分级·${meta.label}`)}
-                onReset={() => updateWheel(meta.key, { ...defaultValue[meta.key] }, `复位颜色分级·${meta.label}`)}
+                onChange={(next) => updateWheel(meta.key, next, historyMessage("colorGradingWheels.grading", { label: meta.label }))}
+                onReset={() => updateWheel(meta.key, { ...defaultValue[meta.key] }, historyMessage("colorGradingWheels.resetGrading", { label: meta.label }))}
               />
             );
           })()}
@@ -425,26 +427,26 @@ export function ColorGradingWheels({
 
       <div className="slider-stack cg-global-sliders">
         <OpticalSlider
-          label="混合 (Blending)"
+          label={tr("colorGradingWheels.blending")}
           min={0}
           max={100}
           step={1}
           scale={1}
           defaultValue={defaultValue.blending}
           value={value.blending}
-          hint="控制阴影 / 中间调 / 高光三段色轮的重叠平滑宽度"
-          onChange={(blending) => onChange({ ...value, blending: Math.round(blending) }, "颜色分级·混合")}
+          hint={tr("colorGradingWheels.smoothOverlapBetweenShadowsMidtonesAnd")}
+          onChange={(blending) => onChange({ ...value, blending: Math.round(blending) }, tr("colorGradingWheels.gradingBlending"))}
         />
         <OpticalSlider
-          label="平衡 (Balance)"
+          label={tr("colorGradingWheels.balance")}
           min={-100}
           max={100}
           step={1}
           scale={1}
           defaultValue={defaultValue.balance}
           value={value.balance}
-          hint="负值扩展阴影着色域，正值扩展高光着色域"
-          onChange={(balance) => onChange({ ...value, balance: Math.round(balance) }, "颜色分级·平衡")}
+          hint={tr("colorGradingWheels.negativeExtendsShadowsPositiveExtendsHighlights")}
+          onChange={(balance) => onChange({ ...value, balance: Math.round(balance) }, tr("colorGradingWheels.gradingBalance"))}
         />
       </div>
     </div>

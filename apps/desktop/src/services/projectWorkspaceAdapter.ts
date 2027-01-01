@@ -1,3 +1,5 @@
+import { historyMessage, readHistoryLabel } from "../i18n/history";
+import { tr } from "../i18n";
 /** Pure adapters bridging backend isolated `ProjectWorkspaceState` and desktop `App` state. */
 
 import type { CullRating, CullingState, ImageCulling } from "./culling";
@@ -148,7 +150,7 @@ export function projectWorkspaceToAppInitialState(
           const id = typeof rec.id === "string" && rec.id.trim()
             ? rec.id
             : `proj_${photo.filename || "hist"}_${idx}`;
-          const label = typeof rec.label === "string" && rec.label.trim() ? rec.label : "历史记录";
+          const label = typeof rec.label === "string" && rec.label.trim() ? rec.label : tr("projectWorkspaceAdapter.history");
           const createdAt = typeof rec.created_at === "string" && rec.created_at
             ? rec.created_at
             : (photo.updated_at || ws.updated_at);
@@ -170,7 +172,7 @@ export function projectWorkspaceToAppInitialState(
             : undefined;
           return [{
             id,
-            label,
+            ...readHistoryLabel(rec, label),
             created_at: createdAt,
             recipe: entryRecipe,
             ...(presetStack ? { preset_stack: presetStack } : {}),
@@ -198,7 +200,7 @@ export function projectWorkspaceToAppInitialState(
       if (mobileHasNewerDiff && photo.mobile_synced_at) {
         const syncedEntry = {
           id: `mobile_sync_${photo.filename || "photo"}_${sanitizedEntries.length}`,
-          label: "手机同步更新",
+          ...historyMessage("projectWorkspaceAdapter.mobileSyncUpdate"),
           created_at: photo.mobile_synced_at,
           recipe: coercedRecipe,
           virtual_copy_id: currentEntry?.virtual_copy_id ?? "master",
@@ -236,7 +238,7 @@ export function projectWorkspaceToAppInitialState(
         entries: [
           {
             id: `proj_${photo.filename || "init"}`,
-            label: photo.origin === "mobile_upload" ? "手机同步初始配方" : "项目配方",
+            ...historyMessage(photo.origin === "mobile_upload" ? "projectWorkspaceAdapter.initialMobileRecipe" : "projectWorkspaceAdapter.projectRecipe"),
             created_at: photo.updated_at || ws.updated_at,
             recipe: coercedRecipe,
             virtual_copy_id: "master",

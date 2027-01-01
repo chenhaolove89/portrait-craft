@@ -1,3 +1,5 @@
+import { tr } from "../i18n";
+import { modelText } from "../services/modelText";
 import {
   Cloud,
   Download,
@@ -46,37 +48,37 @@ export interface PersonalMaxQualityPanelProps {
 }
 
 const LICENSE_BADGE_META: Record<LicenseTier, { className: string; prefix: string }> = {
-  commercial_safe: { className: "commercial-safe", prefix: "纯商用" },
-  conditional_community: { className: "conditional-community", prefix: "条件社区" },
-  personal_non_commercial: { className: "noncommercial", prefix: "个人非商" },
+  commercial_safe: { className: "commercial-safe", get prefix() { return tr("personalMaxQualityPanel.commercial"); } },
+  conditional_community: { className: "conditional-community", get prefix() { return tr("aiModelCenterDialog.conditional"); } },
+  personal_non_commercial: { className: "noncommercial", get prefix() { return tr("personalMaxQualityPanel.personalOnly"); } },
 };
 
 const FUSION_MODE_LABELS: Record<string, string> = {
-  illumination_ratio: "光照比值场融合（零重绘毛孔）",
-  alpha_matte: "16-bit 抠图 Alpha",
-  depth_map: "高精度深度图",
-  normal_map: "3D 法线场",
-  semantic_mask: "语义分割遮罩",
-  none: "原生输出",
+  get illumination_ratio() { return tr("personalMaxQualityPanel.lightingRatioBlendPreservesPores"); },
+  get alpha_matte() { return tr("personalMaxQualityPanel.16BitAlphaMatte"); },
+  get depth_map() { return tr("personalMaxQualityPanel.precisionDepthMap"); },
+  get normal_map() { return tr("personalMaxQualityPanel.3dNormals"); },
+  get semantic_mask() { return tr("personalMaxQualityPanel.semanticMask"); },
+  get none() { return tr("personalMaxQualityPanel.nativeOutput"); },
 };
 
 const SLOT_LABELS: Record<string, string> = {
-  matte: "发丝抠图",
-  face_parsing: "面部 19 类解析",
-  human_parsing: "人体 28 类解析",
-  face_detector: "人脸检测",
-  demographics: "年龄与属性",
-  scene_parsing: "场景分割",
-  depth: "单目深度",
-  inpaint: "智能消除",
-  relight: "3D 法线重打光",
-  restore: "画质超分/去噪",
-  face_embed: "身份向量锁",
-  body_pose: "人体姿态",
-  interactive_seg: "交互式分割",
-  neural_color_match: "神经追色",
-  culling_iq: "美学选片",
-  vlm_agent: "多模态视觉修图师",
+  get matte() { return tr("aiModelCenterDialog.hairMatting"); },
+  get face_parsing() { return tr("personalMaxQualityPanel.19FacialRegions"); },
+  get human_parsing() { return tr("personalMaxQualityPanel.28BodyRegions"); },
+  get face_detector() { return tr("personalMaxQualityPanel.faceDetection"); },
+  get demographics() { return tr("personalMaxQualityPanel.ageAndAttributes"); },
+  get scene_parsing() { return tr("personalMaxQualityPanel.sceneSegmentation"); },
+  get depth() { return tr("personalMaxQualityPanel.monocularDepth"); },
+  get inpaint() { return tr("personalMaxQualityPanel.smartRemoval"); },
+  get relight() { return tr("firstRunModelSetupDialog.3dNormalLighting"); },
+  get restore() { return tr("personalMaxQualityPanel.upscaleDenoise"); },
+  get face_embed() { return tr("personalMaxQualityPanel.identityLock"); },
+  get body_pose() { return tr("personalMaxQualityPanel.bodyPose"); },
+  get interactive_seg() { return tr("personalMaxQualityPanel.interactiveSegmentation"); },
+  get neural_color_match() { return tr("personalMaxQualityPanel.neuralColorMatch"); },
+  get culling_iq() { return tr("personalMaxQualityPanel.aestheticCulling"); },
+  get vlm_agent() { return tr("personalMaxQualityPanel.multimodalAssistant"); },
 };
 
 function isAnalysisSlot(slot: string) {
@@ -207,21 +209,21 @@ export function PersonalMaxQualityPanel({
       if (disconnect) {
         setCloudUrlDraft("");
         setCloudPreview(null);
-        onNotice?.("已断开云端 GPU 算力，所有重型槽位回落本机显卡。");
+        onNotice?.(tr("personalMaxQualityPanel.cloudGpuDisconnectedHeavyModelsNow"));
       } else if (next.status === "ready" && next.capabilities) {
         setCloudUrlDraft(next.base_url || cloudUrlDraft.trim());
         onNotice?.(
-          `已连接云端 ${next.capabilities.tier_code} · ${next.capabilities.gpu_name}（${Math.round(next.capabilities.vram_total_mb / 1024)} GB）`,
+          tr("personalMaxQualityPanel.cloudGbConnected", { tier_code: next.capabilities.tier_code, gpu_name: next.capabilities.gpu_name, value: Math.round(next.capabilities.vram_total_mb / 1024) }),
         );
       } else if (next.error) {
-        setError(`云端地址已保存，但探测失败：${next.error}`);
+        setError(tr("personalMaxQualityPanel.addressSavedProbeFailed", { error: next.error }));
       }
       const nextCat = await loadCatalog({ commercialOnly });
       if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       setCatalog(nextCat);
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
-      setError(err instanceof Error ? err.message : "保存云端算力配置失败");
+      setError(err instanceof Error ? err.message : tr("personalMaxQualityPanel.cloudSettingsSaveFailed"));
     } finally {
       if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
@@ -238,14 +240,14 @@ export function PersonalMaxQualityPanel({
       setCloud(next);
       onCloudChanged?.();
       if (next.status === "unreachable" && next.error) {
-        setError(`云端探测失败：${next.error}`);
+        setError(tr("personalMaxQualityPanel.cloudProbeFailed", { error: next.error }));
       }
       const nextCat = await loadCatalog({ commercialOnly });
       if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       setCatalog(nextCat);
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
-      setError(err instanceof Error ? err.message : "云端探测失败");
+      setError(err instanceof Error ? err.message : tr("personalMaxQualityPanel.cloudProbeFailed2"));
     } finally {
       if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
@@ -259,7 +261,7 @@ export function PersonalMaxQualityPanel({
     try {
       const res = await unloadCloud();
       if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
-      onNotice?.(res.message ?? `已卸载 ${res.unloaded.length} 个云端模型。`);
+      onNotice?.(res.message ?? tr("personalMaxQualityPanel.unloadedCloudModels", { count: res.unloaded.length }));
       const next = await loadCloud(true);
       if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       setCloud(next);
@@ -268,14 +270,14 @@ export function PersonalMaxQualityPanel({
       }
       (onCloudChanged ?? onCloudProbedRef.current)?.();
       if (next.status === "unreachable" && next.error) {
-        setError(`云端探测失败：${next.error}`);
+        setError(tr("personalMaxQualityPanel.cloudProbeFailed", { error: next.error }));
       }
       const nextCat = await loadCatalog({ commercialOnly });
       if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       setCatalog(nextCat);
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
-      setError(err instanceof Error ? err.message : "释放云端显存失败");
+      setError(err instanceof Error ? err.message : tr("personalMaxQualityPanel.couldNotFreeCloudVram"));
     } finally {
       if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
@@ -295,7 +297,7 @@ export function PersonalMaxQualityPanel({
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setDoctorReport(report);
       onNotice?.(
-        `体检完成：${report.gpu_name}（${report.local_tier_code}）· ${report.recipes.filter((r) => r.ready).length}/${report.recipes.length} 配方就绪`,
+        tr("personalMaxQualityPanel.checkedRecipesReady", { gpu_name: report.gpu_name, local_tier_code: report.local_tier_code, count: report.recipes.filter((r) => r.ready).length, count4: report.recipes.length }),
       );
       if (probedCloud || report.cloud_configured) {
         const syncSeq = probedCloud ? dataSeq : ++dataSeqRef.current;
@@ -314,7 +316,7 @@ export function PersonalMaxQualityPanel({
             setCloudUrlDraft(nextBaseUrl);
           }
           if (report.cloud_error) {
-            setError(`云端探测失败：${report.cloud_error}`);
+            setError(tr("personalMaxQualityPanel.cloudProbeFailed", { error: report.cloud_error }));
           }
         } else {
           const [cloudRes] = await Promise.allSettled([loadCloud(false)]);
@@ -325,7 +327,7 @@ export function PersonalMaxQualityPanel({
               setCloudUrlDraft(cloudRes.value.base_url);
             }
             if (cloudRes.value.status === "unreachable" && cloudRes.value.error) {
-              setError(`云端探测失败：${cloudRes.value.error}`);
+              setError(tr("personalMaxQualityPanel.cloudProbeFailed", { error: cloudRes.value.error }));
             }
           }
         }
@@ -338,7 +340,7 @@ export function PersonalMaxQualityPanel({
       }
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
-      setError(err instanceof Error ? err.message : "执行环境体检失败");
+      setError(err instanceof Error ? err.message : tr("personalMaxQualityPanel.environmentCheckFailed"));
     } finally {
       if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
@@ -360,7 +362,7 @@ export function PersonalMaxQualityPanel({
       }
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq || prevPhotoPathRef.current !== targetPhoto) return;
-      setError(err instanceof Error ? err.message : `云端槽位 ${slot} 预览失败`);
+      setError(err instanceof Error ? err.message : tr("personalMaxQualityPanel.cloudSlotPreviewFailed", { slot }));
     } finally {
       if (mountedRef.current && actionSeqRef.current === actionSeq) setBusyAction(null);
     }
@@ -388,7 +390,7 @@ export function PersonalMaxQualityPanel({
     >
       <div className="ai-section-head">
         <h3 id="ai-personal-max-quality-title" className="ai-section-title">
-          <Sparkles size={13} aria-hidden="true" /> 云端直连
+          <Sparkles size={13} aria-hidden="true" /> {tr("personalMaxQualityPanel.directCloud")}
         </h3>
       </div>
 
@@ -404,25 +406,25 @@ export function PersonalMaxQualityPanel({
           <div className="ai-personal-model-line">
             <div className="ai-model-title-row">
               <Cloud size={14} aria-hidden="true" />
-              <strong>Google AI Ultra / 云端 GPU 直连</strong>
+              <strong>{tr("personalMaxQualityPanel.googleAiUltraDirectGpu")}</strong>
               {cloud?.status === "ready" && caps ? (
                 <>
                   <span className="ai-verified-ok">
                     {caps.tier_code} · {caps.gpu_name} · {Math.round(caps.vram_total_mb / 1024)}GB
-                    {caps.resident_mode ? " · 热驻留" : ""}
+                    {caps.resident_mode ? " " + tr("personalMaxQualityPanel.warm") : ""}
                   </span>
                   {caps.vram_free_mb > 0 && (
                     <span className="ai-model-tag resident">
-                      剩余显存 {(caps.vram_free_mb / 1024).toFixed(1)} GB
+                      {tr("personalMaxQualityPanel.freeVram")} {(caps.vram_free_mb / 1024).toFixed(1)} GB
                     </span>
                   )}
                 </>
               ) : cloud?.status === "unreachable" ? (
-                <span className="ai-dl-error">云端连接不可达</span>
+                <span className="ai-dl-error">{tr("personalMaxQualityPanel.cloudUnreachable")}</span>
               ) : cloud?.configured ? (
-                <span className="ai-model-tag">已配置 · 待探测算力</span>
+                <span className="ai-model-tag">{tr("personalMaxQualityPanel.configuredProbePending")}</span>
               ) : (
-                <span className="ai-model-tag">未连接 · 仅使用本机显卡</span>
+                <span className="ai-model-tag">{tr("personalMaxQualityPanel.disconnectedLocalGpuOnly")}</span>
               )}
             </div>
             {cloud?.configured && (
@@ -433,7 +435,7 @@ export function PersonalMaxQualityPanel({
                   disabled={busyAction !== null}
                   onClick={() => void handleProbeCloud()}
                 >
-                  <RefreshCw size={12} aria-hidden="true" /> 重新探测
+                  <RefreshCw size={12} aria-hidden="true" /> {tr("personalMaxQualityPanel.probeAgain")}
                 </button>
                 {cloud.status === "ready" && (
                   <button
@@ -443,7 +445,7 @@ export function PersonalMaxQualityPanel({
                     onClick={() => void handleUnloadCloud()}
                   >
                     <Trash2 size={12} aria-hidden="true" />{" "}
-                    {busyAction === "cloud_unload" ? "释放中…" : "释放云端显存"}
+                    {busyAction === "cloud_unload" ? tr("personalMaxQualityPanel.unloading") : tr("personalMaxQualityPanel.freeCloudVram")}
                   </button>
                 )}
                 <button
@@ -452,20 +454,20 @@ export function PersonalMaxQualityPanel({
                   disabled={busyAction !== null}
                   onClick={() => void handleSaveCloud(true)}
                 >
-                  断开云端
+                  {tr("personalMaxQualityPanel.disconnectCloud")}
                 </button>
               </div>
             )}
           </div>
 
           <p className="ai-model-desc">
-            在 Google Colab（L4 24G / A100 40G / G4 RTX PRO 6000 96G / H100 80G）运行
-            <code>cloud_worker/colab_launcher.ipynb</code>，粘贴隧道地址即可自动升级重型槽位。
+            {tr("personalMaxQualityPanel.onGoogleColabL424gA100")}
+            <code>cloud_worker/colab_launcher.ipynb</code>{tr("personalMaxQualityPanel.thenPasteTheTunnelUrlTo")}
           </p>
 
           {hasFilteredPersonalCloudSlots && (
             <p className="ai-personal-message" role="note">
-              当前处于「仅商用安全权重」模式。可在「模型商业授权筛选」切换为「ALL · 扩展协议」。
+              {tr("personalMaxQualityPanel.commercialOnlyModeIsActiveChoose")}
             </p>
           )}
 
@@ -478,7 +480,7 @@ export function PersonalMaxQualityPanel({
           >
             <input
               type="text"
-              aria-label="云端 Worker 地址"
+              aria-label={tr("personalMaxQualityPanel.cloudWorkerUrl")}
               placeholder="https://xxxx.trycloudflare.com"
               value={cloudUrlDraft}
               disabled={busyAction !== null}
@@ -489,8 +491,8 @@ export function PersonalMaxQualityPanel({
             />
             <input
               type="password"
-              aria-label="云端访问令牌"
-              placeholder={cloud?.has_token ? "已保存令牌（留空保持不变）" : "Bearer Token（可选）"}
+              aria-label={tr("personalMaxQualityPanel.cloudToken")}
+              placeholder={cloud?.has_token ? tr("personalMaxQualityPanel.tokenSavedBlankToKeep") : tr("personalMaxQualityPanel.bearerTokenOptional")}
               value={cloudTokenDraft}
               disabled={busyAction !== null}
               onChange={(e) => setCloudTokenDraft(e.currentTarget.value)}
@@ -500,12 +502,12 @@ export function PersonalMaxQualityPanel({
               className="btn btn-accent btn-xs"
               disabled={!cloudUrlDraft.trim() || busyAction !== null}
             >
-              {busyAction === "cloud_connect" ? "连接探测中…" : "连接并检测算力"}
+              {busyAction === "cloud_connect" ? tr("personalMaxQualityPanel.testingConnection") : tr("personalMaxQualityPanel.connectAndDetectGpu")}
             </button>
           </form>
 
           {cloud?.status === "ready" && cloudSlots.length > 0 && (
-            <div className="ai-personal-chips" aria-label="云端就绪重型槽位">
+            <div className="ai-personal-chips" aria-label={tr("personalMaxQualityPanel.cloudSlotsReady")}>
               {cloudSlots.map((slotInfo) => (
                 <div key={`${slotInfo.slot}-${slotInfo.model_id}`} className="ai-personal-chip">
                   <div className="ai-personal-chip-head">
@@ -517,18 +519,18 @@ export function PersonalMaxQualityPanel({
                         disabled={busyAction !== null}
                         onClick={() => void handlePreviewCloudSlot(slotInfo.slot, slotInfo.model_id)}
                       >
-                        {busyAction === `cloud_preview:${slotInfo.slot}` ? "推理中…" : "云端预览"}
+                        {busyAction === `cloud_preview:${slotInfo.slot}` ? tr("personalMaxQualityPanel.runningInference") : tr("personalMaxQualityPanel.cloudPreview")}
                       </button>
                     ) : null}
                   </div>
                   <div className="ai-model-title-row">
-                    <span>{slotInfo.name}</span>
+                    <span title={modelText(slotInfo.model_id, "personal_models")?.licenseNotice}>{modelText(slotInfo.model_id, "personal_models")?.name ?? slotInfo.name}</span>
                     <span className="ai-model-tag">{slotInfo.precision.toUpperCase()}</span>
                     {slotInfo.loaded_in_vram && (
-                      <span className="ai-model-tag resident">显存常驻</span>
+                      <span className="ai-model-tag resident">{tr("personalMaxQualityPanel.gpuResident")}</span>
                     )}
                     {commercialOnly && !slotInfo.commercial_ok && (
-                      <span className="ai-model-tag conditional-community">常规管线受商用策略过滤</span>
+                      <span className="ai-model-tag conditional-community">{tr("personalMaxQualityPanel.standardProcessingRestrictedByCommercialPolicy")}</span>
                     )}
                   </div>
                   <div className="ai-model-title-row">
@@ -543,7 +545,7 @@ export function PersonalMaxQualityPanel({
             <>
               <div className="ai-model-title-row">
                 <span className="ai-verified-ok">
-                  云端预览完成 · {cloudPreview.model_id} · {Math.round(cloudPreview.elapsed_ms)} ms
+                  {tr("personalMaxQualityPanel.cloudPreviewReady")} {cloudPreview.model_id} · {Math.round(cloudPreview.elapsed_ms)} ms
                 </span>
                 <span className="ai-model-tag recommended">
                   {FUSION_MODE_LABELS[cloudPreview.fusion_mode] ?? cloudPreview.fusion_mode}
@@ -551,12 +553,12 @@ export function PersonalMaxQualityPanel({
               </div>
               <div className="ai-personal-comparison">
                 <figure>
-                  <img src={cloudPreview.baseline} alt="原图" />
-                  <figcaption>原图</figcaption>
+                  <img src={cloudPreview.baseline} alt={tr("centerViewport.original2")} />
+                  <figcaption>{tr("centerViewport.original2")}</figcaption>
                 </figure>
                 <figure>
-                  <img src={cloudPreview.evaluated} alt="云端 GPU 融合预览效果" />
-                  <figcaption>云端 {cloudPreview.model_id}</figcaption>
+                  <img src={cloudPreview.evaluated} alt={tr("personalMaxQualityPanel.cloudGpuBlendPreview")} />
+                  <figcaption>{tr("personalMaxQualityPanel.cloud")} {cloudPreview.model_id}</figcaption>
                 </figure>
               </div>
               <a
@@ -564,7 +566,7 @@ export function PersonalMaxQualityPanel({
                 href={cloudPreview.evaluated}
                 download={`${(photoName || "preview").replace(/\.[^.]+$/, "")}-${cloudPreview.slot}.png`}
               >
-                <Download size={13} aria-hidden="true" /> 保存云端预览 PNG
+                <Download size={13} aria-hidden="true" /> {tr("personalMaxQualityPanel.saveCloudPngPreview")}
               </a>
             </>
           )}
@@ -575,7 +577,7 @@ export function PersonalMaxQualityPanel({
           <div className="ai-personal-model-line">
             <div className="ai-model-title-row">
               <Stethoscope size={14} aria-hidden="true" />
-              <strong>本机环境体检</strong>
+              <strong>{tr("personalMaxQualityPanel.localDiagnostics")}</strong>
               {doctorReport && (
                 <span className="ai-verified-ok">
                   {doctorReport.gpu_name} · {doctorReport.local_tier_code}
@@ -591,7 +593,7 @@ export function PersonalMaxQualityPanel({
                   disabled={busyAction !== null}
                   onChange={(e) => setDoctorVerifySha(e.currentTarget.checked)}
                 />
-                <span>深度校验 SHA-256</span>
+                <span>{tr("personalMaxQualityPanel.fullSha256Check")}</span>
               </label>
               <button
                 type="button"
@@ -600,28 +602,28 @@ export function PersonalMaxQualityPanel({
                 onClick={() => void handleRunDoctor()}
               >
                 <Stethoscope size={12} aria-hidden="true" />{" "}
-                {busyAction === "doctor" ? "扫描中…" : "开始环境体检"}
+                {busyAction === "doctor" ? tr("personalMaxQualityPanel.scanning") : tr("personalMaxQualityPanel.runDiagnostics")}
               </button>
             </div>
           </div>
 
           {doctorReport && (
-            <div className="ai-doctor-report" role="region" aria-label="本机体检诊断报告">
+            <div className="ai-doctor-report" role="region" aria-label={tr("personalMaxQualityPanel.localReport")}>
               <div className="ai-model-title-row">
                 <span
                   className={`ai-model-tag ${doctorReport.turing_guard_active ? "conditional-community" : "resident"}`}
                 >
                   {doctorReport.turing_guard_active
-                    ? "Turing sm_75 安全护栏已启用"
-                    : "标准 CUDA / GPU 路径"}
+                    ? tr("personalMaxQualityPanel.turingSm75SafeguardsActive")
+                    : tr("personalMaxQualityPanel.standardCudaGpu")}
                 </span>
                 <span className={doctorReport.sdcpp_runtime_ready ? "ai-verified-ok" : "ai-model-tag"}>
-                  {doctorReport.sdcpp_runtime_ready ? "sd-cli 就绪" : "未配置 sd-cli"}
+                  {doctorReport.sdcpp_runtime_ready ? tr("personalMaxQualityPanel.sdCliReady") : tr("personalMaxQualityPanel.sdCliNotConfigured")}
                 </span>
                 <span className={doctorReport.arcface.ready ? "ai-verified-ok" : "ai-model-tag"}>
                   {doctorReport.arcface.ready
-                    ? "ArcFace 身份门禁已就绪"
-                    : "未检测到 ArcFace (glintr100.onnx)"}
+                    ? tr("personalMaxQualityPanel.arcfaceIdentityCheckReady")
+                    : tr("personalMaxQualityPanel.arcfaceMissingGlintr100Onnx")}
                 </span>
                 {doctorReport.runtime_manifest_present && (
                   <span
@@ -630,8 +632,8 @@ export function PersonalMaxQualityPanel({
                     }
                   >
                     {doctorReport.runtime_manifest_ok === false
-                      ? "运行库哈希校验异常"
-                      : "运行库哈希校验通过"}
+                      ? tr("personalMaxQualityPanel.runtimeHashMismatch")
+                      : tr("personalMaxQualityPanel.runtimeHashesVerified")}
                   </span>
                 )}
               </div>
@@ -641,20 +643,20 @@ export function PersonalMaxQualityPanel({
               )}
 
               {doctorReport.recipes.length > 0 && (
-                <div className="ai-personal-chips" aria-label="体检配方权重清单">
+                <div className="ai-personal-chips" aria-label={tr("personalMaxQualityPanel.recipeWeights")}>
                   {doctorReport.recipes.map((rc) => {
                     const missingWeights = rc.weights.filter((w) => !w.optional && !w.exists);
                     return (
                       <div key={rc.recipe_id} className="ai-personal-chip">
                         <div className="ai-personal-chip-head">
-                          <strong>{rc.name}</strong>
+                          <strong title={modelText(rc.model_id, "personal_models")?.licenseNotice}>{modelText(rc.model_id, "personal_models")?.name ?? rc.name}</strong>
                           <span className={rc.ready ? "ai-verified-ok" : "ai-model-tag"}>
-                            {rc.ready ? "完整就绪" : `缺 ${rc.missing_count} 个必填权重`}
+                            {rc.ready ? tr("personalMaxQualityPanel.ready") : tr("personalMaxQualityPanel.requiredWeightsMissing", { missing_count: rc.missing_count })}
                           </span>
                         </div>
                         {missingWeights.length > 0 && (
                           <span className="ai-model-desc">
-                            缺失：{missingWeights.map((w) => w.relative_path).join("、")}
+                            {tr("personalMaxQualityPanel.missing")} {missingWeights.map((w) => w.relative_path).join("、")}
                           </span>
                         )}
                       </div>
@@ -664,7 +666,7 @@ export function PersonalMaxQualityPanel({
               )}
 
               {doctorReport.recommendations.length > 0 && (
-                <ul className="ai-doctor-recs" aria-label="优化建议">
+                <ul className="ai-doctor-recs" aria-label={tr("personalMaxQualityPanel.recommendations")}>
                   {doctorReport.recommendations.map((rec, idx) => (
                     <li key={idx}>{rec}</li>
                   ))}
@@ -680,51 +682,51 @@ export function PersonalMaxQualityPanel({
             <div className="ai-personal-model-line">
               <div className="ai-model-title-row">
                 <ShieldCheck size={14} aria-hidden="true" />
-                <strong>当前最优槽位推荐矩阵</strong>
+                <strong>{tr("personalMaxQualityPanel.recommendedModelsBySlot")}</strong>
                 <span className="ai-model-tag">
-                  本机 {catalog.local_tier_code}
-                  {catalog.cloud_tier ? ` + 云端 ${catalog.cloud_tier}` : ""}
+                  {tr("personalMaxQualityPanel.local")} {catalog.local_tier_code}
+                  {catalog.cloud_tier ? " " + tr("personalMaxQualityPanel.cloud2", { cloud_tier: catalog.cloud_tier }) : ""}
                 </span>
                 {catalog.turing_guard_active && (
                   <span className="ai-model-tag conditional-community">
-                    已启用 RTX 2080 / Turing 兼容过滤
+                    {tr("personalMaxQualityPanel.rtx2080TuringCompatibilityFilterOn")}
                   </span>
                 )}
               </div>
             </div>
 
-            <div className="ai-personal-filter-row" role="group" aria-label="个人模型协议分级筛选">
+            <div className="ai-personal-filter-row" role="group" aria-label={tr("personalMaxQualityPanel.personalModelLicenses")}>
               <button
                 type="button"
                 className={`btn btn-xs ${licenseFilter === "all" ? "btn-accent" : "btn-glass"}`}
                 onClick={() => setLicenseFilter("all")}
               >
-                全部 ({entries.length})
+                {tr("aiModelCenterDialog.all2")}{entries.length})
               </button>
               <button
                 type="button"
                 className={`btn btn-xs ${licenseFilter === "commercial_safe" ? "btn-accent" : "btn-glass"}`}
                 onClick={() => setLicenseFilter("commercial_safe")}
               >
-                纯商用 ({entries.filter(([, m]) => m.license_tier === "commercial_safe").length})
+                {tr("personalMaxQualityPanel.commercial2")}{entries.filter(([, m]) => m.license_tier === "commercial_safe").length})
               </button>
               <button
                 type="button"
                 className={`btn btn-xs ${licenseFilter === "conditional_community" ? "btn-accent" : "btn-glass"}`}
                 onClick={() => setLicenseFilter("conditional_community")}
               >
-                条件社区 ({entries.filter(([, m]) => m.license_tier === "conditional_community").length})
+                {tr("personalMaxQualityPanel.conditional")}{entries.filter(([, m]) => m.license_tier === "conditional_community").length})
               </button>
               <button
                 type="button"
                 className={`btn btn-xs ${licenseFilter === "personal_non_commercial" ? "btn-accent" : "btn-glass"}`}
                 onClick={() => setLicenseFilter("personal_non_commercial")}
               >
-                个人非商 ({entries.filter(([, m]) => m.license_tier === "personal_non_commercial").length})
+                {tr("personalMaxQualityPanel.personal")}{entries.filter(([, m]) => m.license_tier === "personal_non_commercial").length})
               </button>
             </div>
 
-            <div className="ai-personal-chips" aria-label="槽位最优模型推荐">
+            <div className="ai-personal-chips" aria-label={tr("personalMaxQualityPanel.bestModelsBySlot")}>
               {matrixEntries.map(([slot, entry]) => (
                 <div key={slot} className="ai-personal-chip">
                   <div className="ai-personal-chip-head">
@@ -732,11 +734,11 @@ export function PersonalMaxQualityPanel({
                     <span
                       className={`ai-model-tag ${entry.execution_target === "cloud" ? "recommended" : "resident"}`}
                     >
-                      {entry.execution_target === "cloud" ? "云端直连" : "本机运行"}
+                      {entry.execution_target === "cloud" ? tr("personalMaxQualityPanel.directCloud") : tr("personalMaxQualityPanel.runLocally")}
                     </span>
                   </div>
                   <div className="ai-model-title-row">
-                    <span>{entry.name}</span>
+                    <span title={modelText(entry.model_id, "personal_models")?.licenseNotice}>{modelText(entry.model_id, "personal_models")?.name ?? entry.name}</span>
                     <span className="ai-model-tag">{entry.precision.toUpperCase()}</span>
                   </div>
                   <div className="ai-model-title-row">

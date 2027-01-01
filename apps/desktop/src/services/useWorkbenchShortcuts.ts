@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import type { DodgeBurnEditorState } from "../components/DodgeBurnCanvas";
@@ -152,12 +153,12 @@ export function useWorkbenchShortcuts({
             ...recipe,
             adjustments: withoutManualEdits(recipe.adjustments),
           });
-          setEditorFeedback("已复制当前照片精修参数（不含单图笔刷，按 Ctrl+Shift+V 粘贴到其他照片）。");
+          setEditorFeedback(tr("useWorkbenchShortcuts.copiedEditsWithoutPerPhotoBrushes"));
           return;
         } else if (key === "v" && event.shiftKey && previewSource && mode !== "delivery") {
           event.preventDefault();
           if (!copiedRecipeRef.current) {
-            setEditorFeedback("尚未复制精修参数，请先按 Ctrl+Shift+C 复制。");
+            setEditorFeedback(tr("useWorkbenchShortcuts.noEditsCopiedYetPressCtrl"));
             return;
           }
           const childSafePresets = new Set(presets.filter((preset) => preset.child_safe).map((preset) => preset.name));
@@ -169,9 +170,9 @@ export function useWorkbenchShortcuts({
             { childSafePresets },
           );
           if (pasted !== recipe) {
-            commit(pasted, "粘贴精修参数", false);
+            commit(pasted, tr("useWorkbenchShortcuts.pasteEdits"), false);
           }
-          setEditorFeedback("已将复制的精修参数粘贴到当前照片。");
+          setEditorFeedback(tr("useWorkbenchShortcuts.pastedEditsToTheCurrentPhoto"));
           return;
         } else if (key === "z" && !event.shiftKey && canUndo) {
           event.preventDefault();

@@ -1,3 +1,5 @@
+import { tr } from "../i18n";
+import { appleTierNames, modelName } from "../services/modelText";
 import { useEffect, useMemo, useRef } from "react";
 import {
   AlertTriangle,
@@ -43,40 +45,40 @@ export interface FirstRunModelSetupDialogProps {
 }
 
 const SLOT_SHORT_LABELS: Partial<Record<CapabilitySlot, string>> = {
-  matte: "发丝抠图",
-  human_parsing: "全身人体解析",
-  face_detector: "小脸补检",
-  demographics: "年龄性别保护",
-  scene_parsing: "场景与天空分割",
-  depth: "3D 景深虚化",
-  inpaint: "杂物消除",
-  relight: "3D 法线重打光",
-  restore: "降噪去模糊",
-  interactive_seg: "智能点选抠图",
-  culling_iq: "语义选片聚类",
-  body_pose: "骨骼精修",
-  face_embed: "身份一致性",
-  face_parsing: "五官发际线",
-  face_restore: "人脸清晰恢复",
-  vlm_agent: "视觉助手",
-  generative_edit: "生成式编辑",
+  get matte() { return tr("aiModelCenterDialog.hairMatting"); },
+  get human_parsing() { return tr("firstRunModelSetupDialog.bodyParsing"); },
+  get face_detector() { return tr("firstRunModelSetupDialog.smallFaces"); },
+  get demographics() { return tr("firstRunModelSetupDialog.ageAndGenderProtection"); },
+  get scene_parsing() { return tr("firstRunModelSetupDialog.sceneAndSky"); },
+  get depth() { return tr("firstRunModelSetupDialog.3dBokeh"); },
+  get inpaint() { return tr("firstRunModelSetupDialog.objectRemoval"); },
+  get relight() { return tr("firstRunModelSetupDialog.3dNormalLighting"); },
+  get restore() { return tr("aiModelCenterDialog.denoiseAndDeblur"); },
+  get interactive_seg() { return tr("firstRunModelSetupDialog.smartSelection"); },
+  get culling_iq() { return tr("firstRunModelSetupDialog.semanticClustering"); },
+  get body_pose() { return tr("firstRunModelSetupDialog.poseRetouch"); },
+  get face_embed() { return tr("firstRunModelSetupDialog.identity"); },
+  get face_parsing() { return tr("aiModelCenterDialog.faceAndHairline"); },
+  get face_restore() { return tr("firstRunModelSetupDialog.faceRecovery"); },
+  get vlm_agent() { return tr("firstRunModelSetupDialog.visionAssistant"); },
+  get generative_edit() { return tr("firstRunModelSetupDialog.generativeEdit"); },
 };
 
 const TIER_SHORT_LABELS: Record<HardwareTier, string> = {
-  lite: "T0 · 轻量兼容档",
-  standard: "T1 · 均衡标准档",
-  pro: "T2 · 专业 8GB 档",
-  pro_max: "T3 · 进阶 12GB 档",
-  ultra: "T4 · 旗舰满血档",
-  cloud_studio: "T5 · 云端影棚档",
-  cloud_flagship: "T6 · 云端旗舰档",
+  get lite() { return tr("firstRunModelSetupDialog.t0Light"); },
+  get standard() { return tr("firstRunModelSetupDialog.t1Standard"); },
+  get pro() { return tr("firstRunModelSetupDialog.t2Pro8Gb"); },
+  get pro_max() { return tr("firstRunModelSetupDialog.t3Plus12Gb"); },
+  get ultra() { return tr("firstRunModelSetupDialog.t4Ultra"); },
+  get cloud_studio() { return tr("firstRunModelSetupDialog.t5CloudStudio"); },
+  get cloud_flagship() { return tr("firstRunModelSetupDialog.t6CloudUltra"); },
 };
 
 const BACKEND_LABELS: Record<string, string> = {
   cuda: "NVIDIA CUDA",
   directml: "DirectML GPU",
   coreml: "Apple Silicon",
-  cpu: "CPU 推理",
+  get cpu() { return tr("aiModelCenterDialog.cpuInference"); },
 };
 
 const MIRROR_OPTIONS: ReadonlyArray<{
@@ -84,9 +86,9 @@ const MIRROR_OPTIONS: ReadonlyArray<{
   label: string;
   hint: string;
 }> = [
-  { value: "hf_mirror", label: "国内镜像", hint: "hf-mirror.com 加速" },
-  { value: "auto", label: "智能回退", hint: "自动切换更快源" },
-  { value: "official", label: "官方源", hint: "HuggingFace 直连" },
+  { value: "hf_mirror", get label() { return tr("aiModelCenterDialog.chinaMirror"); }, get hint() { return tr("firstRunModelSetupDialog.viaHfMirrorCom"); } },
+  { value: "auto", get label() { return tr("aiModelCenterDialog.autoFallback"); }, get hint() { return tr("firstRunModelSetupDialog.useFasterSource"); } },
+  { value: "official", get label() { return tr("aiModelCenterDialog.official"); }, get hint() { return tr("firstRunModelSetupDialog.directHuggingFace"); } },
 ];
 
 const DISK_WARN_BUFFER_BYTES = 512 * 1024 * 1024;
@@ -108,27 +110,27 @@ function formatSpeed(bps: number): string | null {
 function formatEta(seconds: number | null): string | null {
   if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return null;
   const rounded = Math.max(1, Math.round(seconds));
-  if (rounded < 60) return `约剩余 ${rounded} 秒`;
+  if (rounded < 60) return tr("firstRunModelSetupDialog.aboutSLeft", { rounded });
   const mins = Math.floor(rounded / 60);
   const secs = rounded % 60;
   if (mins < 60) {
-    return secs > 0 ? `约剩余 ${mins} 分 ${secs} 秒` : `约剩余 ${mins} 分钟`;
+    return secs > 0 ? tr("firstRunModelSetupDialog.aboutMinSLeft", { mins, secs }) : tr("firstRunModelSetupDialog.aboutMinLeft", { mins });
   }
   const hrs = Math.floor(mins / 60);
   const remMins = mins % 60;
-  return remMins > 0 ? `约剩余 ${hrs} 小时 ${remMins} 分` : `约剩余 ${hrs} 小时`;
+  return remMins > 0 ? tr("firstRunModelSetupDialog.aboutHMinLeft", { hrs, remMins }) : tr("firstRunModelSetupDialog.aboutHLeft", { hrs });
 }
 
 function formatGpuSummary(acceleration: AccelerationStatus | null): string {
-  if (!acceleration) return "正在检测硬件…";
+  if (!acceleration) return tr("firstRunModelSetupDialog.detectingHardware");
   const { gpu } = acceleration.hardware;
   if (gpu.vendor === "cpu" || gpu.vram_total_mb <= 0) {
-    return `${gpu.name || "CPU 模式"}（未检测到独立显卡）`;
+    return tr("firstRunModelSetupDialog.noDedicatedGpu", { value: gpu.name || tr("aiModelCenterDialog.cpuMode") });
   }
   const vramGb = (gpu.vram_total_mb / 1024).toFixed(gpu.vram_total_mb >= 10240 ? 0 : 1);
   const memLabel = gpu.vendor === "apple"
-    ? `统一内存 ${Math.round(acceleration.hardware.ram_total_mb / 1024)} GB`
-    : `${vramGb} GB 显存`;
+    ? tr("firstRunModelSetupDialog.gbUnifiedMemory", { value: Math.round(acceleration.hardware.ram_total_mb / 1024) })
+    : tr("appSettingsDialog.gbVram", { value: vramGb });
   return `${gpu.name} · ${memLabel}`;
 }
 
@@ -211,12 +213,13 @@ export function FirstRunModelSetupDialog({
   const overallPct = Math.round(pack.overallProgress * 100);
   const speedText = formatSpeed(pack.totalSpeedBytesPerSec);
   const etaText = formatEta(pack.etaSeconds);
-  const tierLabel = acceleration?.hardware.gpu.vendor === "apple"
-    ? acceleration.hardware.active_profile.label
-    : effectiveTier ? TIER_SHORT_LABELS[effectiveTier] : "自动匹配档位";
+  const profile = acceleration?.hardware.active_profile;
+  const tierLabel = acceleration?.hardware.gpu.vendor === "apple" && profile && appleTierNames[profile.tier]
+    ? tr("aiModelCenterDialog.localTier", { code: profile.tier_code, title: appleTierNames[profile.tier] })
+    : effectiveTier ? TIER_SHORT_LABELS[effectiveTier] : tr("firstRunModelSetupDialog.autoTier");
   const backendLabel = acceleration
     ? BACKEND_LABELS[acceleration.hardware.gpu.backend] ?? acceleration.hardware.gpu.backend
-    : "检测中";
+    : tr("firstRunModelSetupDialog.detecting");
   const excludedHeavyBytes = excludedHeavy.reduce(
     (sum, item) => sum + modelTotalBytes(item),
     0,
@@ -234,7 +237,7 @@ export function FirstRunModelSetupDialog({
 
   const capabilityChips = pack.models.map((model) => ({
     id: model.id,
-    label: SLOT_SHORT_LABELS[model.slot] ?? model.name,
+    label: SLOT_SHORT_LABELS[model.slot] ?? modelName(model),
     installed: model.installed,
     active: Boolean(model.download && ACTIVE_DOWNLOAD_STATUSES.has(model.download.status)),
   }));
@@ -268,24 +271,24 @@ export function FirstRunModelSetupDialog({
             <div>
               <h2 id="first-run-model-title">
                 {isCompleted
-                  ? "AI 修图引擎已就绪"
+                  ? tr("firstRunModelSetupDialog.aiEngineReady")
                   : isDownloading
-                    ? "正在下载推荐的 AI 模型"
-                    : "首次使用 · 准备本地 AI 引擎"}
+                    ? tr("firstRunModelSetupDialog.downloadingRecommendedAiModels")
+                    : tr("firstRunModelSetupDialog.firstLaunchSetUpLocalAi")}
               </h2>
               <p className="first-run-subtitle">
                 {isCompleted
-                  ? "推荐模型已校验通过，可离线修图。"
+                  ? tr("firstRunModelSetupDialog.modelsVerifiedReadyForOfflineEditing")
                   : isDownloading
-                    ? "小模型会优先完成并立即生效，你可以转到后台继续创建项目或浏览。"
-                    : "已按本机配置匹配模型，下载后可离线修图。"}
+                    ? tr("firstRunModelSetupDialog.smallModelsActivateFirstContinueIn")
+                    : tr("firstRunModelSetupDialog.modelsSelectedForYourHardwareDownload")}
               </p>
             </div>
           </div>
           <button
             type="button"
             className="btn btn-glass btn-xs first-run-close-btn"
-            aria-label={isDownloading ? "转到后台继续" : "关闭"}
+            aria-label={isDownloading ? tr("firstRunModelSetupDialog.runInBackground") : tr("firstRunModelSetupDialog.close")}
             onClick={handleCloseButton}
           >
             <X size={14} aria-hidden="true" />
@@ -293,7 +296,7 @@ export function FirstRunModelSetupDialog({
         </header>
 
         {/* Hardware & Tier Summary Card */}
-        <section className="first-run-hw-card" aria-label="硬件匹配结果">
+        <section className="first-run-hw-card" aria-label={tr("firstRunModelSetupDialog.hardwareMatch")}>
           <div className="first-run-hw-main">
             <div className="first-run-hw-device">
               <Cpu size={14} aria-hidden="true" />
@@ -304,7 +307,7 @@ export function FirstRunModelSetupDialog({
               <span className="first-run-backend-pill">{backendLabel}</span>
               {acceleration && (
                 <span className="first-run-backend-pill">
-                  {acceleration.runtime_config.commercial_only ? "仅商用权重" : "完整扩展权重"}
+                  {acceleration.runtime_config.commercial_only ? tr("firstRunModelSetupDialog.commercialWeightsOnly") : tr("firstRunModelSetupDialog.extendedWeights")}
                 </span>
               )}
             </div>
@@ -312,30 +315,30 @@ export function FirstRunModelSetupDialog({
 
           <div className="first-run-meta-grid">
             <div className="first-run-meta-item">
-              <span className="first-run-meta-label">推荐模型包</span>
+              <span className="first-run-meta-label">{tr("firstRunModelSetupDialog.recommendedPack")}</span>
               <strong className="first-run-meta-value tnum">
                 {isCompleted
-                  ? `${pack.models.length} 项 · ${formatBytes(pack.totalBytes)}`
-                  : `待下 ${pack.pendingModels.length}/${pack.models.length} 项 · ${formatBytes(remainingNeededBytes)}`}
+                  ? tr("firstRunModelSetupDialog.items", { count: pack.models.length, formatBytes: formatBytes(pack.totalBytes) })
+                  : tr("firstRunModelSetupDialog.pending", { count: pack.pendingModels.length, count2: pack.models.length, formatBytes: formatBytes(remainingNeededBytes) })}
               </strong>
             </div>
             <div className="first-run-meta-item">
               <span className="first-run-meta-label">
-                <HardDrive size={12} aria-hidden="true" /> 磁盘可用空间
+                <HardDrive size={12} aria-hidden="true" /> {tr("firstRunModelSetupDialog.freeDiskSpace")}
               </span>
               <strong
                 className={`first-run-meta-value tnum ${
                   diskInsufficient ? "is-danger" : diskTight ? "is-warn" : ""
                 }`}
               >
-                {diskFreeBytes !== null ? formatBytes(diskFreeBytes) : "未知"}
+                {diskFreeBytes !== null ? formatBytes(diskFreeBytes) : tr("firstRunModelSetupDialog.unknown")}
               </strong>
             </div>
           </div>
 
           {acceleration?.models_dir && (
             <div className="first-run-dir-line" title={acceleration.models_dir}>
-              <span>存放目录：</span>
+              <span>{tr("firstRunModelSetupDialog.folder")}</span>
               <code>{acceleration.models_dir}</code>
             </div>
           )}
@@ -345,8 +348,8 @@ export function FirstRunModelSetupDialog({
           <div className="first-run-alert is-danger" role="alert">
             <AlertTriangle size={14} aria-hidden="true" />
             <span>
-              目标磁盘可用空间不足（需要至少 {formatBytes(remainingNeededBytes)}，当前剩余{" "}
-              {formatBytes(diskFreeBytes ?? 0)}），请先清理磁盘后再下载。
+              {tr("firstRunModelSetupDialog.notEnoughSpaceRequired")} {formatBytes(remainingNeededBytes)}{tr("firstRunModelSetupDialog.available")}{" "}
+              {formatBytes(diskFreeBytes ?? 0)}{tr("firstRunModelSetupDialog.freeSpaceBeforeDownloading")}
             </span>
           </div>
         )}
@@ -354,7 +357,7 @@ export function FirstRunModelSetupDialog({
         {diskTight && (
           <div className="first-run-alert is-warn" role="status">
             <AlertTriangle size={14} aria-hidden="true" />
-            <span>磁盘剩余空间偏紧，下载完成后建议保留 500 MB 以上缓冲空间。</span>
+            <span>{tr("firstRunModelSetupDialog.spaceIsLowLeaveAtLeast")}</span>
           </div>
         )}
 
@@ -368,8 +371,8 @@ export function FirstRunModelSetupDialog({
         {/* Mirror selector */}
         {!isCompleted && (
           <div className="first-run-mirror-row">
-            <span className="first-run-mirror-label">下载线路</span>
-            <div className="first-run-mirror-pills" role="radiogroup" aria-label="下载线路">
+            <span className="first-run-mirror-label">{tr("firstRunModelSetupDialog.downloadSource")}</span>
+            <div className="first-run-mirror-pills" role="radiogroup" aria-label={tr("firstRunModelSetupDialog.downloadSource")}>
               {MIRROR_OPTIONS.map((opt) => (
                 <button
                   key={opt.value}
@@ -404,12 +407,12 @@ export function FirstRunModelSetupDialog({
                 )}
                 <span>
                   {isCompleted
-                    ? `已完成全部 ${pack.models.length} 项模型下载`
+                    ? tr("firstRunModelSetupDialog.allDownloadsComplete", { count: pack.models.length })
                     : isDownloading
-                      ? `已就绪 ${pack.installedModels.length}/${pack.models.length} 项 · 正在下载 ${pack.activeCount} 项`
+                      ? tr("firstRunModelSetupDialog.readyDownloading", { count: pack.installedModels.length, count2: pack.models.length, activeCount: pack.activeCount })
                       : hasFailed
-                        ? `有 ${pack.failedModels.length} 项下载中断，支持断点续传重试`
-                        : `已暂停（已就绪 ${pack.installedModels.length}/${pack.models.length} 项）`}
+                        ? tr("firstRunModelSetupDialog.interruptedRetryToResume", { count: pack.failedModels.length })
+                        : tr("firstRunModelSetupDialog.pausedReady", { count: pack.installedModels.length, count2: pack.models.length })}
                 </span>
               </div>
               <span className="first-run-progress-pct tnum">{overallPct}%</span>
@@ -436,10 +439,10 @@ export function FirstRunModelSetupDialog({
               </span>
               <span>
                 {isDownloading
-                  ? [speedText, etaText].filter(Boolean).join(" · ") || "正在建立连接…"
+                  ? [speedText, etaText].filter(Boolean).join(" · ") || tr("firstRunModelSetupDialog.connecting")
                   : isCompleted
-                    ? "SHA-256 校验通过"
-                    : "已保留下载分片，可随时继续"}
+                    ? tr("firstRunModelSetupDialog.sha256Verified")
+                    : tr("firstRunModelSetupDialog.partialDownloadsSavedResumeAnytime")}
               </span>
             </div>
 
@@ -451,10 +454,10 @@ export function FirstRunModelSetupDialog({
                   return (
                     <div key={item.id} className="first-run-active-item">
                       <span className="first-run-active-name">
-                        {SLOT_SHORT_LABELS[item.slot] ?? item.name}
+                        {SLOT_SHORT_LABELS[item.slot] ?? modelName(item)}
                       </span>
                       <span className="first-run-active-state tnum">
-                        {verifying ? "校验中…" : `${pct}%`}
+                        {verifying ? tr("appSettingsDialog.verifying") : `${pct}%`}
                       </span>
                     </div>
                   );
@@ -466,7 +469,7 @@ export function FirstRunModelSetupDialog({
 
         {/* Compact Capability Chips */}
         {!isDownloading && !isCompleted && capabilityChips.length > 0 && (
-          <div className="first-run-chip-wrap" aria-label="包含能力">
+          <div className="first-run-chip-wrap" aria-label={tr("firstRunModelSetupDialog.features")}>
             {capabilityChips.map((chip) => (
               <span
                 key={chip.id}
@@ -481,8 +484,8 @@ export function FirstRunModelSetupDialog({
 
         {excludedHeavy.length > 0 && !isCompleted && (
           <p className="first-run-heavy-note">
-            已默认跳过 {formatBytes(excludedHeavyBytes)} 超大生成式编辑模型（
-            {excludedHeavy[0].name}），如需使用可在「AI 模型中心」按需另行下载。
+            {tr("firstRunModelSetupDialog.skipped")} {formatBytes(excludedHeavyBytes)} {tr("firstRunModelSetupDialog.largeGenerativeModels")}
+            {modelName(excludedHeavy[0])}{tr("firstRunModelSetupDialog.downloadSeparatelyInAiModelCenter")}
           </p>
         )}
 
@@ -494,7 +497,7 @@ export function FirstRunModelSetupDialog({
                 className="btn btn-glass btn-xs"
                 onClick={onOpenModelCenter}
               >
-                查看模型详情
+                {tr("firstRunModelSetupDialog.modelDetails")}
               </button>
             )}
             {isDownloading && (
@@ -505,7 +508,7 @@ export function FirstRunModelSetupDialog({
                 onClick={onPauseDownload}
               >
                 <Pause size={13} aria-hidden="true" />
-                <span>暂停下载</span>
+                <span>{tr("firstRunModelSetupDialog.pause")}</span>
               </button>
             )}
           </div>
@@ -518,7 +521,7 @@ export function FirstRunModelSetupDialog({
                 className="btn btn-glass-accent btn-sm"
                 onClick={onCompleteClose}
               >
-                开始使用
+                {tr("firstRunModelSetupDialog.getStarted")}
               </button>
             ) : isDownloading ? (
               <button
@@ -527,7 +530,7 @@ export function FirstRunModelSetupDialog({
                 className="btn btn-glass-accent btn-sm"
                 onClick={onContinueInBackground}
               >
-                转到后台继续
+                {tr("firstRunModelSetupDialog.runInBackground")}
               </button>
             ) : hasFailed ? (
               <>
@@ -536,7 +539,7 @@ export function FirstRunModelSetupDialog({
                   className="btn btn-glass btn-sm"
                   onClick={onSkip}
                 >
-                  稍后再说
+                  {tr("firstRunModelSetupDialog.later")}
                 </button>
                 {selectedMirror !== "hf_mirror" && (
                   <button
@@ -545,7 +548,7 @@ export function FirstRunModelSetupDialog({
                     disabled={busy}
                     onClick={() => onRetryFailed(true)}
                   >
-                    切国内镜像重试
+                    {tr("firstRunModelSetupDialog.retryViaChinaMirror")}
                   </button>
                 )}
                 <button
@@ -556,7 +559,7 @@ export function FirstRunModelSetupDialog({
                   onClick={() => onRetryFailed(false)}
                 >
                   <RefreshCw size={13} aria-hidden="true" />
-                  <span>重试下载</span>
+                  <span>{tr("firstRunModelSetupDialog.retryDownload")}</span>
                 </button>
               </>
             ) : (
@@ -566,7 +569,7 @@ export function FirstRunModelSetupDialog({
                   className="btn btn-glass btn-sm"
                   onClick={onSkip}
                 >
-                  暂不下载，先体验
+                  {tr("firstRunModelSetupDialog.skipForNow")}
                 </button>
                 <button
                   ref={primaryBtnRef}
@@ -581,7 +584,7 @@ export function FirstRunModelSetupDialog({
                     <Download size={13} aria-hidden="true" />
                   )}
                   <span>
-                    {hasPaused ? "继续下载整套模型" : "一键下载整套推荐模型"}
+                    {hasPaused ? tr("firstRunModelSetupDialog.resumeFullPack") : tr("firstRunModelSetupDialog.downloadRecommendedPack")}
                   </span>
                 </button>
               </>
