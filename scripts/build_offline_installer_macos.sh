@@ -126,14 +126,12 @@ cleanup_telemetry_defaults() {
 }
 trap cleanup_telemetry_defaults EXIT
 
-if [[ -n "${PORTRAIT_CRAFT_TELEMETRY_KEY:-}" ]]; then
-  (
-    cd "${BACKEND_DIR}"
-    uv run python "${PREPARE_TELEMETRY_SCRIPT}" --output "${TELEMETRY_DEFAULTS_PATH}"
-  )
-  if [[ -f "${TELEMETRY_DEFAULTS_PATH}" ]]; then
-    TELEMETRY_INJECTED_BY_BUILD=1
-  fi
+(
+  cd "${BACKEND_DIR}"
+  uv run python "${PREPARE_TELEMETRY_SCRIPT}" --output "${TELEMETRY_DEFAULTS_PATH}"
+)
+if [[ -f "${TELEMETRY_DEFAULTS_PATH}" ]]; then
+  TELEMETRY_INJECTED_BY_BUILD=1
 fi
 
 (

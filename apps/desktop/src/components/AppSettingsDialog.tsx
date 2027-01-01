@@ -160,18 +160,13 @@ const EXPERIENCE_MODES: ReadonlyArray<{
   {
     mode: "off",
     title: "关闭（纯离线）",
-    subtitle: "零网络外联，不记录也不上传任何调色参数或图像数据。",
+    subtitle: "不记录或发送导出统计。",
     tag: "默认",
   },
   {
     mode: "anonymous_recipe",
-    title: "匿名配方改进",
-    subtitle: "仅记录导出的滑杆配方与耗时统计（约 5 KB/张，绝对不含像素），用于优化智能调色。",
-  },
-  {
-    mode: "training_flywheel",
-    title: "模型训练共建",
-    subtitle: "上传脱敏参考原图（SHA-256 去重）、精修配方及 512×512 局部切片对，用于持续迭代修图模型。",
+    title: "匿名导出统计",
+    subtitle: "发送导出格式、位深、耗时、手工修复标记、时间和单次事件编号，不含照片、配方或路径。",
   },
 ];
 
@@ -214,7 +209,7 @@ const SECTION_META: Record<
   },
   experience: {
     title: "体验改善",
-    subtitle: "帮助优化智能调色与人像精修质量，默认纯离线关闭",
+    subtitle: "管理导出统计和本地同步队列",
   },
   engine: {
     title: "引擎状态",
@@ -494,15 +489,15 @@ export function AppSettingsDialog({
       } else if (res.throttled) {
         emitNotice(
           res.uploaded > 0
-            ? `已同步 ${res.uploaded} 组样本，其余队列将在后台按限流节奏自动继续上传。`
-            : `已触发客户端限流保护，剩余样本将在后台排队自动同步。`,
+            ? `已同步 ${res.uploaded} 条统计，其余队列将在后台按限流节奏自动继续上传。`
+            : `已触发客户端限流保护，剩余统计将在后台排队自动同步。`,
           "info",
         );
       } else {
         emitNotice(
           res.error
             ? `已同步 ${res.uploaded} 组，失败 ${res.failed} 组：${res.error}`
-            : `已同步 ${res.uploaded} 组脱敏训练样本。`,
+            : `已同步 ${res.uploaded} 条导出统计。`,
           res.error ? "error" : "info",
         );
       }
@@ -1038,13 +1033,12 @@ export function AppSettingsDialog({
                 {telemetry && telemetry.mode !== "off" && (
                   <section className="pc-settings-section">
                     <h3 className="pc-settings-section-title">
-                      {telemetry.mode === "training_flywheel" ? "采集内容" : "同步设置"}
+                      同步设置
                     </h3>
                     <div className="pc-settings-card">
                       <label className="pc-setting-row pc-setting-row-clickable">
                         <div className="pc-setting-copy">
-                          <strong>后台空闲自动同步</strong>
-                          <span>导出完成后自动在空闲时段上传队列</span>
+                          <strong>导出后自动同步</strong>
                         </div>
                         <input
                           type="checkbox"
@@ -1057,44 +1051,6 @@ export function AppSettingsDialog({
                           }
                         />
                       </label>
-                      {telemetry.mode === "training_flywheel" && (
-                        <>
-                          <label className="pc-setting-row pc-setting-row-clickable">
-                            <div className="pc-setting-copy">
-                              <strong>脱敏参考原图（2048px）</strong>
-                              <span>通过 SHA-256 自动去重，不重复上传原图</span>
-                            </div>
-                            <input
-                              type="checkbox"
-                              className="pc-switch"
-                              {...({ switch: "" } as Record<string, unknown>)}
-                              checked={telemetry.include_downsampled_source}
-                              disabled={telBusy}
-                              onChange={(e) =>
-                                void applyTelemetryPatch({
-                                  include_downsampled_source: e.target.checked,
-                                })
-                              }
-                            />
-                          </label>
-                          <label className="pc-setting-row pc-setting-row-clickable">
-                            <div className="pc-setting-copy">
-                              <strong>局部精修切片对（512×512）</strong>
-                              <span>记录皮肤微修及手工修复前后无损切片用于模型微调</span>
-                            </div>
-                            <input
-                              type="checkbox"
-                              className="pc-switch"
-                              {...({ switch: "" } as Record<string, unknown>)}
-                              checked={telemetry.include_roi_patches}
-                              disabled={telBusy}
-                              onChange={(e) =>
-                                void applyTelemetryPatch({ include_roi_patches: e.target.checked })
-                              }
-                            />
-                          </label>
-                        </>
-                      )}
                     </div>
                   </section>
                 )}
@@ -1103,9 +1059,9 @@ export function AppSettingsDialog({
                   <div className="pc-privacy-banner">
                     <ShieldCheck size={15} aria-hidden="true" />
                     <p>
-                      <strong>隐私保护默认锁定：</strong>
-                      儿童人像及儿童柔护预设强制跳过一切图像采集；所有上传样本均自动剥离 GPS
-                      坐标、机身序列号、作者署名与本机文件路径。
+                      {telemetry?.has_api_key
+                        ? <>接收地址 {telemetry.endpoint_url}</>
+                        : "未配置写入令牌，仅保留本地统计。"}
                     </p>
                   </div>
                 </section>
@@ -1120,7 +1076,7 @@ export function AppSettingsDialog({
                           {formatBytes(telemetry?.queued_bytes ?? 0)}）
                         </strong>
                         <span className="tnum">
-                          累计贡献 {telemetry?.uploaded_total ?? 0} 组 · 儿童保护跳过{" "}
+                          累计同步 {telemetry?.uploaded_total ?? 0} 组 · 儿童柔护预设跳过{" "}
                           {telemetry?.skipped_child_safe_total ?? 0} 次
                         </span>
                       </div>
@@ -1131,7 +1087,8 @@ export function AppSettingsDialog({
                           disabled={
                             telBusy ||
                             !telemetry?.queued_bundles ||
-                            !telemetry?.endpoint_url
+                            !telemetry?.has_api_key ||
+                            telemetry.mode === "off"
                           }
                           onClick={() => void handleFlushQueue()}
                         >

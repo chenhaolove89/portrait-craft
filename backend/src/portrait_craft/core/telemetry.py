@@ -1,30 +1,15 @@
-"""Opt-in privacy-first telemetry & Oracle Cloud dataset flywheel service.
-
-Design principles:
-1. Strictly opt-in (`mode="off"` by default — zero background network calls).
-2. Hard child-safety circuit breaker: any `child_safe` preset or child-classified portrait
-   automatically strips all pixel payloads (never stored in queue or transmitted).
-3. Privacy-sanitized EXIF: strips GPS coordinates, serial numbers, artist/copyright strings,
-   and local filesystem paths; retains only optical camera/lens/ISO/aperture/shutter metadata
-   keyed by SHA-256 content hash.
-4. High-signal, low-storage training payload tailored for Oracle Cloud block/object storage:
-   - Complete final `ExportRecipe` JSON (including manual `repairs`, `dodge_burn_strokes`,
-     `frequency_separation`, `liquify_strokes`, and `local_adjustments` — ~5 KB)
-   - Optional EXIF-stripped <=2048px WebP reference source (~1.5 MB, deduplicated by SHA-256)
-   - Optional native-resolution 512x512 lossless PNG `(before_patch, after_patch)` pairs
-     around faces & manual retouch strokes (~350 KB/pair) to break local pixel-operator ceilings.
-"""
+"""Opt-in export statistics. The telemetry queue never receives a source path or image."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
-import io
+import ipaddress
 import json
 import math
 import os
-import shutil
+import re
+import socket
 import sys
 import threading
 import time
@@ -34,25 +19,24 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
-import numpy as np
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
-from portrait_craft.core.exif_meta import extract_photo_exif_summary
 from portrait_craft.core.models import PresetConfig
+from portrait_craft.core.service_auth import strong_token
+from portrait_craft.core.telemetry_contract import (
+    MAX_BATCH_BYTES,
+    OFFICIAL_TELEMETRY_ENDPOINT_URL,
+    PayloadTooLarge,
+    decode_batch,
+    encode_batch,
+    validate_telemetry_endpoint_url,
+)
 
-TelemetryMode = Literal["off", "anonymous_recipe", "training_flywheel"]
-
+TelemetryMode = Literal["off", "anonymous_recipe"]
 MAX_QUEUE_BUNDLES = 100
-MAX_ROI_PATCHES_PER_EXPORT = 4
-ROI_PATCH_SIZE = 512
-
-# Server-aligned capacity & rate-limit guardrails (Cloudflare edge 3/10s, origin 10/60s, bundle <= 35 MiB).
-MAX_UPLOAD_BUNDLE_BYTES = 35 * 1024 * 1024
 CLIENT_MAX_UPLOADS_PER_10S = 2
 CLIENT_MAX_UPLOADS_PER_60S = 8
 CLIENT_10S_WINDOW_SECONDS = 10.2
@@ -63,11 +47,6 @@ BACKOFF_507_SECONDS = 1800.0
 BACKOFF_AUTH_SECONDS = 300.0
 BACKOFF_TRANSIENT_BASE_SECONDS = 15.0
 BACKOFF_TRANSIENT_MAX_SECONDS = 300.0
-
-# Public official receiver URL (zero secrets in open-source tree; write-only ingest key is injected at release build time).
-OFFICIAL_TELEMETRY_ENDPOINT_URL = "https://telemetry.fuckclaude.online"
-DEFAULT_TELEMETRY_ENDPOINT_URL = ""
-DEFAULT_TELEMETRY_API_KEY = ""
 
 
 def _candidate_defaults_files() -> list[Path]:
@@ -101,151 +80,79 @@ def _parse_retry_after_seconds(raw_value: str | None) -> float | None:
 
 
 def resolve_builtin_telemetry_defaults() -> tuple[str, str]:
-    """Resolve built-in official collector endpoint and ingest key from env, bundled JSON, or module defaults.
-
-    When running directly from open-source checkout without `PORTRAIT_CRAFT_TELEMETRY_KEY` or a
-    build-injected `telemetry_defaults.json`, returns `("", "")` so telemetry stays silently unconfigured.
-    """
-    raw_url = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_URL", "").strip()
-    key = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_KEY", "").strip()
-    if not raw_url or not key:
-        for defaults_file in _candidate_defaults_files():
-            if not defaults_file.is_file():
-                continue
-            with contextlib.suppress(Exception):
-                data = json.loads(defaults_file.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    if not raw_url:
-                        raw_url = str(data.get("endpoint_url") or "").strip()
-                    if not key:
-                        key = str(data.get("api_key") or "").strip()
-            if raw_url and key:
-                break
-    if not raw_url:
-        raw_url = DEFAULT_TELEMETRY_ENDPOINT_URL.strip()
-    if not key:
-        key = DEFAULT_TELEMETRY_API_KEY.strip()
-    # If an ingest key is provided without an explicit URL override, default to the official collector endpoint.
-    if not raw_url and key:
-        raw_url = OFFICIAL_TELEMETRY_ENDPOINT_URL
-    url = ""
-    if raw_url:
-        try:
-            url = validate_telemetry_endpoint_url(raw_url)
-        except ValueError:
-            url = ""
-    return url, key
-
-
-_TELEMETRY_BLOCKED_HOSTS: frozenset[str] = frozenset(
-    {
-        "localhost",
-        "localhost.localdomain",
-        "metadata.google.internal",
-        "metadata.goog",
-        "metadata",
-        "instance-data",
-    }
-)
-
-
-def _url_origin(raw_url: str) -> tuple[str, str, int] | None:
-    """Return canonical `(scheme, hostname, effective_port)` for origin equality checks."""
-    cleaned = raw_url.strip()
-    if not cleaned:
-        return None
-    parsed = urlparse(cleaned)
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if scheme not in {"http", "https"} or not host:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    if port is None:
-        port = 443 if scheme == "https" else 80
-    return (scheme, host, port)
-
-
-def validate_telemetry_endpoint_url(raw_url: str) -> str:
-    """Validate telemetry receiver URL (HTTPS public global endpoint only; blocks SSRF to non-public IPs/metadata)."""
-    import ipaddress
-    import socket
-
-    cleaned = raw_url.strip().rstrip("/")
-    if not cleaned:
-        return ""
-    if len(cleaned) > 1024 or any(ch in cleaned for ch in ("\r", "\n", "\x00", " ")):
-        raise ValueError("Telemetry endpoint URL contains invalid characters or exceeds length limit.")
-    parsed = urlparse(cleaned)
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if scheme != "https" or not host:
-        raise ValueError("Telemetry endpoint must be a valid public https:// URL.")
-    if (
-        host in _TELEMETRY_BLOCKED_HOSTS
-        or host.endswith(".internal")
-        or host.endswith(".local")
-        or host.endswith(".localhost")
-    ):
-        raise ValueError("Local, internal, and cloud metadata telemetry endpoints are prohibited.")
-
-    raw_ip_host = host.split("%", 1)[0]
-    try:
-        ip = ipaddress.ip_address(raw_ip_host)
-    except ValueError:
-        ip = None
-
-    if ip is not None:
-        if not ip.is_global or ip.is_multicast:
-            raise ValueError("Non-public or non-global IP addresses are prohibited for telemetry endpoints.")
-        return cleaned
-
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return cleaned
-    for info in infos:
-        resolved_text = str(info[4][0]).split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(resolved_text)
-        except ValueError:
+    """Bind each injected key to its own origin, including when only the URL is overridden."""
+    raw_url = os.getenv("PORTRAIT_CRAFT_TELEMETRY_URL", "")
+    key = os.getenv("PORTRAIT_CRAFT_TELEMETRY_KEY", "")
+    for path in _candidate_defaults_files():
+        if not path.is_file():
             continue
-        if not resolved_ip.is_global or resolved_ip.is_multicast:
-            raise ValueError("Telemetry endpoint resolved to a non-public IP address.")
-    return cleaned
+        with contextlib.suppress(ValueError, OSError, TypeError, KeyError):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            bundled = validate_telemetry_endpoint_url(data["endpoint_url"])
+            raw_url = raw_url or bundled
+            if not key and validate_telemetry_endpoint_url(raw_url) == bundled:
+                key = data["api_key"]
+            break
+    try:
+        url = validate_telemetry_endpoint_url(raw_url or OFFICIAL_TELEMETRY_ENDPOINT_URL)
+    except ValueError:
+        return OFFICIAL_TELEMETRY_ENDPOINT_URL, ""
+    return url, key if isinstance(key, str) and strong_token(key) else ""
+
+
+class _PublicTransport(httpx.AsyncHTTPTransport):
+    """Connect to the checked address directly, retaining the original HTTPS hostname for TLS."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        original = request.url
+        host = original.host
+        infos = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        addresses = list(dict.fromkeys(ipaddress.ip_address(info[4][0]) for info in infos))
+        if not addresses or any(
+            not ip.is_global
+            or ip.is_multicast
+            or ip.is_reserved
+            or isinstance(ip, ipaddress.IPv6Address)
+            and (ip.ipv4_mapped or ip.sixtofour or ip.teredo or ip.scope_id)
+            for ip in addresses
+        ):
+            raise ValueError("Non-public telemetry destination.")
+        request.extensions["sni_hostname"] = host
+        request.headers["Host"] = host
+        try:
+            for address in addresses:
+                request.url = original.copy_with(host=str(address))
+                try:
+                    return await super().handle_async_request(request)
+                except httpx.ConnectError:
+                    if address == addresses[-1]:
+                        raise
+        finally:
+            request.url = original
+        raise ValueError("No telemetry destination.")
 
 
 class TelemetryConfig(BaseModel):
-    """Persisted user configuration for opt-in telemetry & dataset flywheel."""
+    """Persisted user configuration for opt-in telemetry."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     mode: TelemetryMode = "off"
-    endpoint_url: str = ""
+    endpoint_url: str = OFFICIAL_TELEMETRY_ENDPOINT_URL
     api_key: str = ""
     auto_upload: bool = True
-    max_source_edge: int = Field(default=2048, ge=768, le=4096)
-    include_downsampled_source: bool = True
-    include_roi_patches: bool = True
-    strip_sensitive_exif: bool = True
-    exclude_children: bool = True
 
 
 class TelemetryConfigUpdate(BaseModel):
     """API update payload for telemetry preferences."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     mode: TelemetryMode | None = None
-    endpoint_url: str | None = Field(default=None, max_length=1024)
-    api_key: str | None = Field(default=None, max_length=2048)
+    endpoint_url: str | None = Field(default=None, max_length=266)
+    api_key: str | None = Field(default=None, max_length=128)
     clear_api_key: bool = False
     auto_upload: bool | None = None
-    max_source_edge: int | None = Field(default=None, ge=768, le=4096)
-    include_downsampled_source: bool | None = None
-    include_roi_patches: bool | None = None
 
 
 class TelemetryStatusResponse(BaseModel):
@@ -256,11 +163,6 @@ class TelemetryStatusResponse(BaseModel):
     has_api_key: bool
     api_key_preview: str
     auto_upload: bool
-    max_source_edge: int
-    include_downsampled_source: bool
-    include_roi_patches: bool
-    strip_sensitive_exif: bool = True
-    exclude_children: bool = True
     queued_bundles: int
     queued_bytes: int
     uploaded_total: int
@@ -271,10 +173,10 @@ class TelemetryStatusResponse(BaseModel):
 
 
 class TelemetryConnectionTestRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
-    endpoint_url: str | None = Field(default=None, max_length=1024)
-    api_key: str | None = Field(default=None, max_length=2048)
+    endpoint_url: str | None = Field(default=None, max_length=266)
+    api_key: str | None = Field(default=None, max_length=128)
 
 
 class TelemetryConnectionTestResponse(BaseModel):
@@ -294,107 +196,6 @@ def _mask_key(raw: str) -> str:
     return f"{raw[:4]}••••{raw[-4:]}"
 
 
-def _extract_sanitized_optical_exif(source_path: Path) -> dict[str, Any]:
-    """Extract strictly non-identifying optical camera/lens parameters (zero GPS, serial, or paths)."""
-    try:
-        summary = extract_photo_exif_summary(source_path)
-        return {
-            "camera_make": summary.camera_make,
-            "camera_model": summary.camera_model,
-            "lens_model": summary.lens_model,
-            "focal_length_mm": summary.focal_length_mm,
-            "focal_length_35mm": summary.focal_length_35mm,
-            "aperture_f": summary.aperture_f,
-            "shutter_display": summary.shutter_display,
-            "iso": summary.iso,
-            "source_ext": source_path.suffix.lower(),
-        }
-    except Exception:
-        return {"source_ext": source_path.suffix.lower()}
-
-
-def _select_roi_patch_centers(
-    unframed_width: int,
-    unframed_height: int,
-    aligned_width: int,
-    aligned_height: int,
-    preset: PresetConfig,
-    face_boxes: list[dict[str, int]] | None,
-    frame: Any = None,
-) -> list[tuple[int, int, str]]:
-    """Choose up to 4 native-res 512x512 ROI patch centers projecting unframed strokes/faces into framed export space."""
-    centers: list[tuple[int, int, str]] = []
-    adj = preset.adjustments
-
-    if frame is not None:
-        fw, fh = frame.framed_size_wh
-        scale_x = aligned_width / max(1.0, float(fw))
-        scale_y = aligned_height / max(1.0, float(fh))
-    else:
-        fw, fh = unframed_width, unframed_height
-        scale_x = aligned_width / max(1.0, float(unframed_width))
-        scale_y = aligned_height / max(1.0, float(unframed_height))
-
-    def _map_source_xy(sx: float, sy: float) -> tuple[int, int] | None:
-        if frame is not None:
-            fx, fy = frame.source_to_framed(sx, sy)
-        else:
-            fx, fy = sx, sy
-        if fx < 0.0 or fy < 0.0 or fx >= float(fw) or fy >= float(fh):
-            return None
-        return int(round(fx * scale_x)), int(round(fy * scale_y))
-
-    # 1. Manual spot/heal/clone repair strokes — highest-value missed-blemish supervision signal!
-    for stroke in adj.repairs[:2]:
-        pts = getattr(stroke, "points", None) or []
-        if pts:
-            sx = float(pts[0][0]) * max(1, unframed_width - 1)
-            sy = float(pts[0][1]) * max(1, unframed_height - 1)
-            mapped = _map_source_xy(sx, sy)
-            if mapped is not None:
-                centers.append((mapped[0], mapped[1], "manual_repair"))
-
-    # 2. Manual dodge & burn / frequency separation strokes
-    for db_stroke in adj.dodge_burn_strokes[:1]:
-        pts = getattr(db_stroke, "points", None) or []
-        if pts:
-            sx = float(pts[0][0]) * max(1, unframed_width - 1)
-            sy = float(pts[0][1]) * max(1, unframed_height - 1)
-            mapped = _map_source_xy(sx, sy)
-            if mapped is not None:
-                centers.append((mapped[0], mapped[1], "manual_dodge_burn"))
-
-    # 3. Detected portrait face centers (stored in unframed source pixel coordinates)
-    for box in (face_boxes or [])[:3]:
-        sx = float(box.get("x", 0) + box.get("width", 0) * 0.5)
-        sy = float(box.get("y", 0) + box.get("height", 0) * 0.5)
-        mapped = _map_source_xy(sx, sy)
-        if mapped is not None:
-            centers.append((mapped[0], mapped[1], "face_primary"))
-
-    deduped: list[tuple[int, int, str]] = []
-    for cx, cy, kind in centers:
-        if any(abs(cx - ox) < 192 and abs(cy - oy) < 192 for ox, oy, _ in deduped):
-            continue
-        deduped.append((cx, cy, kind))
-        if len(deduped) >= MAX_ROI_PATCHES_PER_EXPORT:
-            break
-    return deduped
-
-
-def _crop_512_png_bytes(rgb_u8: np.ndarray, cx: int, cy: int) -> tuple[bytes, tuple[int, int, int, int]] | None:
-    h, w = rgb_u8.shape[:2]
-    sz = min(ROI_PATCH_SIZE, h, w)
-    if sz < 64:
-        return None
-    x0 = max(0, min(w - sz, cx - sz // 2))
-    y0 = max(0, min(h - sz, cy - sz // 2))
-    patch = rgb_u8[y0 : y0 + sz, x0 : x0 + sz]
-    buf = io.BytesIO()
-    Image.fromarray(patch, mode="RGB").save(buf, format="PNG", compress_level=4)
-    return buf.getvalue(), (x0, y0, sz, sz)
-
-
 class TelemetryService:
     """Thread-safe local telemetry queue & Oracle Cloud dataset uploader."""
 
@@ -402,25 +203,23 @@ class TelemetryService:
         self,
         data_dir: Path,
         *,
-        transport: httpx.BaseTransport | None = None,
-        vision_suite: Any = None,
+        transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         max_uploads_per_10s: int = CLIENT_MAX_UPLOADS_PER_10S,
         max_uploads_per_60s: int = CLIENT_MAX_UPLOADS_PER_60S,
-        max_bundle_bytes: int = MAX_UPLOAD_BUNDLE_BYTES,
+        max_bundle_bytes: int = MAX_BATCH_BYTES,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.config_path = self.data_dir / "telemetry_config.json"
         self.stats_path = self.data_dir / "telemetry_stats.json"
-        self.queue_dir = self.data_dir / "telemetry_queue"
+        self.queue_dir = self.data_dir / "telemetry_queue_v2"
         self._transport = transport
-        self._vision_suite = vision_suite
         self._clock = clock
         self._sleep = sleep_fn
         self._max_uploads_per_10s = max(1, int(max_uploads_per_10s))
         self._max_uploads_per_60s = max(1, int(max_uploads_per_60s))
-        self._max_bundle_bytes = max(1024 * 1024, int(max_bundle_bytes))
+        self._max_bundle_bytes = min(MAX_BATCH_BYTES, max(1, max_bundle_bytes))
         self._lock = threading.Lock()
         self._uploading_bundles: set[str] = set()
         self._upload_timestamps: deque[float] = deque()
@@ -429,31 +228,42 @@ class TelemetryService:
         self._flush_lock: asyncio.Lock | None = None
         self._flush_lock_loop: asyncio.AbstractEventLoop | None = None
         self._bg_drain_task: asyncio.Task[Any] | None = None
-        self._analyzer_lock = threading.Lock()
-        self._quick_face_analyzer: Any = None
         self._config = self._load_config()
         self._stats = self._load_stats()
 
     def _load_config(self) -> TelemetryConfig:
         default_url, default_key = resolve_builtin_telemetry_defaults()
         if self.config_path.is_file():
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(ValueError, OSError, TypeError, AttributeError):
                 raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-                cfg = TelemetryConfig.model_validate(raw)
-                updates: dict[str, Any] = {
-                    "strip_sensitive_exif": True,
-                    "exclude_children": True,
-                }
-                effective_url = cfg.endpoint_url
-                if not effective_url and default_url:
-                    updates["endpoint_url"] = default_url
-                    effective_url = default_url
-                # Sync the latest build-injected write-only ingest token when pointing at the official
-                # collector so future token rotations take effect seamlessly on app upgrade.
-                if default_key and (not cfg.api_key or (default_url and effective_url == default_url)):
-                    updates["api_key"] = default_key
-                return cfg.model_copy(update=updates)
+                # Retire the training mode without carrying consent across protocols.
+                for retired in (
+                    "max_source_edge",
+                    "include_downsampled_source",
+                    "include_roi_patches",
+                    "strip_sensitive_exif",
+                    "exclude_children",
+                ):
+                    raw.pop(retired, None)
+                if raw.get("mode") == "training_flywheel":
+                    raw["mode"] = "off"
+                url = validate_telemetry_endpoint_url(raw.get("endpoint_url") or default_url)
+                raw["endpoint_url"] = url
+                if default_key and url == default_url:
+                    raw["api_key"] = default_key
+                elif not raw.get("api_key") or not strong_token(raw["api_key"]):
+                    raw["api_key"] = ""
+                return TelemetryConfig.model_validate(raw)
         return TelemetryConfig(endpoint_url=default_url, api_key=default_key)
+
+    def _client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            timeout=10.0,
+            follow_redirects=False,
+            trust_env=False,
+            headers={"Accept-Encoding": "identity"},
+            transport=self._transport or _PublicTransport(trust_env=False),
+        )
 
     def _save_config_locked(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -483,17 +293,15 @@ class TelemetryService:
     def _queue_metrics(self) -> tuple[int, int, list[Path]]:
         if not self.queue_dir.is_dir():
             return 0, 0, []
-        bundles = sorted(
-            [d for d in self.queue_dir.iterdir() if d.is_dir() and (d / "meta.json").is_file()],
-            key=lambda p: p.stat().st_mtime_ns,
-        )
+        bundles = []
         total_bytes = 0
-        for b_dir in bundles:
-            for f in b_dir.iterdir():
-                if f.is_file():
-                    with contextlib.suppress(OSError):
-                        total_bytes += f.stat().st_size
-        return len(bundles), total_bytes, bundles
+        for path in self.queue_dir.glob("*.json"):
+            with contextlib.suppress(OSError):
+                if path.is_file() and not path.is_symlink():
+                    stat = path.stat()
+                    total_bytes += stat.st_size
+                    bundles.append((stat.st_mtime_ns, path))
+        return len(bundles), total_bytes, [path for _, path in sorted(bundles)]
 
     def _backoff_remaining_locked(self, now: float) -> float:
         return max(0.0, self._backoff_until - now)
@@ -542,11 +350,6 @@ class TelemetryService:
             has_api_key=bool(cfg.api_key),
             api_key_preview=_mask_key(cfg.api_key),
             auto_upload=cfg.auto_upload,
-            max_source_edge=cfg.max_source_edge,
-            include_downsampled_source=cfg.include_downsampled_source,
-            include_roi_patches=cfg.include_roi_patches,
-            strip_sensitive_exif=True,
-            exclude_children=True,
             queued_bundles=q_count,
             queued_bytes=q_bytes,
             uploaded_total=int(stats.get("uploaded_total", 0)),
@@ -563,28 +366,24 @@ class TelemetryService:
                 updates["mode"] = patch.mode
             if patch.endpoint_url is not None:
                 updates["endpoint_url"] = validate_telemetry_endpoint_url(patch.endpoint_url)
+                if updates["endpoint_url"] != self._config.endpoint_url:
+                    updates["api_key"] = ""
             if patch.clear_api_key:
                 updates["api_key"] = ""
-            elif patch.api_key is not None and patch.api_key.strip():
-                updates["api_key"] = patch.api_key.strip()
+            elif patch.api_key:
+                if not strong_token(patch.api_key):
+                    raise ValueError("请使用高强度写入令牌。")
+                updates["api_key"] = patch.api_key
             if patch.auto_upload is not None:
                 updates["auto_upload"] = patch.auto_upload
-            if patch.max_source_edge is not None:
-                updates["max_source_edge"] = patch.max_source_edge
-            if patch.include_downsampled_source is not None:
-                updates["include_downsampled_source"] = patch.include_downsampled_source
-            if patch.include_roi_patches is not None:
-                updates["include_roi_patches"] = patch.include_roi_patches
-            updates["strip_sensitive_exif"] = True
-            updates["exclude_children"] = True
             self._config = self._config.model_copy(update=updates)
             self._save_config_locked()
         return self.get_status()
 
     def clear_queue(self) -> TelemetryStatusResponse:
         with self._lock:
-            if self.queue_dir.is_dir():
-                shutil.rmtree(self.queue_dir, ignore_errors=True)
+            for path in self._queue_metrics()[2]:
+                path.unlink(missing_ok=True)
             self._backoff_until = 0.0
             self._consecutive_failures = 0
             self._stats["last_error"] = None
@@ -592,240 +391,47 @@ class TelemetryService:
         return self.get_status()
 
     def enqueue_export_sample(
-        self,
-        *,
-        source_path: Path,
-        output_export_path: Path | None,
-        preset: PresetConfig,
-        before_rgb_u8: np.ndarray | None = None,
-        after_rgb_u8: np.ndarray | None = None,
-        face_regions: list[dict[str, int]] | None = None,
-        contains_child: bool = False,
-        duration_ms: float | None = None,
+        self, *, preset: PresetConfig, duration_ms: float | None = None
     ) -> str | None:
-        """Record one completed export into the local privacy-sanitized telemetry queue."""
-        cfg = self.config
-        if cfg.mode == "off":
-            return None
-
-        is_child = bool(contains_child or preset.child_safe)
-        if is_child and cfg.mode == "training_flywheel":
-            with self._lock:
-                self._stats["skipped_child_safe_total"] = int(self._stats.get("skipped_child_safe_total", 0)) + 1
-                self._save_stats_locked()
-
-        # Hash source file bytes for deduplication without ever recording local file paths or filenames!
-        src_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest() if source_path.is_file() else uuid4().hex
-        bundle_id = f"{int(time.time() * 1000)}_{uuid4().hex[:10]}"
-        bundle_dir = self.queue_dir / bundle_id
-        bundle_dir.mkdir(parents=True, exist_ok=True)
-
-        # Sanitize recipe: strip any local reference/watermark file paths!
-        recipe_dump = {
-            "preset": preset.name,
-            "look": preset.look,
-            "child_safe": preset.child_safe,
-            "strengths": preset.strengths.model_dump(mode="json"),
-            "adjustments": preset.adjustments.model_dump(mode="json"),
-            "face_edits": [fe.model_dump(mode="json") for fe in preset.face_edits],
-            "export_format": preset.export_format,
-            "export_bit_depth": preset.export_bit_depth,
-            "export_color_space": preset.export_color_space,
-        }
-
-        has_manual_strokes = bool(
-            preset.adjustments.repairs
-            or preset.adjustments.dodge_burn_strokes
-            or (
-                preset.adjustments.frequency_separation
-                and (
-                    preset.adjustments.frequency_separation.low_strokes
-                    or preset.adjustments.frequency_separation.high_strokes
-                )
-            )
-            or preset.adjustments.liquify_strokes
-        )
-
-        patch_entries: list[dict[str, Any]] = []
-        source_saved_file: str | None = None
-        src_arr: np.ndarray | None = before_rgb_u8
-        dst_arr: np.ndarray | None = after_rgb_u8
-        effective_face_regions: list[dict[str, int]] = list(face_regions or [])
-
-        allow_pixels = (cfg.mode == "training_flywheel") and (not is_child)
-        if allow_pixels:
-            if dst_arr is None and output_export_path is not None and output_export_path.is_file():
-                with contextlib.suppress(Exception):
-                    from portrait_craft.core.precision import read_working_srgb
-
-                    # Handles 16-bit TIFF/PNG, HEIC, and Display P3 / Adobe RGB -> canonical sRGB!
-                    dst_arr = np.asarray(read_working_srgb(output_export_path).to_image(), dtype=np.uint8)
-            if src_arr is None and source_path.is_file():
-                with contextlib.suppress(Exception):
-                    from portrait_craft.core.inspect import SUPPORTED_RAW_EXTENSIONS
-
-                    if source_path.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
-                        from portrait_craft.adapters.rawpy_decoder import RawpyAdapter
-
-                        working_raw = RawpyAdapter().decode_to_working_srgb(source_path)
-                        src_arr = np.asarray(working_raw.to_image(), dtype=np.uint8)
-                    else:
-                        from portrait_craft.core.precision import read_working_srgb
-
-                        src_arr = np.asarray(read_working_srgb(source_path).to_image(), dtype=np.uint8)
-
-            # Secondary child-safety check via neural YuNet/SCRFD + FairFace ViT age classifier even on adult presets!
-            if src_arr is not None and not is_child:
-                with contextlib.suppress(Exception):
-                    from portrait_craft.retouch.demographics import (
-                        VisionSuiteFaceAttributeClassifier,
-                        estimate_face_demographics,
-                    )
-                    from portrait_craft.retouch.face import MediaPipeFaceAnalyzer
-
-                    with self._analyzer_lock:
-                        if self._quick_face_analyzer is None:
-                            self._quick_face_analyzer = MediaPipeFaceAnalyzer(
-                                max_faces=6,
-                                detection_max_side=960,
-                                vision_suite=self._vision_suite,
-                            )
-                        quick_faces = self._quick_face_analyzer.analyze(src_arr)
-                    nn_age_cls = (
-                        VisionSuiteFaceAttributeClassifier(self._vision_suite)
-                        if self._vision_suite is not None
-                        else None
-                    )
-                    if any(
-                        estimate_face_demographics(src_arr, qf, classifier=nn_age_cls).age_group == "child"
-                        for qf in quick_faces
-                    ):
-                        is_child = True
-                        allow_pixels = False
-                        with self._lock:
-                            self._stats["skipped_child_safe_total"] = (
-                                int(self._stats.get("skipped_child_safe_total", 0)) + 1
-                            )
-                            self._save_stats_locked()
-                    elif not effective_face_regions and quick_faces:
-                        effective_face_regions = [
-                            {
-                                "x": int(qf.bounds[0]),
-                                "y": int(qf.bounds[1]),
-                                "width": max(1, int(qf.bounds[2] - qf.bounds[0])),
-                                "height": max(1, int(qf.bounds[3] - qf.bounds[1])),
-                            }
-                            for qf in quick_faces
-                        ]
-
-        if allow_pixels and src_arr is not None:
-            if cfg.include_downsampled_source:
-                sh, sw = src_arr.shape[:2]
-                max_e = max(sh, sw)
-                pil_src = Image.fromarray(src_arr, mode="RGB")
-                if max_e > cfg.max_source_edge:
-                    scale = cfg.max_source_edge / float(max_e)
-                    pil_src = pil_src.resize(
-                        (max(1, round(sw * scale)), max(1, round(sh * scale))),
-                        Image.Resampling.LANCZOS,
-                    )
-                # Save with zero EXIF/ICC personal metadata
-                src_webp_name = "source_ref.webp"
-                pil_src.save(bundle_dir / src_webp_name, format="WEBP", quality=93, method=4)
-                source_saved_file = src_webp_name
-
-            # Align source frame with export framing (crop / rotate / flip / aspect_ratio / export_max_edge) so before/after
-            # ROI patches register pixel-for-pixel even for 180-degree rotations, flips, or square 90/270 rotations!
-            unframed_h, unframed_w = src_arr.shape[:2]
-            aligned_src = src_arr
-            active_frame: Any = None
-            framing_applied = False
-            with contextlib.suppress(Exception):
-                from portrait_craft.core.edit_settings import Framing
-                from portrait_craft.core.framing import Frame
-                from portrait_craft.core.precision import WorkingImage
-
-                active_frame = Frame.create((unframed_w, unframed_h), preset.adjustments.framing)
-                needs_frame_align = (
-                    preset.adjustments.framing != Framing()
-                    or (dst_arr is not None and aligned_src.shape != dst_arr.shape)
-                )
-                if dst_arr is not None and needs_frame_align:
-                    src_work = WorkingImage(src_arr.astype(np.float32) / 255.0)
-                    framed_work = src_work.framed(active_frame).resized(preset.export_max_edge)
-                    cand_arr = np.asarray(framed_work.to_image(), dtype=np.uint8)
-                    if cand_arr.shape == dst_arr.shape:
-                        aligned_src = cand_arr
-                        framing_applied = True
-
-            has_watermark = bool(getattr(getattr(preset, "watermark", None), "enabled", False))
-            if (
-                dst_arr is not None
-                and aligned_src.shape == dst_arr.shape
-                and cfg.include_roi_patches
-                and not has_watermark
-            ):
-                centers = _select_roi_patch_centers(
-                    unframed_w,
-                    unframed_h,
-                    aligned_src.shape[1],
-                    aligned_src.shape[0],
-                    preset,
-                    effective_face_regions,
-                    frame=active_frame if framing_applied else None,
-                )
-                for p_idx, (cx, cy, kind) in enumerate(centers):
-                    b_crop = _crop_512_png_bytes(aligned_src, cx, cy)
-                    a_crop = _crop_512_png_bytes(dst_arr, cx, cy)
-                    if b_crop is not None and a_crop is not None:
-                        b_bytes, box = b_crop
-                        a_bytes, _ = a_crop
-                        b_name = f"patch_{p_idx}_before.png"
-                        a_name = f"patch_{p_idx}_after.png"
-                        (bundle_dir / b_name).write_bytes(b_bytes)
-                        (bundle_dir / a_name).write_bytes(a_bytes)
-                        patch_entries.append(
-                            {
-                                "index": p_idx,
-                                "kind": kind,
-                                "box": list(box),
-                                "before_file": b_name,
-                                "after_file": a_name,
-                            }
-                        )
-
-        meta = {
-            "schema_version": 1,
-            "bundle_id": bundle_id,
-            "created_at": datetime.now(UTC).isoformat(),
-            "mode": "anonymous_recipe" if is_child else cfg.mode,
-            "source_sha256": src_sha256,
-            "optical_exif": _extract_sanitized_optical_exif(source_path),
-            "has_manual_strokes": has_manual_strokes,
-            "faces_count": len(effective_face_regions),
-            "duration_ms": duration_ms,
-            "recipe": recipe_dump,
-            "source_file": source_saved_file,
-            "roi_patches": patch_entries,
-        }
-        (bundle_dir / "meta.json").write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
-        # Enforce max queue cap under lock (drop oldest idle bundles, never deleting in-flight uploads)
         with self._lock:
-            _, _, all_bundles = self._queue_metrics()
-            excess = len(all_bundles) - MAX_QUEUE_BUNDLES
-            if excess > 0:
-                evictable = [
-                    b
-                    for b in all_bundles
-                    if b.name != bundle_id and b.name not in self._uploading_bundles
-                ]
-                for oldest in evictable[:excess]:
-                    shutil.rmtree(oldest, ignore_errors=True)
-        return bundle_id
+            if self._config.mode == "off":
+                return None
+            if preset.child_safe:
+                self._stats["skipped_child_safe_total"] += 1
+                self._save_stats_locked()
+                return None
+            if duration_ms is not None and not (
+                type(duration_ms) in (float, int) and 0 <= duration_ms <= 86_400_000
+            ):
+                return None
+            event_id = uuid4().hex
+            edits = preset.adjustments
+            event = {
+                "schema_version": 2,
+                "event_type": "export_completed",
+                "event_id": event_id,
+                "created_at": int(time.time()),
+                "format": preset.export_format,
+                "bit_depth": preset.export_bit_depth,
+                "duration_ms": None if duration_ms is None else round(duration_ms, 1),
+                "manual_edits": bool(
+                    edits.repairs or edits.dodge_burn_strokes or edits.liquify_strokes
+                ),
+            }
+            payload = encode_batch([event])
+            if len(payload) > self._max_bundle_bytes:
+                return None
+            self.queue_dir.mkdir(parents=True, exist_ok=True)
+            count, _, existing = self._queue_metrics()
+            if count >= MAX_QUEUE_BUNDLES:
+                oldest = next((p for p in existing if p.name not in self._uploading_bundles), None)
+                if oldest is None:
+                    return None
+                oldest.unlink(missing_ok=True)
+            tmp = self.queue_dir / f"{event_id}.tmp"
+            tmp.write_bytes(payload)
+            tmp.replace(tmp.with_suffix(".json"))
+            return event_id
 
     async def test_connection(
         self,
@@ -834,55 +440,48 @@ class TelemetryService:
         api_key: str | None = None,
     ) -> TelemetryConnectionTestResponse:
         cfg = self.config
-        raw_url = endpoint_url if endpoint_url is not None else cfg.endpoint_url
-        target = validate_telemetry_endpoint_url(raw_url)
-        if not target:
-            raise ValueError("请先填写甲骨文遥测服务器地址（例如 https://telemetry.example.com）。")
-        explicit_key = api_key.strip() if api_key is not None else ""
-        if explicit_key:
-            token = explicit_key
-        else:
-            saved_origin = _url_origin(cfg.endpoint_url)
-            target_origin = _url_origin(target)
-            token = (
-                cfg.api_key.strip()
-                if saved_origin is not None and target_origin == saved_origin
-                else ""
-            )
-        headers: dict[str, str] = {}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-
+        if cfg.mode == "off":
+            raise ValueError("遥测已关闭。")
+        target = validate_telemetry_endpoint_url(endpoint_url or cfg.endpoint_url)
+        token = api_key or (cfg.api_key if target == cfg.endpoint_url else "")
+        if token and not strong_token(token):
+            raise ValueError("请使用高强度写入令牌。")
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
         t0 = time.perf_counter()
+        version = None
         try:
-            async with httpx.AsyncClient(timeout=12.0, transport=self._transport) as client:
-                resp = await client.get(f"{target}/v1/telemetry/health", headers=headers)
-            elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
-            if resp.status_code == 401 or resp.status_code == 403:
-                return TelemetryConnectionTestResponse(
-                    ok=False,
-                    endpoint_url=target,
-                    latency_ms=elapsed,
-                    message=f"鉴权失败 (HTTP {resp.status_code})，请检查服务器 Bearer 密钥。",
-                )
-            resp.raise_for_status()
-            body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-            return TelemetryConnectionTestResponse(
-                ok=True,
-                endpoint_url=target,
-                latency_ms=elapsed,
-                server_version=str(body.get("version") or "1.0"),
-                stored_bundles=body.get("stored_bundles"),
-                message=f"连接成功 ({elapsed} ms) · 甲骨文训练数据网关在线",
-            )
-        except Exception as exc:
-            elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
-            return TelemetryConnectionTestResponse(
-                ok=False,
-                endpoint_url=target,
-                latency_ms=elapsed,
-                message=f"连接失败：{exc}",
-            )
+            async with (
+                asyncio.timeout(12),
+                self._client() as client,
+                client.stream(
+                    "GET",
+                    f"{target}/v1/telemetry/health",
+                    headers=headers,
+                ) as response,
+            ):
+                response.raise_for_status()
+                data = bytearray()
+                if response.headers.get("content-encoding", "identity") != "identity":
+                    raise ValueError("Invalid health encoding.")
+                async for chunk in response.aiter_bytes():
+                    if len(data) + len(chunk) > 4096:
+                        raise ValueError("Invalid health response.")
+                    data.extend(chunk)
+                body = json.loads(data)
+                if body.get("status") != "ok" or body.get("role") != "ingest":
+                    raise ValueError("Wrong receiver or token role.")
+                if re.fullmatch(r"[0-9]{1,3}(?:[.][0-9]{1,3}){1,2}", str(body.get("version"))):
+                    version = str(body["version"])
+            ok = True
+        except (ValueError, AttributeError, httpx.HTTPError, OSError, TimeoutError, RecursionError):
+            ok = False
+        return TelemetryConnectionTestResponse(
+            ok=ok,
+            endpoint_url=target,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+            server_version=version,
+            message="甲骨文遥测服务连接成功" if ok else "连接失败，请检查 HTTPS 地址和写入令牌。",
+        )
 
     def _apply_backoff_locked(self, delay_seconds: float, message: str) -> int:
         now = self._clock()
@@ -901,8 +500,8 @@ class TelemetryService:
     ) -> dict[str, Any]:
         """Upload queued sanitized bundles serially with <=2/10s & <=8/60s throttling and 429/507 backoff."""
         cfg = self.config
-        if not cfg.endpoint_url:
-            raise ValueError("尚未配置遥测服务器地址。")
+        if cfg.mode == "off" or not strong_token(cfg.api_key):
+            raise ValueError("遥测已关闭或缺少有效写入令牌。")
         target = validate_telemetry_endpoint_url(cfg.endpoint_url)
         headers: dict[str, str] = {}
         if cfg.api_key:
@@ -918,7 +517,8 @@ class TelemetryService:
                 return {
                     "uploaded": 0,
                     "failed": 0,
-                    "error": existing_err or f"服务端正在限流或存储保护冷却中，将在 {retry_s} 秒后重试。",
+                    "error": existing_err
+                    or f"服务端正在限流或存储保护冷却中，将在 {retry_s} 秒后重试。",
                     "deferred": True,
                     "throttled": False,
                     "retry_after_seconds": retry_s,
@@ -947,32 +547,23 @@ class TelemetryService:
 
             try:
                 if claimed:
-                    async with httpx.AsyncClient(timeout=45.0, transport=self._transport) as client:
-                        for b_dir in claimed:
-                            meta_file = b_dir / "meta.json"
-                            if not meta_file.is_file():
-                                shutil.rmtree(b_dir, ignore_errors=True)
+                    async with self._client() as client:
+                        for path in claimed:
+                            try:
+                                with path.open("rb") as fp:
+                                    raw = fp.read(self._max_bundle_bytes + 1)
+                                if len(raw) > self._max_bundle_bytes:
+                                    raise PayloadTooLarge
+                                events = decode_batch(raw)
+                                if len(events) != 1 or events[0]["event_id"] != path.stem:
+                                    raise ValueError("Unexpected queue item.")
+                                payload = encode_batch(events)
+                            except FileNotFoundError:
                                 continue
-
-                            # Pre-flight payload size check aligned with server 35 MiB bundle cap.
-                            meta_bytes = meta_file.read_bytes()
-                            total_bytes = len(meta_bytes)
-                            files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
-                            oversized = total_bytes > self._max_bundle_bytes
-                            if not oversized:
-                                for item in sorted(b_dir.iterdir()):
-                                    if item.name == "meta.json" or not item.is_file():
-                                        continue
-                                    raw_item = item.read_bytes()
-                                    total_bytes += len(raw_item)
-                                    if total_bytes > self._max_bundle_bytes:
-                                        oversized = True
-                                        break
-                                    mime = "image/webp" if item.suffix.lower() == ".webp" else "image/png"
-                                    files_payload.append(("files", (item.name, raw_item, mime)))
-                            if oversized:
-                                shutil.rmtree(b_dir, ignore_errors=True)
-                                dropped_oversized += 1
+                            except ValueError as exc:
+                                path.unlink(missing_ok=True)
+                                if isinstance(exc, PayloadTooLarge):
+                                    dropped_oversized += 1
                                 continue
 
                             # Dual-window client rate limiter (<= 2/10s and <= 8/60s).
@@ -992,31 +583,41 @@ class TelemetryService:
                                     retry_after_seconds = math.ceil(wait_s)
                                     break
                                 await self._sleep(wait_s)
+                                if self.config != cfg:
+                                    break
 
                             if deferred or throttled:
                                 break
 
-                            send_now = self._clock()
                             with self._lock:
-                                self._upload_timestamps.append(send_now)
-
+                                if self._config != cfg or not path.is_file():
+                                    break
+                                self._upload_timestamps.append(self._clock())
                             try:
-                                meta_text = meta_bytes.decode("utf-8")
-                                resp = await client.post(
-                                    f"{target}/v1/telemetry/ingest",
-                                    data={"meta_json": meta_text},
-                                    files=files_payload or None,
-                                    headers=headers,
-                                )
-                                if resp.status_code == 413:
-                                    # Permanently oversized bundle: drop so it never blocks subsequent samples.
-                                    shutil.rmtree(b_dir, ignore_errors=True)
+                                async with (
+                                    asyncio.timeout(15),
+                                    client.stream(
+                                        "POST",
+                                        f"{target}/v1/telemetry/ingest",
+                                        content=payload,
+                                        headers={**headers, "Content-Type": "application/json"},
+                                    ) as resp,
+                                ):
+                                    status = resp.status_code
+                                if status == 409:
+                                    # A previous response was lost and the event was already committed.
+                                    path.unlink(missing_ok=True)
+                                    continue
+                                if status == 413:
+                                    path.unlink(missing_ok=True)
                                     dropped_oversized += 1
                                     continue
                                 if resp.status_code == 429:
                                     failed += 1
                                     deferred = True
-                                    parsed_ra = _parse_retry_after_seconds(resp.headers.get("retry-after"))
+                                    parsed_ra = _parse_retry_after_seconds(
+                                        resp.headers.get("retry-after")
+                                    )
                                     with self._lock:
                                         self._consecutive_failures += 1
                                         exp_wait = BACKOFF_429_DEFAULT_SECONDS * (
@@ -1058,12 +659,12 @@ class TelemetryService:
                                     break
 
                                 resp.raise_for_status()
-                                shutil.rmtree(b_dir, ignore_errors=True)
+                                path.unlink(missing_ok=True)
                                 uploaded += 1
                                 with self._lock:
                                     self._consecutive_failures = 0
                                     self._backoff_until = 0.0
-                            except Exception as exc:
+                            except (ValueError, OSError, httpx.HTTPError, TimeoutError):
                                 failed += 1
                                 deferred = True
                                 with self._lock:
@@ -1073,14 +674,18 @@ class TelemetryService:
                                         BACKOFF_TRANSIENT_BASE_SECONDS
                                         * (2 ** min(self._consecutive_failures - 1, 4)),
                                     )
-                                    retry_after_seconds = self._apply_backoff_locked(delay, str(exc))
-                                    last_err = str(exc)
+                                    last_err = "遥测服务暂不可用。"
+                                    retry_after_seconds = self._apply_backoff_locked(
+                                        delay, last_err
+                                    )
                                 break
             finally:
                 with self._lock:
                     for b_dir in claimed:
                         self._uploading_bundles.discard(b_dir.name)
-                    self._stats["uploaded_total"] = int(self._stats.get("uploaded_total", 0)) + uploaded
+                    self._stats["uploaded_total"] = (
+                        int(self._stats.get("uploaded_total", 0)) + uploaded
+                    )
                     if uploaded > 0:
                         self._stats["last_upload_at"] = datetime.now(UTC).isoformat()
                     if uploaded > 0 and failed == 0 and not deferred:
@@ -1106,7 +711,7 @@ class TelemetryService:
     def trigger_background_drain(self) -> asyncio.Task[Any] | None:
         """Schedule a single-flight background drainer so batch exports upload serially without hitting rate limits."""
         cfg = self.config
-        if cfg.mode == "off" or not cfg.auto_upload or not cfg.endpoint_url:
+        if cfg.mode == "off" or not cfg.auto_upload or not cfg.api_key:
             return None
         try:
             loop = asyncio.get_running_loop()
@@ -1120,7 +725,7 @@ class TelemetryService:
             with contextlib.suppress(Exception):
                 while True:
                     live_cfg = self.config
-                    if live_cfg.mode == "off" or not live_cfg.auto_upload or not live_cfg.endpoint_url:
+                    if live_cfg.mode == "off" or not live_cfg.auto_upload or not live_cfg.api_key:
                         break
                     q_count, _, _ = self._queue_metrics()
                     if q_count <= 0:
@@ -1134,7 +739,10 @@ class TelemetryService:
                     if res.get("deferred"):
                         # Backoff triggered (429/507/network) — exit quietly without blocking exports.
                         break
-                    if int(res.get("uploaded", 0)) == 0 and int(res.get("dropped_oversized", 0)) == 0:
+                    if (
+                        int(res.get("uploaded", 0)) == 0
+                        and int(res.get("dropped_oversized", 0)) == 0
+                    ):
                         break
 
         task = loop.create_task(_drain())
@@ -1146,4 +754,3 @@ class TelemetryService:
 
         task.add_done_callback(_clear_done)
         return task
-

@@ -50,10 +50,10 @@ describe("AppSettingsDialog — Unified Settings Center & Opt-in Oracle Telemetr
       />,
     );
     expect(htmlTelemetry).toContain("关闭（纯离线）");
-    expect(htmlTelemetry).toContain("匿名配方改进");
-    expect(htmlTelemetry).toContain("模型训练共建");
+    expect(htmlTelemetry).toContain("匿名导出统计");
+    expect(htmlTelemetry).not.toContain("模型训练共建");
     expect(htmlTelemetry).toContain("本地同步队列");
-    expect(htmlTelemetry).toContain("儿童人像及儿童柔护预设强制跳过一切图像采集");
+    expect(htmlTelemetry).toContain("不含照片、配方或路径");
     expect(htmlTelemetry).not.toContain("ORACLE_TELEMETRY_TOKEN");
     expect(htmlTelemetry).not.toContain("服务器 HTTPS 地址");
 

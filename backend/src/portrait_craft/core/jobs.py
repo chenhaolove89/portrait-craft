@@ -1319,7 +1319,7 @@ class JobManager:
                 result.planned_output_stem = resolved_stem
                 job.results[index] = result
                 job.succeeded_images += 1
-                self._schedule_telemetry_capture(item.source_path, result, effective_preset)
+                self._schedule_telemetry_capture(result, effective_preset)
             except Exception as exc:
                 message = str(exc)
                 job.results[index] = ImageTaskResult(
@@ -1426,11 +1426,10 @@ class JobManager:
 
     def _schedule_telemetry_capture(
         self,
-        source_path: Path,
         result: ImageTaskResult,
         preset: PresetConfig,
     ) -> None:
-        """Asynchronously record opt-in sanitized telemetry/flywheel sample without slowing exports."""
+        """Asynchronously record opt-in export statistics without slowing exports."""
         tel = self.telemetry
         if tel is None:
             return
@@ -1440,18 +1439,9 @@ class JobManager:
 
         async def _capture() -> None:
             with contextlib.suppress(Exception):
-                out_p = Path(result.output_export_path) if result.output_export_path else None
-                face_regs = (
-                    list(result.face_summary.subject_regions)
-                    if result.face_summary is not None
-                    else None
-                )
                 await asyncio.to_thread(
                     tel.enqueue_export_sample,  # type: ignore[attr-defined]
-                    source_path=source_path,
-                    output_export_path=out_p,
                     preset=preset,
-                    face_regions=face_regs,
                     duration_ms=result.duration_ms,
                 )
                 live_cfg = getattr(tel, "config", cfg)
@@ -1549,7 +1539,7 @@ class JobManager:
                 result.planned_output_stem = resolved_stem
                 job.results[idx] = result
                 job.succeeded_images += 1
-                self._schedule_telemetry_capture(img_path, result, effective_preset)
+                self._schedule_telemetry_capture(result, effective_preset)
             except Exception as exc:
                 # Per-image fault isolation: keep processing remaining images.
                 job.results[idx] = ImageTaskResult(

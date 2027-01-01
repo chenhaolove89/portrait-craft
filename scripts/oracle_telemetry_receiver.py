@@ -1,34 +1,12 @@
-"""Standalone Oracle Cloud Server receiver for Portrait Craft opt-in training flywheel.
-
-Deploy on your Oracle Cloud instance (Ubuntu / Oracle Linux ARM64 or x86_64):
-    export ORACLE_TELEMETRY_INGEST_TOKEN="client-write-only-32-char-token"
-    export ORACLE_TELEMETRY_ADMIN_TOKEN="admin-stats-32-char-token"
-    export ORACLE_TELEMETRY_STORAGE_DIR="/data/portrait-craft-flywheel"
-    uv run --with fastapi --with uvicorn --with python-multipart \
-      python scripts/oracle_telemetry_receiver.py --host 127.0.0.1 --port 8900
-
-See `deploy/oracle-telemetry/README.md` for turnkey systemd + Caddy / Cloudflare Tunnel setup.
-
-Features:
-- Split constant-time Bearer token roles:
-  - `ORACLE_TELEMETRY_INGEST_TOKEN`: client write-only token (`POST /v1/telemetry/ingest` & minimal
-    `GET /v1/telemetry/health` ping; cannot read inventory or disk stats)
-  - `ORACLE_TELEMETRY_ADMIN_TOKEN` (or legacy `ORACLE_TELEMETRY_TOKEN`): full health & `GET /v1/telemetry/stats`
-- Disk free-space circuit breaker (`ORACLE_TELEMETRY_MIN_FREE_GB`, default 5 GB) returning HTTP 507
-  before the server disk can fill up
-- Per-request bundle size ceiling (`ORACLE_TELEMETRY_MAX_BUNDLE_MB`, default 35 MB) and per-IP sliding
-  window rate limiter (`ORACLE_TELEMETRY_RATE_LIMIT_PER_MIN`, default 60 req/min)
-- Content-addressed SHA-256 source image deduplication (`sources/<sha256>.webp`) so multiple
-  exports or virtual copies of the same photo never duplicate storage on your Oracle disk
-- Atomic file writes + locked SQLite WAL catalog & `dataset_manifest.jsonl` index
-"""
+"""Single-process Oracle telemetry v2 receiver. See deploy/oracle-telemetry/README.md."""
 
 from __future__ import annotations
 
-import argparse
+import asyncio
 import contextlib
 import hashlib
-import json
+import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -39,505 +17,329 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, Literal
-from uuid import uuid4
+from typing import Any
 
 import uvicorn
-from fastapi import (
-    Depends,
-    FastAPI,
-    File,
-    Form,
-    Header,
-    HTTPException,
-    Request,
-    UploadFile,
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
+
+# The installer copies just these two stdlib modules next to this script.
+if (Path(__file__).parent / "portrait_craft").is_dir():
+    sys.path.insert(0, str(Path(__file__).parent))
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend/src"))
+
+from portrait_craft.core.service_auth import matches_bearer, strong_token  # noqa: E402
+from portrait_craft.core.telemetry_contract import (  # noqa: E402
+    MAX_BATCH_BYTES,
+    OFFICIAL_TELEMETRY_ENDPOINT_URL,
+    PayloadTooLarge,
+    decode_batch,
+    validate_telemetry_endpoint_url,
 )
 
-RECEIVER_VERSION = "1.1.0"
-MAX_META_JSON_BYTES = 1 * 1024 * 1024
-MAX_SINGLE_FILE_BYTES = 25 * 1024 * 1024
-DEFAULT_MAX_BUNDLE_MB = 35.0
-DEFAULT_MIN_FREE_GB = 5.0
-DEFAULT_RATE_LIMIT_PER_MIN = 60
-
-AuthRole = Literal["admin", "ingest"]
-
-
-def _atomic_write_bytes(target: Path, payload: bytes) -> None:
-    """Write bytes atomically via a sibling temp file so interrupted writes never corrupt stored samples."""
-    tmp = target.parent / f".{target.name}.{uuid4().hex[:8]}.tmp"
-    try:
-        tmp.write_bytes(payload)
-        os.replace(tmp, target)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+DEFAULT_DOMAIN = OFFICIAL_TELEMETRY_ENDPOINT_URL.removeprefix("https://")
+RECEIVER_VERSION = "2.0.0"
+BODY_TIMEOUT_SECONDS = 5.0
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+}
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
+class RateLimiter:
+    """Bound global and per-source bursts. At most one source bucket per admitted request."""
+
+    def __init__(self, per_minute: int, global_per_minute: int) -> None:
+        if not (1 <= per_minute <= 600 and 1 <= global_per_minute <= 10000):
+            raise ValueError("Invalid rate limits.")
+        self.per_minute = per_minute
+        self.global_per_minute = global_per_minute
+        self.salt = secrets.token_bytes(32)
+        self.global_queue: deque[tuple[float, bytes]] = deque()
+        self.sources: dict[bytes, deque[float]] = {}
+
+    def admit(self, source: str) -> bool:
+        # Runs synchronously on the one ASGI event loop, before reading the body.
+        now = time.monotonic()
+        while self.global_queue and self.global_queue[0][0] <= now - 60:
+            _, key = self.global_queue.popleft()
+            queue = self.sources[key]
+            queue.popleft()
+            if not queue:
+                del self.sources[key]
+        if len(self.global_queue) >= self.global_per_minute or (
+            len(self.global_queue) >= 100 and self.global_queue[-100][0] > now - 10
+        ):
+            return False
+        key = hashlib.blake2s(source.encode(), key=self.salt, digest_size=16).digest()
+        queue = self.sources.setdefault(key, deque())
+        if len(queue) >= self.per_minute or (len(queue) >= 10 and queue[-10] > now - 10):
+            return False
+        queue.append(now)
+        self.global_queue.append((now, key))
+        return True
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
-
-
-class _SlidingWindowRateLimiter:
-    """Thread-safe in-memory per-IP sliding-window limiter (60s window) with bounded memory."""
-
-    def __init__(self, max_requests_per_minute: int, *, max_tracked_ips: int = 8192) -> None:
-        self.max_requests = max(0, int(max_requests_per_minute))
-        self.max_tracked_ips = max_tracked_ips
-        self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = {}
-
-    def check(self, client_key: str, *, now: float | None = None) -> bool:
-        if self.max_requests <= 0:
-            return True
-        ts = time.monotonic() if now is None else now
-        cutoff = ts - 60.0
-        with self._lock:
-            if len(self._buckets) >= self.max_tracked_ips and client_key not in self._buckets:
-                # Evict stale buckets first to keep memory strictly bounded under scans
-                stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
-                for k in stale:
-                    self._buckets.pop(k, None)
-                if len(self._buckets) >= self.max_tracked_ips:
-                    oldest_key = next(iter(self._buckets))
-                    self._buckets.pop(oldest_key, None)
-
-            dq = self._buckets.setdefault(client_key, deque())
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
-            if len(dq) >= self.max_requests:
-                return False
-            dq.append(ts)
-            return True
-
-
-def _extract_client_ip(request: Request, *, trust_proxy_headers: bool) -> str:
+def _source(request: Request, trust_proxy_headers: bool) -> str:
     peer = request.client.host if request.client else "unknown"
-    if trust_proxy_headers and peer in {"127.0.0.1", "::1", "localhost", "testclient"}:
-        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
-        if cf_ip:
-            return cf_ip[:64]
-        xff = (request.headers.get("x-forwarded-for") or "").strip()
-        if xff:
-            first_hop = xff.split(",")[0].strip()
-            if first_hop:
-                return first_hop[:64]
+    # Only the local Caddy proxy may set this header. Never accept client-provided XFF or CF headers.
+    if trust_proxy_headers and peer in {"127.0.0.1", "::1"}:
+        values = request.headers.getlist("x-real-ip")
+        if len(values) == 1 and "%" not in values[0]:
+            with contextlib.suppress(ValueError):
+                return str(ipaddress.ip_address(values[0]))
     return peer
+
+
+async def _read_limited(request: Request) -> bytes:
+    headers = request.headers
+    if "transfer-encoding" in headers or "content-encoding" in headers:
+        raise HTTPException(400, "Unsupported encoding.")
+    lengths = headers.getlist("content-length")
+    if len(lengths) != 1 or not re.fullmatch("[1-9][0-9]{0,9}", lengths[0]):
+        raise HTTPException(411, "A single positive Content-Length is required.")
+    size = int(lengths[0])
+    if size > MAX_BATCH_BYTES:
+        raise HTTPException(413, "Payload too large.")
+    types = headers.getlist("content-type")
+    if len(types) != 1 or not re.fullmatch(
+        r"application/json(?:; *charset=utf-8)?", types[0], re.I
+    ):
+        raise HTTPException(415, "Only application/json is accepted.")
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > size:
+            raise HTTPException(413, "Body exceeds declared length.")
+        data.extend(chunk)
+    if len(data) != size:
+        raise HTTPException(400, "Incomplete body.")
+    return bytes(data)
 
 
 def create_oracle_receiver_app(
     storage_dir: Path,
     *,
-    expected_token: str = "",
     ingest_token: str = "",
     admin_token: str = "",
-    min_free_gb: float = DEFAULT_MIN_FREE_GB,
-    max_bundle_bytes: int = int(DEFAULT_MAX_BUNDLE_MB * 1024 * 1024),
-    rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MIN,
-    trust_proxy_headers: bool = True,
+    domain: str = DEFAULT_DOMAIN,
+    min_free_gb: int = 5,
+    max_storage_mb: int = 256,
+    daily_events: int = 20000,
+    rate_limit_per_minute: int = 30,
+    global_rate_limit: int = 600,
+    trust_proxy_headers: bool = False,
     disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
 ) -> FastAPI:
+    if validate_telemetry_endpoint_url("https://" + domain) != "https://" + domain:
+        raise ValueError("Specify the canonical lowercase telemetry domain.")
+    if (
+        ingest_token
+        and admin_token
+        and hmac.compare_digest(ingest_token.encode(), admin_token.encode())
+    ):
+        raise ValueError("Ingest and admin credentials must be distinct.")
+    if not (
+        0 < min_free_gb <= 1024 and 1 <= max_storage_mb <= 4096 and 1 <= daily_events <= 1000000
+    ):
+        raise ValueError("Invalid storage limits.")
+    limiter = RateLimiter(rate_limit_per_minute, global_rate_limit)
     storage_dir = Path(storage_dir).resolve()
-    sources_dir = storage_dir / "sources"
-    bundles_dir = storage_dir / "bundles"
-    manifest_jsonl = storage_dir / "dataset_manifest.jsonl"
-    db_path = storage_dir / "telemetry_catalog.sqlite3"
-    sources_dir.mkdir(parents=True, exist_ok=True)
-    bundles_dir.mkdir(parents=True, exist_ok=True)
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    database = storage_dir / "export_events_v2.sqlite3"
+    lock = threading.Lock()
+    # Reserve half the budget for SQLite rollback journal pages and headers.
+    page_limit = max_storage_mb * 1024 * 1024 // (2 * 4096)
+    reserve = int(min_free_gb * 1024**3)
 
-    # Resolve split tokens while preserving full backwards compatibility with legacy `expected_token`.
-    effective_admin_token = (admin_token or expected_token).strip()
-    effective_ingest_token = ingest_token.strip()
-    auth_enabled = bool(effective_admin_token or effective_ingest_token)
+    @contextlib.contextmanager
+    def connection():
+        with lock, contextlib.closing(sqlite3.connect(database, timeout=2)) as conn, conn:
+            conn.execute("PRAGMA page_size=4096")
+            if conn.execute(f"PRAGMA max_page_count={page_limit}").fetchone()[0] > page_limit:
+                raise sqlite3.OperationalError("Storage budget exceeded.")
+            yield conn
 
-    min_free_bytes = max(0, int(float(min_free_gb) * 1024 * 1024 * 1024))
-    max_bundle_limit = max(1024 * 1024, int(max_bundle_bytes))
-    rate_limiter = _SlidingWindowRateLimiter(rate_limit_per_minute)
-    write_lock = threading.Lock()
+    with connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS exports (
+                event_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, received_at INTEGER NOT NULL,
+                format TEXT NOT NULL, bit_depth INTEGER NOT NULL, duration_ms REAL,
+                manual_edits INTEGER NOT NULL
+            ) WITHOUT ROWID
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS receipt_time ON exports(received_at)")
 
-    def _connect_db() -> sqlite3.Connection:
-        return sqlite3.connect(db_path, timeout=15.0)
-
-    with contextlib.closing(_connect_db()) as conn, conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS samples (
-                bundle_id TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL,
-                received_at TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                source_sha256 TEXT NOT NULL,
-                camera_model TEXT,
-                lens_model TEXT,
-                preset TEXT,
-                has_manual_strokes INTEGER NOT NULL,
-                patch_count INTEGER NOT NULL,
-                source_rel_path TEXT,
-                bundle_rel_dir TEXT NOT NULL
+    def prune() -> None:
+        with connection() as conn:
+            conn.execute(
+                "DELETE FROM exports WHERE received_at < ?", (int(time.time()) - 30 * 86400,)
             )
-            """
-        )
 
-    def _disk_stats() -> tuple[int, int, bool]:
-        usage = disk_usage_fn(storage_dir)
-        total = int(getattr(usage, "total", usage[0]))
-        free = int(getattr(usage, "free", usage[2]))
-        writable = min_free_bytes == 0 or free >= min_free_bytes
-        return total, free, writable
+    async def maintenance() -> None:
+        while True:
+            with contextlib.suppress(sqlite3.Error):
+                await asyncio.to_thread(prune)
+            await asyncio.sleep(3600)
 
-    def _extract_bearer(authorization: str | None) -> str:
-        if authorization and authorization.lower().startswith("bearer "):
-            return authorization[7:].strip()
-        return ""
-
-    def _resolve_role(authorization: str | None) -> AuthRole:
-        if not auth_enabled:
-            return "admin"
-        supplied = _extract_bearer(authorization)
-        if not supplied:
-            raise HTTPException(status_code=401, detail="Invalid or missing Bearer token.")
-        if effective_admin_token and secrets.compare_digest(supplied, effective_admin_token):
-            return "admin"
-        if effective_ingest_token and secrets.compare_digest(supplied, effective_ingest_token):
-            return "ingest"
-        raise HTTPException(status_code=401, detail="Invalid or missing Bearer token.")
-
-    def verify_ingest_or_admin(authorization: Annotated[str | None, Header()] = None) -> AuthRole:
-        return _resolve_role(authorization)
-
-    def verify_admin(authorization: Annotated[str | None, Header()] = None) -> AuthRole:
-        role = _resolve_role(authorization)
-        if role != "admin":
-            raise HTTPException(status_code=403, detail="Admin token required.")
-        return role
-
-    def enforce_rate_limit(request: Request) -> None:
-        client_ip = _extract_client_ip(request, trust_proxy_headers=trust_proxy_headers)
-        if not rate_limiter.check(client_ip):
-            raise HTTPException(
-                status_code=429,
-                detail="Rate limit exceeded. Please retry later.",
-                headers={"Retry-After": "60"},
-            )
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        task = asyncio.create_task(maintenance())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     app = FastAPI(
-        title="Portrait Craft Oracle Dataset Flywheel Receiver",
-        version=RECEIVER_VERSION,
-        docs_url=None,
-        redoc_url=None,
-        openapi_url=None,
+        docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan, redirect_slashes=False
     )
 
-    @app.get("/v1/telemetry/health", dependencies=[Depends(enforce_rate_limit)])
-    async def health(authorization: Annotated[str | None, Header()] = None) -> dict[str, Any]:
-        role = _resolve_role(authorization)
-        # Write-only client tokens receive minimal liveness status without leaking fleet metrics or disk info.
-        if role == "ingest":
-            return {
-                "status": "ok",
-                "version": RECEIVER_VERSION,
-                "role": "ingest",
-            }
-        with contextlib.closing(_connect_db()) as conn, conn:
-            count = int(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0])
-            unique_sources = int(conn.execute("SELECT COUNT(DISTINCT source_sha256) FROM samples").fetchone()[0])
-        disk_total, disk_free, writable = _disk_stats()
+    def writable() -> bool:
+        return disk_usage_fn(storage_dir).free >= reserve + max_storage_mb * 1024 * 1024
+
+    def append(events: list[dict[str, Any]]) -> None:
+        with connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            if not writable():
+                raise HTTPException(507, "Storage reserve reached.")
+            today = conn.execute(
+                "SELECT COUNT(*) FROM exports WHERE received_at >= ?", (now - now % 86400,)
+            ).fetchone()[0]
+            if today + len(events) > daily_events:
+                raise HTTPException(
+                    429, "Daily event quota reached.", headers={"Retry-After": "600"}
+                )
+            conn.executemany(
+                "INSERT INTO exports VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        e["event_id"],
+                        e["created_at"],
+                        now,
+                        e["format"],
+                        e["bit_depth"],
+                        e["duration_ms"],
+                        e["manual_edits"],
+                    )
+                    for e in events
+                ],
+            )
+
+    def statistics() -> dict[str, Any]:
+        with connection() as conn:
+            count, manual = conn.execute(
+                "SELECT COUNT(*), SUM(manual_edits) FROM exports"
+            ).fetchone()
+        ok = writable()
         return {
-            "status": "ok" if writable else "degraded_low_disk",
+            "status": "ok" if ok else "degraded_low_disk",
             "version": RECEIVER_VERSION,
             "role": "admin",
             "stored_bundles": count,
-            "unique_sources": unique_sources,
-            "disk_free_bytes": disk_free,
-            "disk_total_bytes": disk_total,
-            "storage_writable": writable,
+            "manual_stroke_bundles": manual or 0,
+            "storage_writable": ok,
         }
 
-    @app.get("/v1/telemetry/stats", dependencies=[Depends(enforce_rate_limit), Depends(verify_admin)])
-    async def stats() -> dict[str, Any]:
-        since_24h = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
-        with contextlib.closing(_connect_db()) as conn, conn:
-            row = conn.execute(
-                """
-                SELECT
-                    COUNT(*),
-                    COUNT(DISTINCT source_sha256),
-                    COALESCE(SUM(has_manual_strokes), 0),
-                    COALESCE(SUM(patch_count), 0),
-                    MAX(received_at)
-                FROM samples
-                """
-            ).fetchone()
-            last_24h = int(
-                conn.execute("SELECT COUNT(*) FROM samples WHERE received_at >= ?", (since_24h,)).fetchone()[0]
+    @app.middleware("http")
+    async def protect(request: Request, call_next):
+        if not limiter.admit(_source(request, trust_proxy_headers)):
+            return JSONResponse(
+                {"detail": "Rate limit exceeded."},
+                429,
+                headers={**SECURITY_HEADERS, "Retry-After": "60"},
             )
-            mode_rows = conn.execute("SELECT mode, COUNT(*) FROM samples GROUP BY mode").fetchall()
-        disk_total, disk_free, writable = _disk_stats()
-        return {
-            "status": "ok" if writable else "degraded_low_disk",
-            "version": RECEIVER_VERSION,
-            "stored_bundles": int(row[0] or 0),
-            "unique_sources": int(row[1] or 0),
-            "manual_stroke_bundles": int(row[2] or 0),
-            "total_roi_patches": int(row[3] or 0),
-            "bundles_last_24h": last_24h,
-            "last_received_at": row[4],
-            "modes": {str(m): int(c) for m, c in mode_rows},
-            "disk_free_bytes": disk_free,
-            "disk_total_bytes": disk_total,
-            "min_free_bytes": min_free_bytes,
-            "storage_writable": writable,
-        }
-
-    @app.post(
-        "/v1/telemetry/ingest",
-        dependencies=[Depends(enforce_rate_limit), Depends(verify_ingest_or_admin)],
-    )
-    async def ingest(
-        meta_json: Annotated[str, Form()],
-        files: Annotated[list[UploadFile] | None, File()] = None,
-    ) -> dict[str, Any]:
-        meta_bytes = meta_json.encode("utf-8")
-        if len(meta_bytes) > MAX_META_JSON_BYTES:
-            raise HTTPException(status_code=413, detail="meta_json exceeds 1 MB limit.")
-
-        _, disk_free, writable = _disk_stats()
-        if not writable:
-            raise HTTPException(
-                status_code=507,
-                detail="Insufficient storage remaining on receiver disk.",
-            )
-
-        try:
-            meta = json.loads(meta_json)
-        except json.JSONDecodeError as exc:
-            raise HTTPException(status_code=422, detail=f"Invalid meta_json: {exc}") from exc
-
-        if not isinstance(meta, dict):
-            raise HTTPException(status_code=422, detail="meta_json must be an object.")
-        # Defense-in-depth: refuse any child_safe or anonymous_recipe pixel files even on the server side
-        recipe = meta.get("recipe") if isinstance(meta.get("recipe"), dict) else {}
-        is_child_safe = bool(recipe.get("child_safe")) or str(meta.get("mode") or "") == "anonymous_recipe"
-
-        raw_id = str(meta.get("bundle_id") or "")
-        safe_id = "".join(ch for ch in raw_id if ch.isalnum() or ch in {"_", "-"})[:64]
-        if not safe_id:
-            raise HTTPException(status_code=422, detail="Invalid bundle_id.")
-
-        patch_name_re = re.compile(r"^patch_[0-7]_(before|after)\.png$")
-        staged_files: list[tuple[str, bytes]] = []
-        seen_names: set[str] = set()
-        source_ref_bytes: bytes | None = None
-        total_upload_bytes = len(meta_bytes)
-        if files and not is_child_safe:
-            for up in files[:12]:
-                try:
-                    fname = Path(up.filename or "").name
-                    if not fname or ".." in fname or fname in seen_names:
-                        continue
-                    if fname != "source_ref.webp" and not patch_name_re.fullmatch(fname):
-                        continue
-                    buf = bytearray()
-                    file_bytes = 0
-                    while True:
-                        chunk = await up.read(65536)
-                        if not chunk:
-                            break
-                        file_bytes += len(chunk)
-                        if file_bytes > MAX_SINGLE_FILE_BYTES:
-                            raise HTTPException(
-                                status_code=413,
-                                detail="Uploaded artifact exceeds 25 MB limit.",
-                            )
-                        total_upload_bytes += len(chunk)
-                        if total_upload_bytes > max_bundle_limit:
-                            raise HTTPException(
-                                status_code=413,
-                                detail=f"Total uploaded bundle exceeds {max_bundle_limit // (1024 * 1024)} MB limit.",
-                            )
-                        buf.extend(chunk)
-                    payload = bytes(buf)
-                    seen_names.add(fname)
-                    if fname == "source_ref.webp":
-                        source_ref_bytes = payload
-                    staged_files.append((fname, payload))
-                finally:
-                    with contextlib.suppress(Exception):
-                        await up.close()
-
-        if min_free_bytes > 0 and (disk_free - total_upload_bytes) < min_free_bytes:
-            raise HTTPException(
-                status_code=507,
-                detail="Insufficient storage remaining for incoming bundle.",
-            )
-
-        # Always derive content-addressed dedup hash from actual uploaded source_ref.webp bytes
-        # rather than trusting client-supplied source_sha256.
-        if source_ref_bytes is not None:
-            src_sha = hashlib.sha256(source_ref_bytes).hexdigest()
+        if (
+            request.headers.getlist("host") not in ([domain], [domain + ":443"])
+            or "origin" in request.headers
+            or request.url.query
+        ):
+            return JSONResponse({"detail": "Invalid origin."}, 400, headers=SECURITY_HEADERS)
+        auth = request.headers.getlist("authorization")
+        if matches_bearer(auth, ingest_token):
+            request.state.role = "ingest"
+        elif matches_bearer(auth, admin_token):
+            request.state.role = "admin"
         else:
-            raw_client_sha = str(meta.get("source_sha256") or "").strip().lower()
-            src_sha = (
-                raw_client_sha
-                if re.fullmatch(r"[0-9a-f]{64}", raw_client_sha)
-                else hashlib.sha256(meta_bytes).hexdigest()
-            )
+            return JSONResponse({"detail": "Invalid credentials."}, 401, headers=SECURITY_HEADERS)
+        try:
+            response = await call_next(request)
+        except (sqlite3.Error, OSError):
+            return JSONResponse({"detail": "Storage unavailable."}, 507, headers=SECURITY_HEADERS)
+        response.headers.update(SECURITY_HEADERS)
+        return response
 
-        b_dir = bundles_dir / safe_id
-        received_at = datetime.now(UTC).isoformat()
-        exif = meta.get("optical_exif") if isinstance(meta.get("optical_exif"), dict) else {}
+    @app.get("/v1/telemetry/health")
+    async def health(request: Request):
+        if request.state.role == "ingest":
+            return {"status": "ok", "version": RECEIVER_VERSION, "role": "ingest"}
+        return await asyncio.to_thread(statistics)
 
-        with write_lock:
-            if b_dir.exists():
-                raise HTTPException(status_code=409, detail=f"Bundle '{safe_id}' already exists.")
-            with contextlib.closing(_connect_db()) as conn, conn:
-                if conn.execute("SELECT 1 FROM samples WHERE bundle_id = ?", (safe_id,)).fetchone() is not None:
-                    raise HTTPException(status_code=409, detail=f"Bundle '{safe_id}' already exists.")
+    @app.get("/v1/telemetry/stats")
+    async def stats(request: Request):
+        if request.state.role != "admin":
+            raise HTTPException(403, "Admin token required.")
+        return await asyncio.to_thread(statistics)
 
-                b_dir.mkdir(parents=True, exist_ok=False)
-                source_rel_path: str | None = None
-                saved_patches = 0
-                try:
-                    for fname, payload in staged_files:
-                        if fname == "source_ref.webp":
-                            dedup_file = sources_dir / f"{src_sha}.webp"
-                            if not dedup_file.is_file():
-                                _atomic_write_bytes(dedup_file, payload)
-                            source_rel_path = f"sources/{src_sha}.webp"
-                        elif patch_name_re.fullmatch(fname):
-                            _atomic_write_bytes(b_dir / fname, payload)
-                            if fname.endswith("_after.png"):
-                                saved_patches += 1
-
-                    meta["received_at"] = received_at
-                    meta["source_sha256"] = src_sha
-                    meta["deduplicated_source"] = source_rel_path
-                    _atomic_write_bytes(
-                        b_dir / "meta.json",
-                        json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
-                    )
-
-                    cursor = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO samples (
-                            bundle_id, created_at, received_at, mode, source_sha256,
-                            camera_model, lens_model, preset, has_manual_strokes,
-                            patch_count, source_rel_path, bundle_rel_dir
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            safe_id,
-                            str(meta.get("created_at") or received_at),
-                            received_at,
-                            str(meta.get("mode") or "anonymous_recipe"),
-                            src_sha,
-                            exif.get("camera_model"),
-                            exif.get("lens_model"),
-                            recipe.get("preset"),
-                            1 if meta.get("has_manual_strokes") else 0,
-                            saved_patches,
-                            source_rel_path,
-                            f"bundles/{safe_id}",
-                        ),
-                    )
-                    if cursor.rowcount == 0:
-                        raise HTTPException(status_code=409, detail=f"Bundle '{safe_id}' already exists.")
-                except Exception:
-                    shutil.rmtree(b_dir, ignore_errors=True)
-                    raise
-
-            manifest_row = {
-                "bundle_id": safe_id,
-                "source_sha256": src_sha,
-                "source_rel_path": source_rel_path,
-                "bundle_rel_dir": f"bundles/{safe_id}",
-                "has_manual_strokes": bool(meta.get("has_manual_strokes")),
-                "patch_count": saved_patches,
-                "preset": recipe.get("preset"),
-                "camera_model": exif.get("camera_model"),
-            }
-            with manifest_jsonl.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(manifest_row, ensure_ascii=False) + "\n")
-
-        return {
-            "accepted": True,
-            "bundle_id": safe_id,
-            "deduplicated_source": source_rel_path,
-            "saved_patches": saved_patches,
-        }
+    @app.post("/v1/telemetry/ingest")
+    async def ingest(request: Request):
+        if request.state.role != "ingest":
+            raise HTTPException(403, "Write token required.")
+        try:
+            data = await asyncio.wait_for(_read_limited(request), BODY_TIMEOUT_SECONDS)
+            events = decode_batch(data)
+            await asyncio.to_thread(append, events)
+        except (asyncio.TimeoutError, ClientDisconnect) as exc:  # noqa: UP041 - Ubuntu 22.04 / Python 3.10
+            raise HTTPException(408, "Body timeout.") from exc
+        except PayloadTooLarge as exc:
+            raise HTTPException(413, "Payload too large.") from exc
+        except ValueError as exc:
+            raise HTTPException(422, "Invalid export event.") from exc
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, "Duplicate event.") from exc
+        return {"accepted": True, "count": len(events)}
 
     return app
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Portrait Craft Oracle Telemetry & Dataset Receiver")
-    parser.add_argument("--host", default=os.environ.get("ORACLE_TELEMETRY_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=_env_int("ORACLE_TELEMETRY_PORT", 8900))
-    parser.add_argument(
-        "--storage-dir",
-        default=os.environ.get("ORACLE_TELEMETRY_STORAGE_DIR", "./oracle_telemetry_data"),
-    )
-    parser.add_argument(
-        "--min-free-gb",
-        type=float,
-        default=_env_float("ORACLE_TELEMETRY_MIN_FREE_GB", DEFAULT_MIN_FREE_GB),
-        help="Reject uploads with HTTP 507 when free disk drops below this threshold in GiB (0 to disable).",
-    )
-    parser.add_argument(
-        "--max-bundle-mb",
-        type=float,
-        default=_env_float("ORACLE_TELEMETRY_MAX_BUNDLE_MB", DEFAULT_MAX_BUNDLE_MB),
-        help="Maximum total payload size per ingest request in MiB.",
-    )
-    parser.add_argument(
-        "--rate-limit",
-        type=int,
-        default=_env_int("ORACLE_TELEMETRY_RATE_LIMIT_PER_MIN", DEFAULT_RATE_LIMIT_PER_MIN),
-        help="Maximum requests per minute per client IP (0 to disable).",
-    )
-    args = parser.parse_args()
-
-    legacy_token = os.environ.get("ORACLE_TELEMETRY_TOKEN", "").strip()
-    ingest_token = os.environ.get("ORACLE_TELEMETRY_INGEST_TOKEN", "").strip()
-    admin_token = os.environ.get("ORACLE_TELEMETRY_ADMIN_TOKEN", "").strip()
-    if not (legacy_token or ingest_token or admin_token):
-        print(
-            "[WARNING] No ORACLE_TELEMETRY_INGEST_TOKEN / ORACLE_TELEMETRY_ADMIN_TOKEN / "
-            "ORACLE_TELEMETRY_TOKEN configured! Receiver is running UNAUTHENTICATED.",
-            file=sys.stderr,
-        )
-
+    env = os.environ
+    ingest = env.get("ORACLE_TELEMETRY_INGEST_TOKEN", "")
+    admin = env.get("ORACLE_TELEMETRY_ADMIN_TOKEN", "")
+    if not strong_token(ingest) or not strong_token(admin):
+        raise SystemExit("Configure strong, separate INGEST and ADMIN credentials.")
     app = create_oracle_receiver_app(
-        Path(args.storage_dir),
-        expected_token=legacy_token,
-        ingest_token=ingest_token,
-        admin_token=admin_token,
-        min_free_gb=args.min_free_gb,
-        max_bundle_bytes=int(args.max_bundle_mb * 1024 * 1024),
-        rate_limit_per_minute=args.rate_limit,
+        Path(env.get("ORACLE_TELEMETRY_STORAGE_DIR", "/data/portrait-craft-flywheel")),
+        ingest_token=ingest,
+        admin_token=admin,
+        domain=env.get("ORACLE_TELEMETRY_DOMAIN", DEFAULT_DOMAIN),
+        min_free_gb=int(env.get("ORACLE_TELEMETRY_MIN_FREE_GB", "5")),
+        max_storage_mb=int(env.get("ORACLE_TELEMETRY_MAX_STORAGE_MB", "256")),
+        daily_events=int(env.get("ORACLE_TELEMETRY_DAILY_EVENTS", "20000")),
+        rate_limit_per_minute=int(env.get("ORACLE_TELEMETRY_RATE_LIMIT_PER_MIN", "30")),
+        global_rate_limit=int(env.get("ORACLE_TELEMETRY_GLOBAL_RATE", "600")),
+        trust_proxy_headers=env.get("ORACLE_TELEMETRY_TRUST_LOCAL_PROXY") == "1",
     )
-    uvicorn.run(app, host=args.host, port=args.port, access_log=True)
+    uvicorn.run(
+        app,
+        host="localhost",
+        port=int(env.get("ORACLE_TELEMETRY_PORT", "8900")),
+        access_log=False,
+        proxy_headers=False,
+        server_header=False,
+        ws="none",
+        limit_concurrency=48,
+        timeout_keep_alive=5,
+        h11_max_incomplete_event_size=8192,
+        http="h11",
+        log_level="error",
+    )
 
 
 if __name__ == "__main__":
