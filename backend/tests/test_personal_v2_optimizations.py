@@ -599,11 +599,27 @@ def test_cleanup_mask_unique_naming_and_psd_export(tmp_path: Path) -> None:
         assert fb_body["exported"] is True
         assert fb_body["format"] == "png_fallback"
         assert Path(fb_body["path"]).is_file()
+        assert fb_body["code"] == "export.psd_missing"
+        assert "unavailable" in fb_body["message"]
 
         # 5) PSD export with photocraft-cli assembles real layered PSD via assemble_layered_psd
         fake_cli = tmp_path / "photocraft-cli"
         fake_cli.write_bytes(b"cli")
         app.state.container.photocraft.discover_cli = lambda: fake_cli
+
+        async def _failed_assemble(**_kw: Any) -> None:
+            raise OSError("/private/failure.png?token=NOT_PUBLIC")
+
+        app.state.container.photocraft.assemble_layered_psd = _failed_assemble
+        failed = client.post(
+            endpoint + "export-psd",
+            json={"source_path": str(photo), "result_id": b1["result_id"], "output_dir": str(out_dir)},
+            headers={"Accept-Language": "ja-JP"},
+        )
+        assert failed.status_code == 200 and failed.json()["format"] == "png_fallback"
+        assert "NOT_PUBLIC" not in failed.text and "failure.png" not in failed.text
+        assert failed.headers["Content-Language"] == "ja"
+        assert failed.json()["code"] == "export.psd_fallback" and "保存" in failed.json()["message"]
 
         async def _fake_assemble(
             *,
@@ -635,6 +651,7 @@ def test_cleanup_mask_unique_naming_and_psd_export(tmp_path: Path) -> None:
         ok_body = psd_ok.json()
         assert ok_body["exported"] is True
         assert ok_body["format"] == "psd"
+        assert ok_body["code"] == "export.psd_saved"
         assert ok_body["placed_layers"] == 2
         assert Path(ok_body["path"]).read_bytes() == b"8BPS-MOCK-PSD"
 

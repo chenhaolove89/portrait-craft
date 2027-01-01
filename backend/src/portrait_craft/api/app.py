@@ -45,6 +45,7 @@ from portrait_craft.api.messages import (
     cloud_error,
     error_response,
     http_error,
+    message_fields,
     register_error_handlers,
 )
 from portrait_craft.api.remote_mobile import register_remote_mobile_routes
@@ -3276,13 +3277,14 @@ def create_app(
                 try:
                     context = parsed.get("context") if isinstance(parsed, dict) else None
                     edit_context = AgentEditContext.model_validate(context) if context else None
-                except ValueError as exc:
+                except ValueError:
+                    fields = message_fields(websocket, "edit.invalid_context")
                     error = AgentEvent(
                         event_type="error",
-                        content=f"Invalid current-edit context: {exc}",
+                        content=fields["message"],
                         session_id=session_id,
                     )
-                    await websocket.send_json(error.model_dump(mode="json"))
+                    await websocket.send_json({**error.model_dump(mode="json"), **fields})
                     continue
                 async for event in deps.agent_runner.run(
                     message,

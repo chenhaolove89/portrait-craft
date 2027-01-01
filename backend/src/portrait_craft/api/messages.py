@@ -9,6 +9,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
+from starlette.requests import HTTPConnection
 
 from portrait_craft.core.messages import accept_language, translate
 from portrait_craft.core.security import PathSecurityError
@@ -85,13 +86,19 @@ def _classify(path: str, status: int, detail: str, cause: BaseException | None) 
     return _STATUS_CODES.get(status, "request.failed" if status >= 500 else "request.invalid")
 
 
+def message_fields(request: HTTPConnection, code: str, response: Response | None = None) -> dict[str, Any]:
+    """Return the same public fields for HTTP results and WebSocket events."""
+    locale = accept_language(request.headers.get("accept-language"))
+    if response is not None:
+        response.headers["Content-Language"] = locale
+        response.headers.add_vary_header("Accept-Language")
+    return {"code": code, "params": {}, "message": translate(code, locale)}
+
+
 def cloud_error(request: Request, response: Response) -> dict[str, Any]:
     """Connection probes return HTTP 200, including on provider errors."""
-    locale = accept_language(request.headers.get("accept-language"))
-    response.headers["Content-Language"] = locale
-    response.headers.add_vary_header("Accept-Language")
-    message = translate("model.cloud", locale)
-    return {"error": message, "code": "model.cloud", "params": {}, "message": message}
+    fields = message_fields(request, "model.cloud", response)
+    return {"error": fields["message"], **fields}
 
 
 def error_response(

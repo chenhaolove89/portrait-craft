@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from PIL import ImageFont
 from pydantic import ValidationError
 
+from portrait_craft.api import personal_models
 from portrait_craft.api.app import SocialCardExportRequest, create_app
 from portrait_craft.core import art_frame
 from portrait_craft.core.id_photo import get_id_photo_specs_catalog
@@ -81,6 +82,39 @@ def test_update_errors_are_localized_without_translating_release_notes(tmp_path:
             assert data["code"] == "update.http" and data["params"] == {"status": 502}
             assert data["message"] == data["error"]
             assert word in data["message"] and "upstream-private" not in result.text
+
+
+def test_invalid_edit_context_does_not_echo_validation_inputs(tmp_path: Path):
+    app = create_app(create_container(data_dir=tmp_path), require_admin_token=False)
+    with (
+        TestClient(app, client=("127.0.0.1", 50000)) as client,
+        client.websocket_connect("/ws/agent", headers={"Accept-Language": "zh-CN"}) as ws,
+    ):
+        ws.send_json({"context": {"input_path": {"token": "NOT_PUBLIC"}}})
+        error = ws.receive_json()
+        assert error["event_type"] == "error"
+        assert "NOT_PUBLIC" not in str(error)
+        assert error["code"] == "edit.invalid_context" and error["params"] == {}
+        assert error["content"] == error["message"] and "编辑" in error["content"]
+
+
+def test_runtime_diagnostics_hide_private_errors_without_changing_cli(tmp_path: Path, monkeypatch):
+    app = create_app(create_container(data_dir=tmp_path), require_admin_token=False)
+    run = personal_models.run_personal_doctor
+
+    def invalid_runtime(**kwargs):
+        report = run(**kwargs)
+        assert {"code", "params", "message"}.isdisjoint(report.model_dump())
+        report.runtime_error = "NOT_PUBLIC/runtime_manifest.json"
+        return report
+
+    monkeypatch.setattr(personal_models, "run_personal_doctor", invalid_runtime)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        result = client.get("/api/models/personal/doctor", headers={"Accept-Language": "zh-CN"})
+        assert result.status_code == 200 and "NOT_PUBLIC" not in result.text
+        assert result.headers["Content-Language"] == "zh-CN"
+        assert result.json()["code"] == "model.runtime_invalid"
+        assert result.json()["message"] == result.json()["runtime_error"]
 
 
 @pytest.mark.parametrize("layout", ["split_vertical", "side_by_side"])
