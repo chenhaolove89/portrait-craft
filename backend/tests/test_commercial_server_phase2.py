@@ -285,7 +285,12 @@ def test_ed25519_offline_license_verification_and_fastapi_seat_enforcement(tmp_p
     client = TestClient(app, client=("127.0.0.1", 50000))
 
     assert client.get("/api/license/status").json()["valid"] is False
-    assert client.get("/api/models").status_code == 402
+    denied = client.get("/api/models", headers={"Accept-Language": "ja"})
+    assert denied.status_code == 402
+    assert denied.json()["license_reason"] == "license_expired"
+    assert denied.json()["code"] == "license.expired"
+    assert denied.headers["Content-Language"] == "ja"
+    assert isinstance(denied.json()["detail"], str)
 
     # Swap in valid (non-hardware-bound) license — open-source server validates signature without commercial seat caps
     active_doc = sign_license(valid_payload.model_copy(update={"hardware_fingerprints": []}), priv)

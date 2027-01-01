@@ -2223,6 +2223,7 @@ class RetouchPipeline:
                 before_for_promo,
                 after_for_promo,
                 layout=preset.before_after_layout,
+                locale=preset.locale,
                 exif_summary=exif_summary,
                 signature=preset.art_frame.signature,
             )

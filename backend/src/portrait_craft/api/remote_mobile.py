@@ -798,7 +798,7 @@ def register_remote_mobile_routes(
         if result.status != "succeeded" or not result.output_export_path:
             raise HTTPException(
                 status_code=422,
-                detail=result.error or "Failed to render full-resolution export on home workstation.",
+                detail="Failed to render full-resolution export on home workstation.",
             )
 
         export_path = Path(result.output_export_path)

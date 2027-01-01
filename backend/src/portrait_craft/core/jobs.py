@@ -434,6 +434,7 @@ class JobManager:
             art_frame=request.art_frame,
             export_before_after=request.export_before_after,
             before_after_layout=request.before_after_layout,
+            locale=request.locale,
         )
         self.pipeline.validate_export_preset(preset)
 
@@ -557,6 +558,7 @@ class JobManager:
                 art_frame=recipe.art_frame,
                 export_before_after=recipe.export_before_after,
                 before_after_layout=recipe.before_after_layout,
+                locale=recipe.locale,
             )
             # Resolve missing assets and incompatible depth settings before starting a job.
             self.pipeline.validate_export_preset(preset)
@@ -623,6 +625,7 @@ class JobManager:
             art_frame=request.art_frame,
             export_before_after=request.export_before_after,
             before_after_layout=request.before_after_layout,
+            locale=request.locale,
         )
         self.pipeline.validate_export_preset(preset)
         color_match = await self._prepare_color_match(request.color_match)

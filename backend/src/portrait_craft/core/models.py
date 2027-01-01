@@ -17,6 +17,7 @@ from portrait_craft.core.edit_settings import (
     PortraitMask,
     Unit,
 )
+from portrait_craft.core.messages import Locale
 
 LipstickShade = Literal["bean_paste", "peach", "crimson", "brick_red"]
 LipstickFinish = Literal["satin", "matte", "gloss"]
@@ -305,6 +306,7 @@ class PresetConfig(BaseModel):
     art_frame: ArtFrameSettings = Field(default_factory=ArtFrameSettings)
     export_before_after: bool = False
     before_after_layout: BeforeAfterLayout = "split_vertical"
+    locale: Locale | None = Field(default=None, exclude_if=lambda value: value is None)
     recommended_compute: ComputeMode = ComputeMode.LOCAL
 
 
@@ -590,6 +592,7 @@ class ExportRecipe(EditRecipe):
     art_frame: ArtFrameSettings = Field(default_factory=ArtFrameSettings)
     export_before_after: bool = False
     before_after_layout: BeforeAfterLayout = "split_vertical"
+    locale: Locale | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class BatchRequest(ExportRecipe):

@@ -289,12 +289,9 @@ def create_worker_app(
             err_msg = str(exc)
             lower = err_msg.lower()
             if "gated" in lower or "401" in lower or "403" in lower or "unauthorized" in lower:
-                detail = (
-                    f"Cloud slot '{slot}' ({spec.hf_repo}) 需要 HuggingFace 访问授权："
-                    f"请在 Colab 第 2 个单元格填入已通过协议审批的 HF_TOKEN 后重启 Worker。（原始错误：{err_msg}）"
-                )
+                detail = "Model access requires an approved HF_TOKEN. Configure the worker and restart it."
             else:
-                detail = f"Cloud slot '{slot}' inference failed: {err_msg}"
+                detail = "Cloud inference failed."
             raise HTTPException(status_code=500, detail=detail) from exc
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 

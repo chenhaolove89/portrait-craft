@@ -937,7 +937,7 @@ class CloudSlotManager:
         from diffusers import AutoPipelineForInpainting  # type: ignore[import-not-found]
 
         if mask is None:
-            raise ValueError("inpaint 槽位必须提供 mask 掩码图片。")
+            raise ValueError("The inpaint slot requires a mask image.")
         if spec.model_id not in self._loaded_models:
             self._evict_if_not_resident(spec.model_id)
             dtype = self._resolve_torch_dtype(spec.precision)
@@ -1022,6 +1022,5 @@ class CloudSlotManager:
             return self._run_diffusers_edit(spec, image, extra_refs, req_params, mask=mask)
 
         raise NotImplementedError(
-            f"模型 {spec.model_id} ({spec.hf_repo}) 需要先在云端镜像中安装对应的专用推理插件包，"
-            "详见 cloud_worker/README.md。"
+            f"Install the inference plugin for {spec.model_id} in the worker image. See cloud_worker/README.md."
         )

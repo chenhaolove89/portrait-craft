@@ -186,11 +186,11 @@ def verify_license_document(
         payload = LicensePayload.model_validate_json(payload_bytes.decode("utf-8"))
     except InvalidSignature:
         return LicenseVerificationResult(enforced=True, valid=False, reason="invalid_signature")
-    except Exception as exc:
+    except Exception:
         return LicenseVerificationResult(
             enforced=True,
             valid=False,
-            reason=f"malformed_license: {exc}",
+            reason="malformed_license",
         )
 
     current_time = (now or datetime.now(UTC)).astimezone(UTC)

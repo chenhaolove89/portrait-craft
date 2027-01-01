@@ -273,6 +273,7 @@ def test_two_editors_update_different_photos_and_stale_same_photo_conflicts(tmp_
             test, tokens, project_id, "editor", first_id, image_update(2.5),
         )
         assert stale.status_code == 409, stale.text
+        assert stale.json()["code"] == "image.conflict"
         assert stale.json()["detail"]["current_image"]["recipe"]["adjustments"]["color"]["exposure"] == 0.35
         assert stale.json()["detail"]["current_image"]["revision"] == 1
         accepted = save_image(

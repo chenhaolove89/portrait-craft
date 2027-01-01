@@ -10,9 +10,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from portrait_craft import __version__
+from portrait_craft.core.messages import Locale, translate
 
 DEFAULT_GITHUB_REPO = "chenhaolove89/portrait-craft"
 _SEMVER_RE = re.compile(
@@ -56,6 +57,9 @@ class UpdateCheckResult(BaseModel):
     recommended_asset_size_bytes: int | None = None
     checked_at: str
     error: str | None = None
+    code: str | None = None
+    params: dict[str, int] = Field(default_factory=dict)
+    message: str | None = None
 
 
 def _utc_now_iso() -> str:
@@ -282,6 +286,7 @@ class UpdateChecker:
         force: bool = False,
         include_prerelease: bool | None = None,
         platform_sys: str | None = None,
+        locale: Locale = "en",
     ) -> UpdateCheckResult:
         allow_prerelease = (
             is_prerelease_version(self.current_version)
@@ -300,6 +305,19 @@ class UpdateChecker:
             return cached_entry[0].model_copy()
 
         checked_at = _utc_now_iso()
+
+        def failed(code: str, **params: int) -> UpdateCheckResult:
+            message = translate(code, locale, **params)
+            return UpdateCheckResult(
+                current_version=self.current_version,
+                release_url=self.releases_page_url,
+                checked_at=checked_at,
+                error=message,
+                code=code,
+                params=params,
+                message=message,
+            )
+
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": f"PortraitCraft/{self.current_version}",
@@ -318,15 +336,7 @@ class UpdateChecker:
             ) as client:
                 response = await client.get(request_url)
         except httpx.HTTPError:
-            return UpdateCheckResult(
-                current_version=self.current_version,
-                latest_version=None,
-                update_available=False,
-                checked=False,
-                release_url=self.releases_page_url,
-                checked_at=checked_at,
-                error="无法连接更新服务器（当前处于离线或网络受限环境）",
-            )
+            return failed("update.offline")
 
         if response.status_code == 404:
             result = UpdateCheckResult(
@@ -342,44 +352,17 @@ class UpdateChecker:
             return result.model_copy()
 
         if response.status_code >= 400:
-            error_msg = (
-                "更新检查触发接口频控，请稍后再试"
-                if response.status_code in {403, 429}
-                else f"更新服务器返回状态码 HTTP {response.status_code}"
-            )
-            return UpdateCheckResult(
-                current_version=self.current_version,
-                latest_version=None,
-                update_available=False,
-                checked=False,
-                release_url=self.releases_page_url,
-                checked_at=checked_at,
-                error=error_msg,
-            )
+            if response.status_code in {403, 429}:
+                return failed("update.rate_limited")
+            return failed("update.http", status=response.status_code)
 
         try:
             raw_payload = response.json()
         except ValueError:
-            return UpdateCheckResult(
-                current_version=self.current_version,
-                latest_version=None,
-                update_available=False,
-                checked=False,
-                release_url=self.releases_page_url,
-                checked_at=checked_at,
-                error="更新服务响应格式异常",
-            )
+            return failed("update.format")
 
         if not isinstance(raw_payload, (dict, list)):
-            return UpdateCheckResult(
-                current_version=self.current_version,
-                latest_version=None,
-                update_available=False,
-                checked=False,
-                release_url=self.releases_page_url,
-                checked_at=checked_at,
-                error="更新服务响应结构无效",
-            )
+            return failed("update.structure")
 
         payload = self._select_release_payload(
             raw_payload, allow_prerelease=allow_prerelease, platform_sys=platform_sys,

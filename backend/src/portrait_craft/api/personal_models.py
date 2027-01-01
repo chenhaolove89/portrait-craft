@@ -40,6 +40,7 @@ from portrait_craft.ai_runtime.sdcpp_runner import (
     inspect_recipe_readiness,
     resolve_sdcpp_binary,
 )
+from portrait_craft.api.messages import cloud_error
 from portrait_craft.compute.cloud_provider import (
     CloudCapabilities,
     CloudProviderError,
@@ -105,6 +106,9 @@ class PersonalCloudStatus(BaseModel):
     status: Literal["unconfigured", "ready", "unreachable"]
     capabilities: CloudCapabilities | None = None
     error: str | None = None
+    code: str | None = None
+    params: dict[str, str] = Field(default_factory=dict)
+    message: str | None = None
 
 
 class PersonalCloudUnloadRequest(BaseModel):
@@ -578,6 +582,8 @@ def register_personal_model_routes(
         dependencies=[Depends(require_local_desktop)],
     )
     async def get_personal_cloud_status(
+        request: Request,
+        response: Response,
         probe: Annotated[bool, Query()] = True,
     ) -> PersonalCloudStatus:
         cloud = deps.cloud_compute
@@ -609,7 +615,7 @@ def register_personal_model_routes(
                 status="ready",
                 capabilities=caps,
             )
-        except CloudProviderError as exc:
+        except CloudProviderError:
             cloud.clear_cached_capabilities()
             deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return PersonalCloudStatus(
@@ -617,7 +623,7 @@ def register_personal_model_routes(
                 base_url=cloud.base_url,
                 has_token=bool(cloud._token),
                 status="unreachable",
-                error=str(exc),
+                **cloud_error(request, response),
             )
 
     @api.put(
@@ -626,6 +632,8 @@ def register_personal_model_routes(
         dependencies=[Depends(require_local_desktop)],
     )
     async def configure_personal_cloud(
+        request: Request,
+        response: Response,
         payload: PersonalCloudConfigRequest,
     ) -> PersonalCloudStatus:
         cloud = deps.cloud_compute
@@ -667,7 +675,7 @@ def register_personal_model_routes(
                 status="ready",
                 capabilities=caps,
             )
-        except CloudProviderError as exc:
+        except CloudProviderError:
             cloud.clear_cached_capabilities()
             deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return PersonalCloudStatus(
@@ -675,7 +683,7 @@ def register_personal_model_routes(
                 base_url=cloud.base_url,
                 has_token=bool(cloud._token),
                 status="unreachable",
-                error=str(exc),
+                **cloud_error(request, response),
             )
 
     @api.post(
