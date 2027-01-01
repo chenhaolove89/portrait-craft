@@ -120,13 +120,11 @@ try {
     } else {
         & uv sync --extra cuda
     }
-    if ($env:PORTRAIT_CRAFT_TELEMETRY_KEY) {
-        & uv run python $PrepareTelemetryScript --output $TelemetryDefaultsPath
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to prepare build-time telemetry defaults."
-        }
-        $TelemetryInjectedByBuild = (Test-Path $TelemetryDefaultsPath)
+    & uv run python $PrepareTelemetryScript --output $TelemetryDefaultsPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to prepare build-time telemetry defaults."
     }
+    $TelemetryInjectedByBuild = (Test-Path $TelemetryDefaultsPath)
     $env:PORTRAIT_CRAFT_SIDECAR_NAME = $BinaryBaseName
     if ($ResolvedGpu -eq "cuda") {
         $env:PORTRAIT_CRAFT_EXTERNAL_CUDA = "1"

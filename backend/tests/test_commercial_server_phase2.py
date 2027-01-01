@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -324,7 +325,7 @@ def test_server_main_self_check_boots_unified_personal_edition(tmp_path: Path) -
 
 
 def test_server_main_worker_mode_forces_commercial_only(tmp_path: Path) -> None:
-    token = "w" * 32
+    token = secrets.token_urlsafe(32)
     worker_app = build_server_app(
         mode="worker",
         edition="commercial",

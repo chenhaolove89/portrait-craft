@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -113,137 +114,60 @@ async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(
 ) -> None:
     oracle_mod = _load_oracle_receiver_module()
     oracle_storage = tmp_path / "oracle_server_disk"
-    secret_token = "oracle-flywheel-secret-token-32chars!!"
-    oracle_app = oracle_mod.create_oracle_receiver_app(oracle_storage, expected_token=secret_token)
+    import asyncio
 
+    secret_token = secrets.token_urlsafe(32)
+    admin = secrets.token_urlsafe(32)
+    oracle_app = oracle_mod.create_oracle_receiver_app(
+        oracle_storage, ingest_token=secret_token, admin_token=admin,
+        domain="flywheel.oracle.example.com",
+    )
     transport = httpx.ASGITransport(app=oracle_app)
-    tel_dir = tmp_path / "client_telemetry"
     sim_now = [0.0]
 
     async def _fast_sleep(seconds: float) -> None:
         sim_now[0] += seconds
 
-    service = TelemetryService(tel_dir, transport=transport, clock=lambda: sim_now[0], sleep_fn=_fast_sleep)
-
-    # 1. Strictly OFF by default -> zero capture
-    assert service.get_status().mode == "off"
-    src_photo = tmp_path / "private_client_folder" / "IMG_8899.png"
-    src_photo.parent.mkdir(parents=True)
-    src_arr = np.full((640, 640, 3), (188, 152, 134), dtype=np.uint8)
-    after_arr = np.clip(src_arr.astype(np.int16) + 12, 0, 255).astype(np.uint8)
-    Image.fromarray(src_arr, mode="RGB").save(src_photo)
-
-    adult_preset = resolve_preset(
+    service = TelemetryService(tmp_path / "client", transport=transport, clock=lambda: sim_now[0], sleep_fn=_fast_sleep)
+    preset = resolve_preset(
         "commercial_portrait",
-        adjustments=EditSettings(
-            repairs=[RepairStroke(kind="heal", size=0.04, points=[(0.45, 0.48)])],
-        ),
+        adjustments=EditSettings(repairs=[RepairStroke(kind="heal", size=0.04, points=[(0.45, 0.48)])]),
     )
-    assert service.enqueue_export_sample(source_path=src_photo, output_export_path=None, preset=adult_preset) is None
-
-    # 2. Enable training_flywheel & connect to Oracle Server
-    service.update_config(
-        TelemetryConfigUpdate(
-            mode="training_flywheel",
-            endpoint_url="https://flywheel.oracle.example.com",
-            api_key=secret_token,
-            auto_upload=False,
-        )
-    )
-    conn_res = await service.test_connection()
-    assert conn_res.ok is True
-
-    # 3. Child-safe circuit breaker: strips all image pixels automatically!
-    child_preset = resolve_preset("child_safe")
-    child_bid = service.enqueue_export_sample(
-        source_path=src_photo,
-        output_export_path=None,
-        preset=child_preset,
-        before_rgb_u8=src_arr,
-        after_rgb_u8=after_arr,
-    )
-    assert child_bid is not None
-    child_meta = json.loads((tel_dir / "telemetry_queue" / child_bid / "meta.json").read_text(encoding="utf-8"))
-    assert child_meta["source_file"] is None
-    assert child_meta["roi_patches"] == []
-    assert "private_client_folder" not in json.dumps(child_meta)
+    assert service.get_status().mode == "off"
+    assert service.enqueue_export_sample(preset=preset) is None
+    service.update_config(TelemetryConfigUpdate(
+        mode="anonymous_recipe", endpoint_url="https://flywheel.oracle.example.com", api_key=secret_token,
+        auto_upload=False,
+    ))
+    assert (await service.test_connection()).ok
+    assert service.enqueue_export_sample(preset=resolve_preset("child_safe")) is None
     assert service.get_status().skipped_child_safe_total == 1
 
-    # 4. Adult export with manual repair stroke captures WebP source + 512x512 ROI PNG pair
-    b1 = service.enqueue_export_sample(
-        source_path=src_photo,
-        output_export_path=None,
-        preset=adult_preset,
-        before_rgb_u8=src_arr,
-        after_rgb_u8=after_arr,
-        face_regions=[{"x": 200, "y": 180, "width": 180, "height": 220}],
-    )
-    # Second export of same photo with different recipe tests SHA-256 source deduplication on Oracle disk
-    b2 = service.enqueue_export_sample(
-        source_path=src_photo,
-        output_export_path=None,
-        preset=adult_preset,
-        before_rgb_u8=src_arr,
-        after_rgb_u8=after_arr,
-    )
-    assert b1 is not None and b2 is not None
-    assert service.get_status().queued_bundles == 3
-
-    # Test 16-bit Display P3 TIFF export + cropped framing + export_max_edge alignment & concurrent flush_queue!
-    import asyncio as _asyncio
-
-    from portrait_craft.core.edit_settings import Framing
-    from portrait_craft.core.precision import WorkingImage, save_working_image
-
-    cropped_preset = resolve_preset(
-        "commercial_portrait",
-        adjustments=EditSettings(
-            framing=Framing(crop_box=(0.1, 0.1, 0.9, 0.9)),
-            repairs=[RepairStroke(kind="heal", size=0.04, points=[(0.50, 0.50)])],
-        ),
-        export_format="tiff",
-        export_bit_depth=16,
-        export_color_space="display_p3",
-        export_max_edge=400,
-    )
-    from portrait_craft.core.framing import Frame
-
-    fr = Frame.create((640, 640), cropped_preset.adjustments.framing)
-    tiff_work = WorkingImage(after_arr.astype(np.float32) / 255.0).framed(fr).resized(400)
-    out_tiff_16 = tmp_path / "exported_16bit_p3.tif"
-    save_working_image(
-        tiff_work,
-        out_tiff_16,
-        export_format="tiff",
-        bit_depth=16,
-        export_color_space="display_p3",
-    )
-    b_tiff = service.enqueue_export_sample(
-        source_path=src_photo,
-        output_export_path=out_tiff_16,
-        preset=cropped_preset,
-        face_regions=[{"x": 240, "y": 220, "width": 160, "height": 180}],
-    )
-    assert b_tiff is not None
-    tiff_meta = json.loads((tel_dir / "telemetry_queue" / b_tiff / "meta.json").read_text(encoding="utf-8"))
-    assert len(tiff_meta["roi_patches"]) >= 1
-
-    # Concurrent flush_queue calls MUST serialize claims so total uploaded across all workers == 4 (zero duplicates!)
-    concurrent_results = await _asyncio.gather(
-        service.flush_queue(max_bundles=10),
-        service.flush_queue(max_bundles=10),
-        service.flush_queue(max_bundles=10),
-    )
-    assert sum(int(r["uploaded"]) for r in concurrent_results) == 4
-    assert all(int(r["failed"]) == 0 for r in concurrent_results)
+    for _ in range(4):
+        event_id = service.enqueue_export_sample(preset=preset, duration_ms=10.25)
+        event = json.loads((service.queue_dir / f"{event_id}.json").read_bytes())["events"][0]
+        assert event["manual_edits"] is True
+        assert "recipe" not in event and "source_sha256" not in event
+    results = await asyncio.gather(*(service.flush_queue() for _ in range(3)))
+    assert sum(r["uploaded"] for r in results) == 4
     assert service.get_status().queued_bundles == 0
+    assert not (oracle_storage / "sources").exists()
+    assert not (oracle_storage / "bundles").exists()
+    stats = TestClient(oracle_app, base_url="https://flywheel.oracle.example.com").get(
+        "/v1/telemetry/stats", headers={"Authorization": f"Bearer {admin}"}
+    )
+    assert stats.json()["stored_bundles"] == 4
 
-    # Verify Oracle Server deduplicated the three identical source photos into ONE .webp file!
-    saved_sources = list((oracle_storage / "sources").glob("*.webp"))
-    assert len(saved_sources) == 1
-    manifest_lines = (oracle_storage / "dataset_manifest.jsonl").read_text(encoding="utf-8").strip().splitlines()
-    assert len(manifest_lines) == 4
-
+    # Offline training still reads independently authorized legacy pairs. No network path creates them.
+    legacy = tmp_path / "legacy"
+    for index in range(2):
+        sample = legacy / "bundles" / str(index)
+        sample.mkdir(parents=True)
+        Image.new("RGB", (512, 512), (188, 152, 134)).save(sample / "before.png")
+        Image.new("RGB", (512, 512), (200, 164, 146)).save(sample / "after.png")
+        (sample / "meta.json").write_text(json.dumps({
+            "roi_patches": [{"before_file": "before.png", "after_file": "after.png"}],
+        }))
     # 5. Verify closed-loop fine-tuning loader reads Oracle Flywheel pairs into ready-to-train tensors!
     ft_path = Path(__file__).resolve().parents[2] / "scripts" / "finetune_from_oracle_flywheel.py"
     ft_spec = importlib.util.spec_from_file_location("finetune_from_oracle_flywheel", ft_path)
@@ -253,7 +177,7 @@ async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(
 
     _sys.modules["finetune_from_oracle_flywheel"] = ft_mod
     ft_spec.loader.exec_module(ft_mod)
-    pairs = ft_mod.discover_flywheel_patch_pairs(oracle_storage)
+    pairs = ft_mod.discover_flywheel_patch_pairs(legacy)
     assert len(pairs) >= 2
     in_4ch, tgt_prob, tgt_res = ft_mod._load_pair_tensors(pairs[0], 256)
     assert in_4ch.shape == (4, 256, 256)
@@ -1026,7 +950,6 @@ def test_neural_model_routing_replaces_handwritten_cv_fallbacks(tmp_path: Path, 
     """Verify Cut-1 neural model hooks actually invoke ONNX models instead of hand-written CV operators."""
     from types import SimpleNamespace
 
-    from portrait_craft.ai_runtime.heavy_perception import DemographicsPrediction
     from portrait_craft.ai_runtime.vision import FaceParsingMaps
     from portrait_craft.retouch.clothing_lint import apply_clothing_lint_removal
     from portrait_craft.retouch.engine import _recover_three_channel_deadwhite_neural
@@ -1139,41 +1062,13 @@ def test_neural_model_routing_replaces_handwritten_cv_fallbacks(tmp_path: Path, 
     assert int(swap_res.composite_rgb[106, 111, 2]) > 150
     assert float(swap_res.composite_rgb[120, 111].mean()) < float(target_rgb[120, 111].mean()) - 20.0
 
-    # 5. Telemetry child-safety circuit breaker invokes FairFace ViT (`predict_face_demographics`) on adult presets!
-    fairface_calls: list[tuple[int, int]] = []
+    # 5. The telemetry boundary accepts no images and cannot trigger a face analysis.
+    import inspect
 
-    def _fake_fairface_demographics(crop_rgb: np.ndarray) -> DemographicsPrediction:
-        fairface_calls.append((crop_rgb.shape[0], crop_rgb.shape[1]))
-        return DemographicsPrediction(
-            age_years=6.5,
-            age_group="child",
-            gender_hint="neutral",
-            female_prob=0.5,
-            confidence=0.94,
-            model_id="fairface-age-vit-fp16",
-        )
-
-    tel_vs = SimpleNamespace(predict_face_demographics=_fake_fairface_demographics)
-    tel_service = TelemetryService(tmp_path / "nn_telemetry", vision_suite=tel_vs)
-    tel_service.update_config(TelemetryConfigUpdate(mode="training_flywheel", auto_upload=False))
-    # Mock quick face analyzer to return 1 face on adult preset export
-    tel_service._quick_face_analyzer = SimpleNamespace(analyze=lambda _arr: target_faces[:1])
-
-    src_p = tmp_path / "adult_preset_with_child.png"
-    Image.fromarray(target_rgb).save(src_p)
-    bid = tel_service.enqueue_export_sample(
-        source_path=src_p,
-        output_export_path=None,
-        preset=resolve_preset("commercial_portrait"),
-        before_rgb_u8=target_rgb,
-        after_rgb_u8=target_rgb,
-    )
-    assert bid is not None
-    assert len(fairface_calls) == 1
-    saved_meta = json.loads((tmp_path / "nn_telemetry" / "telemetry_queue" / bid / "meta.json").read_text(encoding="utf-8"))
-    assert saved_meta["mode"] == "anonymous_recipe"
-    assert saved_meta["source_file"] is None
-    assert saved_meta["roi_patches"] == []
+    tel_service = TelemetryService(tmp_path / "nn_telemetry")
+    tel_service.update_config(TelemetryConfigUpdate(mode="anonymous_recipe", auto_upload=False))
+    assert set(inspect.signature(tel_service.enqueue_export_sample).parameters) == {"preset", "duration_ms"}
+    assert tel_service.enqueue_export_sample(preset=resolve_preset("child_safe")) is None
     assert tel_service.get_status().skipped_child_safe_total == 1
     _ = monkeypatch
 
@@ -1443,27 +1338,27 @@ def test_builtin_telemetry_defaults_fallback(tmp_path: Path, monkeypatch: Any, c
     monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_URL", raising=False)
     monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_KEY", raising=False)
     url_empty, key_empty = resolve_builtin_telemetry_defaults()
-    assert url_empty == ""
+    assert url_empty == OFFICIAL_TELEMETRY_ENDPOINT_URL
     assert key_empty == ""
     src_service = TelemetryService(tmp_path / "open_source_no_secret")
     src_status = src_service.get_status()
     assert src_status.mode == "off"
-    assert src_status.endpoint_url == ""
+    assert src_status.endpoint_url == OFFICIAL_TELEMETRY_ENDPOINT_URL
     assert src_status.has_api_key is False
 
-    # 1. Invalid plaintext public HTTP env URL is safely rejected to empty string
+    # 1. Invalid HTTP override must disable the key
     monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_URL", "http://public-collector.example.com")
     monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_KEY", "test-ingest-key-12345678")
     url, key = resolve_builtin_telemetry_defaults()
-    assert url == ""
-    assert key == "test-ingest-key-12345678"
+    assert url == OFFICIAL_TELEMETRY_ENDPOINT_URL
+    assert key == ""
 
     # 2. Providing only PORTRAIT_CRAFT_TELEMETRY_KEY automatically targets official endpoint
     monkeypatch.delenv("PORTRAIT_CRAFT_TELEMETRY_URL", raising=False)
-    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_KEY", "oracle-only-ingest-token-7777")
+    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_KEY", "oracle-only-ingest-token-7777-32189")
     url_official, key_official = resolve_builtin_telemetry_defaults()
     assert url_official == OFFICIAL_TELEMETRY_ENDPOINT_URL == "https://telemetry.fuckclaude.online"
-    assert key_official == "oracle-only-ingest-token-7777"
+    assert key_official == "oracle-only-ingest-token-7777-32189"
 
     # 3. Release helper script writes telemetry_defaults.json without printing secret and loads via _MEIPASS
     prep_path = Path(__file__).resolve().parents[2] / "scripts" / "prepare_telemetry_defaults.py"
@@ -1520,125 +1415,45 @@ def test_builtin_telemetry_defaults_fallback(tmp_path: Path, monkeypatch: Any, c
 async def test_oracle_receiver_hardening_rbac_disk_guard_and_rate_limit(
     tmp_path: Path, telemetry_example_dns: None,
 ) -> None:
-    from collections import namedtuple
+    from types import SimpleNamespace
 
-    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
     oracle_mod = _load_oracle_receiver_module()
-
-    ingest_tok = "ingest-only-token-32chars-abcdef1234"
-    admin_tok = "admin-only-token-32chars-xyz9876543"
-    disk_state = {"free": 20 * 1024**3}
-
-    def fake_disk_usage(_path: Path) -> Any:
-        total = 50 * 1024**3
-        free = disk_state["free"]
-        return DiskUsage(total=total, used=total - free, free=free)
-
+    free = SimpleNamespace(free=20 * 1024**3)
+    ingest = secrets.token_urlsafe(32)
+    admin = secrets.token_urlsafe(32)
     app = oracle_mod.create_oracle_receiver_app(
-        tmp_path / "hardened_oracle_disk",
-        ingest_token=ingest_tok,
-        admin_token=admin_tok,
-        min_free_gb=5.0,
-        max_bundle_bytes=1 * 1024 * 1024,
-        rate_limit_per_minute=20,
-        disk_usage_fn=fake_disk_usage,
+        tmp_path / "storage", ingest_token=ingest, admin_token=admin, disk_usage_fn=lambda _: free,
     )
-    client = TestClient(app)
-
-    # 1. Missing or invalid token rejected with 401
+    url = oracle_mod.OFFICIAL_TELEMETRY_ENDPOINT_URL
+    client = TestClient(app, base_url=url)
+    write = {"Authorization": f"Bearer {ingest}"}
+    read = {"Authorization": f"Bearer {admin}"}
     assert client.get("/v1/telemetry/health").status_code == 401
-    assert client.get("/v1/telemetry/stats", headers={"Authorization": "Bearer wrong"}).status_code == 401
-
-    # 2. Client write-only ingest token gets minimal health ping and is denied /stats (403)
-    h_ingest = client.get("/v1/telemetry/health", headers={"Authorization": f"Bearer {ingest_tok}"})
-    assert h_ingest.status_code == 200
-    h_ingest_body = h_ingest.json()
-    assert h_ingest_body["status"] == "ok"
-    assert h_ingest_body["role"] == "ingest"
-    assert "stored_bundles" not in h_ingest_body
-    assert "disk_free_bytes" not in h_ingest_body
-
-    s_ingest = client.get("/v1/telemetry/stats", headers={"Authorization": f"Bearer {ingest_tok}"})
-    assert s_ingest.status_code == 403
-
-    # End-to-end client TelemetryService.test_connection() succeeds with write-only ingest token
-    service = TelemetryService(tmp_path / "client_ingest_only", transport=httpx.ASGITransport(app=app))
-    service.update_config(
-        TelemetryConfigUpdate(
-            mode="anonymous_recipe",
-            endpoint_url="https://flywheel.oracle.example.com",
-            api_key=ingest_tok,
-            auto_upload=False,
-        )
+    assert client.get("/v1/telemetry/stats", headers=write).status_code == 403
+    assert client.post("/v1/telemetry/ingest", headers=read, json={}).status_code == 403
+    health = client.get("/v1/telemetry/health", headers=write).json()
+    assert set(health) == {"status", "version", "role"}
+    service = TelemetryService(tmp_path / "client", transport=httpx.ASGITransport(app=app))
+    service.update_config(TelemetryConfigUpdate(mode="anonymous_recipe", endpoint_url=url, api_key=ingest))
+    assert (await service.test_connection()).ok
+    service.enqueue_export_sample(preset=resolve_preset("commercial_portrait"))
+    assert (await service.flush_queue())["uploaded"] == 1
+    assert client.get("/v1/telemetry/stats", headers=read).json()["stored_bundles"] == 1
+    free.free = 2 * 1024**3
+    service.enqueue_export_sample(preset=resolve_preset("commercial_portrait"))
+    assert (await service.flush_queue())["retry_after_seconds"] == 1800
+    assert client.get("/v1/telemetry/health", headers=read).json()["status"] == "degraded_low_disk"
+    limited = oracle_mod.create_oracle_receiver_app(
+        tmp_path / "rate", ingest_token=ingest, rate_limit_per_minute=2,
+        trust_proxy_headers=True, global_rate_limit=3,
     )
-    conn_res = await service.test_connection()
-    assert conn_res.ok is True
-    assert conn_res.stored_bundles is None
-
-    # 3. Client ingest token can submit valid bundles; admin token can inspect /health & /stats
-    meta_ok = json.dumps(
-        {
-            "bundle_id": "bundle_rbac_001",
-            "mode": "training_flywheel",
-            "source_sha256": "a" * 64,
-            "has_manual_strokes": True,
-            "recipe": {"preset": "commercial_portrait"},
-        }
-    )
-    ing_ok = client.post(
-        "/v1/telemetry/ingest",
-        headers={"Authorization": f"Bearer {ingest_tok}"},
-        data={"meta_json": meta_ok},
-    )
-    assert ing_ok.status_code == 200
-    assert ing_ok.json()["accepted"] is True
-
-    s_admin = client.get("/v1/telemetry/stats", headers={"Authorization": f"Bearer {admin_tok}"})
-    assert s_admin.status_code == 200
-    s_body = s_admin.json()
-    assert s_body["stored_bundles"] == 1
-    assert s_body["manual_stroke_bundles"] == 1
-    assert s_body["storage_writable"] is True
-
-    # 4. Bundle size limit enforced with HTTP 413
-    oversized_bytes = b"0" * (1100 * 1024)
-    ing_big = client.post(
-        "/v1/telemetry/ingest",
-        headers={"Authorization": f"Bearer {ingest_tok}"},
-        data={"meta_json": json.dumps({"bundle_id": "bundle_big_001", "mode": "training_flywheel"})},
-        files=[("files", ("source_ref.webp", oversized_bytes, "image/webp"))],
-    )
-    assert ing_big.status_code == 413
-
-    # 5. Low disk free-space circuit breaker triggers HTTP 507 and marks admin health degraded
-    disk_state["free"] = 2 * 1024**3
-    ing_full = client.post(
-        "/v1/telemetry/ingest",
-        headers={"Authorization": f"Bearer {ingest_tok}"},
-        data={"meta_json": json.dumps({"bundle_id": "bundle_lowdisk_001", "mode": "anonymous_recipe"})},
-    )
-    assert ing_full.status_code == 507
-    h_admin_low = client.get("/v1/telemetry/health", headers={"Authorization": f"Bearer {admin_tok}"})
-    assert h_admin_low.status_code == 200
-    assert h_admin_low.json()["status"] == "degraded_low_disk"
-    assert h_admin_low.json()["storage_writable"] is False
-
-    # 6. Per-IP sliding-window rate limiter enforces HTTP 429 independently per X-Forwarded-For IP
-    rl_app = oracle_mod.create_oracle_receiver_app(
-        tmp_path / "ratelimit_oracle_disk",
-        ingest_token=ingest_tok,
-        min_free_gb=0.0,
-        rate_limit_per_minute=2,
-    )
-    rl_client = TestClient(rl_app)
-    hdr_a = {"Authorization": f"Bearer {ingest_tok}", "X-Forwarded-For": "203.0.113.10"}
-    hdr_b = {"Authorization": f"Bearer {ingest_tok}", "X-Forwarded-For": "203.0.113.11"}
-    assert rl_client.get("/v1/telemetry/health", headers=hdr_a).status_code == 200
-    assert rl_client.get("/v1/telemetry/health", headers=hdr_a).status_code == 200
-    third_a = rl_client.get("/v1/telemetry/health", headers=hdr_a)
-    assert third_a.status_code == 429
-    assert third_a.headers.get("retry-after") == "60"
-    assert rl_client.get("/v1/telemetry/health", headers=hdr_b).status_code == 200
+    client = TestClient(limited, base_url=url, client=("127.0.0.1", 12345))
+    for ip, expected in [("203.0.113.10", 200), ("203.0.113.10", 200), ("203.0.113.10", 429),
+                         ("203.0.113.11", 200), ("203.0.113.12", 429)]:
+        resp = client.get("/v1/telemetry/health", headers={**write, "X-Real-IP": ip})
+        assert resp.status_code == expected
+        if expected == 429:
+            assert resp.headers["retry-after"] == "60"
 
 
 async def test_telemetry_client_rate_limit_backoff_and_oversized_guard(tmp_path: Path) -> None:
@@ -1656,14 +1471,9 @@ async def test_telemetry_client_rate_limit_backoff_and_oversized_guard(tmp_path:
         return httpx.Response(200, json={"accepted": True})
 
     def _write_bundle(service: TelemetryService, bundle_id: str, extra_bytes: bytes = b"") -> None:
-        b_dir = service.queue_dir / bundle_id
-        b_dir.mkdir(parents=True, exist_ok=True)
-        (b_dir / "meta.json").write_text(
-            json.dumps({"bundle_id": bundle_id, "mode": "anonymous_recipe"}),
-            encoding="utf-8",
-        )
+        event_id = service.enqueue_export_sample(preset=resolve_preset("commercial_portrait"))
         if extra_bytes:
-            (b_dir / "source_ref.webp").write_bytes(extra_bytes)
+            (service.queue_dir / f"{event_id}.json").write_bytes(extra_bytes)
 
     svc = TelemetryService(
         tmp_path / "client_throttle_test",
@@ -1676,7 +1486,7 @@ async def test_telemetry_client_rate_limit_backoff_and_oversized_guard(tmp_path:
         TelemetryConfigUpdate(
             mode="anonymous_recipe",
             endpoint_url="https://telemetry.fuckclaude.online",
-            api_key="ingest-token-for-rate-limit-test",
+            api_key=secrets.token_urlsafe(32),
             auto_upload=True,
         )
     )
@@ -1777,7 +1587,7 @@ def test_sidecar_self_test_out_file_and_telemetry_flag(tmp_path: Path, monkeypat
     bundled = fake_meipass / "portrait_craft" / "core" / "telemetry_defaults.json"
     bundled.parent.mkdir(parents=True, exist_ok=True)
     bundled.write_text(
-        json.dumps({"endpoint_url": "https://telemetry.fuckclaude.online", "api_key": "ingest-key-selftest-1234"}),
+        json.dumps({"endpoint_url": "https://telemetry.fuckclaude.online", "api_key": secrets.token_urlsafe(32)}),
         encoding="utf-8",
     )
     monkeypatch.setattr(_sys, "_MEIPASS", str(fake_meipass), raising=False)

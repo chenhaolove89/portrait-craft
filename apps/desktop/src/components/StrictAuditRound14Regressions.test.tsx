@@ -97,11 +97,6 @@ function makeTelemetryStatus(
     has_api_key: true,
     api_key_preview: "pc_live_****",
     auto_upload: true,
-    max_source_edge: 2048,
-    include_downsampled_source: true,
-    include_roi_patches: true,
-    strip_sensitive_exif: true,
-    exclude_children: true,
     queued_bundles: 0,
     queued_bytes: 0,
     uploaded_total: 0,
@@ -228,7 +223,7 @@ describe("Strict Audit Round 14 regressions", () => {
     expect(codeOnlyPayload).toEqual({ code: "PC2-DIRECT-CODE" });
   });
 
-  it("renders auto_upload toggle for anonymous_recipe mode while keeping pixel-capture toggles gated to training_flywheel", () => {
+  it("renders auto_upload toggle for anonymous_recipe mode without pixel-capture options", () => {
     const htmlAnonymous = renderToStaticMarkup(
       <AppSettingsDialog
         open
@@ -237,23 +232,10 @@ describe("Strict Audit Round 14 regressions", () => {
         initialTelemetry={makeTelemetryStatus("anonymous_recipe")}
       />,
     );
-    expect(htmlAnonymous).toContain("后台空闲自动同步");
+    expect(htmlAnonymous).toContain("导出后自动同步");
     expect(htmlAnonymous).toContain("同步设置");
     expect(htmlAnonymous).not.toContain("脱敏参考原图（2048px）");
     expect(htmlAnonymous).not.toContain("局部精修切片对（512×512）");
-
-    const htmlFlywheel = renderToStaticMarkup(
-      <AppSettingsDialog
-        open
-        initialTab="experience"
-        onClose={vi.fn()}
-        initialTelemetry={makeTelemetryStatus("training_flywheel")}
-      />,
-    );
-    expect(htmlFlywheel).toContain("采集内容");
-    expect(htmlFlywheel).toContain("后台空闲自动同步");
-    expect(htmlFlywheel).toContain("脱敏参考原图（2048px）");
-    expect(htmlFlywheel).toContain("局部精修切片对（512×512）");
 
     const htmlOff = renderToStaticMarkup(
       <AppSettingsDialog
@@ -263,7 +245,7 @@ describe("Strict Audit Round 14 regressions", () => {
         initialTelemetry={makeTelemetryStatus("off")}
       />,
     );
-    expect(htmlOff).not.toContain("后台空闲自动同步");
+    expect(htmlOff).not.toContain("导出后自动同步");
   });
 
   it("returns empty array instead of unreadable directory handles when dropping empty or metadata-only folders", async () => {

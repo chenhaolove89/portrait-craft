@@ -19,11 +19,10 @@ import asyncio
 import base64
 import io
 import os
-import secrets
 from typing import Any
 
 import numpy as np
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import FastAPI, HTTPException
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -35,6 +34,7 @@ from portrait_craft.ai_runtime.hardware import (
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.models import FaceDetectionSummary, PresetConfig, SessionToneTarget
+from portrait_craft.core.service_auth import protect_worker
 
 MAX_WORKER_IMAGE_BYTES = 32 * 1024 * 1024  # 32 MB decoded PNG/JPEG guardrail
 CLOUD_SLOT_PROTOCOL_VERSION = "2.0"
@@ -155,14 +155,13 @@ def create_cloud_worker_app(
     *,
     local_compute: LocalComputeProvider | None = None,
     worker_token: str | None = None,
-    allow_unauthenticated: bool = False,
     commercial_only: bool | None = None,
 ) -> FastAPI:
     """Build the standalone GPU worker FastAPI app for Google Cloud Run / GCE deployment."""
     resolved_token = (
         worker_token
         if worker_token is not None
-        else os.environ.get("PORTRAIT_CRAFT_WORKER_TOKEN", "").strip()
+        else os.environ.get("PORTRAIT_CRAFT_WORKER_TOKEN", "")
     )
     resolved_commercial_only = _resolve_commercial_only_flag(commercial_only)
     if local_compute is not None:
@@ -187,21 +186,10 @@ def create_cloud_worker_app(
         version=CLOUD_SLOT_PROTOCOL_VERSION,
         docs_url=None,
         redoc_url=None,
+        openapi_url=None,
     )
 
-    def _verify_bearer(authorization: str | None = Header(default=None)) -> None:
-        if allow_unauthenticated and not resolved_token:
-            return
-        if not resolved_token:
-            raise HTTPException(
-                status_code=503,
-                detail="Worker token is not configured. Set PORTRAIT_CRAFT_WORKER_TOKEN.",
-            )
-        if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="Missing Bearer authorization token.")
-        candidate = authorization[7:].strip()
-        if not secrets.compare_digest(candidate, resolved_token):
-            raise HTTPException(status_code=401, detail="Invalid Bearer token.")
+    protect_worker(worker, resolved_token)
 
     def _capabilities_payload() -> dict[str, Any]:
         mgr = provider.model_manager
@@ -258,7 +246,7 @@ def create_cloud_worker_app(
             "compliance": mgr.compliance_audit(),
         }
 
-    @worker.get("/v1/health", dependencies=[Depends(_verify_bearer)])
+    @worker.get("/v1/health")
     async def health() -> dict[str, Any]:
         mgr = provider.model_manager
         snap = mgr.snapshot
@@ -283,7 +271,7 @@ def create_cloud_worker_app(
             "installed_slots": [slot for slot, info in slots.items() if info.get("installed")],
         }
 
-    @worker.get("/v1/capabilities", dependencies=[Depends(_verify_bearer)])
+    @worker.get("/v1/capabilities")
     async def capabilities() -> dict[str, Any]:
         return _capabilities_payload()
 
@@ -465,7 +453,7 @@ def create_cloud_worker_app(
             detail=f"Slot '{slot}' is not mounted on this commercial worker instance.",
         )
 
-    @worker.post("/v1/slots/{slot}", dependencies=[Depends(_verify_bearer)])
+    @worker.post("/v1/slots/{slot}")
     async def execute_slot(slot: str, payload: WorkerSlotRequest) -> dict[str, Any]:
         if slot not in ALL_CAPABILITY_SLOTS:
             raise HTTPException(status_code=404, detail=f"Unknown capability slot: {slot!r}")
@@ -522,7 +510,7 @@ def create_cloud_worker_app(
             "output": output,
         }
 
-    @worker.post("/v1/inspect-faces", dependencies=[Depends(_verify_bearer)])
+    @worker.post("/v1/inspect-faces")
     async def inspect_faces(payload: WorkerInspectRequest) -> dict[str, Any]:
         image = await asyncio.to_thread(_decode_b64_rgb, payload.image_b64)
         arr = np.asarray(image, dtype=np.uint8)
@@ -530,7 +518,7 @@ def create_cloud_worker_app(
         summary = provider.engine.summarize(faces, arr.shape, provider="cloud-gpu-worker")
         return summary.model_dump(mode="json")
 
-    @worker.post("/v1/retouch", dependencies=[Depends(_verify_bearer)])
+    @worker.post("/v1/retouch")
     async def retouch(payload: WorkerRetouchRequest) -> dict[str, Any]:
         image = await asyncio.to_thread(_decode_b64_rgb, payload.image_b64)
         out_img, layers = await provider.retouch_portrait(
@@ -545,7 +533,7 @@ def create_cloud_worker_app(
             "layers": [layer.model_dump(mode="json") for layer in layers],
         }
 
-    @worker.post("/v1/color-grade", dependencies=[Depends(_verify_bearer)])
+    @worker.post("/v1/color-grade")
     async def color_grade(payload: WorkerColorGradeRequest) -> dict[str, Any]:
         image = await asyncio.to_thread(_decode_b64_rgb, payload.image_b64)
         out_img = await provider.color_grade(image, payload.preset)

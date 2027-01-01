@@ -2,9 +2,8 @@
 
 Security & Privacy guarantees:
   - Constant-time Bearer token verification (PORTRAIT_CRAFT_CLOUD_TOKEN).
-  - Pure in-memory image processing: user photos are never written to disk.
-  - Supports `--commercial-only` / `CLOUD_WORKER_COMMERCIAL_ONLY=1` so the exact same
-    worker code can also power the Commercial-Safe track with 🟢 Apache-2.0 / MIT models only.
+  - Supports `--commercial-only` / `PORTRAIT_CRAFT_COMMERCIAL_ONLY=1` so the exact same
+    worker can filter the catalog by license tier.
 """
 
 from __future__ import annotations
@@ -12,14 +11,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import hmac
 import io
 import json
 import os
 import time
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from backend.src.portrait_craft.core.service_auth import protect_worker, strong_token
+from fastapi import FastAPI, HTTPException, Request, Response
 from PIL import Image, ImageOps
 
 from cloud_worker.model_registry import (
@@ -48,6 +47,15 @@ def _decode_png_bytes(raw: bytes, label: str) -> Image.Image:
         raise HTTPException(status_code=422, detail=f"Invalid {label}: {exc}") from exc
 
 
+def resolve_commercial_only(explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return explicit
+    value = os.environ.get(
+        "PORTRAIT_CRAFT_COMMERCIAL_ONLY", os.environ.get("CLOUD_WORKER_COMMERCIAL_ONLY", "1")
+    )
+    return value.strip().lower() not in {"0", "no", "false", "off"}
+
+
 def create_worker_app(
     *,
     auth_token: str | None = None,
@@ -58,13 +66,9 @@ def create_worker_app(
     expected_token = (
         auth_token
         if auth_token is not None
-        else os.environ.get("PORTRAIT_CRAFT_CLOUD_TOKEN", "").strip()
+        else os.environ.get("PORTRAIT_CRAFT_CLOUD_TOKEN", "")
     )
-    enforce_commercial = (
-        commercial_only
-        if commercial_only is not None
-        else os.environ.get("CLOUD_WORKER_COMMERCIAL_ONLY", "").strip().lower() in {"1", "true", "yes"}
-    )
+    enforce_commercial = resolve_commercial_only(commercial_only)
     manager = CloudSlotManager(
         gpu_info=gpu_info or probe_cloud_gpu(),
         commercial_only=enforce_commercial,
@@ -75,21 +79,14 @@ def create_worker_app(
     app = FastAPI(
         title="Portrait-Craft Cloud GPU Slot Worker",
         version=WORKER_VERSION,
+        docs_url=None, redoc_url=None, openapi_url=None,
     )
     app.state.slot_manager = manager
     app.state.gpu_lock = gpu_lock
 
-    def verify_bearer(request: Request) -> None:
-        if not expected_token:
-            return
-        header = request.headers.get("authorization", "")
-        if not header.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="Missing Bearer authorization token.")
-        supplied = header[len("Bearer ") :].strip()
-        if not hmac.compare_digest(supplied, expected_token):
-            raise HTTPException(status_code=401, detail="Invalid Bearer authorization token.")
+    protect_worker(app, expected_token)
 
-    @app.get("/v1/health", dependencies=[Depends(verify_bearer)])
+    @app.get("/v1/health")
     async def health() -> dict[str, Any]:
         await asyncio.to_thread(manager.refresh_vram)
         return {
@@ -104,7 +101,7 @@ def create_worker_app(
             "commercial_only": manager.commercial_only,
         }
 
-    @app.get("/v1/capabilities", dependencies=[Depends(verify_bearer)])
+    @app.get("/v1/capabilities")
     async def capabilities() -> dict[str, Any]:
         await asyncio.to_thread(manager.refresh_vram)
         loaded = manager.loaded_model_ids()
@@ -141,7 +138,7 @@ def create_worker_app(
             ],
         }
 
-    @app.post("/v1/unload", dependencies=[Depends(verify_bearer)])
+    @app.post("/v1/unload")
     async def unload_models(request: Request) -> Response:
         model_id: str | None = None
         raw_body = await request.body()
@@ -160,7 +157,7 @@ def create_worker_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.post("/v1/slots/{slot}", dependencies=[Depends(verify_bearer)])
+    @app.post("/v1/slots/{slot}")
     async def run_slot_endpoint(request: Request, slot: str) -> Response:
         content_type = (request.headers.get("content-type") or "").lower()
         is_json_request = "application/json" in content_type
@@ -354,7 +351,8 @@ def create_worker_app(
     return app
 
 
-app = create_worker_app()
+if __name__ != "__main__":
+    app = create_worker_app()
 
 
 def main() -> None:
@@ -365,10 +363,13 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument(
         "--commercial-only",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Only advertise and run Apache-2.0 / MIT commercial_safe models.",
     )
     args = parser.parse_args()
+    if not strong_token(os.environ.get("PORTRAIT_CRAFT_CLOUD_TOKEN", "")):
+        parser.error("Set PORTRAIT_CRAFT_CLOUD_TOKEN to a strong random token before startup.")
     worker_app = create_worker_app(commercial_only=args.commercial_only)
     uvicorn.run(worker_app, host=args.host, port=args.port)
 

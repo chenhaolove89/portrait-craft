@@ -1254,45 +1254,47 @@ async def test_project_store_blocks_out_of_bounds_cover_read_and_relink_dotdot_t
     assert str(secret_img) not in ws_after.photos
 
 
-async def test_telemetry_connection_origin_isolation_imds_blocking_and_180_rotation_alignment(
+async def test_telemetry_connection_origin_isolation_imds_blocking(
     tmp_path: Path, telemetry_example_dns: None,
 ) -> None:
-    """P0+P1: test_connection must not leak cfg.api_key cross-origin; blocks IMDS/IPv6; aligns 180-deg rotated ROI pairs."""
+    """P0+P1: test_connection must not leak cfg.api_key cross-origin; blocks IMDS/IPv6."""
+    import secrets
+
     import httpx
     import pytest
 
-    from portrait_craft.core.edit_settings import Framing
-    from portrait_craft.core.presets import resolve_preset
     from portrait_craft.core.telemetry import (
         TelemetryConfigUpdate,
         TelemetryService,
         validate_telemetry_endpoint_url,
     )
 
+    secret = secrets.token_urlsafe(32)
     seen_auth: list[tuple[str, str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_auth.append((str(request.url), request.headers.get("authorization")))
-        return httpx.Response(200, json={"status": "ok", "version": "1.0"})
+        return httpx.Response(200, json={"status": "ok", "version": "1.0", "role": "ingest"})
 
     service = TelemetryService(tmp_path / "tel", transport=httpx.MockTransport(handler))
     service.update_config(
         TelemetryConfigUpdate(
-            mode="training_flywheel",
+            mode="anonymous_recipe",
             endpoint_url="https://official.example.com",
-            api_key="top-secret-ingest-key",
+            api_key=secret,
             auto_upload=False,
         )
     )
     # Same origin reuses saved cfg.api_key
     res_same = await service.test_connection()
     assert res_same.ok is True
-    assert seen_auth[-1][1] == "Bearer top-secret-ingest-key"
+    assert seen_auth[-1][1] == f"Bearer {secret}"
 
     # Cross-origin host or port must NOT receive saved cfg.api_key
     await service.test_connection(endpoint_url="https://attacker.example.com")
     assert seen_auth[-1][1] is None
-    await service.test_connection(endpoint_url="https://official.example.com:8443")
+    with pytest.raises(ValueError):
+        await service.test_connection(endpoint_url="https://official.example.com:8443")
     assert seen_auth[-1][1] is None
 
     # Block IPv6 IMDS, link-local, GCP metadata hostnames
@@ -1306,38 +1308,10 @@ async def test_telemetry_connection_origin_isolation_imds_blocking_and_180_rotat
         with pytest.raises(ValueError):
             validate_telemetry_endpoint_url(bad)
 
-    # 180-degree rotated export must align before/after ROI patches spatially (no upside-down mismatch)
-    src_arr = np.zeros((640, 640, 3), dtype=np.uint8)
-    src_arr[:320, :, :] = (235, 30, 30)   # top half red
-    src_arr[320:, :, :] = (30, 30, 235)   # bottom half blue
-    after_arr = np.ascontiguousarray(np.rot90(src_arr, 2))  # 180-deg rotated: top blue, bottom red
-    src_file = tmp_path / "rot180.png"
-    Image.fromarray(src_arr).save(src_file)
 
-    rot_preset = resolve_preset(
-        "commercial_portrait",
-        adjustments=EditSettings(framing=Framing(rotation=180)),
-    )
-    bid = service.enqueue_export_sample(
-        source_path=src_file,
-        output_export_path=None,
-        preset=rot_preset,
-        before_rgb_u8=src_arr,
-        after_rgb_u8=after_arr,
-        face_regions=[{"x": 200, "y": 120, "width": 240, "height": 240}],
-    )
-    assert bid is not None
-    b_dir = tmp_path / "tel" / "telemetry_queue" / bid
-    b_patch = np.asarray(Image.open(b_dir / "patch_0_before.png").convert("RGB"), dtype=np.int16)
-    a_patch = np.asarray(Image.open(b_dir / "patch_0_after.png").convert("RGB"), dtype=np.int16)
-    assert float(np.abs(b_patch - a_patch).mean()) < 1.0
-
-
-def test_oracle_telemetry_receiver_computes_real_sha256_and_rejects_duplicate_bundle_409(tmp_path: Path) -> None:
-    """P0: Oracle receiver must hash uploaded source_ref.webp bytes server-side and reject duplicate bundle_id with 409."""
-    import hashlib
+def test_oracle_telemetry_receiver_rejects_all_legacy_image_uploads(tmp_path: Path) -> None:
     import importlib.util
-    import json
+    import secrets
 
     from fastapi.testclient import TestClient
 
@@ -1348,41 +1322,16 @@ def test_oracle_telemetry_receiver_computes_real_sha256_and_rejects_duplicate_bu
     spec.loader.exec_module(oracle_mod)
 
     storage = tmp_path / "oracle_disk"
-    tok = "ingest-secret-token-for-audit-32chars"
-    app = oracle_mod.create_oracle_receiver_app(storage, ingest_token=tok, min_free_gb=0.0)
-    client = TestClient(app)
-
-    fake_sha = "f" * 64
-    source_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00payload-real-bytes"
-    real_sha = hashlib.sha256(source_bytes).hexdigest()
-    assert real_sha != fake_sha
-
-    meta = json.dumps({
-        "bundle_id": "bundle_dedup_audit_001",
-        "mode": "training_flywheel",
-        "source_sha256": fake_sha,
-        "recipe": {"preset": "commercial_portrait"},
-    })
-    r1 = client.post(
-        "/v1/telemetry/ingest",
-        headers={"Authorization": f"Bearer {tok}"},
-        data={"meta_json": meta},
-        files=[("files", ("source_ref.webp", source_bytes, "image/webp"))],
+    tok = secrets.token_urlsafe(32)
+    app = oracle_mod.create_oracle_receiver_app(storage, ingest_token=tok)
+    client = TestClient(app, base_url=oracle_mod.OFFICIAL_TELEMETRY_ENDPOINT_URL)
+    result = client.post(
+        "/v1/telemetry/ingest", headers={"Authorization": f"Bearer {tok}"},
+        data={"meta_json": "{}"}, files={"files": ("source_ref.webp", b"pixels", "image/webp")},
     )
-    assert r1.status_code == 200, r1.text
-    assert (storage / "sources" / f"{real_sha}.webp").is_file()
-    assert not (storage / "sources" / f"{fake_sha}.webp").exists()
-    stored_meta = json.loads((storage / "bundles" / "bundle_dedup_audit_001" / "meta.json").read_text(encoding="utf-8"))
-    assert stored_meta["source_sha256"] == real_sha
-
-    # Re-submitting the same bundle_id must fail with 409 Conflict
-    r2 = client.post(
-        "/v1/telemetry/ingest",
-        headers={"Authorization": f"Bearer {tok}"},
-        data={"meta_json": meta},
-        files=[("files", ("source_ref.webp", source_bytes, "image/webp"))],
-    )
-    assert r2.status_code == 409
+    assert result.status_code == 415
+    assert not (storage / "sources").exists()
+    assert not (storage / "bundles").exists()
 
 
 def test_ftp_tether_receiver_throttles_after_five_wrong_passwords(tmp_path: Path) -> None:

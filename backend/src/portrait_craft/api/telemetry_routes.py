@@ -1,4 +1,4 @@
-"""FastAPI routes for opt-in telemetry preferences & Oracle dataset flywheel queue management."""
+"""FastAPI routes for opt-in telemetry preferences & Oracle export-event queue management."""
 
 from __future__ import annotations
 

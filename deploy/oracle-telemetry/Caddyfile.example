@@ -1,30 +1,26 @@
-# Replace telemetry.example.com with your real domain pointing to the Oracle Cloud public IP.
-# Caddy automatically provisions and renews Let's Encrypt TLS certificates over ports 80/443.
-
-telemetry.example.com {
-	encode zstd gzip
-
-	# Allow up to 40 MB multipart uploads (1x WebP source + up to 8x 512px PNG ROI patches + JSON)
+# Managed by Portrait Craft. Do not enable access logs for this site.
+telemetry.fuckclaude.online {
 	request_body {
-		max_size 40MB
+		max_size 4096
 	}
 
 	header {
 		-Server
+		Cache-Control "no-store"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Strict-Transport-Security "max-age=31536000"
 	}
 
-	# Expose strictly the telemetry API prefix; hide all other routes from scanners
 	@telemetry_api path /v1/telemetry/health /v1/telemetry/ingest /v1/telemetry/stats
 	handle @telemetry_api {
-		reverse_proxy 127.0.0.1:8900 {
+		reverse_proxy localhost:8900 {
 			header_up X-Real-IP {remote_host}
+			header_up -CF-Connecting-IP
 			transport http {
-				dial_timeout 5s
-				response_header_timeout 45s
+				dial_timeout 3s
+				response_header_timeout 8s
 			}
 		}
 	}
@@ -32,13 +28,18 @@ telemetry.example.com {
 	handle {
 		respond "Not Found" 404
 	}
+	handle_errors {
+		header {
+			-Server
+			Cache-Control "no-store"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			Strict-Transport-Security "max-age=31536000"
+		}
+		respond "Request failed" {err.status_code}
+	}
 
 	log {
-		output file /var/log/caddy/portrait-craft-telemetry.access.log {
-			roll_size 50mb
-			roll_keep 5
-			roll_keep_for 336h
-		}
-		format json
+		output discard
 	}
 }

@@ -4,19 +4,23 @@
 
 ## Cloud Run GPU
 
-准备 [Google Cloud CLI](https://cloud.google.com/sdk/docs/install)、已登录的账号、已启用结算的项目，以及区域内的 L4 配额和所需 IAM 权限。脚本会创建或使用 Artifact Registry 仓库、上传构建上下文、构建镜像并部署或更新同名服务。在干净的工作副本根目录运行。先核对上传文件，排除照片、令牌和本地模型缓存。
+准备 [Google Cloud CLI](https://cloud.google.com/sdk/docs/install)、已登录的账号、已启用结算的项目，以及区域内的 L4 配额和所需 IAM 权限。脚本会创建或使用 Artifact Registry 仓库、上传构建上下文、构建镜像并部署或更新同名服务。使用 Python 3 和新版 gcloud，在干净的工作副本根目录运行。先在 Secret Manager 中配置独立的随机令牌，建议使用密码管理器生成 32 字节的 Base64URL 值，不含填充或换行。仅授权部署者和服务身份读取该密钥。将下面的名称与版本替换为实际值。先核对上传文件，排除照片、令牌和本地模型缓存。
 
 ```bash
 export PROJECT_ID="your-project-id"
 export REGION="us-central1"
-gcloud services enable run.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com --project="$PROJECT_ID"
-gcloud meta list-files-for-upload
+export WORKER_TOKEN_SECRET="portrait-craft-gpu-token"
+export WORKER_TOKEN_VERSION="1"
+gcloud services enable secretmanager.googleapis.com run.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com --project="$PROJECT_ID"
+cat deploy/gcp-gpu-worker/gcloudignore
 bash deploy/gcp-gpu-worker/deploy_cloud_run_gpu.sh
 ```
 
 [脚本](deploy_cloud_run_gpu.sh)默认使用 `portrait-craft` 镜像仓库和 `portrait-craft-gpu` 服务名，分配一张 L4、4 vCPU 和 16 GiB 内存，最少 0 个实例、最多 1 个，并发 2，超时 300 秒。实例可缩至零，构建、镜像存储、网络及运行中的资源仍可能收费。
 
-**访问边界**。脚本传入 `--allow-unauthenticated`，允许请求到达应用。应用用 `PORTRAIT_CRAFT_WORKER_TOKEN` 校验 Bearer 令牌。若未预设该变量，脚本使用 Python 生成随机值。它将令牌设置为服务环境变量并打印在终端中。请限制日志与配置访问，避免在共享会话中执行，泄漏后及时轮换。
+**访问边界**。默认开启 Cloud Run Invoker IAM 检查并禁止匿名访问。部署前后检查组织和服务的 IAM 授权，移除不需要的公开绑定。私有模式下由受控代理提供 `X-Serverless-Authorization` 的 Google 身份令牌，保留 `Authorization` 给应用层 Bearer 校验。桌面客户端自身不会签发 Google 身份令牌。仅在确认费用、限流和外围访问控制后，才可设置 `PUBLIC_INGRESS=1` 让桌面直连。无效请求仍可能触发实例启动和费用。
+
+脚本在构建前通过管道校验指定 Secret Manager 数字版本，部署时仅传入密钥引用。应用从 `PORTRAIT_CRAFT_WORKER_TOKEN` 读取，拒绝空值、常见占位或弱值。令牌须为 32 至 128 个字母、数字、下划线或连字符，至少 12 个不同字符。旧版以明文环境变量部署的服务应先轮换密钥，确认同名环境变量已迁移到密钥引用，更新客户端后停用旧版本。脚本不再自动生成或输出令牌。`PORTRAIT_CRAFT_COMMERCIAL_ONLY` 只接受 0 或 1。
 
 [Dockerfile](Dockerfile)使用 CUDA 运行时、Python 3.12 和 ONNX Runtime GPU，默认端口 8080，模型根目录为 `/var/cache/portrait-craft/models`。镜像复制后端源码和内置模型，没有自动安装所有推荐权重。请另行准备有权使用的文件，检查实例重建后是否仍可读取。
 

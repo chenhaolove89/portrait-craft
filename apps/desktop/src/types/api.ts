@@ -2331,7 +2331,7 @@ export interface CommercialParamMap {
   rules: CommercialParamRule[];
 }
 
-export type TelemetryMode = "off" | "anonymous_recipe" | "training_flywheel";
+export type TelemetryMode = "off" | "anonymous_recipe";
 
 export interface TelemetryStatusResponse {
   mode: TelemetryMode;
@@ -2339,11 +2339,6 @@ export interface TelemetryStatusResponse {
   has_api_key: boolean;
   api_key_preview: string;
   auto_upload: boolean;
-  max_source_edge: number;
-  include_downsampled_source: boolean;
-  include_roi_patches: boolean;
-  strip_sensitive_exif: boolean;
-  exclude_children: boolean;
   queued_bundles: number;
   queued_bytes: number;
   uploaded_total: number;
@@ -2359,9 +2354,6 @@ export interface TelemetryConfigUpdate {
   api_key?: string;
   clear_api_key?: boolean;
   auto_upload?: boolean;
-  max_source_edge?: number;
-  include_downsampled_source?: boolean;
-  include_roi_patches?: boolean;
 }
 
 export interface TelemetryConnectionTestResponse {
