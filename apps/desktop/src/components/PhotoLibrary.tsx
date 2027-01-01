@@ -1,3 +1,6 @@
+import { tr, locale } from "../i18n";
+import { hasIssue } from "../i18n/cullLegacy";
+import { cullLabel, cullReason, recommendation, cullTags } from "../services/cullPresentation";
 import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import {
@@ -88,20 +91,20 @@ interface PhotoLibraryProps {
 }
 
 const FILTER_PILLS: Array<{ key: CullFilter; label: string }> = [
-  { key: "all", label: "全部" },
-  { key: "ai_keep", label: "AI 推荐留片" },
-  { key: "ai_closed_eye", label: "闭眼警报" },
-  { key: "ai_blurry", label: "跑焦糊片" },
-  { key: "ai_reject", label: "建议弃片" },
-  { key: "keep", label: "已标留片" },
+  { key: "all", get label() { return tr("aiModelCenterDialog.all"); } },
+  { key: "ai_keep", get label() { return tr("photoLibrary.aiPicks"); } },
+  { key: "ai_closed_eye", get label() { return tr("photoLibrary.blinkAlerts"); } },
+  { key: "ai_blurry", get label() { return tr("photoLibrary.blurred"); } },
+  { key: "ai_reject", get label() { return tr("eyeLoupePanel.suggestedReject"); } },
+  { key: "keep", get label() { return tr("photoLibrary.picked"); } },
 ];
 
 const STRATEGY_OPTIONS: Array<{ value: CullStrategy; label: string }> = [
-  { value: "best_per_burst", label: "每组精选最佳" },
-  { value: "reject_blinks_and_blur", label: "自动标弃闭眼与糊片" },
-  { value: "keep_above_score", label: "保留 80+ 高分" },
-  { value: "balanced", label: "均衡保留优质备选" },
-  { value: "strict", label: "严格精选（仅高分冠军）" },
+  { value: "best_per_burst", get label() { return tr("photoLibrary.bestPerGroup"); } },
+  { value: "reject_blinks_and_blur", get label() { return tr("photoLibrary.rejectBlinksAndBlur"); } },
+  { value: "keep_above_score", get label() { return tr("photoLibrary.keepScoresOf80"); } },
+  { value: "balanced", get label() { return tr("photoLibrary.balancedWithAlternates"); } },
+  { value: "strict", get label() { return tr("photoLibrary.strictHighScoringWinnersOnly"); } },
 ];
 
 export function PhotoThumbnail({ path, edge = 320 }: { path: string; edge?: number }) {
@@ -111,7 +114,7 @@ export function PhotoThumbnail({ path, edge = 320 }: { path: string; edge?: numb
     return (
       <div className="library-thumbnail-fallback">
         <ImageIcon size={25} />
-        <span>无法预览</span>
+        <span>{tr("photoLibrary.noPreview")}</span>
       </div>
     );
   }
@@ -139,40 +142,40 @@ function AiScoreBadges({
         ? "score-mid"
         : "score-low";
   return (
-    <div className="ai-card-badges" aria-label="AI 诊断角标">
+    <div className="ai-card-badges" aria-label={tr("photoLibrary.aiAssessmentBadges")}>
       {isBest && (
         <span
           className={`ai-badge ${isManualBest ? "ai-badge-manual-best" : "ai-badge-best"}`}
           title={
-            analysis?.recommendation_reason ??
-            (isManualBest ? "人工已设为组内最佳" : "当前连拍组默认最佳")
+            (analysis ? recommendation(analysis) : undefined) ??
+            (isManualBest ? tr("photoLibrary.manuallySelectedAsBest") : tr("photoLibrary.defaultBestInBurst"))
           }
         >
-          <Crown size={10} /> {isManualBest ? "手工最佳" : analysis ? "最佳" : "本组最佳"}
+          <Crown size={10} /> {isManualBest ? tr("burstEyeMatrixView.manualBest") : analysis ? tr("photoLibrary.best") : tr("burstEyeMatrixView.bestInBurst")}
         </span>
       )}
-      {analysis && !isDismissed && analysis.has_closed_eye && (
-        <span className="ai-badge ai-badge-closed" title="检测到闭眼">
-          闭眼
+      {analysis && !isDismissed && hasIssue(analysis, "closed_eye") && (
+        <span className="ai-badge ai-badge-closed" title={tr("photoLibrary.closedEyesDetected")}>
+          {tr("eyeLoupePanel.eyesClosed")}
         </span>
       )}
-      {analysis && !isDismissed && analysis.has_blurry_eye && (
-        <span className="ai-badge ai-badge-blur" title="眼部跑焦/模糊">
-          跑焦
+      {analysis && !isDismissed && hasIssue(analysis, "blurry_eye") && (
+        <span className="ai-badge ai-badge-blur" title={tr("photoLibrary.softOrBlurredEyes")}>
+          {tr("burstEyeMatrixView.outOfFocus")}
         </span>
       )}
-      {analysis && !isDismissed && analysis.has_awkward_mouth && (
-        <span className="ai-badge ai-badge-mouth" title="非自然张嘴抓拍">
-          张嘴
+      {analysis && !isDismissed && hasIssue(analysis, "awkward_mouth") && (
+        <span className="ai-badge ai-badge-mouth" title={tr("photoLibrary.awkwardOpenMouth")}>
+          {tr("photoLibrary.openMouth")}
         </span>
       )}
       {isDismissed && (
-        <span className="ai-badge ai-badge-manual-clear" title="已手工取消 AI 推荐标签">
-          手工接管
+        <span className="ai-badge ai-badge-manual-clear" title={tr("photoLibrary.aiTagsDismissedManually")}>
+          {tr("photoLibrary.manual")}
         </span>
       )}
       {analysis && analysis.overall_score > 0 && (
-        <span className={`ai-badge ai-score-pill ${scoreClass}`} title={`AI 综合评分 ${analysis.overall_score}`}>
+        <span className={`ai-badge ai-score-pill ${scoreClass}`} title={tr("photoLibrary.aiScore", { overall_score: analysis.overall_score })}>
           {Math.round(analysis.overall_score)}
         </span>
       )}
@@ -239,8 +242,8 @@ export function PhotoLibrary({
     const values = Object.values(aiByPath);
     return {
       ai_keep: values.filter((v) => v.recommended_flag === "keep").length,
-      ai_closed_eye: values.filter((v) => v.has_closed_eye).length,
-      ai_blurry: values.filter((v) => v.has_blurry_eye).length,
+      ai_closed_eye: values.filter((v) => hasIssue(v, "closed_eye")).length,
+      ai_blurry: values.filter((v) => hasIssue(v, "blurry_eye")).length,
       ai_reject: values.filter((v) => v.burst_role === "reject_candidate" || v.recommended_flag === "reject").length,
     };
   }, [aiByPath]);
@@ -283,12 +286,12 @@ export function PhotoLibrary({
       grouped.push({
         group: {
           group_id: "ungrouped",
-          label: "未分组照片",
+          label: tr("photoLibrary.ungrouped"),
           photo_paths: leftovers.map((img) => img.path),
           best_path: leftovers[0].path,
           backup_paths: [],
           reject_paths: [],
-          reason: "可点击「AI 智能选片」或手动多选合并为连拍组",
+          reason: tr("photoLibrary.runAiCullingOrSelectPhotos"),
           avg_score: 0,
           is_burst: false,
         },
@@ -296,7 +299,7 @@ export function PhotoLibrary({
       });
     }
     return grouped;
-  }, [groupsToUse, visible, visibleByPath]);
+  }, [locale(), groupsToUse, visible, visibleByPath]);
 
   const compareCandidates = useMemo(
     () =>
@@ -344,14 +347,14 @@ export function PhotoLibrary({
         <button
           type="button"
           className="library-thumbnail"
-          aria-label={`选择 ${image.filename}`}
+          aria-label={tr("photoLibrary.select", { filename: image.filename })}
           aria-pressed={selected}
           aria-current={current ? "true" : undefined}
           onClick={(event) => onSelect(image.path, event)}
           onDoubleClick={(event) => {
             if (!event.ctrlKey && !event.metaKey && !event.shiftKey) onEdit(image.path);
           }}
-          title="单击检视 · P 留片 · X 弃片 · U 取消 · 1-5 评星 · 6-0 色标 · 双击精修"
+          title={tr("photoLibrary.clickToInspectPPickX")}
         >
           <PhotoThumbnail path={image.path} />
           {image.is_raw && <span className="raw-badge">RAW</span>}
@@ -368,40 +371,34 @@ export function PhotoLibrary({
           )}
         </button>
 
-        <div className="library-filename" title={ai?.recommendation_reason || entry.comment || image.path}>
+        <div className="library-filename" title={(ai ? recommendation(ai) : undefined) || entry.comment || image.path}>
           <span>{image.filename}</span>
           {entry.comment && (
-            <MessageSquare className="library-comment" size={12} aria-label={`客户意见：${entry.comment}`} />
+            <MessageSquare className="library-comment" size={12} aria-label={tr("photoLibrary.clientFeedback", { comment: entry.comment })} />
           )}
         </div>
 
         {ai && ai.tags.length > 0 && (
           <div className="library-ai-tags">
-            {ai.tags.slice(0, 2).map((tag) => (
+            {cullTags(ai).slice(0, 2).map((tag) => (
               <span
-                key={tag}
-                className={
-                  tag.includes("闭眼") || tag.includes("跑焦")
-                    ? "tag-warn"
-                    : tag.includes("张嘴")
-                      ? "tag-info"
-                      : "tag-ok"
-                }
+                key={tag.text}
+                className={"tag-" + tag.tone}
               >
-                {tag}
+                {tag.text}
               </span>
             ))}
           </div>
         )}
 
         <div className="library-card-controls">
-          <div className="library-stars" role="group" aria-label={`${image.filename} 评级`}>
+          <div className="library-stars" role="group" aria-label={tr("photoLibrary.ratingFor", { filename: image.filename })}>
             {([1, 2, 3, 4, 5] as const).map((rating) => (
               <button
                 key={rating}
                 type="button"
-                aria-label={`${image.filename} ${rating} 星`}
-                title={`${rating} 星，再点一次取消`}
+                aria-label={tr("burstEyeMatrixView.stars", { filename: image.filename, star: rating })}
+                title={tr("photoLibrary.starsClickAgainToClear", { rating })}
                 aria-pressed={entry.rating === rating}
                 onClick={() => onCull(image.path, { rating: entry.rating === rating ? 0 : rating })}
               >
@@ -409,11 +406,11 @@ export function PhotoLibrary({
               </button>
             ))}
           </div>
-          <div className="library-flags" role="group" aria-label={`${image.filename} 选片标记`}>
+          <div className="library-flags" role="group" aria-label={tr("photoLibrary.flagsFor", { filename: image.filename })}>
             <button
               type="button"
-              title="保留 (P)，再点一次取消"
-              aria-label={`保留 ${image.filename}`}
+              title={tr("photoLibrary.pickPClickAgainToClear")}
+              aria-label={tr("photoLibrary.keep", { filename: image.filename })}
               aria-pressed={entry.flag === "keep"}
               onClick={() => onCull(image.path, { flag: entry.flag === "keep" ? "none" : "keep" })}
             >
@@ -421,8 +418,8 @@ export function PhotoLibrary({
             </button>
             <button
               type="button"
-              title="淘汰 (X)，再点一次取消"
-              aria-label={`淘汰 ${image.filename}`}
+              title={tr("photoLibrary.rejectXClickAgainToClear")}
+              aria-label={tr("burstEyeMatrixView.reject", { filename: image.filename })}
               aria-pressed={entry.flag === "reject"}
               onClick={() => onCull(image.path, { flag: entry.flag === "reject" ? "none" : "reject" })}
             >
@@ -432,14 +429,14 @@ export function PhotoLibrary({
         </div>
 
         <div className="library-card-subbar">
-          <div className="library-color-dots" role="group" aria-label={`${image.filename} 色标`}>
+          <div className="library-color-dots" role="group" aria-label={tr("photoLibrary.colorLabelFor", { filename: image.filename })}>
             {CULL_COLOR_LABELS.map((item) => (
               <button
                 key={item.value}
                 type="button"
                 className={`color-dot-btn ${colorLabel === item.value ? "active" : ""}`}
                 style={{ "--dot-color": item.hex } as React.CSSProperties}
-                title={`${item.label} (${item.shortcut})，再点取消`}
+                title={tr("photoLibrary.clickAgainToClear", { label: item.label, shortcut: item.shortcut })}
                 aria-label={`${image.filename} ${item.label}`}
                 aria-pressed={colorLabel === item.value}
                 onClick={() =>
@@ -454,8 +451,8 @@ export function PhotoLibrary({
               {canSetBestHere && groupForPhoto && (
                 <button
                   type="button"
-                  title="手工设为组内最佳"
-                  aria-label={`将 ${image.filename} 设为组内最佳`}
+                  title={tr("photoLibrary.setBestManually")}
+                  aria-label={tr("photoLibrary.setAsBestInGroup", { filename: image.filename })}
                   onClick={() => onSetManualBest?.(groupForPhoto.group_id, image.path)}
                 >
                   <Crown size={11} />
@@ -464,18 +461,18 @@ export function PhotoLibrary({
               {canSplitHere && (
                 <button
                   type="button"
-                  title="拆分为独立组"
-                  aria-label={`将 ${image.filename} 拆分为独立组`}
+                  title={tr("eyeLoupePanel.splitOff")}
+                  aria-label={tr("photoLibrary.splitIntoASeparateGroup", { filename: image.filename })}
                   onClick={() => onSplitFromBurst?.(image.path)}
                 >
                   <Scissors size={11} />
                 </button>
               )}
-              {ai && !isDismissed && onDismissAi && (ai.tags.length > 0 || ai.has_closed_eye || ai.has_blurry_eye) && (
+              {ai && !isDismissed && onDismissAi && (ai.tags.length > 0 || hasIssue(ai, "closed_eye") || hasIssue(ai, "blurry_eye")) && (
                 <button
                   type="button"
-                  title="取消 AI 推荐标签"
-                  aria-label={`取消 ${image.filename} AI 标签`}
+                  title={tr("photoLibrary.clearAiSuggestions")}
+                  aria-label={tr("photoLibrary.clearAiTagsFor", { filename: image.filename })}
                   onClick={() => onDismissAi(image.path)}
                 >
                   <Eraser size={11} />
@@ -484,8 +481,8 @@ export function PhotoLibrary({
               {isDismissed && onRestoreAi && (
                 <button
                   type="button"
-                  title="恢复 AI 判定"
-                  aria-label={`恢复 ${image.filename} AI 判定`}
+                  title={tr("eyeLoupePanel.restoreAiRating")}
+                  aria-label={tr("photoLibrary.restoreAiDecisionFor", { filename: image.filename })}
                   onClick={() => onRestoreAi(image.path)}
                 >
                   <RotateCcw size={11} />
@@ -499,52 +496,52 @@ export function PhotoLibrary({
   };
 
   return (
-    <section className="photo-library" aria-label="照片图库">
+    <section className="photo-library" aria-label={tr("photoLibrary.photoLibrary")}>
       <header className="library-header">
         <div className="library-title-block">
           <h1>
-            智能选片工作台{" "}
-            <small>{visible.length === images.length ? images.length : `${visible.length} / ${images.length}`} 张</small>
+            {tr("photoLibrary.cullingWorkspace")}{" "}
+            <small>{visible.length === images.length ? images.length : `${visible.length} / ${images.length}`} {tr("app.photos")}</small>
           </h1>
-          <div className="library-shortcut-hint" aria-label="选片快捷键提示">
-            <span><kbd>P</kbd> 留片</span>
-            <span><kbd>X</kbd> 弃片</span>
-            <span><kbd>U</kbd> 取消</span>
-            <span><kbd>1–5</kbd> 评星</span>
-            <span><kbd>6–0</kbd> 色标</span>
-            <span><kbd>←/→</kbd> 切换</span>
+          <div className="library-shortcut-hint" aria-label={tr("photoLibrary.cullingShortcuts")}>
+            <span><kbd>P</kbd> {tr("photoLibrary.pick")}</span>
+            <span><kbd>X</kbd> {tr("photoLibrary.reject")}</span>
+            <span><kbd>U</kbd> {tr("aiModelCenterDialog.cancel")}</span>
+            <span><kbd>1–5</kbd> {tr("photoLibrary.rate")}</span>
+            <span><kbd>6–0</kbd> {tr("photoLibrary.label")}</span>
+            <span><kbd>←/→</kbd> {tr("photoLibrary.switch")}</span>
           </div>
         </div>
 
         <div className="library-summary">
-          <span className="summary-stat is-keep">留片 {kept}</span>
-          <span className="summary-stat is-reject">弃片 {rejected}</span>
+          <span className="summary-stat is-keep">{tr("photoLibrary.pick")} {kept}</span>
+          <span className="summary-stat is-reject">{tr("photoLibrary.reject")} {rejected}</span>
           <select
-            aria-label="筛选照片"
+            aria-label={tr("photoLibrary.filterPhotos")}
             value={filter}
             onChange={(event) => onFilter(event.target.value as CullFilter)}
           >
-            <option value="all">全部照片</option>
-            <option value="ai_keep">AI 推荐留片</option>
-            <option value="ai_closed_eye">闭眼警报</option>
-            <option value="ai_blurry">跑焦糊片</option>
-            <option value="ai_reject">建议弃片</option>
-            <option value="keep">已标留片</option>
-            <option value="reject">已标淘汰</option>
-            <option value="unrated">未评级</option>
-            <option value="fourPlus">四星及以上</option>
-            <option value="five">五星</option>
-            <option value="color_red">红标</option>
-            <option value="color_yellow">黄标</option>
-            <option value="color_green">绿标</option>
-            <option value="color_blue">蓝标</option>
-            <option value="color_purple">紫标</option>
+            <option value="all">{tr("photoLibrary.allPhotos")}</option>
+            <option value="ai_keep">{tr("photoLibrary.aiPicks")}</option>
+            <option value="ai_closed_eye">{tr("photoLibrary.blinkAlerts")}</option>
+            <option value="ai_blurry">{tr("photoLibrary.blurred")}</option>
+            <option value="ai_reject">{tr("eyeLoupePanel.suggestedReject")}</option>
+            <option value="keep">{tr("photoLibrary.picked")}</option>
+            <option value="reject">{tr("photoLibrary.rejected")}</option>
+            <option value="unrated">{tr("photoLibrary.unrated")}</option>
+            <option value="fourPlus">{tr("deliveryPanel.4StarsOrMore")}</option>
+            <option value="five">{tr("deliveryPanel.5Stars")}</option>
+            <option value="color_red">{tr("photoLibrary.redLabel")}</option>
+            <option value="color_yellow">{tr("photoLibrary.yellowLabel")}</option>
+            <option value="color_green">{tr("photoLibrary.greenLabel")}</option>
+            <option value="color_blue">{tr("photoLibrary.blueLabel")}</option>
+            <option value="color_purple">{tr("photoLibrary.purpleLabel")}</option>
           </select>
         </div>
       </header>
 
       {/* Top Smart Culling Control Bar */}
-      <div className="cull-toolbar" role="region" aria-label="AI 智能选片控制条">
+      <div className="cull-toolbar" role="region" aria-label={tr("photoLibrary.aiCullingToolbar")}>
         <div className="cull-toolbar-row">
           <button
             type="button"
@@ -555,40 +552,40 @@ export function PhotoLibrary({
             <Sparkles size={14} />
             <span>
               {aiAnalyzing
-                ? `AI 选片中 ${aiProgress ? `${aiProgress.completed}/${aiProgress.total}` : ""}`
+                ? tr("photoLibrary.aiCulling", { value: aiProgress ? `${aiProgress.completed}/${aiProgress.total}` : "" })
                 : hasAiResults
-                  ? "重新 AI 选片"
-                  : "AI 智能选片"}
+                  ? tr("photoLibrary.rerunAiCulling")
+                  : tr("photoLibrary.aiCulling2")}
             </span>
           </button>
 
-          <div className="cull-view-switch" role="group" aria-label="图库视图切换">
+          <div className="cull-view-switch" role="group" aria-label={tr("photoLibrary.libraryView")}>
             <button
               type="button"
               className={effectiveViewMode === "burst" ? "active" : ""}
               aria-pressed={effectiveViewMode === "burst"}
               onClick={() => onViewMode?.("burst")}
-              title="按连拍组聚合展示，突出组内冠军"
+              title={tr("photoLibrary.groupBurstsAndHighlightTheBest")}
             >
-              <Layers size={13} /> 连拍分组
+              <Layers size={13} /> {tr("photoLibrary.bursts")}
             </button>
             <button
               type="button"
               className={effectiveViewMode === "grid" ? "active" : ""}
               aria-pressed={effectiveViewMode === "grid"}
               onClick={() => onViewMode?.("grid")}
-              title="平铺浏览全部照片"
+              title={tr("photoLibrary.browseAllPhotosInAGrid")}
             >
-              <LayoutGrid size={13} /> 全部平铺
+              <LayoutGrid size={13} /> {tr("photoLibrary.grid")}
             </button>
             <button
               type="button"
               className={effectiveViewMode === "compare" ? "active" : ""}
               aria-pressed={effectiveViewMode === "compare"}
               onClick={() => onViewMode?.("compare")}
-              title="组内并排对比 2–4 张候选图与 100% 眼部"
+              title={tr("photoLibrary.compare24PhotosAndFull")}
             >
-              <Columns2 size={13} /> 组内对比
+              <Columns2 size={13} /> {tr("photoLibrary.compare")}
             </button>
             <button
               type="button"
@@ -598,15 +595,15 @@ export function PhotoLibrary({
                 setMatrixGroupId(null);
                 onViewMode?.("eye_matrix");
               }}
-              title="连拍组多人 100% 眼部与表情对齐同屏矩阵对比"
+              title={tr("photoLibrary.compareEachPersonSEyesAnd")}
             >
-              <Grid2x2 size={13} /> 眼部矩阵
+              <Grid2x2 size={13} /> {tr("photoLibrary.eyeMatrix")}
             </button>
           </div>
 
-          <div className="cull-apply-group" role="group" aria-label="一键采纳策略">
+          <div className="cull-apply-group" role="group" aria-label={tr("photoLibrary.applyStrategy")}>
             <select
-              aria-label="选片采纳策略"
+              aria-label={tr("photoLibrary.cullingStrategy")}
               value={aiStrategy}
               disabled={!hasAiResults || aiAnalyzing}
               onChange={(event) => onAiStrategyChange?.(event.target.value as CullStrategy)}
@@ -623,16 +620,16 @@ export function PhotoLibrary({
               disabled={!hasAiResults || aiAnalyzing || !onApplyAiStrategy}
               onClick={onApplyAiStrategy}
             >
-              <Award size={13} aria-hidden="true" /> 一键采纳建议
+              <Award size={13} aria-hidden="true" /> {tr("photoLibrary.acceptSuggestions")}
             </button>
             {canUndoAi && (
               <button
                 type="button"
                 className="btn btn-glass btn-xs"
                 onClick={onUndoAiApply}
-                title="完整恢复采纳 AI 建议前的手动标片状态"
+                title={tr("photoLibrary.restoreAllManualFlagsFromBefore")}
               >
-                <Undo2 size={13} aria-hidden="true" /> 撤销 AI 标记
+                <Undo2 size={13} aria-hidden="true" /> {tr("photoLibrary.undoAiFlags")}
               </button>
             )}
           </div>
@@ -642,9 +639,9 @@ export function PhotoLibrary({
               type="button"
               className="btn btn-glass btn-xs"
               onClick={onMergeSelectedToBurst}
-              title="将当前选中的多张照片手动合并为一个连拍组"
+              title={tr("photoLibrary.mergeSelectedPhotosIntoOneBurst")}
             >
-              <Merge size={13} aria-hidden="true" /> 合并为连拍组 ({selectedPaths.size})
+              <Merge size={13} aria-hidden="true" /> {tr("photoLibrary.mergeBurst")}{selectedPaths.size})
             </button>
           )}
           {hasCustomGrouping && onResetManualGroups && (
@@ -652,9 +649,9 @@ export function PhotoLibrary({
               type="button"
               className="btn btn-glass btn-xs"
               onClick={onResetManualGroups}
-              title="撤销手工拆合，恢复 AI 自动连拍分组"
+              title={tr("photoLibrary.undoManualGroupingAndRestoreAi")}
             >
-              <RotateCcw size={12} aria-hidden="true" /> 重置分组
+              <RotateCcw size={12} aria-hidden="true" /> {tr("photoLibrary.resetGroups")}
             </button>
           )}
 
@@ -663,9 +660,9 @@ export function PhotoLibrary({
             className="btn btn-glass-accent btn-xs cull-send-edit-btn"
             disabled={kept === 0 || !onSendKeptToEdit}
             onClick={onSendKeptToEdit}
-            title="筛选留片并进入精修台胶片带开始精修"
+            title={tr("photoLibrary.sendOnlyPicksToTheRetouch")}
           >
-            <SlidersHorizontal size={13} aria-hidden="true" /> 将留片送入精修台 ({kept})
+            <SlidersHorizontal size={13} aria-hidden="true" /> {tr("photoLibrary.retouchPicks")}{kept})
           </button>
         </div>
 
@@ -675,13 +672,13 @@ export function PhotoLibrary({
               <div className="cull-progress-fill" style={{ width: `${progressRatio}%` }} />
             </div>
             <span className="cull-progress-text">
-              正在识别眼部锐度与闭眼状态：{aiProgress.completed}/{aiProgress.total}
+              {tr("photoLibrary.checkingSharpnessAndBlinks")} {aiProgress.completed}/{aiProgress.total}
               {aiProgress.currentFile ? ` · ${aiProgress.currentFile}` : ""}
             </span>
           </div>
         )}
 
-        <div className="cull-filter-pills" role="group" aria-label="AI 智能快捷筛选与色标筛选">
+        <div className="cull-filter-pills" role="group" aria-label={tr("photoLibrary.aiAndColorFilters")}>
           {FILTER_PILLS.map((pill) => {
             const count =
               pill.key === "all"
@@ -705,7 +702,7 @@ export function PhotoLibrary({
             );
           })}
 
-          <div className="cull-color-filters" role="group" aria-label="按色标筛选">
+          <div className="cull-color-filters" role="group" aria-label={tr("photoLibrary.filterByColor")}>
             {CULL_COLOR_LABELS.map((item) => {
               const filterKey = `color_${item.value}` as CullFilter;
               const active = filter === filterKey;
@@ -716,7 +713,7 @@ export function PhotoLibrary({
                   className={`color-filter-pill ${active ? "active" : ""}`}
                   style={{ "--dot-color": item.hex } as React.CSSProperties}
                   aria-pressed={active}
-                  title={`按${item.label}筛选（再点取消筛选）`}
+                  title={tr("photoLibrary.filterByClickAgainToClear", { label: item.label })}
                   onClick={() => onFilter(active ? "all" : filterKey)}
                 >
                   <span className="color-swatch" />
@@ -728,7 +725,7 @@ export function PhotoLibrary({
 
           {cullReport && (
             <span className="cull-summary-meta">
-              {groupsToUse.length} 组 · 均分 {cullReport.summary.avg_score} ·{" "}
+              {groupsToUse.length} {tr("photoLibrary.groupsAvg")} {cullReport.summary.avg_score} ·{" "}
               {(cullReport.duration_ms / 1000).toFixed(1)}s
             </span>
           )}
@@ -740,7 +737,7 @@ export function PhotoLibrary({
       {visible.length === 0 ? (
         <div className="library-empty">
           <ImageIcon size={28} />
-          <p>{images.length ? "没有符合筛选条件的照片" : "从上方或右侧载入照片文件夹开始智能选片"}</p>
+          <p>{images.length ? tr("photoLibrary.noMatchingPhotos") : tr("photoLibrary.openAFolderAboveOrOn")}</p>
         </div>
       ) : effectiveViewMode === "eye_matrix" ? (
         <BurstEyeMatrixView
@@ -760,7 +757,7 @@ export function PhotoLibrary({
           aiAnalyzing={aiAnalyzing}
         />
       ) : effectiveViewMode === "compare" ? (
-        <div className="cull-compare-board" aria-label="组内并排对比视图">
+        <div className="cull-compare-board" aria-label={tr("photoLibrary.sideBySideBurstView")}>
           {compareCandidates.map((candidate) => {
             const entry = getCulling(culling, candidate.path);
             const ai = aiByPath[candidate.path];
@@ -788,18 +785,18 @@ export function PhotoLibrary({
                   <div className="cull-compare-title">
                     {isBest ? (
                       <span className="compare-rank is-best">
-                        <Crown size={12} /> {isManualBest ? "手工最佳" : ai ? "组内冠军" : "本组最佳"}
+                        <Crown size={12} /> {isManualBest ? tr("burstEyeMatrixView.manualBest") : ai ? tr("photoLibrary.groupWinner") : tr("burstEyeMatrixView.bestInBurst")}
                       </span>
                     ) : ai?.burst_role === "reject_candidate" ? (
-                      <span className="compare-rank is-reject"><AlertTriangle size={12} /> 建议弃片</span>
+                      <span className="compare-rank is-reject"><AlertTriangle size={12} /> {tr("eyeLoupePanel.suggestedReject")}</span>
                     ) : (
-                      <span className="compare-rank">#{ai?.burst_rank ?? "-"} 备选</span>
+                      <span className="compare-rank">#{ai?.burst_rank ?? "-"} {tr("photoLibrary.alternate")}</span>
                     )}
                     <strong title={candidate.filename}>{candidate.filename}</strong>
                   </div>
                   {ai && ai.overall_score > 0 && (
                     <span className={`compare-score ${ai.overall_score >= 76 ? "high" : ai.overall_score >= 54 ? "mid" : "low"}`}>
-                      {Math.round(ai.overall_score)} 分
+                      {Math.round(ai.overall_score)} {tr("burstEyeMatrixView.pts")}
                     </span>
                   )}
                 </header>
@@ -809,7 +806,7 @@ export function PhotoLibrary({
                   className="cull-compare-main-photo"
                   onClick={(event) => onSelect(candidate.path, event)}
                   onDoubleClick={() => onEdit(candidate.path)}
-                  title="点击切换当前检视 · 双击精修"
+                  title={tr("photoLibrary.clickToInspectDoubleClickTo")}
                 >
                   <PhotoThumbnail path={candidate.path} edge={960} />
                 </button>
@@ -819,20 +816,20 @@ export function PhotoLibrary({
                     ai.faces.slice(0, 3).map((face) => (
                       <div key={face.face_index} className="compare-eye-strip">
                         <div className="compare-eye-meta">
-                          <span>{face.label}</span>
+                          <span>{cullLabel(face.label)}</span>
                           <span className={`eye-pill status-${face.eye_status}`}>
-                            <Eye size={10} /> {face.eye_status === "closed" ? "闭眼" : face.eye_status === "squint" ? "眯眼" : "睁眼"}{" "}
+                            <Eye size={10} /> {face.eye_status === "closed" ? tr("eyeLoupePanel.eyesClosed") : face.eye_status === "squint" ? tr("burstEyeMatrixView.squint") : tr("burstEyeMatrixView.open")}{" "}
                             {face.ear_effective.toFixed(2)}
                           </span>
                           <span className={`eye-pill focus-${face.focus_status}`}>
-                            <Focus size={10} /> 锐度 {face.eye_sharpness.toFixed(0)}
+                            <Focus size={10} /> {tr("photoLibrary.sharpness")} {face.eye_sharpness.toFixed(0)}
                           </span>
                         </div>
                         <div className="compare-eye-crop">
                           <img
                             key={`${candidate.path}::${face.face_index}::${face.eye_crop_box.join(",")}`}
                             src={getEyeCropUrl(candidate.path, face.eye_crop_box, 320)}
-                            alt={`${candidate.filename} ${face.label} 眼部对比`}
+                            alt={tr("photoLibrary.eyeComparison", { filename: candidate.filename, cullLabel: cullLabel(face.label) })}
                             loading="lazy"
                           />
                         </div>
@@ -841,13 +838,13 @@ export function PhotoLibrary({
                   ) : (
                     <div className="compare-eye-empty">
                       {ai && ai.focus_score > 0
-                        ? `主体锐度 ${Math.round(ai.focus_score)} 分（未检出近景人脸）`
-                        : "运行 AI 智能选片后显示 100% 眼部对比"}
+                        ? tr("photoLibrary.subjectSharpnessNoCloseFace", { value: Math.round(ai.focus_score) })
+                        : tr("photoLibrary.runAiCullingToCompareEyes")}
                     </div>
                   )}
                 </div>
 
-                {ai && <p className="cull-compare-reason">{ai.recommendation_reason}</p>}
+                {ai && <p className="cull-compare-reason">{recommendation(ai)}</p>}
 
                 <footer className="cull-compare-actions">
                   <button
@@ -855,14 +852,14 @@ export function PhotoLibrary({
                     className={`btn btn-xs ${entry.flag === "keep" ? "btn-glass-accent" : "btn-glass"}`}
                     onClick={() => onCull(candidate.path, { flag: entry.flag === "keep" ? "none" : "keep" })}
                   >
-                    <Check size={12} aria-hidden="true" /> 留片
+                    <Check size={12} aria-hidden="true" /> {tr("photoLibrary.pick")}
                   </button>
                   <button
                     type="button"
                     className={`btn btn-xs ${entry.flag === "reject" ? "btn-danger-soft" : "btn-glass"}`}
                     onClick={() => onCull(candidate.path, { flag: entry.flag === "reject" ? "none" : "reject" })}
                   >
-                    <X size={12} aria-hidden="true" /> 弃片
+                    <X size={12} aria-hidden="true" /> {tr("photoLibrary.reject")}
                   </button>
                   {groupForCandidate &&
                     groupForCandidate.group_id !== "ungrouped" &&
@@ -873,9 +870,9 @@ export function PhotoLibrary({
                       type="button"
                       className="btn btn-xs btn-secondary"
                       onClick={() => onSetManualBest(groupForCandidate.group_id, candidate.path)}
-                      title="手工设为组内最佳"
+                      title={tr("photoLibrary.setBestManually")}
                     >
-                      <Crown size={12} /> 设最佳
+                      <Crown size={12} /> {tr("burstEyeMatrixView.setBest")}
                     </button>
                   )}
                   <button
@@ -883,7 +880,7 @@ export function PhotoLibrary({
                     className="btn btn-xs btn-accent"
                     onClick={() => onEdit(candidate.path)}
                   >
-                    精修
+                    {tr("burstEyeMatrixView.retouch")}
                   </button>
                 </footer>
               </article>
@@ -891,7 +888,7 @@ export function PhotoLibrary({
           })}
         </div>
       ) : effectiveViewMode === "burst" && visibleGroups.length > 0 ? (
-        <div className="cull-burst-list" aria-label="连拍分组视图">
+        <div className="cull-burst-list" aria-label={tr("photoLibrary.burstGroups")}>
           {visibleGroups.map(({ group, items }) => {
             const collapsed = Boolean(collapsedGroups[group.group_id]);
             return (
@@ -909,14 +906,14 @@ export function PhotoLibrary({
                     }
                   >
                     {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                    <strong>{group.label}</strong>
-                    <span className="burst-count-badge">{items.length} 张</span>
+                    <strong>{cullLabel(group.label)}</strong>
+                    <span className="burst-count-badge">{items.length} {tr("app.photos")}</span>
                     {group.is_burst && group.avg_score > 0 && (
-                      <span className="burst-avg-badge">均分 {group.avg_score}</span>
+                      <span className="burst-avg-badge">{tr("photoLibrary.avg")} {group.avg_score}</span>
                     )}
                   </button>
-                  <span className="cull-burst-reason" title={group.reason}>
-                    {group.reason}
+                  <span className="cull-burst-reason" title={cullReason(group.reason, group.reason_code ?? group.reason_codes?.[0])}>
+                    {cullReason(group.reason, group.reason_code ?? group.reason_codes?.[0])}
                   </span>
                   {items.length > 1 && group.group_id !== "ungrouped" && (
                     <div className="cull-burst-header-actions">
@@ -938,7 +935,7 @@ export function PhotoLibrary({
                           onViewMode?.("compare");
                         }}
                       >
-                        <Columns2 size={12} /> 组内对比
+                        <Columns2 size={12} /> {tr("photoLibrary.compare")}
                       </button>
                       <button
                         type="button"
@@ -959,7 +956,7 @@ export function PhotoLibrary({
                           onViewMode?.("eye_matrix");
                         }}
                       >
-                        <Grid2x2 size={12} /> 眼部矩阵
+                        <Grid2x2 size={12} /> {tr("photoLibrary.eyeMatrix")}
                       </button>
                     </div>
                   )}

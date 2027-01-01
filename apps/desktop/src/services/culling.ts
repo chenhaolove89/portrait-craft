@@ -1,3 +1,5 @@
+import { tr } from "../i18n";
+import { hasIssue, manualTags, singletonLabel, wasManual } from "../i18n/cullLegacy";
 import type { BurstGroup, CullingDecisionSnapshot, FaceCullMetrics, PhotoCullAnalysis } from "../types/api";
 
 export type CullFlag = "none" | "keep" | "reject";
@@ -27,11 +29,11 @@ export const CULL_COLOR_LABELS: ReadonlyArray<{
   hex: string;
   shortcut: string;
 }> = [
-  { value: "red", label: "红标", hex: "#ef4444", shortcut: "6" },
-  { value: "yellow", label: "黄标", hex: "#eab308", shortcut: "7" },
-  { value: "green", label: "绿标", hex: "#22c55e", shortcut: "8" },
-  { value: "blue", label: "蓝标", hex: "#3b82f6", shortcut: "9" },
-  { value: "purple", label: "紫标", hex: "#a855f7", shortcut: "0" },
+  { value: "red", get label() { return tr("photoLibrary.redLabel"); }, hex: "#ef4444", shortcut: "6" },
+  { value: "yellow", get label() { return tr("photoLibrary.yellowLabel"); }, hex: "#eab308", shortcut: "7" },
+  { value: "green", get label() { return tr("photoLibrary.greenLabel"); }, hex: "#22c55e", shortcut: "8" },
+  { value: "blue", get label() { return tr("photoLibrary.blueLabel"); }, hex: "#3b82f6", shortcut: "9" },
+  { value: "purple", get label() { return tr("photoLibrary.purpleLabel"); }, hex: "#a855f7", shortcut: "0" },
 ];
 
 export interface ImageCulling {
@@ -122,8 +124,8 @@ export function matchesCullFilter(
     case "fourPlus": return entry.rating >= 4;
     case "five": return entry.rating === 5;
     case "ai_keep": return ai?.recommended_flag === "keep";
-    case "ai_closed_eye": return Boolean(ai?.has_closed_eye);
-    case "ai_blurry": return Boolean(ai?.has_blurry_eye);
+    case "ai_closed_eye": return !!ai && hasIssue(ai, "closed_eye");
+    case "ai_blurry": return !!ai && hasIssue(ai, "blurry_eye");
     case "ai_reject": return ai?.burst_role === "reject_candidate" || ai?.recommended_flag === "reject";
     case "color_red": return entry.color_label === "red";
     case "color_yellow": return entry.color_label === "yellow";
@@ -379,7 +381,7 @@ export interface BurstEyeMatrixModel<T extends { path: string; filename: string 
 
 function personSlotLetter(slotIndex: number): string {
   const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-  return slotIndex < letters.length ? `人物 ${letters[slotIndex]}` : `人物 #${slotIndex + 1}`;
+  return slotIndex < letters.length ? tr("portraitRetouchSections.person2", { value: letters[slotIndex] }) : tr("culling.person", { value: slotIndex + 1 });
 }
 
 export function normalizeSmilePercent(score: number): number {
@@ -517,7 +519,7 @@ export function buildBurstEyeMatrix<T extends { path: string; filename: string }
 
     rows.push({
       slotIndex: slot,
-      personLabel: maxFaceSlots > 1 ? personSlotLetter(slot) : (detectedLabel || "人物 A"),
+      personLabel: maxFaceSlots > 1 ? personSlotLetter(slot) : (detectedLabel || tr("culling.personA")),
       cells: rawCells.map((cell) => ({
         ...cell,
         isRowBest: Boolean(cell.face && bestPath === cell.photoPath && cell.face.eye_status !== "closed"),
@@ -544,7 +546,7 @@ function pickBestPhotoPath(
     if (dismissedPaths?.has(p)) return 0;
     const entry = aiByPath[p];
     if (!entry) return 1;
-    return !entry.has_closed_eye && !entry.has_blurry_eye ? 2 : 0;
+    return !hasIssue(entry, "closed_eye") && !hasIssue(entry, "blurry_eye") ? 2 : 0;
   };
   return [...photoPaths].sort((a, b) => {
     const tierDiff = rankTier(b) - rankTier(a);
@@ -615,7 +617,10 @@ export function buildEffectiveCullView(
         recommended_flag: "none",
         recommended_rating: 0,
         tags: [],
-        recommendation_reason: "已手工取消 AI 推荐标签",
+        reason_codes: [],
+        recommendation_code: "dismissed",
+        tag_codes: [],
+        recommendation_reason: tr("photoLibrary.aiTagsDismissedManually"),
       };
     }
   }
@@ -685,15 +690,16 @@ export function buildEffectiveCullView(
           burst_rank: 1,
           burst_role: "recommended_best",
           recommended_flag: "keep",
-          recommendation_reason: "人工已设为组内最佳",
-          tags: Array.from(new Set(["人工最佳", ...existing.tags.filter((t) => !t.includes("弃"))])),
+          recommendation_code: "manual_best",
+          recommendation_reason: tr("photoLibrary.manuallySelectedAsBest"),
+          ...manualTags(existing, true),
         };
       } else if (
         p === bestPath
         && needsChampionReconcile
         && !isDismissed
-        && !existing.has_closed_eye
-        && !existing.has_blurry_eye
+        && !hasIssue(existing, "closed_eye")
+        && !hasIssue(existing, "blurry_eye")
       ) {
         nextAiByPath[p] = {
           ...existing,
@@ -702,10 +708,11 @@ export function buildEffectiveCullView(
           burst_rank: 1,
           burst_role: "recommended_best",
           recommended_flag: "keep",
+          recommendation_code: "reselected",
           recommendation_reason:
             group.photo_paths.length > 1
-              ? `组内合并最佳（总分 ${Math.round(existing.overall_score)}）`
-              : `独立分组最佳（总分 ${Math.round(existing.overall_score)}）`,
+              ? tr("culling.mergedGroupBestScore", { value: Math.round(existing.overall_score) })
+              : tr("culling.singleBestScore", { value: Math.round(existing.overall_score) }),
         };
       } else if (p !== bestPath && existing.burst_role === "recommended_best") {
         nextAiByPath[p] = {
@@ -715,8 +722,9 @@ export function buildEffectiveCullView(
           burst_rank: rank,
           burst_role: "backup",
           recommended_flag: "none",
-          recommendation_reason: isManualBest ? "组内备选（人工已另选最佳）" : `组内备选（第 ${rank} 名）`,
-          tags: existing.tags.filter((t) => t !== "人工最佳"),
+          recommendation_code: "alternate",
+          recommendation_reason: isManualBest ? tr("culling.alternateAnotherPhotoChosenManually") : tr("culling.alternateRank", { rank }),
+          ...manualTags(existing, false),
         };
       } else if (p === bestPath && isDismissed && !isManualBest) {
         nextAiByPath[p] = {
@@ -749,23 +757,23 @@ export function buildEffectiveCullView(
     const prunedToSingleton = wasPruned && group.photo_paths.length <= 1;
     const resolvedLabel =
       !isUngrouped && prunedToSingleton
-        ? group.label.replace(/^手工连拍组|连拍组/, "单拍")
+        ? singletonLabel(group.label)
         : group.label;
     const bestRole = bestPath ? nextAiByPath[bestPath]?.burst_role : undefined;
     const resolvedReason = isUngrouped
       ? group.reason
       : isManualBest
-        ? `人工指定冠军：${bestName}`
+        ? tr("cullPresentation.manualBest2", { match: bestName })
         : !bestPath
-          ? "已手工取消 AI 推荐标签"
+          ? tr("photoLibrary.aiTagsDismissedManually")
           : wasPruned
             ? recomputeShrunkGroupReason(group.photo_paths.length)
-            : bestPath !== group.best_path || group.reason.startsWith("人工指定冠军：")
+            : bestPath !== group.best_path || wasManual(group)
               ? (group.photo_paths.length > 1
                   ? (bestRole === "reject_candidate"
-                      ? "组内剩余照片存在闭眼或模糊，需人工复核"
-                      : "组内自动重选最佳")
-                  : "单拍照片")
+                      ? tr("culling.checkRemainingPhotosForBlinksOr")
+                      : tr("culling.bestReselectedAutomatically"))
+                  : tr("culling.singleShot"))
               : group.reason;
     return {
       ...group,
@@ -778,6 +786,7 @@ export function buildEffectiveCullView(
         ? { avg_score: computeGroupAvgScore(group.photo_paths, nextAiByPath) }
         : {}),
       reason: resolvedReason,
+      reason_code: isManualBest ? "manual_best" : resolvedReason === group.reason ? group.reason_code : undefined,
     };
   });
 
@@ -785,8 +794,8 @@ export function buildEffectiveCullView(
 }
 
 function recomputeShrunkGroupReason(remainingCount: number): string {
-  if (remainingCount <= 1) return "单拍照片";
-  return `连拍组（${remainingCount} 张）`;
+  if (remainingCount <= 1) return tr("culling.singleShot");
+  return tr("culling.burstShots", { remainingCount });
 }
 
 function seedBaselineGroups(
@@ -801,12 +810,12 @@ function seedBaselineGroups(
     const score = aiByPath[img.path]?.overall_score ?? 0;
     return {
       group_id: `manual_init_${index + 1}`,
-      label: `单拍 #${index + 1}`,
+      label: tr("culling.single", { value: index + 1 }),
       photo_paths: [img.path],
       best_path: img.path,
       backup_paths: [],
       reject_paths: [],
-      reason: "单拍照片",
+      reason: tr("culling.singleShot"),
       avg_score: score,
       is_burst: false,
     };
@@ -838,7 +847,7 @@ export function mergePathsIntoBurstGroup(
       best_path: best,
       is_burst: kept.length > 1,
       avg_score: shrank ? computeGroupAvgScore(kept, aiByPath) : g.avg_score,
-      label: kept.length > 1 ? g.label : g.label.replace(/^手工连拍组|连拍组/, "单拍"),
+      label: kept.length > 1 ? g.label : singletonLabel(g.label),
       reason: shrank ? recomputeShrunkGroupReason(kept.length) : g.reason,
     });
   }
@@ -846,12 +855,12 @@ export function mergePathsIntoBurstGroup(
   const bestCandidate = pickBestPhotoPath(orderedSelected, aiByPath);
   const newGroup: BurstGroup = {
     group_id: `manual_burst_${Date.now().toString(36)}`,
-    label: `手工连拍组 #${remainingGroups.length + 1}`,
+    label: tr("culling.manualBurst", { value: remainingGroups.length + 1 }),
     photo_paths: orderedSelected,
     best_path: bestCandidate,
     backup_paths: orderedSelected.filter((p) => p !== bestCandidate),
     reject_paths: [],
-    reason: `人工合并 ${orderedSelected.length} 张照片为连拍组`,
+    reason: tr("culling.manuallyGroupedPhotos", { count: orderedSelected.length }),
     avg_score: computeGroupAvgScore(orderedSelected, aiByPath),
     is_burst: true,
   };
@@ -885,17 +894,17 @@ export function splitPathFromBurstGroup(
       best_path: restBest,
       is_burst: rest.length > 1,
       avg_score: computeGroupAvgScore(rest, aiByPath),
-      label: rest.length > 1 ? g.label : `单拍 (${rest[0].split(/[\\/]/).pop() ?? ""})`,
+      label: rest.length > 1 ? g.label : tr("culling.single2", { value: rest[0].split(/[\\/]/).pop() ?? "" }),
       reason: recomputeShrunkGroupReason(rest.length),
     });
     result.push({
       group_id: `manual_split_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-      label: `手工独立组 (${targetPath.split(/[\\/]/).pop() ?? "单拍"})`,
+      label: tr("culling.manualSingle", { value: targetPath.split(/[\\/]/).pop() ?? tr("eyeLoupePanel.single") }),
       photo_paths: [targetPath],
       best_path: targetPath,
       backup_paths: [],
       reject_paths: [],
-      reason: "人工从连拍组拆分为独立照片",
+      reason: tr("culling.manuallySplitFromBurst"),
       avg_score: aiByPath[targetPath]?.overall_score ?? 0,
       is_burst: false,
     });

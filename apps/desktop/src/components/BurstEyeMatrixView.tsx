@@ -1,3 +1,5 @@
+import { tr } from "../i18n";
+import { cullLabel } from "../services/cullPresentation";
 import { useState } from "react";
 import {
   AlertTriangle,
@@ -81,40 +83,40 @@ export function BurstEyeMatrixView({
   };
 
   return (
-    <section className="eye-matrix-board" aria-label="连拍多人 100% 眼部与表情同屏矩阵对比">
+    <section className="eye-matrix-board" aria-label={tr("burstEyeMatrixView.compareFacesEyesAndExpressionsAt")}>
       <header className="eye-matrix-toolbar">
         <div className="eye-matrix-toolbar-left">
           <strong className="eye-matrix-title">
-            <Eye size={14} aria-hidden="true" /> 连拍 100% 眼部/表情同屏矩阵
+            <Eye size={14} aria-hidden="true" /> {tr("burstEyeMatrixView.burstEyesAndExpressionsAt100")}
           </strong>
           {selectableGroups.length > 0 && (
             <select
-              aria-label="切换连拍组"
+              aria-label={tr("burstEyeMatrixView.switchBurst")}
               className="eye-matrix-group-select"
               value={activeGroup?.group_id ?? ""}
               onChange={(event) => onSelectGroupId?.(event.target.value || null)}
             >
               {selectableGroups.map((group) => (
                 <option key={group.group_id} value={group.group_id}>
-                  {group.label}（{group.photo_paths.length} 张{group.avg_score > 0 ? ` · 均分 ${group.avg_score}` : ""}）
+                  {cullLabel(group.label)}（{group.photo_paths.length} {tr("app.photos")}{group.avg_score > 0 ? " " + tr("burstEyeMatrixView.avg", { avg_score: group.avg_score }) : ""}）
                 </option>
               ))}
             </select>
           )}
           <span className="eye-matrix-count-pill">
-            {matrix.columns.length} 张候选 × {matrix.rows.length} 位人物
+            {matrix.columns.length} {tr("burstEyeMatrixView.frames")} {matrix.rows.length} {tr("burstEyeMatrixView.people")}
           </span>
         </div>
 
         <div className="eye-matrix-toolbar-right">
-          <div className="eye-matrix-mode-switch" role="group" aria-label="特写裁切视角">
+          <div className="eye-matrix-mode-switch" role="group" aria-label={tr("burstEyeMatrixView.cropView")}>
             <button
               type="button"
               className={cropMode === "eyes" ? "active" : ""}
               aria-pressed={cropMode === "eyes"}
               onClick={() => setCropMode("eyes")}
             >
-              <Eye size={12} aria-hidden="true" /> 100% 眼部特写
+              <Eye size={12} aria-hidden="true" /> {tr("burstEyeMatrixView.eyesAt100")}
             </button>
             <button
               type="button"
@@ -122,13 +124,13 @@ export function BurstEyeMatrixView({
               aria-pressed={cropMode === "face"}
               onClick={() => setCropMode("face")}
             >
-              <ScanFace size={12} aria-hidden="true" /> 全脸表情特写
+              <ScanFace size={12} aria-hidden="true" /> {tr("burstEyeMatrixView.fullFace")}
             </button>
           </div>
           <div className="eye-matrix-legend" aria-hidden="true">
-            <span className="legend-dot is-ok">睁眼合焦</span>
-            <span className="legend-dot is-warn">眯眼 / 偏软</span>
-            <span className="legend-dot is-bad">闭眼 / 跑焦预警</span>
+            <span className="legend-dot is-ok">{tr("burstEyeMatrixView.openAndSharp")}</span>
+            <span className="legend-dot is-warn">{tr("burstEyeMatrixView.squintSoft")}</span>
+            <span className="legend-dot is-bad">{tr("burstEyeMatrixView.blinkOutOfFocus")}</span>
           </div>
         </div>
       </header>
@@ -138,8 +140,8 @@ export function BurstEyeMatrixView({
           {/* Header Row: Photo Columns */}
           <div className="eye-matrix-row eye-matrix-head-row" style={colStyle}>
             <div className="eye-matrix-corner">
-              <span>人物 \ 候选帧</span>
-              <small>点列头一键设最佳 / 留弃 / 评星</small>
+              <span>{tr("burstEyeMatrixView.personFrame")}</span>
+              <small>{tr("burstEyeMatrixView.useHeadersToChooseBestFlag")}</small>
             </div>
             {matrix.columns.map((col) => {
               const { image, analysis, culling: entry, isBest, isManualBest, allClear } = col;
@@ -156,22 +158,22 @@ export function BurstEyeMatrixView({
                   <div className="eye-matrix-col-badges">
                     {isBest ? (
                       <span className="compare-rank is-best">
-                        <Crown size={11} aria-hidden="true" /> {isManualBest ? "手工最佳" : "本组最佳"}
+                        <Crown size={11} aria-hidden="true" /> {isManualBest ? tr("burstEyeMatrixView.manualBest") : tr("burstEyeMatrixView.bestInBurst")}
                       </span>
                     ) : allClear ? (
                       <span className="compare-rank is-clear">
-                        <Check size={11} aria-hidden="true" /> 全员睁眼
+                        <Check size={11} aria-hidden="true" /> {tr("burstEyeMatrixView.allEyesOpen")}
                       </span>
                     ) : col.closedEyeCount > 0 ? (
                       <span className="compare-rank is-reject">
-                        <EyeOff size={11} aria-hidden="true" /> {col.closedEyeCount} 人闭眼
+                        <EyeOff size={11} aria-hidden="true" /> {col.closedEyeCount} {tr("burstEyeMatrixView.blinking")}
                       </span>
                     ) : (
-                      <span className="compare-rank">#{analysis?.burst_rank ?? "-"} 候选</span>
+                      <span className="compare-rank">#{analysis?.burst_rank ?? "-"} {tr("burstEyeMatrixView.candidate")}</span>
                     )}
                     {analysis && analysis.overall_score > 0 && (
                       <span className={`compare-score ${analysis.overall_score >= 76 ? "high" : analysis.overall_score >= 54 ? "mid" : "low"}`}>
-                        {Math.round(analysis.overall_score)} 分
+                        {Math.round(analysis.overall_score)} {tr("burstEyeMatrixView.pts")}
                       </span>
                     )}
                   </div>
@@ -181,7 +183,7 @@ export function BurstEyeMatrixView({
                     className="eye-matrix-col-thumb"
                     onClick={(event) => onSelect(image.path, event)}
                     onDoubleClick={() => onEdit(image.path)}
-                    title={`单击选中 ${image.filename} · 双击进入精修`}
+                    title={tr("burstEyeMatrixView.clickToSelectDoubleClickTo", { filename: image.filename })}
                   >
                     <PhotoThumbnail path={image.path} edge={480} />
                     {entry.flag !== "none" && (
@@ -195,12 +197,12 @@ export function BurstEyeMatrixView({
                     {image.filename}
                   </div>
 
-                  <div className="eye-matrix-col-stars" role="group" aria-label={`${image.filename} 星级`}>
+                  <div className="eye-matrix-col-stars" role="group" aria-label={tr("burstEyeMatrixView.rate", { filename: image.filename })}>
                     {([1, 2, 3, 4, 5] as const).map((star) => (
                       <button
                         key={star}
                         type="button"
-                        aria-label={`${image.filename} ${star} 星`}
+                        aria-label={tr("burstEyeMatrixView.stars", { filename: image.filename, star })}
                         aria-pressed={entry.rating === star}
                         onClick={() => onCull(image.path, { rating: entry.rating === star ? 0 : star })}
                       >
@@ -213,31 +215,31 @@ export function BurstEyeMatrixView({
                     <button
                       type="button"
                       className={`btn btn-xs ${entry.flag === "keep" ? "btn-glass-accent" : "btn-glass"}`}
-                      aria-label={`留片 ${image.filename}`}
+                      aria-label={tr("burstEyeMatrixView.pick", { filename: image.filename })}
                       onClick={() => onCull(image.path, { flag: entry.flag === "keep" ? "none" : "keep" })}
                     >
-                      <Check size={11} aria-hidden="true" /> P 留片
+                      <Check size={11} aria-hidden="true" /> {tr("burstEyeMatrixView.pPick")}
                     </button>
                     <button
                       type="button"
                       className={`btn btn-xs ${entry.flag === "reject" ? "btn-danger-soft" : "btn-glass"}`}
-                      aria-label={`淘汰 ${image.filename}`}
+                      aria-label={tr("burstEyeMatrixView.reject", { filename: image.filename })}
                       onClick={() => onCull(image.path, { flag: entry.flag === "reject" ? "none" : "reject" })}
                     >
-                      <X size={11} aria-hidden="true" /> X 淘汰
+                      <X size={11} aria-hidden="true" /> {tr("burstEyeMatrixView.xReject")}
                     </button>
                     {groupIdForBest && onSetManualBest && (
                       <button
                         type="button"
                         className={`btn btn-xs ${isBest ? "btn-accent" : "btn-secondary"}`}
                         disabled={isBest && isManualBest}
-                        aria-label={`设为本组最佳 ${image.filename}`}
+                        aria-label={tr("burstEyeMatrixView.setAsBest", { filename: image.filename })}
                         onClick={() => {
                           onSetManualBest(groupIdForBest, image.path);
                           onCull(image.path, { flag: "keep", rating: Math.max(entry.rating, 4) as 4 | 5 });
                         }}
                       >
-                        <Crown size={11} aria-hidden="true" /> {isBest ? "已最佳" : "设最佳"}
+                        <Crown size={11} aria-hidden="true" /> {isBest ? tr("burstEyeMatrixView.best") : tr("burstEyeMatrixView.setBest")}
                       </button>
                     )}
                     <button
@@ -245,7 +247,7 @@ export function BurstEyeMatrixView({
                       className="btn btn-xs btn-glass"
                       onClick={() => onEdit(image.path)}
                     >
-                      精修
+                      {tr("burstEyeMatrixView.retouch")}
                     </button>
                   </div>
                 </article>
@@ -258,9 +260,9 @@ export function BurstEyeMatrixView({
             matrix.rows.map((row) => (
               <div key={row.slotIndex} className="eye-matrix-row" style={colStyle}>
                 <div className="eye-matrix-person-label">
-                  <strong>{row.personLabel}</strong>
+                  <strong>{cullLabel(row.personLabel)}</strong>
                   <small>
-                    {row.closedCount > 0 ? `${row.closedCount} 帧闭眼` : "全部睁眼"} · {row.sharpCount} 帧合焦
+                    {row.closedCount > 0 ? tr("burstEyeMatrixView.blinks", { closedCount: row.closedCount }) : tr("burstEyeMatrixView.eyesOpenThroughout")} · {row.sharpCount} {tr("burstEyeMatrixView.inFocus")}
                   </small>
                 </div>
 
@@ -269,21 +271,21 @@ export function BurstEyeMatrixView({
                   if (!face) {
                     return (
                       <div key={cell.photoPath} className="eye-matrix-cell is-empty">
-                        <span>该帧未检出此人物</span>
+                        <span>{tr("burstEyeMatrixView.personNotDetectedInThisFrame")}</span>
                       </div>
                     );
                   }
                   const cropBox = cropMode === "face" && face.face_box ? face.face_box : face.eye_crop_box;
                   const eyeText = face.eye_status === "closed"
-                    ? "闭眼预警"
+                    ? tr("burstEyeMatrixView.blinkWarning")
                     : face.eye_status === "squint"
-                      ? "眯眼"
-                      : "睁眼";
+                      ? tr("burstEyeMatrixView.squint")
+                      : tr("burstEyeMatrixView.open");
                   const focusText = face.focus_status === "sharp"
-                    ? "合焦锐利"
+                    ? tr("burstEyeMatrixView.sharp")
                     : face.focus_status === "soft"
-                      ? "略软"
-                      : "跑焦";
+                      ? tr("burstEyeMatrixView.soft")
+                      : tr("burstEyeMatrixView.outOfFocus");
                   const smilePct = normalizeSmilePercent(face.smile_score);
                   return (
                     <div
@@ -295,15 +297,15 @@ export function BurstEyeMatrixView({
                         className="eye-matrix-crop-btn"
                         onClick={(event) => onSelect(cell.photoPath, event)}
                         onDoubleClick={() => onEdit(cell.photoPath)}
-                        title="单击选中该帧 · 双击精修"
+                        title={tr("burstEyeMatrixView.clickToSelectDoubleClickTo2")}
                       >
                         <img
                           src={getEyeCropUrl(cell.photoPath, cropBox, 360)}
-                          alt={`${row.personLabel} ${cropMode === "eyes" ? "100% 眼部" : "全脸表情"}特写`}
+                          alt={tr("burstEyeMatrixView.closeUp", { cullLabel: cullLabel(row.personLabel), value: cropMode === "eyes" ? tr("burstEyeMatrixView.eyesAt1002") : tr("burstEyeMatrixView.fullFace2") })}
                           loading="lazy"
                         />
                         {cell.isRowBest && (
-                          <span className="eye-matrix-best-tag">此人最佳</span>
+                          <span className="eye-matrix-best-tag">{tr("burstEyeMatrixView.bestForThisPerson")}</span>
                         )}
                       </button>
 
@@ -317,11 +319,11 @@ export function BurstEyeMatrixView({
                         </span>
                         {face.awkward_mouth ? (
                           <span className="eye-pill status-closed">
-                            <AlertTriangle size={10} /> 张嘴 / 说话中
+                            <AlertTriangle size={10} /> {tr("burstEyeMatrixView.mouthOpenTalking")}
                           </span>
                         ) : (
                           <span className="eye-pill is-smile">
-                            <Smile size={10} /> 表情 {smilePct}%
+                            <Smile size={10} /> {tr("burstEyeMatrixView.expression")} {smilePct}%
                           </span>
                         )}
                       </div>
@@ -333,7 +335,7 @@ export function BurstEyeMatrixView({
           ) : (
             <div className="eye-matrix-empty">
               <Sparkles size={22} aria-hidden="true" />
-              <p>当前候选照片尚未生成逐脸眼部与表情分析结果</p>
+              <p>{tr("burstEyeMatrixView.noPerFaceAnalysisForThe")}</p>
               {onRunAiCull && (
                 <button
                   type="button"
@@ -342,7 +344,7 @@ export function BurstEyeMatrixView({
                   onClick={onRunAiCull}
                 >
                   <Sparkles size={13} aria-hidden="true" />
-                  {aiAnalyzing ? "正在识别逐脸眼部…" : "立即运行 AI 智能选片分析眼部"}
+                  {aiAnalyzing ? tr("burstEyeMatrixView.detectingEyes") : tr("burstEyeMatrixView.analyzeEyesWithAiCulling")}
                 </button>
               )}
             </div>

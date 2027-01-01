@@ -1,3 +1,4 @@
+import { locale, tr } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MutableRefObject } from "react";
 import type { WorkbenchMode } from "../components/WorkbenchPanels";
@@ -101,7 +102,7 @@ export function useSmartCullingWorkflow({
         rawAiByPath,
         manualOverrides,
       ),
-    [images, cullReport, rawAiByPath, manualOverrides],
+    [locale(), images, cullReport, rawAiByPath, manualOverrides],
   );
 
   const resetAiCullState = useCallback((options?: { resetFilter?: boolean }) => {
@@ -147,14 +148,14 @@ export function useSmartCullingWorkflow({
         setPreviewPath(bestChampion.path);
       }
       setEditorFeedback(
-        `AI 智能选片完成：共 ${report.summary.total_photos} 张分 ${report.summary.burst_groups} 组`
-        + `，建议留片 ${report.summary.recommended_keep} 张`
-        + (report.summary.closed_eye_count ? `，检出 ${report.summary.closed_eye_count} 张闭眼` : "")
-        + (report.summary.blurry_count ? `，检出 ${report.summary.blurry_count} 张跑焦` : ""),
+        tr("useSmartCullingWorkflow.aiCullingCompletePhotosInGroups", { total_photos: report.summary.total_photos, burst_groups: report.summary.burst_groups })
+        + tr("useSmartCullingWorkflow.recommendedPicks", { recommended_keep: report.summary.recommended_keep })
+        + (report.summary.closed_eye_count ? tr("useSmartCullingWorkflow.withClosedEyes", { closed_eye_count: report.summary.closed_eye_count }) : "")
+        + (report.summary.blurry_count ? tr("useSmartCullingWorkflow.outOfFocus", { blurry_count: report.summary.blurry_count }) : ""),
       );
     } catch (error) {
       if (controller.signal.aborted || requestInspectionVersion !== inspectionVersionRef.current) return;
-      setEditorFeedback(`AI 智能选片失败：${error instanceof Error ? error.message : "请确认后端在线"}`);
+      setEditorFeedback(tr("useSmartCullingWorkflow.aiCullingFailed", { value: error instanceof Error ? error.message : tr("useSmartCullingWorkflow.checkThatTheBackendIsOnline") }));
     } finally {
       if (cullAbortRef.current === controller) {
         setAiAnalyzing(false);
@@ -181,7 +182,7 @@ export function useSmartCullingWorkflow({
       (p) => currentImagePaths.has(p.path) && (p.manual_best || !dismissedAiPaths.has(p.path)),
     );
     if (!activeAnalyses.length) {
-      setEditorFeedback("当前没有可应用 AI 策略的照片（已取消 AI 推荐标签的照片将保持人工判断）。");
+      setEditorFeedback(tr("useSmartCullingWorkflow.noPhotosEligibleForAiDecisions"));
       return;
     }
     const requestInspectionVersion = inspectionVersionRef.current;
@@ -209,8 +210,8 @@ export function useSmartCullingWorkflow({
       if (safeEntries.length === 0) {
         setEditorFeedback(
           reconciled.skippedConcurrentCount > 0
-            ? "检测到您在采纳期间已手工修改相关照片，已完整保留您的最新标记。"
-            : "当前所有可应用照片均已有标记，未覆盖现有结果（保留原“撤销 AI 标记”记录）。",
+            ? tr("useSmartCullingWorkflow.manualMarksChangedDuringTheOperation")
+            : tr("useSmartCullingWorkflow.allEligiblePhotosWereAlreadyMarked"),
         );
         return;
       }
@@ -226,10 +227,10 @@ export function useSmartCullingWorkflow({
       const safeKept = safeEntries.filter((item) => item.flag === "keep").length;
       const safeRejected = safeEntries.filter((item) => item.flag === "reject").length;
       setEditorFeedback(
-        `已采纳 AI 策略：保留 ${safeKept} 张 · 淘汰 ${safeRejected} 张（已自动保留您的手工标记，可点击“撤销 AI 标记”还原）`,
+        tr("useSmartCullingWorkflow.appliedAiPicksKeptRejectedManual", { safeKept, safeRejected }),
       );
     } catch (error) {
-      setEditorFeedback(`采纳 AI 选片建议失败：${error instanceof Error ? error.message : "请重试"}`);
+      setEditorFeedback(tr("useSmartCullingWorkflow.couldNotApplyAiDecisions", { value: error instanceof Error ? error.message : tr("app.tryAgain") }));
     }
   }, [aiByPath, aiStrategy, dismissedAiPaths, images, inspectionVersionRef, setEditorFeedback]);
 
@@ -244,7 +245,7 @@ export function useSmartCullingWorkflow({
       };
     });
     const name = path.split(/[\\/]/).pop() ?? path;
-    setEditorFeedback(`已手工将 ${name} 设为组内最佳。`);
+    setEditorFeedback(tr("useSmartCullingWorkflow.markedAsTheBestInIts", { name }));
   }, [setEditorFeedback]);
 
   const handleDismissAi = useCallback((path: string) => {
@@ -253,7 +254,7 @@ export function useSmartCullingWorkflow({
       dismissedAiPaths: { ...cur.dismissedAiPaths, [path]: true },
     }));
     const name = path.split(/[\\/]/).pop() ?? path;
-    setEditorFeedback(`已取消 ${name} 的 AI 推荐及警告标签。`);
+    setEditorFeedback(tr("useSmartCullingWorkflow.dismissedAiRecommendationsAndWarningsFor", { name }));
   }, [setEditorFeedback]);
 
   const handleRestoreAi = useCallback((path: string) => {
@@ -269,7 +270,7 @@ export function useSmartCullingWorkflow({
     const nextGroups = mergePathsIntoBurstGroup(images, effectiveGroups, aiByPath, pathsToMerge);
     setManualOverrides((cur) => ({ ...cur, customGroups: nextGroups }));
     setLibraryViewMode("burst");
-    setEditorFeedback(`已将所选 ${pathsToMerge.size} 张照片手工合并为连拍组。`);
+    setEditorFeedback(tr("useSmartCullingWorkflow.groupedSelectedPhotosIntoOneBurst", { count: pathsToMerge.size }));
   }, [aiByPath, effectiveGroups, images, setEditorFeedback]);
 
   const handleSplitFromBurst = useCallback((path: string) => {
@@ -277,32 +278,32 @@ export function useSmartCullingWorkflow({
     const nextGroups = splitPathFromBurstGroup(images, effectiveGroups, aiByPath, path);
     setManualOverrides((cur) => ({ ...cur, customGroups: nextGroups }));
     const name = path.split(/[\\/]/).pop() ?? path;
-    setEditorFeedback(`已将 ${name} 从连拍组拆分为独立照片。`);
+    setEditorFeedback(tr("useSmartCullingWorkflow.removedFromItsBurstGroup", { name }));
   }, [aiByPath, effectiveGroups, images, setEditorFeedback]);
 
   const handleResetManualGroups = useCallback(() => {
     setManualOverrides((cur) => ({ ...cur, customGroups: null, forcedBestByGroup: {} }));
-    setEditorFeedback("已重置手工拆合，恢复 AI 自动连拍分组。");
+    setEditorFeedback(tr("useSmartCullingWorkflow.resetManualGroupingAndRestoredAi"));
   }, [setEditorFeedback]);
 
   const handleUndoAiApply = useCallback(() => {
     if (!aiUndoSnapshot) return;
     setCulling((current) => restoreCullingSnapshot(current, aiUndoSnapshot));
     setAiUndoSnapshot(null);
-    setEditorFeedback("已撤销 AI 批量选片标记，恢复至采纳前状态。");
+    setEditorFeedback(tr("useSmartCullingWorkflow.undidAiMarksAndRestoredThe"));
   }, [aiUndoSnapshot, setEditorFeedback]);
 
   const handleSendKeptToEdit = useCallback((onFocusPhoto: (path: string) => void) => {
     const keptImages = (images ?? []).filter((img) => getCulling(culling, img.path).flag === "keep");
     if (!keptImages.length) {
-      setEditorFeedback("请先在图库标记至少 1 张留片（按 P 键、点对勾或一键采纳 AI 建议）。");
+      setEditorFeedback(tr("useSmartCullingWorkflow.pickAtLeastOnePhotoWith"));
       return;
     }
     clearSelection();
     const target = keptImages.find((img) => img.path === previewSource) ?? keptImages[0];
     onFocusPhoto(target.path);
     setMode("edit");
-    setEditorFeedback(`精修池已就绪：共 ${keptImages.length} 张精选照片（图库原筛选保持不变）。`);
+    setEditorFeedback(tr("useSmartCullingWorkflow.retouchQueueReadyPicksLibraryFilters", { count: keptImages.length }));
   }, [clearSelection, culling, images, previewSource, setEditorFeedback, setMode]);
 
   const handlePromoteAndEdit = useCallback((paths: Iterable<string>, onFocusPhoto: (path: string) => void) => {
@@ -313,14 +314,14 @@ export function useSmartCullingWorkflow({
     onFocusPhoto(list[0]);
     setMode("edit");
     if (list.length > 1) {
-      setEditorFeedback(`已将所选 ${list.length} 张照片加入精修池并进入精修台。`);
+      setEditorFeedback(tr("useSmartCullingWorkflow.addedSelectedPhotosToTheRetouch", { count: list.length }));
     }
   }, [clearSelection, setEditorFeedback, setMode]);
 
   const handleSendAllToEdit = useCallback((onFocusPhoto: (path: string) => void) => {
     const candidates = (images ?? []).filter((img) => getCulling(culling, img.path).flag !== "reject");
     if (!candidates.length) {
-      setEditorFeedback("当前图库没有可送入精修的照片（全部已被淘汰或尚未导入）。");
+      setEditorFeedback(tr("useSmartCullingWorkflow.noEligiblePhotosTheLibraryIs"));
       return;
     }
     const paths = candidates.map((img) => img.path);
@@ -329,7 +330,7 @@ export function useSmartCullingWorkflow({
     const target = candidates.find((img) => img.path === previewSource) ?? candidates[0];
     onFocusPhoto(target.path);
     setMode("edit");
-    setEditorFeedback(`已跳过选片，将 ${candidates.length} 张非淘汰原片全部送入精修池。`);
+    setEditorFeedback(tr("useSmartCullingWorkflow.skippedCullingAndQueuedNonRejected", { count: candidates.length }));
   }, [clearSelection, culling, images, previewSource, setEditorFeedback, setMode]);
 
   const handleSendAiKeptToEdit = useCallback((onFocusPhoto: (path: string) => void) => {
@@ -342,7 +343,7 @@ export function useSmartCullingWorkflow({
     clearSelection();
     onFocusPhoto(aiKept[0].path);
     setMode("edit");
-    setEditorFeedback(`已采纳 AI 推荐的 ${aiKept.length} 张留片并进入精修台。`);
+    setEditorFeedback(tr("useSmartCullingWorkflow.acceptedAiPicksAndOpenedThe", { count: aiKept.length }));
   }, [aiByPath, clearSelection, dismissedAiPaths, images, setEditorFeedback, setMode]);
 
   const handleRemoveFromEditPool = useCallback((path: string, onFocusPhoto: (path: string) => void) => {
@@ -357,7 +358,7 @@ export function useSmartCullingWorkflow({
       onFocusPhoto(next.path);
     }
     const name = path.split(/[\\/]/).pop() ?? path;
-    setEditorFeedback(`已将 ${name} 移出精修池（原片仍保留在图库中，未删除）。`);
+    setEditorFeedback(tr("useSmartCullingWorkflow.removedFromRetouchingTheOriginalRemains", { name }));
   }, [culling, images, previewSource, setEditorFeedback]);
 
   useEffect(() => () => {
@@ -371,7 +372,7 @@ export function useSmartCullingWorkflow({
     } catch {
       if (!cullingPersistenceErrorShown.current) {
         cullingPersistenceErrorShown.current = true;
-        setEditorFeedback("Culling decisions could not be saved. Keep this window open and free some browser storage.");
+        setEditorFeedback(tr("useSmartCullingWorkflow.cullingDecisionsCouldNotBeSaved"));
       }
     }
   }, [culling, persistToGlobalStorage, setEditorFeedback]);
