@@ -1,13 +1,15 @@
-# Cloud Build needs only this Dockerfile, the backend lock and sources.
-*
-!deploy/
-!deploy/gcp-gpu-worker/
-!deploy/gcp-gpu-worker/Dockerfile
-!backend/
-!backend/pyproject.toml
-!backend/uv.lock
-!backend/src/
-!backend/src/**
+# Restrict each included directory separately. A negated directory includes its children.
+/*
+!/deploy/
+/deploy/*
+!/deploy/gcp-gpu-worker/
+/deploy/gcp-gpu-worker/*
+!/deploy/gcp-gpu-worker/Dockerfile
+!/backend/
+/backend/*
+!/backend/pyproject.toml
+!/backend/uv.lock
+!/backend/src/
 **/__pycache__/
 **/*.pyc
 **/.env*

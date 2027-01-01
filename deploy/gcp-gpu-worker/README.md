@@ -12,7 +12,7 @@ export REGION="us-central1"
 export WORKER_TOKEN_SECRET="portrait-craft-gpu-token"
 export WORKER_TOKEN_VERSION="1"
 gcloud services enable secretmanager.googleapis.com run.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com --project="$PROJECT_ID"
-gcloud meta list-files-for-upload --ignore-file=deploy/gcp-gpu-worker/gcloudignore
+cat deploy/gcp-gpu-worker/gcloudignore
 bash deploy/gcp-gpu-worker/deploy_cloud_run_gpu.sh
 ```
 
