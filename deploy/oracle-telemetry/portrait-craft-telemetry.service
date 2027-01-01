@@ -1,5 +1,5 @@
 [Unit]
-Description=Portrait Craft Oracle Telemetry & Dataset Flywheel Receiver
+Description=Portrait Craft Oracle Telemetry Receiver
 Documentation=https://github.com/chenhaolove89/portrait-craft
 After=network-online.target local-fs.target
 Wants=network-online.target
@@ -17,6 +17,9 @@ TimeoutStopSec=15s
 
 # Process & filesystem hardening
 NoNewPrivileges=true
+UMask=0077
+LimitCORE=0
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
@@ -32,6 +35,8 @@ MemoryMax=512M
 TasksMax=64
 LimitNOFILE=4096
 
+LogRateLimitIntervalSec=1min
+LogRateLimitBurst=20
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=portrait-craft-telemetry

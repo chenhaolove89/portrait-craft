@@ -109,7 +109,7 @@ MCP 注册 8 个工具，分别为 `inspect_folder`、`list_presets`、`prepare_
 - [手机接口](../backend/src/portrait_craft/api/remote_mobile.py)支持分片上传、WebP 预览、成片下载和项目同步。`PCM3:` 统一配对支持直连、[内嵌 tsnet](../native/tsnet-bridge) 与 iroh 备用通道。移动网关按[允许列表](../native/tsnet-bridge/internal/policy/route_allowlist.go)开放能力。请像保护口令一样保护配对码。
 - [协作服务](../backend/src/portrait_craft/api/collaboration.py)通过 `--collaboration-db` 启用。共享原片使用 `--object-dir` 或 `--object-s3-bucket` 二选一，可配 `--object-s3-prefix`、`--object-s3-region` 和 `--object-s3-endpoint`。[存储实现](../backend/src/portrait_craft/core/original_storage.py)使用 boto3，仓内 [S3 测试](../backend/tests/test_original_storage.py)使用模拟客户端。真实桶的权限、连接和生命周期仍待联调。
 - [云算力提供方](../backend/src/portrait_craft/compute/cloud_provider.py)读取 `PORTRAIT_CRAFT_CLOUD_URL` 和 `PORTRAIT_CRAFT_CLOUD_TOKEN` 或本地设置。启用后可能发送图像、蒙版和参数。区分[独立 PyTorch Worker](../cloud_worker/README.md)与[后端 GPU 服务](../deploy/gcp-gpu-worker/README.md)的令牌、请求格式和可用接口。
-- [代理](../backend/src/portrait_craft/agent/runner.py)可配置 `PORTRAIT_CRAFT_AGENT_BASE_URL`、`PORTRAIT_CRAFT_AGENT_API_KEY`、`PORTRAIT_CRAFT_AGENT_MODEL`。配置远端前确认数据去向。[遥测](../deploy/oracle-telemetry/README.md)默认为关闭，单独管理配方与训练数据。
+- [代理](../backend/src/portrait_craft/agent/runner.py)可配置 `PORTRAIT_CRAFT_AGENT_BASE_URL`、`PORTRAIT_CRAFT_AGENT_API_KEY`、`PORTRAIT_CRAFT_AGENT_MODEL`。配置远端前确认数据去向。[遥测](../deploy/oracle-telemetry/README.md)默认为关闭，启用后仅发送限定字段的导出统计，不采集照片、配方、路径或 EXIF。
 - [官网](../website)展示各平台安装包与社区预设。[反馈 Worker](../website/worker/src/index.ts)接收 `POST /api/feedback` 并可向 GitHub 提交 issue。请勿在反馈中提供密钥或私人照片。
 
 ## 构建与测试基线

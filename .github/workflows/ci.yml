@@ -34,7 +34,12 @@ jobs:
         run: uv sync --frozen --dev
 
       - name: Run Ruff lint
-        run: uv run ruff check src tests
+        run: |
+          uv run ruff check src tests ../cloud_worker/*.py ../deploy/oracle-telemetry/*.py \
+            ../scripts/oracle_telemetry_receiver.py ../scripts/prepare_telemetry_defaults.py
+          bash -n ../deploy/oracle-telemetry/install_oracle_telemetry.sh
+          bash -n ../deploy/gcp-gpu-worker/deploy_cloud_run_gpu.sh
+          bash -n ../scripts/build_offline_installer_macos.sh
 
       - name: Run Pytest suite
         run: |
@@ -149,6 +154,7 @@ jobs:
         working-directory: website
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Install & typecheck Feedback Worker

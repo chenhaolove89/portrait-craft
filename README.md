@@ -107,7 +107,7 @@ Install desktop npm dependencies first. The installer scripts download the found
 
 ## Optional network services
 
-Local editing can run offline once required assets are available. Model downloads and update checks use the network. Remote editing, review, cloud inference and training uploads can transmit image data. Use authorized photos and trusted endpoints. Telemetry defaults to off in the backend.
+Local editing can run offline once required assets are available. Model downloads and update checks use the network. Remote editing, review and cloud inference can transmit image data. Use authorized photos and trusted endpoints. Telemetry defaults to off. Opt-in export statistics exclude image content, paths, EXIF and recipes.
 
 - [Cloud GPU slot worker](cloud_worker/README.md) and [Google Cloud deployment](deploy/gcp-gpu-worker/README.md) have different entry points and credentials.
 - [Telemetry receiver](deploy/oracle-telemetry/README.md) covers opt-in modes, credentials and data handling.

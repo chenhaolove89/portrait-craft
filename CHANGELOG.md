@@ -4,6 +4,10 @@
 
 ## Unreleased · main
 
+- **遥测隐私**。默认关闭，启用后只允许 v2 导出统计。停用训练图片上传，旧训练模式回到关闭，旧队列不发送。甲骨文接收端要求独立读写令牌，新增域名、请求、配额及存储保护。升级前按[迁移指南](deploy/oracle-telemetry/README.md)先更新服务和代理。
+- **云端推理**。两种 Worker 强制校验强令牌，独立 Worker 默认按许可标签筛选，仅声明有执行器的槽位。Cloud Run 默认使用私有 IAM 和固定版本的 Secret Manager 引用。
+- **官网**。修正中英文内置模型来源及预览帧率说明。
+
 [9dbab24](https://github.com/chenhaolove89/portrait-craft/commit/9dbab24a18b9a28c7741785857f8974b71936d1c) 于 2026-12-31 合入 [PR #51](https://github.com/chenhaolove89/portrait-craft/pull/51)。截至 2027-01-01，应用仍标为 `0.4.2-beta.2`，Python 为 `0.4.2b2`。没有以本次合并为来源的新安装包。
 
 - **人像与交付**。合入人像修复、高清局部预览、取色、调色与保护蒙版的协调处理，中性灰纹理上传失败后可以重试。保留批量处理和导出改进。

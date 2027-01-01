@@ -1,82 +1,57 @@
-# Oracle Cloud 遥测接收端部署
+# Oracle Cloud 遥测接收端
 
-[接收端](../../scripts/oracle_telemetry_receiver.py)是可选的 FastAPI 服务。[安装脚本](install_oracle_telemetry.sh)面向 Ubuntu 22.04 / 24.04，使用独立虚拟环境、systemd 和本机回环端口。下文按 `9dbab24` 的代码与默认参数编写。未核实生产端点、云账号配额、费用或线上配置。
+[桌面端](../../backend/src/portrait_craft/core/telemetry.py)默认 `off`，关闭时不记录、解析 DNS、探活或发送队列。只有用户启用“匿名导出统计”后才采集，缺少写入令牌时仅本地排队。地址和令牌都不会自动开启遥测。
 
-## 先确认数据范围
+## 协议与升级
 
-[客户端](../../backend/src/portrait_craft/core/telemetry.py)的默认模式是 `off`。提供服务器地址或打包写入密钥不会自动开启数据上传。
+[接收端](../../scripts/oracle_telemetry_receiver.py)与客户端、发布脚本共用[校验规则](../../backend/src/portrait_craft/core/telemetry_contract.py)。v2 只收 `application/json`，请求为仅含 `events` 数组的对象。每批 1 至 16 条，最多 4096 字节，每条最多 512 字节，嵌套深度最多三层。拒绝重复键、未知字段、转义文本、压缩、分块编码和 multipart。客户端当前每次发送一条。
 
-| 模式 | 数据 |
+| 必填字段 | 允许值 |
 | --- | --- |
-| `off` | 关闭遥测。 |
-| `anonymous_recipe` | 提交配方和元数据，接收端忽略图片附件。 |
-| `training_flywheel` | 视设置可包含缩小的 WebP 参考图和最多 4 组 512 × 512 的修前、修后 PNG 裁片。客户端限制儿童相关样本，接收端也忽略 `child_safe` 配方的图片附件。 |
+| `schema_version`、`event_type` | 整数 2、固定值 `export_completed` |
+| `event_id` | 本次导出随机生成的 UUIDv4，32 位小写十六进制，重复返回 409 |
+| `created_at` | Unix 秒整数，过去 24 小时至未来 5 分钟 |
+| `format`、`bit_depth` | `jpg/png/webp/tiff`，整数 8 或 16 |
+| `duration_ms` | 空值或 0 至 86,400,000 的有限数，最多一位小数 |
+| `manual_edits` | 布尔值，记录是否使用修复、加深减淡或液化笔触 |
 
-启用训练数据上传前，确认照片授权、用途、可访问人员、保留期限和删除流程。检测和模式标记无法替代授权。受限照片请保持关闭。不要将生产样本或密钥提交到仓库、工单或公开日志。
+客户端跳过儿童柔护预设。遥测不接收图片、文件名、哈希、路径、EXIF、人脸、配方、用户标识或自由文本。保留本机模式名 `anonymous_recipe` 兼容现有设置。旧 `training_flywheel` 设置回到关闭。新队列 `telemetry_queue_v2` 不读取旧图片队列，旧数据留在原处，须单独按授权范围和保留政策处理。
 
-## 准备实例
+**上线顺序**。先核对域名、代理、写入密钥和旧数据，再部署服务端，最后发布新版桌面。v2 拒绝旧版图片和表单，旧服务也不接收 v2 JSON。现有实例先备份环境文件、反代配置和数据库，按 [env.example](env.example) 迁移到双令牌配置，移除旧单令牌、监听主机和大包参数。旧版站点或通配符冲突会停止自动配置，需手工审阅并迁移到[新站点配置](Caddyfile.example)。新版使用独立 SQLite 库，不改动旧样本。回滚时停用入口，保留 v2 库并恢复受控配置，避免重新开放旧图片接口。
 
-在希望存放项目的目录执行以下命令，拉取公开主分支。若需复现本页对应版本，请先确认提交号。
+## 安装与入口
 
-```bash
-git clone --depth 1 --branch main https://github.com/chenhaolove89/portrait-craft.git
-cd portrait-craft
-git rev-parse HEAD
-lsblk -f
-df -h
-```
+默认地址为 `https://telemetry.fuckclaude.online`。公开 DNS 指向 Cloudflare，外部探活无法证明源站归属。管理员应在 Cloudflare 和 OCI 控制台核对回源、证书、日志与防火墙。自建实例使用自己控制的域名，并相应修改客户端。不要向未授权地址提交令牌。
 
-默认存储位置为 `/data/portrait-craft-flywheel`。若使用独立数据卷，安装前先核对挂载点、重启后的自动挂载和剩余空间，避免将样本写到系统盘。安装脚本以 root 身份安装软件、创建 `pctelemetry` 用户和服务，源码放在 `/opt/portrait-craft-telemetry`。已有代理或防火墙配置时先备份并阅读脚本。
-
-## 选择一种 HTTPS 入口
-
-**独立域名和 Caddy**。将示例域名替换为自己的 DNS 记录，按部署策略放行入站 TCP 80 和 443。若主 Caddyfile 没有相应导入规则，安装脚本会重写入口文件。使用已有站点时先核对冲突。可传 `--skip-firewall` 由运维人员自行配置本机防火墙。
+在 Ubuntu 22.04 或 24.04 的仓库根目录执行。先用 `lsblk -f` 和 `df -h` 检查持久卷的挂载和余量。默认目录为 `/data/portrait-craft-flywheel`，已存在时必须专供 `pctelemetry` 使用。安装脚本以 root 身份安装依赖、独立虚拟环境和 [systemd 服务](portrait-craft-telemetry.service)。
 
 ```bash
 sudo bash deploy/oracle-telemetry/install_oracle_telemetry.sh \
-  --mode caddy --domain telemetry.example.com \
-  --storage-dir /data/portrait-craft-flywheel
+  --mode caddy --domain telemetry.fuckclaude.online --skip-firewall
 ```
 
-脚本生成的配置对应 [Caddy 示例](Caddyfile.example)，请求体限制为 40 MB，只转发下表中的三个路径。服务默认监听 `127.0.0.1:8900`。
+- **Caddy** 仅向外开放 TCP 80 和 443。示例保留主机防火墙，需自行配置主机和 OCI 入口规则。去掉 `--skip-firewall` 后脚本将尝试放行这两个端口。脚本用 `caddy adapt` 核对现有站点及导入项，备份已有主文件，写独立片段，校验候选配置后只追加一行导入。冲突时停止，重复执行不重复导入。应用只信任来自本机代理覆写的 `X-Real-IP`，忽略外部转发链。若前面还有 CDN，来源按直接对端分组，另在边缘配置真实来源限流和配额。
+- **Cloudflare Tunnel** 将模式改为 `--mode tunnel`，不修改 Caddy 或防火墙。隧道路由到 `http://localhost:8900`，保留公网 Host，设 `ORACLE_TELEMETRY_TRUST_LOCAL_PROXY=0`。此时本机隧道共用来源限额。单独配置边缘请求头与正文超时、路径、大小、速率和日志策略。
+- 两种模式均不得对外开放内部端口。接收端只接受配置的 Host，拒绝 Origin 和查询串。关闭 Uvicorn 访问日志，Caddy 站点丢弃访问日志。外部代理、CDN 和系统现有日志需管理员另行核实与清理。systemd 限制内存 512 MiB、并发任务和日志突发，宿主机另设 journald 容量与保留时间。
 
-**Cloudflare Tunnel**。若希望通过出站隧道接入，使用以下命令安装接收端，再单独配置并启动 `cloudflared`，将自己的 HTTPS 主机名路由到 `http://127.0.0.1:8900`。隧道的请求上限、访问规则和路径限制需另外配置。请勿直接开放 8900 端口。
+## 鉴权与配额
 
-```bash
-sudo bash deploy/oracle-telemetry/install_oracle_telemetry.sh \
-  --mode tunnel --storage-dir /data/portrait-craft-flywheel
-```
+首次安装在 `/etc/portrait-craft-telemetry/env` 生成两个独立随机令牌，root 所有，权限 0600。重装保留已校验的环境文件，使用简单的 `KEY=value` 行，不执行文件内容。令牌限 32 至 128 个字母、数字、连字符或下划线，至少 12 个不同字符，拒绝明显占位值或重复串。缺失、过弱或相同则生产入口拒绝启动。未鉴权请求返回 401，角色错误返回 403。
 
-## 鉴权与日常检查
-
-首次安装生成 `/etc/portrait-craft-telemetry/env`，属主为 `root:pctelemetry`，权限为 `0640`。重装时保留已有配置。对照[环境变量示例](env.example)核实实际值。直接运行脚本且没有配置任何令牌时，接收端会警告并允许匿名访问。**不要将未配置令牌的服务上线。**
-
-| 接口 | `ORACLE_TELEMETRY_INGEST_TOKEN` | `ORACLE_TELEMETRY_ADMIN_TOKEN` |
+| 接口 | INGEST | ADMIN |
 | --- | --- | --- |
-| `GET /v1/telemetry/health` | 精简状态 | 含磁盘与库存信息 |
-| `POST /v1/telemetry/ingest` | 可写 | 可写 |
-| `GET /v1/telemetry/stats` | 403 | 可读 |
+| `GET /v1/telemetry/health` | 精简探活 | 存储状态和计数 |
+| `POST /v1/telemetry/ingest` | 仅追加 | 403 |
+| `GET /v1/telemetry/stats` | 403 | 汇总计数 |
 
-在启用双令牌时，未带凭据的探活请求应返回 401。安装结束核对自检结果，按下列方式检查服务和统计。管理员令牌仅保留在服务端或受控运维环境中。
+安装结束自动核对 401、200、403、200 四项结果。可用 `sudo systemctl status portrait-craft-telemetry` 检查状态。管理密钥只留在受控服务端，管理路由建议额外配置边缘访问控制。打包写入密钥可被提取，不作为客户端身份凭证。轮换后旧客户端需更新。
 
-```bash
-sudo systemctl status portrait-craft-telemetry
-sudo journalctl -u portrait-craft-telemetry -n 50
-sudo bash -c 'source /etc/portrait-craft-telemetry/env && curl -fsS -H "Authorization: Bearer $ORACLE_TELEMETRY_ADMIN_TOKEN" http://127.0.0.1:8900/v1/telemetry/stats | python3 -m json.tool'
-```
-
-更换端口后需相应更新探活地址与代理。轮换写入密钥时，修改受保护的环境文件，重启 `portrait-craft-telemetry`，同步更新客户端配置。使用旧密钥的客户端将失去上传权限。
-
-- 默认磁盘余量阈值 5 GiB，低于阈值时拒绝入库并返回 507。元数据上限 1 MiB、单文件上限 25 MiB、单包默认上限 35 MiB。接收端默认每个 IP 每分钟最多 60 个请求。部署时分别检查代理和应用的限流设置。
-- [systemd 示例](portrait-craft-telemetry.service)内存上限 512M。接收端将索引存入 `telemetry_catalog.sqlite3`，用实际上传的 `source_ref.webp` 内容计算 SHA-256，按 `sources/<sha256>.webp` 去重。它保存的是参考图，不能代替原片备份。
-- 客户端队列最多 100 包。发送窗口为 10.2 秒最多 2 次、60.5 秒最多 8 次。遇到 429 时参考 `Retry-After` 退避，遇到 507 后等待 30 分钟。超大包和 413 响应需检查并处理，队列不保证永久保留。
+- 单进程服务每个来源上限为 10 次/10 秒和 30 次/分钟，全局为 100 次/10 秒和 600 次/分钟。来源只用进程随机密钥散列，在内存中做短期计数。请求必须提供唯一的 Content-Length，流式读取最多 5 秒，并发上限 48。
+- 每 UTC 日最多接收 20,000 条。数据库 `export_events_v2.sqlite3` 的默认 256 MiB 预算中一半预留给回滚日志，其余用 SQLite 页数限制。另保留 5 GiB 磁盘空间，空间不足返回 507。每小时清除超过 30 天的事件并复用空页。多实例部署前需集中限流和配额管理。
+- 桌面队列最多 100 条，10.2 秒内最多发送 2 次，60.5 秒内最多 8 次。429 参考 Retry-After，507 退避 30 分钟。过期、无效或过大的事件丢弃。关闭遥测后也可清空新版队列。
 
 ## 桌面配置和发布
 
-本机授权接口为 `GET /api/settings/telemetry` 和 `PUT /api/settings/telemetry`，另有 `POST /api/settings/telemetry/test` 和 `POST /api/settings/telemetry/flush`。见[路由定义](../../backend/src/portrait_craft/api/telemetry_routes.py)。
+本机授权接口见[路由定义](../../backend/src/portrait_craft/api/telemetry_routes.py)。[Windows 发布工作流](../../.github/workflows/release.yml)使用 Actions Secret `PORTRAIT_CRAFT_TELEMETRY_KEY`，只能提供 INGEST 令牌。Repository Variable `PORTRAIT_CRAFT_TELEMETRY_URL` 可覆盖域名，省略时使用共享默认地址。[Windows](../../scripts/build_offline_installer.ps1)和 [macOS](../../scripts/build_offline_installer_macos.sh)打包脚本使用同一[生成器](../../scripts/prepare_telemetry_defaults.py)，无密钥时不生成配置，旧配置残留会阻止打包。独立 Mac 工作流未注入该密钥。
 
-[Windows 发布工作流](../../.github/workflows/release.yml)从 Actions Secret 读取 `PORTRAIT_CRAFT_TELEMETRY_KEY`，只允许使用写入令牌。请显式配置 Repository Variable `PORTRAIT_CRAFT_TELEMETRY_URL` 为受控的公网 HTTPS 根地址。当前工作流、[默认配置生成器](../../scripts/prepare_telemetry_defaults.py)和客户端包含硬编码回退域名，发包前请核实地址归属。密钥一旦进入安装包就可能被提取，切勿使用管理员密钥。
-
-[Windows](../../scripts/build_offline_installer.ps1)和 [macOS](../../scripts/build_offline_installer_macos.sh)打包脚本在收到密钥时可生成临时 `telemetry_defaults.json`，由 [PyInstaller](../../backend/portrait_craft_sidecar.spec)收集。独立 Mac 工作流没有声明与 Windows 相同的注入步骤。运行时优先读取显式环境设置，缺失项再检查内置配置。打包后核对临时文件清理和脱敏自检结果。
-
-[离线微调脚本](../../scripts/finetune_from_oracle_flywheel.py)可读取已授权样本。使用独立工作目录并显式指定仓外 `--output-dir`，避免覆盖仓内模型。接收服务不会自动发布新权重。[配对皮肤模型实验](../../docs/skin-model/README.md)目前暂停。
+运行时可用同名环境变量配置。只接受公网 HTTPS 域名根地址及默认端口，拒绝 IP、用户信息、路径、查询串、片段和重定向。发送时检查全部 DNS 结果，连接已核准的地址并按原始域名验证 TLS。更换目标不会自动携带其他域名的内置令牌。
